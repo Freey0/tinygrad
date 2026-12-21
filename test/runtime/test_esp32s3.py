@@ -112,6 +112,15 @@ class TestESP32S3(unittest.TestCase):
     self.assertIsInstance(ren, ESP32S3Renderer)
     return "\n".join(to_program(c.body, ren).src[2].arg for c in t.schedule_linear().src)
 
+  def test_extra_matcher_compiles_fast(self):
+    # every process compiles these on first use, BEAM's worker processes included (each candidate has a 10 s budget there):
+    # a pattern with many commutative nodes compiles to every operand order (the full round() pattern alone took 4.7 s)
+    from tinygrad.uop.upat import upat_compile
+    for pat, fxn in ESP32S3Renderer.extra_matcher.patterns:
+      st = time.perf_counter()
+      upat_compile(pat, fxn)
+      self.assertLess(time.perf_counter() - st, 1.0, f"pattern at {pat.location} compiles slowly")
+
   def test_codegen_pie_freestanding_and_gcc(self):
     with Context(DEV="NULL:ESP32S3"):
       s_i8 = self._render(Tensor.empty(8, 32, dtype=dtypes.int8, device="NULL").matmul(

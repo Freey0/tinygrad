@@ -643,6 +643,12 @@ def _round_half_even_pat() -> UPat:
   lo, hi = x + -0.5, x + 0.5
   tl, th = UPat(Ops.TRUNC, src=(lo,)), UPat(Ops.TRUNC, src=(hi,))
   return (UPat.cvar(arg=0.0) < x).eq(UPat(Ops.TRUNC, src=(h,)).eq(h)).where((tl < lo).where(tl + 1.0, tl), (hi < th).where(th + -1.0, th))
+_round_half_even = _round_half_even_pat()
+def _lower_round_half_even(w:UOp) -> UOp|None:
+  # ~14 commutative nodes: compiled, the full pattern is 2^14 operand orders and seconds per process (BEAM's workers time out on it).
+  # So only this float WHERE is the compiled pattern, and the full one is matched by the interpreter, which prunes as it goes.
+  for m in _round_half_even.match(w, {}): return UOp.native("__esp32s3_rintf({0})", dtype=dtypes.float32, fmt=True).call(m["x"])
+  return None
 
 class ESP32S3Renderer(ClangRenderer):
   # Xtensa LX7 (32-bit ILP32, single-precision FPU, 128-bit PIE SIMD), compatible with xtensa-esp32s3-elf-gcc and clang
@@ -653,7 +659,7 @@ class ESP32S3Renderer(ClangRenderer):
   code_for_op = {**{k:v for k,v in ClangRenderer.code_for_op.items() if k not in (Ops.SQRT, Ops.TRUNC)},
                  Ops.TRUNC: lambda x,dtype: f"__esp32s3_truncf({x})"}
   extra_matcher = pm_narrow_uint + PatternMatcher([
-    (_round_half_even_pat(), lambda x: UOp.native("__esp32s3_rintf({0})", dtype=dtypes.float32, fmt=True).call(x)),
+    (UPat(Ops.WHERE, dtypes.float32, src=(UPat(Ops.CMPEQ), UPat(Ops.WHERE), UPat(Ops.WHERE)), name="w"), _lower_round_half_even),
   ])
   string_rewrite = PatternMatcher([
     (UPat.cvar("c").cast(dtypes.int64), lambda ctx,c: f"({c.val+1}ll-1)" if c.val == dtypes.int64.min else f"{c.val}ll"),
