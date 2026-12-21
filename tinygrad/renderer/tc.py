@@ -151,9 +151,5 @@ metal = [TensorCore(dtype_in=di, dtype_out=do, frag_a=(("k1", "m0", "m1", "k2", 
 # ***** Espressif ESP32-S3 PIE 128-bit SIMD *****
 
 # single-core 128-bit MAC into 40-bit ACCX: ee.vmulas.s8.accx (1x1x16) and ee.vmulas.s16.accx (1x1x8)
-esp32s3 = [
-  TensorCore(dtype_in=dtypes.int8, dtype_out=dtypes.int32, frag_a=((), ("k0", "k1", "k2", "k3")),
-             frag_b=((), ("k0", "k1", "k2", "k3")), frag_c=((), ())),
-  TensorCore(dtype_in=dtypes.int16, dtype_out=dtypes.int32, frag_a=((), ("k0", "k1", "k2")),
-             frag_b=((), ("k0", "k1", "k2")), frag_c=((), ())),
-]
+esp32s3 = [TensorCore(dtype_in=di, dtype_out=dtypes.int32, frag_a=((), k), frag_b=((), k), frag_c=((), ()))
+           for di,k in [(dtypes.int8, ("k0", "k1", "k2", "k3")), (dtypes.int16, ("k0", "k1", "k2"))]]
