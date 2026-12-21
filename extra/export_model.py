@@ -302,12 +302,14 @@ def export_model_esp32s3(functions: Dict[str, str], statements: List, bufs: Dict
     if a in offsets: return f"(void*)({model_name}_arena + {offsets[a]}u)"
     return f"(void*)(uintptr_t){a}" if a in input_names else f"(void*){a}" if a in output_names else a
 
+  kernels = [src.replace(f"\nvoid {fn}(", f"\nstatic __attribute__((noinline)) void {fn}(", 1) if f"\nvoid {fn}(" in src
+             else src.replace(f"void {fn}(", f"static __attribute__((noinline)) void {fn}(", 1) for fn, src in functions.items()]
   weights = [f"static const unsigned char {k}_flash[{cl.nbytes}] __attribute__((aligned(16))) = {{\n{fmt_bytes(cl.as_memoryview())}\n}};"
              for k, cl in bufs_to_save.items()]
   arena = [f"static unsigned char {model_name}_arena[{arena_bytes}] {pfx}_ARENA_ATTR __attribute__((aligned(16)));"] if arena_bytes else []
   calls = [f"  {fn}({', '.join(arg_expr(a) for a in args)});" for fn, args, _, _ in statements]
   source = "\n\n".join([f'#include <stdint.h>\n#include <stddef.h>\n#include "{model_name}.h"\n#ifndef {pfx}_ARENA_ATTR\n#define {pfx}_ARENA_ATTR\n#endif',
-                        *functions.values(), *weights, *arena, f"{fwd_sig} {{\n" + "\n".join(calls) + "\n}\n"])
+                        *kernels, *weights, *arena, f"{fwd_sig} {{\n" + "\n".join(calls) + "\n}\n"])
   return header, source, {"flash_weight_bytes": flash_bytes, "sram_arena_bytes": arena_bytes,
                           "unplanned_sram_bytes": unplanned_bytes, "num_kernels": len(statements)}
 

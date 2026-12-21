@@ -118,6 +118,11 @@ class TestESP32S3(unittest.TestCase):
         Tensor.empty(32, 12, dtype=dtypes.int8, device="NULL"), dtype=dtypes.int32))
       s_gemv = self._render(Tensor.empty(128, dtype=dtypes.int8, device="NULL").matmul(
         Tensor.empty(128, 128, dtype=dtypes.int8, device="NULL").T, dtype=dtypes.int32))
+      s_fc32 = self._render(Tensor.empty(1, 32, dtype=dtypes.int8, device="NULL").matmul(
+        Tensor.empty(12, 32, dtype=dtypes.int8, device="NULL").T, dtype=dtypes.int32))
+      # Fused multi-reduce PW2 + GAP: inner reduceop[1] should match PIE TC + hoisted ACCX
+      s_pw_gap = self._render(Tensor.empty(64, 32, dtype=dtypes.int8, device="NULL").matmul(
+        Tensor.empty(32, 32, dtype=dtypes.int8, device="NULL").T, dtype=dtypes.int32).sum(axis=0))
       s_i16 = self._render(Tensor.empty(6, 24, dtype=dtypes.int16, device="NULL").matmul(
         Tensor.empty(24, 10, dtype=dtypes.int16, device="NULL"), dtype=dtypes.int32))
       x = Tensor.empty(16, device="NULL")
@@ -125,7 +130,8 @@ class TestESP32S3(unittest.TestCase):
       s_half = self._render(Tensor.empty(16, dtype=dtypes.half, device="NULL") * 2.0 + 1.0)
       s_i64 = self._render(Tensor.empty(8, dtype=dtypes.int64, device="NULL") + Tensor.empty(8, dtype=dtypes.int64, device="NULL"))
     for tok in ("__WMMA_1_1_16_i8_i32", "ee.vmulas.s8.accx", "ee.vld.128.ip", "vector_size(16)"): self.assertIn(tok, s_i8)
-    for tok in ("__esp32s3_accx_zero", "__WMMA_1_1_16_i8_i32_acc", "__esp32s3_accx_read"): self.assertIn(tok, s_gemv)
+    for src in (s_gemv, s_fc32, s_pw_gap):
+      for tok in ("__esp32s3_accx_zero", "__WMMA_1_1_16_i8_i32_acc", "__esp32s3_accx_read"): self.assertIn(tok, src)
     for tok in ("__WMMA_1_1_8_i16_i32", "ee.vmulas.s16.accx", "vector_size(16)"): self.assertIn(tok, s_i16)
     self.assertIn("__esp32s3_truncf", s_f32)
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
@@ -167,9 +173,14 @@ class TestESP32S3(unittest.TestCase):
           bias = rng.integers(-50, 50, (N,), dtype=np.int32)
           np.testing.assert_array_equal((Tensor(a).matmul(Tensor(b), dtype=dtypes.int32) + Tensor(bias)).numpy(),
                                         a.astype(np.int32) @ b.astype(np.int32) + bias)
-      # Batch=1 GEMV (hoisted ACCX) & unaligned-slice safety
+      # Batch=1 GEMV (hoisted ACCX), unrolled K=32 FC, fused PW+GAP multi-reduce, & unaligned-slice safety
       v8, w8 = rng.integers(-64, 64, (128,), dtype=np.int8), rng.integers(-64, 64, (128, 128), dtype=np.int8)
       np.testing.assert_array_equal(Tensor(v8).matmul(Tensor(w8).T, dtype=dtypes.int32).numpy(), v8.astype(np.int32) @ w8.T.astype(np.int32))
+      v32, w32 = rng.integers(-64, 64, (1, 32), dtype=np.int8), rng.integers(-64, 64, (12, 32), dtype=np.int8)
+      np.testing.assert_array_equal(Tensor(v32).matmul(Tensor(w32).T, dtype=dtypes.int32).numpy(), v32.astype(np.int32) @ w32.T.astype(np.int32))
+      px, pw = rng.integers(-32, 32, (64, 32), dtype=np.int8), rng.integers(-32, 32, (32, 32), dtype=np.int8)
+      np.testing.assert_array_equal((Tensor(px).matmul(Tensor(pw).T, dtype=dtypes.int32) >> 6).clip(0, 127).sum(axis=0).numpy(),
+                                    np.clip((px.astype(np.int32) @ pw.T.astype(np.int32)) >> 6, 0, 127).sum(axis=0))
       u8, wu8 = rng.integers(-64, 64, (35,), dtype=np.int8), rng.integers(-64, 64, (16, 32), dtype=np.int8)
       np.testing.assert_array_equal(Tensor(u8)[1:33].matmul(Tensor(wu8).T, dtype=dtypes.int32).numpy(),
                                     u8[1:33].astype(np.int32) @ wu8.T.astype(np.int32))
@@ -207,7 +218,9 @@ class TestESP32S3(unittest.TestCase):
       ]:
         with tempfile.TemporaryDirectory() as td:
           info = export_esp32s3_component(fn, Tensor(np.zeros_like(x_test)), out_dir=td, model_name=name)
-          self.assertIn(check_tok, info["source"].read_text())
+          src_txt = info["source"].read_text()
+          self.assertIn(check_tok, src_txt)
+          self.assertIn("static __attribute__((noinline)) void ", src_txt)
           self.assertLessEqual(info["sram_arena_bytes"], info["unplanned_sram_bytes"])
           so = pathlib.Path(td) / f"{name}{ext}"
           p = subprocess.run([cc, "-O2", "-fPIC", "-shared", "-Wall", "-Wno-unused-variable",
@@ -263,6 +276,10 @@ class TestESP32S3(unittest.TestCase):
         rng = np.random.default_rng(99)
         a8, b8 = rng.integers(-100, 100, (4, 32), dtype=np.int8), rng.integers(-100, 100, (32, 8), dtype=np.int8)
         np.testing.assert_array_equal(Tensor(a8).matmul(Tensor(b8), dtype=dtypes.int32).numpy(), a8.astype(np.int32) @ b8.astype(np.int32))
+        # Hardware-in-the-loop BEAM over RPC frees temporary CAP_EXEC slots via __del__ (no IRAM leak)
+        with Context(BEAM=1, IGNORE_BEAM_CACHE=1):
+          np.testing.assert_array_equal(Tensor(a8).matmul(Tensor(b8), dtype=dtypes.int32).numpy(), a8.astype(np.int32) @ b8.astype(np.int32))
+        self.assertLessEqual(len(srv2.libs), 4)
     finally:
       if "ESP32S3" in Device._opened_devices: Device._opened_devices.pop("ESP32S3").finalize()
       Device._Device__get_canonicalized_item.cache_clear()

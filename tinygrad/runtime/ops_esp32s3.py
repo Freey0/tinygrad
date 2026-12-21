@@ -1,5 +1,5 @@
 from __future__ import annotations
-import ctypes, os, pathlib, select, shutil, socket, struct, subprocess, tempfile, threading, time, zlib
+import ctypes, functools, os, pathlib, select, shutil, socket, struct, subprocess, tempfile, threading, time, zlib
 from dataclasses import dataclass
 from typing import Any, Callable
 from tinygrad.device import Allocator, BufferSpec, BufferStorage, Compiled, Program
@@ -127,6 +127,27 @@ class ESP32S3HostCompiler(Compiler):
       if p.returncode: raise CompileError(f"ESP32S3 host compile failed:\n{p.stderr.decode()}\n{src}")
       return out.read_bytes()
 
+@functools.lru_cache(maxsize=64)
+def _xtensa_compile_obj(cc:str, src:str, fn_name:str, sig:tuple[tuple[str|None, AddrSpace, DType, tuple], ...]) -> bytes:
+  with tempfile.TemporaryDirectory() as td:
+    out = pathlib.Path(td) / "k.o"
+    p = subprocess.run([cc, "-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-DESP32S3_PIE=1", "-", "-o", str(out)],
+                       input=build_xtensa_entry_wrapper(src, fn_name, sig).encode(), capture_output=True)
+    if p.returncode: raise CompileError(f"ESP32S3 xtensa compile failed:\n{p.stderr.decode()}\n{src}")
+    return out.read_bytes()
+
+@functools.lru_cache(maxsize=64)
+def _xtensa_link_flat(cc:str, objcopy:str, obj:bytes, addr:int) -> bytes:
+  with tempfile.TemporaryDirectory() as td:
+    ld, o, elf, flat = pathlib.Path(td)/"iram.ld", pathlib.Path(td)/"k.o", pathlib.Path(td)/"k.elf", pathlib.Path(td)/"k.bin"
+    o.write_bytes(obj)
+    ld.write_text(f"ENTRY(__tiny_entry)\nSECTIONS {{ . = 0x{addr:08x}; .text : {{ *(.text.entry) *(.literal*) *(.text*) *(.rodata*) }}\n"
+                  "  /DISCARD/ : { *(.comment) *(.xtensa.info) *(.xt.*) } }\n")
+    p = subprocess.run([cc, "-nostdlib", f"-T{ld}", "-Wl,--gc-sections", str(o), "-lgcc", "-o", str(elf)], capture_output=True)
+    if p.returncode: raise CompileError(f"ESP32S3 xtensa link failed:\n{p.stderr.decode()}")
+    subprocess.run([objcopy, "-O", "binary", str(elf), str(flat)], check=True)
+    return flat.read_bytes()
+
 class ESP32S3XtensaCompiler(Compiler):
   def __init__(self):
     self.cc = _find_cc("ESP32S3_XTENSA_CC", ("xtensa-esp32s3-elf-gcc", "xtensa-esp-elf-gcc"))
@@ -141,17 +162,14 @@ class ESP32S3XtensaCompiler(Compiler):
       if p.returncode: raise CompileError(f"ESP32S3 xtensa compile failed:\n{p.stderr.decode()}\n{src}")
       return out.read_bytes()
 
+  def compile_entry_obj(self, src:str, fn_name:str, sig:tuple[tuple[str|None, AddrSpace, DType, tuple], ...]) -> bytes:
+    return _xtensa_compile_obj(self.cc, src, fn_name, sig)
+
+  def link_obj_flat(self, obj:bytes, addr:int) -> bytes:
+    return _xtensa_link_flat(self.cc, self.objcopy, obj, addr)
+
   def link_flat(self, src:str, fn_name:str, sig:tuple[tuple[str|None, AddrSpace, DType, tuple], ...], addr:int) -> bytes:
-    with tempfile.TemporaryDirectory() as td:
-      ld, elf, flat = pathlib.Path(td)/"iram.ld", pathlib.Path(td)/"k.elf", pathlib.Path(td)/"k.bin"
-      ld.write_text(f"ENTRY(__tiny_entry)\nSECTIONS {{ . = 0x{addr:08x}; .text : {{ *(.text.entry) *(.literal*) *(.text*) *(.rodata*) }}\n"
-                    "  /DISCARD/ : { *(.comment) *(.xtensa.info) *(.xt.*) } }\n")
-      p = subprocess.run([self.cc, "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-DESP32S3_PIE=1",
-                          f"-T{ld}", "-Wl,--gc-sections", "-", "-lgcc", "-o", str(elf)],
-                         input=build_xtensa_entry_wrapper(src, fn_name, sig).encode(), capture_output=True)
-      if p.returncode: raise CompileError(f"ESP32S3 xtensa link failed:\n{p.stderr.decode()}")
-      subprocess.run([self.objcopy, "-O", "binary", str(elf), str(flat)], check=True)
-      return flat.read_bytes()
+    return self.link_obj_flat(self.compile_entry_obj(src, fn_name, sig), addr)
 
 def get_esp32s3_compiler(target:Target) -> Compiler:
   if target.device == "NULL" or target.interface in ("SERIAL", "RPC") or os.environ.get("ESP32S3_PORT") or os.environ.get("ESP32S3_ADDR"):
@@ -208,7 +226,7 @@ class ESP32S3RPCAllocator(Allocator['ESP32S3Device']):
 
 class ESP32S3RPCProgram(Program['ESP32S3Device']):
   def __init__(self, dev:ESP32S3Device, obj:TinyELF, links:dict[str, Program['ESP32S3Device']]):
-    self.dev, self.signature, rpc, src = dev, obj.signature, unwrap(dev.rpc), obj.lib.decode("utf-8")
+    self.dev, self.signature, self.code_id, rpc, src = dev, obj.signature, 0, unwrap(dev.rpc), obj.lib.decode("utf-8")
     if dev.arch_id == ARCH_HOST_MOCK:
       meta = struct.pack("<I", len(obj.name)) + obj.name.encode() + struct.pack("<I", len(obj.signature))
       meta += b"".join(struct.pack("<BB", int(a is AddrSpace.ALU), ord(unwrap(dt.fmt))) for _, a, dt, _ in obj.signature)
@@ -216,10 +234,24 @@ class ESP32S3RPCProgram(Program['ESP32S3Device']):
       self.code_id, _ = rpc.alloc(len(blob), CAP_EXEC)
       rpc.write(self.code_id, 0, blob)
     else:
-      cc = ESP32S3XtensaCompiler()
-      sz = round_up(len(cc.link_flat(src, obj.name, obj.signature, 0x40380000)) + 256, 16)
+      if dev._xtensa_cc is None: dev._xtensa_cc = ESP32S3XtensaCompiler()
+      cc = dev._xtensa_cc
+      try:
+        o = cc.compile_entry_obj(src, obj.name, obj.signature)
+        probe = dev._last_exec_addr
+        flat = cc.link_obj_flat(o, probe)
+      except CompileError as e: raise RuntimeError(str(e)) from e
+      sz = round_up(len(flat) + 256, 16)
       self.code_id, addr = rpc.alloc(sz, CAP_EXEC)
-      rpc.write(self.code_id, 0, cc.link_flat(src, obj.name, obj.signature, addr))
+      dev._last_exec_addr = addr
+      if addr != probe: flat = cc.link_obj_flat(o, addr)
+      rpc.write(self.code_id, 0, flat)
+
+  def __del__(self):
+    if getattr(self, "code_id", 0) and self.dev.rpc is not None:
+      try: self.dev.rpc.free(self.code_id)
+      except Exception: pass
+      self.code_id = 0
 
   def __call__(self, *args, wait:bool=False, **kw) -> float|None:
     kargs, mask = [], 0
@@ -236,6 +268,8 @@ class ESP32S3Device(Compiled):
 
   def __init__(self, device:str=""):
     self.rpc: ESP32S3RPCClient|None = None
+    self._xtensa_cc: ESP32S3XtensaCompiler|None = None
+    self._last_exec_addr: int = 0x40380000
     self.arch_id = ARCH_ESP32S3
     port, addr = os.environ.get("ESP32S3_PORT", ""), os.environ.get("ESP32S3_ADDR", "")
     if DEV.target("ESP32S3").interface in ("SERIAL", "RPC") or port or addr:

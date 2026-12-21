@@ -661,6 +661,20 @@ def _esp32s3_split_accx(u:UOp, buf:UOp) -> tuple[UOp, list[UOp], set[UOp]]|None:
     else: return None
   return (ld, wmmas, internal) if ld is not None and wmmas else None
 
+def _esp32s3_wmma_sum(u:UOp) -> tuple[list[UOp], set[UOp]]|None:
+  wmmas, internal, stack = [], set(), [u]
+  while stack:
+    cur = stack.pop()
+    if cur.op is Ops.ADD:
+      internal.add(cur)
+      stack.extend(cur.src)
+    elif cur.op is Ops.INDEX and cur.src[0].op is Ops.WMMA and _esp32s3_is_zero(cur.src[0].src[2]):
+      internal.add(cur)
+      wmmas.append(cur.src[0])
+    elif cur.op is Ops.WMMA and _esp32s3_is_zero(cur.src[2]): wmmas.append(cur)
+    else: return None
+  return (wmmas, internal) if len(wmmas) >= 2 else None
+
 class ESP32S3Renderer(ClangRenderer):
   # Xtensa LX7 (32-bit ILP32, single-precision FPU, 128-bit PIE SIMD), compatible with xtensa-esp32s3-elf-gcc and clang
   has_local, has_shared, packed_args = False, False, False
@@ -732,13 +746,33 @@ class ESP32S3Renderer(ClangRenderer):
       for r in reads: accx_read[r] = b
       skip.update(accs)
       skip.update(internal)
+    # 1b) Also hoist unrolled straight-line ADD trees of >=2 zero-init WMMAs into one ACCX span
+    accx_pre: dict[UOp, UOp] = {}
+    accx_var_i = 0
+    def ncall(code:str, *args:UOp, dt:DType=dtypes.void, inline:bool=False) -> UOp:
+      return UOp.native(code, dtype=dt, fmt=True).call(*args, inline=inline)
+    for u in uops:
+      if u.op is not Ops.ADD or u in skip or u.dtype != dtypes.int32: continue
+      if any(c.op is Ops.ADD and _esp32s3_wmma_sum(c) is not None for c in consumers[u]): continue
+      if (wsp := _esp32s3_wmma_sum(u)) is None: continue
+      ws, inter = wsp
+      if any(w in accx_mac for w in ws) or not all(len(consumers[x]) == 1 for x in (*ws, *(inter - {u}))): continue
+      lo, hi = min(pos[w] for w in ws), pos[u]
+      if any(uops[i].op in (Ops.RANGE, Ops.END, Ops.IF, Ops.ENDIF, Ops.BACKEDGE) for i in range(lo, hi + 1)): continue
+      if any(uops[i].op is Ops.WMMA and uops[i] not in ws for i in range(lo, hi + 1)): continue
+      if any(not (hi < s_lo or lo > s_hi) for s_lo, s_hi in used_spans): continue
+      used_spans.append((lo, hi))
+      aname, accx_var_i = f"_accx{accx_var_i}", accx_var_i + 1
+      aptr = ncall(f"&{aname}", inline=True)
+      accx_pre[uops[lo]] = ncall(f"int {aname}; __esp32s3_accx_zero(&{aname});")
+      for w in ws: accx_mac[w] = aptr
+      accx_read[u] = aptr
+      skip.update(inter - {u})
     # 2) Direct 16-byte aligned pointers for WMMA operands (skip redundant vector loads, align non-direct vectors once right after def)
     skip.update(op for u in uops if u.op is Ops.WMMA for op in u.src[:2]
                 if _esp32s3_direct_16b(op) and all(c.op is Ops.WMMA for c in consumers[op]))
     skip.update(u.src[2] for u in accx_mac if all(c in accx_mac for c in consumers[u.src[2]]))
     need_align = {op for u in uops if u.op is Ops.WMMA for op in u.src[:2] if not _esp32s3_direct_16b(op)}
-    def ncall(code:str, *args:UOp, dt:DType=dtypes.void, inline:bool=False) -> UOp:
-      return UOp.native(code, dtype=dt, fmt=True).call(*args, inline=inline)
     out: list[UOp] = []
     subs: dict[UOp, UOp] = {}
     aligned_ptr: dict[UOp, UOp] = {}
@@ -746,6 +780,9 @@ class ESP32S3Renderer(ClangRenderer):
     def ptr_of(op:UOp) -> UOp: return subs.get(op.src[0], op.src[0]) if _esp32s3_direct_16b(op) else aligned_ptr[op]
     for u in uops:
       if u in skip: continue
+      if u in accx_pre:
+        out.append(accx_pre[u])
+        out.append(accx_mac[u])
       if u in accx_init:
         c = ncall("__esp32s3_accx_zero({0});", accx_init[u])
         subs[u] = c

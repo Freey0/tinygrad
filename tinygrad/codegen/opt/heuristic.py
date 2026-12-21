@@ -25,7 +25,7 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   TC_MIN_GLOBALS -- do not upcast N when it would drop the specified global count
   """
   # NOTE: unless TC_OPT is > 0, we only trigger tensor cores if there's only one reduce axis
-  is_pie = k.ren.target.device == "ESP32S3" or k.ren.target.arch == "xtensa-lx7-pie"
+  is_pie = k.ren.target.device == "ESP32S3" or k.ren.target.renderer == "ESP32S3" or k.ren.target.arch == "xtensa-lx7-pie"
   if USE_TC > 0 and (len(k.axes_of(reduce=True)) == 1 or (TC_OPT.value >= 1) or (is_pie and len(k.axes_of(reduce=True)) >= 1)):
     for axis in range(3):
       tk = k.copy()
