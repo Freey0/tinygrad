@@ -95,6 +95,19 @@ static void iram_read(const void *base, uint32_t off, uint8_t *dst, uint32_t len
 
 static rpc_buf_t *get_buf(uint32_t id) { return (id >= 1 && id <= MAX_BUFS && g_bufs[id - 1].used) ? &g_bufs[id - 1] : NULL; }
 
+/* Extension API: firmware that links an extra source (e.g. extra/esp32s3/espnn_bench) can serve commands >= 0x40. */
+void *tinygrad_rpc_buf(uint32_t id, uint32_t *size) {
+  rpc_buf_t *b = get_buf(id);
+  if (!b || b->caps == CAP_EXEC) return NULL;
+  if (size) *size = b->size;
+  return b->ptr;
+}
+/* Returns <0 for an unknown command, 0 with *resp_len bytes in resp on success, or an error code > 0. */
+__attribute__((weak)) int tinygrad_rpc_ext(uint8_t cmd, const uint8_t *p, uint32_t len, uint8_t *resp, uint32_t cap, uint32_t *resp_len) {
+  (void)cmd; (void)p; (void)len; (void)resp; (void)cap; (void)resp_len;
+  return -1;
+}
+
 static void reset_bufs(void) {
   for (int i = 0; i < MAX_BUFS; i++) if (g_bufs[i].used) {
     if (g_bufs[i].caps != CAP_EXEC) heap_caps_free(g_bufs[i].ptr);
@@ -187,7 +200,12 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
       send_frame(cmd, 0, seq, &out, sizeof(out));
       return;
     }
-    default: send_err(cmd, seq, 0xFF, "unknown cmd");
+    default: {
+      uint32_t rlen = 0;
+      int st = tinygrad_rpc_ext(cmd, p, len, resp, sizeof(resp), &rlen);
+      if (st < 0) send_err(cmd, seq, 0xFF, "unknown cmd");
+      else send_frame(cmd, (uint8_t)st, seq, resp, rlen); /* on error, resp holds the message */
+    }
   }
 }
 

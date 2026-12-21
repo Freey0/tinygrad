@@ -183,7 +183,7 @@ class ESP32S3SimProgram(Program['ESP32S3Device']):
 
 class ESP32S3RPCAllocator(Allocator['ESP32S3Device']):
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
-    return BufferStorage(ESP32S3Buf(*unwrap(self.dev.rpc).alloc(max(round_up(size, 16), 16), CAP_DATA), size))
+    return BufferStorage(ESP32S3Buf(*unwrap(self.dev.rpc).alloc(max(round_up(size, 16), 16), self.dev.data_caps), size))
   def _free(self, storage:BufferStorage, options:BufferSpec):
     if self.dev.rpc is not None: self.dev.rpc.free(storage.buf.ref)
   def _copyin(self, dest:ESP32S3Buf, src:memoryview): unwrap(self.dev.rpc).write(dest.ref, dest.offset, src)
@@ -228,6 +228,8 @@ class ESP32S3Device(Compiled):
     self.rpc: ESP32S3RPCClient|None = None
     self._xtensa_cc: ESP32S3XtensaCompiler|None = None
     self._last_exec_addr, self.arch_id = 0x40380000, ARCH_ESP32S3
+    # board buffers: internal SRAM first with PSRAM fallback, or PSRAM only with ESP32S3_PSRAM=1
+    self.data_caps = CAP_PSRAM if getenv("ESP32S3_PSRAM", 0) else CAP_DATA
     port, addr = os.environ.get("ESP32S3_PORT", ""), os.environ.get("ESP32S3_ADDR", "")
     if DEV.target("ESP32S3").interface in ("SERIAL", "RPC") or port or addr:
       if not (addr or port): raise RuntimeError("SERIAL+ESP32S3 requires ESP32S3_PORT=/dev/... or ESP32S3_ADDR=host:port")

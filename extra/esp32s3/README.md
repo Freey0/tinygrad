@@ -48,3 +48,32 @@ DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodem1101 python3 your_script.py
 # Or over TCP (Wi-Fi bridge / socat / mock RPC server):
 DEV=SERIAL+ESP32S3 ESP32S3_ADDR=127.0.0.1:8323 python3 your_script.py
 ```
+
+To keep every board buffer in PSRAM (instead of internal SRAM first), set `ESP32S3_PSRAM=1`.
+
+## 4. Benchmark: YOLOv8 int8 convolutions vs esp-nn (real hardware)
+
+`bench_yolo_espnn.py` runs every conv layer of YOLOv8 (`examples/yolov8.py`) as a TFLite-style int8 conv (NHWC input, OHWI filter, int32 bias,
+per-channel requantization) on the board, once as the tinygrad kernel and once as [esp-nn](https://github.com/espressif/esp-nn)'s
+`esp_nn_conv_s8`. Both read the same input and filter buffers and write the same output buffer, both are timed on-chip with `esp_timer`
+around the call only (the fastest of `--iters` calls after the first), and both outputs are checked against a numpy TFLite reference.
+
+1. Flash the RPC firmware with esp-nn linked in (`espnn_bench` builds `rpc_firmware/main/tinygrad_rpc.c` plus the esp-nn commands; it
+   still serves tinygrad normally):
+
+```bash
+cd extra/esp32s3/espnn_bench
+idf.py set-target esp32s3
+idf.py build flash
+```
+
+2. Run it:
+
+```bash
+PYTHONPATH=. DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodem101 python3 extra/esp32s3/bench_yolo_espnn.py --imgsz 320
+#   --mem auto          tensors in internal SRAM when they fit (default: all in PSRAM, like a deployed YOLO)
+#   --dual-core         let esp-nn split work over both cores (tinygrad kernels run on one)
+#   --beam 2            BEAM-search the tinygrad kernels on the board
+#   --only "k3 s2"      regex over the layer names, to run a subset
+#   --json out.json     per-layer results
+```

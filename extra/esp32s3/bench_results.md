@@ -1,0 +1,12 @@
+# ESP32-S3 YOLOv8n int8 conv benchmark: tinygrad vs esp-nn
+
+One row per optimization commit, measured on the board with `bench_yolo_espnn.py` (see README section 4).
+
+Setup: YOLOv8n @ 320x320, all 63 conv layers (40 shapes, 1.093 GMAC), int8 TFLite-style conv with per-channel requantization,
+ESP32-S3 at 240 MHz, one core for both, every tensor in PSRAM (`--mem psram`), tinygrad `BEAM=0` (default heuristics),
+esp-nn 1.6.0 (`CONFIG_NN_OPTIMIZED`, bit-exact requant). Times are the sum over all layers of the fastest of 5 calls after the first.
+`gap` = tinygrad time / esp-nn time. `diff` = max |tinygrad output - TFLite reference| (esp-nn is 0 on every row).
+
+| step | change | tinygrad ms | esp-nn ms | gap | 1x1 convs ms (gap) | 3x3 convs ms (gap) | diff |
+|---|---|---|---|---|---|---|---|
+| 0 | baseline (benchmark added) | 11679 | 1435 | 8.14x | 1774 (6.71x) | 9906 (8.46x) | 1 |
