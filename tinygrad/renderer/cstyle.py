@@ -761,13 +761,34 @@ class ESP32S3Renderer(ClangRenderer):
       skip.update(t[2] - {u})
     # 2) Pass 16B-aligned SHRINK loads directly as pointers to ee.vld.128.ip; align non-direct vectors once right after def
     skip.update(op for u in uops if u.op is Ops.WMMA for op in u.src[:2] if direct_16b(op) and all(c.op is Ops.WMMA for c in consumers[op]))
+    # gated 16B int8 loads feeding only WMMAs: select a pointer (the data, or a 16B stack copy of the constant alt) instead of the vector
+    def gated_alt(u:UOp) -> int|None:
+      if not (u.op is Ops.LOAD and len(u.src) == 3 and u.src[0].op is Ops.SHRINK and u.src[0].src[1].op is not Ops.WHERE
+              and u.dtype in (dtypes.int8, dtypes.uint8) and u.src[0].src[0].addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL)
+              and u.max_numel() == 16 and u.src[1].op is Ops.STACK): return None
+      vals = {(s.src[0] if s.op is Ops.CAST else s).arg for s in u.src[1].src if (s.src[0] if s.op is Ops.CAST else s).op is Ops.CONST}
+      return int(vals.pop()) & 0xFF if len(vals) == 1 and len(u.src[1].src) == 16 else None
+    gptr = {op: a for u in uops if u.op is Ops.WMMA for op in u.src[:2]
+            if (a := gated_alt(op)) is not None and all(c.op is Ops.WMMA for c in consumers[op])}
+    skip.update(gptr)
+    first_stmt = min((i for i, u in enumerate(uops) if u.op is Ops.RANGE or u in gptr), default=-1)
     skip.update(u.src[2] for u in accx_mac if all(c in accx_mac for c in consumers[u.src[2]]))
     need_align = {op for u in uops if u.op is Ops.WMMA for op in u.src[:2] if not direct_16b(op)}
+    need_align -= set(gptr)
     out: list[UOp] = []
     subs: dict[UOp, UOp] = {}
     aligned: dict[UOp, UOp] = {}
     def ptr(op:UOp) -> UOp: return subs.get(op.src[0], op.src[0]) if direct_16b(op) else aligned[op]
     for u in uops:
+      if pos[u] == first_stmt:
+        for pv in sorted(set(gptr.values())):
+          init = ", ".join([str(pv - 256 if pv > 127 else pv)] * 16)
+          out.append(ncall(f"signed char __esp32s3_pad_{pv:02x}[16] __attribute__((aligned(16))) = {{{{{init}}}}};"))
+      if u in gptr:
+        out.append(ncall(f"const void *_g{len(aligned)} = {{0}} ? (const void*){{1}} : (const void*)__esp32s3_pad_{gptr[u]:02x};",
+                         subs.get(u.src[2], u.src[2]), subs.get(u.src[0], u.src[0])))
+        out.append(aligned.setdefault(u, ncall(f"_g{len(aligned)}", inline=True)))
+        continue
       if u in skip: continue
       if u in accx_pre: out.extend(accx_pre[u])
       if u in accx_init: c = ncall("__esp32s3_accx_zero({0});", accx_init[u])
