@@ -15,6 +15,7 @@ esp-nn 1.6.0 (`CONFIG_NN_OPTIMIZED`, bit-exact requant). Times are the sum over 
 | 3 | heuristic: 3x3 convs get K unrolled to 8 chunks and a 16-channel x 2x2-pixel output tile | 4854 | 1435 | 3.38x | 1222 (4.63x) | 3632 (3.10x) | 1 |
 | 4 | gated int8 vectors feed ee.vld.128.ip through a pointer select (data or a pad-value block), no stack copy | 4706 | 1435 | 3.28x | 1222 (4.63x) | 3484 (2.98x) | 1 |
 | 5 | an unrolled ACCX sum over contiguous int8 vectors is one asm chain: each MAC loads the next vector (ee.vmulas.s8.accx.ld.ip) | 4221 | 1435 | 2.94x | 1214 (4.60x) | 3006 (2.57x) | 1 |
+| 6 | chains sharing an operand of <= 6 vectors load it into q2..q7 once; each MAC is one ee.vmulas.s8.accx.ld.ip | 4139 | 1435 | 2.88x | 1214 (4.60x) | 2924 (2.50x) | 1 |
 
 BEAM=2 checkpoints (same setup with `--beam 2`, `IGNORE_BEAM_CACHE=1`; search time is the whole 40-shape run on the board):
 

@@ -649,6 +649,22 @@ def _esp32s3_dot_s8(n:int) -> str:
           f"  const signed char *pa = (const signed char *)a, *pb = (const signed char *)b;\n  int r = 0;\n"
           f"  for (int i = 0; i < {16*n}; i++) r += pa[i] * pb[i];\n  return r;\n#endif\n}}\n#endif")
 
+def _esp32s3_dot_held_s8(n:int) -> str:
+  # __esp32s3_qhold_n loads one operand's n vectors into q2..q(n+1) once for a group of chains; a chain then streams the other operand through
+  # q0/q1, each MAC loading the next vector, so a MAC costs one instruction. held is passed for the portable path (and keeps calls distinct).
+  hold = "\\n".join(f"ee.vld.128.ip q{2+i},%[a],16" for i in range(n))
+  asm = ["ee.zero.accx", "ee.vld.128.ip q0,%[b],16", *(f"ee.vmulas.s8.accx.ld.ip q{(i+1)%2},%[b],16,q{2+i},q{i%2}" for i in range(n - 1)),
+         f"ee.vmulas.s8.accx q{n+1},q{(n-1)%2}", "rur.accx_0 %[r]"]
+  code = "\\n".join(asm)
+  return (f"#ifndef TINYGRAD_ESP32S3_DOT_HELD_S8_{n}\n#define TINYGRAD_ESP32S3_DOT_HELD_S8_{n}\n#if defined(__XTENSA__) && !defined(ESP32S3_NO_PIE)\n"
+          f'static inline void __esp32s3_qhold_{n}(const void *a) {{ __asm__ volatile("{hold}" : [a]"+r"(a) : "m"(*(const char (*)[{16*n}])a)); }}\n'
+          f"static inline int __esp32s3_dot_held_s8_{n}(const void *b, const void *held) {{\n  (void)held;\n  int r;\n"
+          f'  __asm__ volatile("{code}" : [r]"=r"(r), [b]"+r"(b) : "m"(*(const char (*)[{16*n}])b));\n  return r;\n}}\n#else\n'
+          f"static inline void __esp32s3_qhold_{n}(const void *a) {{ (void)a; }}\n"
+          f"static inline int __esp32s3_dot_held_s8_{n}(const void *b, const void *held) {{\n"
+          f"  const signed char *pa = (const signed char *)held, *pb = (const signed char *)b;\n  int r = 0;\n"
+          f"  for (int i = 0; i < {16*n}; i++) r += pa[i] * pb[i];\n  return r;\n}}\n#endif\n#endif")
+
 def _esp32s3_is_zero(u:UOp) -> bool:
   return all(_esp32s3_is_zero(s) for s in u.src) if u.op is Ops.STACK else (c := u.src[0] if u.op is Ops.CAST else u).op is Ops.CONST and c.val == 0
 
@@ -712,6 +728,7 @@ class ESP32S3Renderer(ClangRenderer):
 
   def _rewrite_pie_uops(self, uops:list[UOp]) -> list[UOp]:
     self._dot_s8: set[int] = set()  # chain lengths rendered, for _render_defines (which sees the uops before this rewrite)
+    self._dot_held: set[int] = set()
     if not any(u.op is Ops.WMMA for u in uops): return uops
     pos, consumers = {u: i for i, u in enumerate(uops)}, defaultdict(list)
     for u in uops:
@@ -810,6 +827,27 @@ class ESP32S3Renderer(ClangRenderer):
     skip.update(u.src[2] for u in accx_mac if all(c in accx_mac for c in consumers[u.src[2]]))
     need_align = {op for u in uops if u.op is Ops.WMMA for op in u.src[:2] if not direct_16b(op)}
     need_align -= set(gptr)
+    # chains of one straight-line block that share an operand (a pixel's K chunks, or a weight row) of at most 6 vectors: load it into q2..q7
+    # once, then each chain streams only the other operand (one load per MAC, folded into the MAC by .ld.ip). A group is emitted at once,
+    # at its last chain, so nothing between its loads and its chains touches the q registers.
+    ctl = [0]
+    for x in uops: ctl.append(ctl[-1] + (x.op in (Ops.RANGE, Ops.END, Ops.IF, Ops.ENDIF, Ops.BACKEDGE)))
+    blocks: dict[int, list[UOp]] = defaultdict(list)
+    for r in chain:
+      if chain[r][0] <= 6: blocks[ctl[pos[r]]].append(r)
+    def opnd(r:UOp, i:int) -> UOp: return chain[r][1] if i == 1 else chain[r][2]
+    qhold: dict[UOp, tuple[int, list[UOp], UOp]] = {}
+    for rs in blocks.values():
+      side = min((1, 2), key=lambda i: len({opnd(r, i) for r in rs}))
+      groups: dict[tuple[UOp, int], list[UOp]] = defaultdict(list)
+      for r in sorted(rs, key=lambda r: pos[r]): groups[(opnd(r, side), chain[r][0])].append(r)
+      for grp in groups.values():
+        # emit where every chain's operands exist and before any chain's result is used
+        if len(grp) < 2: continue
+        if all(pos[opnd(r, i)] < pos[grp[0]] for r in grp for i in (1, 2)): at = grp[0]
+        elif all(pos[c] > pos[grp[-1]] for r in grp for c in consumers[r]): at = grp[-1]
+        else: continue
+        qhold.update((r, (side, grp, at)) for r in grp)
     out: list[UOp] = []
     subs: dict[UOp, UOp] = {}
     aligned: dict[UOp, UOp] = {}
@@ -825,6 +863,15 @@ class ESP32S3Renderer(ClangRenderer):
         out.append(ncall(f"const void *_g{len(aligned)} = {{0}} ? (const void*){{1}} : (const void*)__esp32s3_pad_{gptr[u]:02x};",
                          subs.get(u.src[2], u.src[2]), subs.get(u.src[0], u.src[0])))
         out.append(aligned.setdefault(u, ncall(f"_g{len(aligned)}", inline=True)))
+        continue
+      if u in qhold:
+        side, grp, at = qhold[u]
+        if u is at:
+          self._dot_held.add(n := chain[u][0])
+          out.append(ncall(f"__esp32s3_qhold_{n}({{0}}); /* {len(out)} */", ptr(opnd(u, side))))
+          for r in grp:
+            subs[r] = ncall(f"__esp32s3_dot_held_s8_{n}({{0}}, {{1}})", ptr(opnd(r, 3 - side)), ptr(opnd(r, side)), dt=dtypes.int32)
+            out.append(subs[r])
         continue
       if u in skip: continue
       if u in accx_pre: out.extend(accx_pre[u])
@@ -860,6 +907,7 @@ class ESP32S3Renderer(ClangRenderer):
         "  if (!(__builtin_fabsf(x) < 8388608.0f)) return x;\n  float t = __builtin_copysignf(8388608.0f, x);\n"
         "#ifdef __FAST_MATH__\n  volatile\n#endif\n  float y = x + t;\n  return __builtin_copysignf(y - t, x);\n}\n#endif")
     defines += [_esp32s3_dot_s8(n) for n in sorted(getattr(self, "_dot_s8", ()))]
+    defines += [_esp32s3_dot_held_s8(n) for n in sorted(getattr(self, "_dot_held", ()))]
     if wmmas := wmma_args(uops):
       defines.append("#ifndef TINYGRAD_ESP32S3_ACCX\n#define TINYGRAD_ESP32S3_ACCX\n#if defined(__XTENSA__) && !defined(ESP32S3_NO_PIE)\n"
         "static inline void __esp32s3_accx_zero(int *s) { (void)s; __asm__ volatile(\"ee.zero.accx\"); }\n"
