@@ -8,7 +8,7 @@ from tinygrad.nn.state import get_state_dict
 from tinygrad.helpers import Context, prod
 from tinygrad.uop.ops import Ops, UOp
 from tinygrad.codegen import to_program
-import json
+import json, itertools
 from collections import OrderedDict
 
 EXPORT_SUPPORTED_DEVICE = ["WEBGPU", "CPU", "CUDA", "CL", "ESP32S3"]
@@ -20,7 +20,7 @@ def iter_kernel_calls(linear:UOp):
 
 def compile_net(linear:UOp, output_bufs:List[Buffer]) -> Tuple[Dict[str,str], List, Dict[str,Tuple[int,DType,int]], Dict[str,Buffer]]:
   output_name = {id(b): f"output{i}" for i, b in enumerate(output_bufs)}
-  functions, src_to_name, bufs, bufs_to_save, statements, n = {}, {}, {}, {}, [], 0
+  functions, bufs, bufs_to_save, statements, n = {}, {}, {}, [], 0
 
   def name_of(bu:UOp, is_out:bool) -> str:
     nonlocal n
@@ -37,15 +37,11 @@ def compile_net(linear:UOp, output_bufs:List[Buffer]) -> Tuple[Dict[str,str], Li
 
   for call in iter_kernel_calls(linear):
     prg = to_program(call.body, Device[get_call_arg_uops(call)[0].device].renderer)
-    fname, orig_src = prg.src[0].arg.function_name, prg.src[2].arg
-    if orig_src in src_to_name: fname = src_to_name[orig_src]
-    else:
-      src = orig_src
-      if fname in functions:
-        base, k = fname, 1
-        while f"{base}_{k}" in functions: k += 1
-        fname, src = f"{base}_{k}", orig_src.replace(f" {base}(", f" {base}_{k}(", 1)
-      src_to_name[orig_src], functions[fname] = fname, src
+    # two different kernels can get the same name: number the later ones
+    name, src = prg.src[0].arg.function_name, prg.src[2].arg
+    for k in itertools.count():
+      fname, fsrc = (name, src) if k == 0 else (f"{name}_{k}", src.replace(f" {name}(", f" {name}_{k}(", 1))
+      if functions.setdefault(fname, fsrc) == fsrc: break
     # scalar args are the caller's Variables (named by the caller, typed by the kernel PARAM) or constants
     scalars = {p:UOp.variable(v.expr, v.vmin, v.vmax, p.dtype) if (v:=call.scalar_arg(p)).is_variable else v
                for p in prg.arg.params if p.addrspace is AddrSpace.ALU}
@@ -253,9 +249,7 @@ return {{ load, setupNet }};
 export default {model_name};
 """
 
-ESP32S3_CTYPE = {dtypes.bool: "uint8_t", dtypes.int8: "int8_t", dtypes.uint8: "uint8_t", dtypes.int16: "int16_t", dtypes.uint16: "uint16_t",
-                 dtypes.int32: "int32_t", dtypes.uint32: "uint32_t", dtypes.int64: "int64_t", dtypes.uint64: "uint64_t", dtypes.float32: "float",
-                 dtypes.half: "uint16_t", dtypes.bfloat16: "uint16_t", dtypes.fp8e4m3: "uint8_t", dtypes.fp8e5m2: "uint8_t"}
+def esp32s3_ctype(dt:DType) -> str: return "float" if dt == dtypes.float32 else f"{'' if dt in dtypes.sints else 'u'}int{8*dt.itemsize}_t"
 
 def plan_esp32s3_arena(statements: List, inter_sizes: Dict[str, int], align: int = 16) -> Tuple[Dict[str, int], int]:
   """Greedy 16-byte-aligned interval-liveness static SRAM arena planner."""
@@ -279,8 +273,8 @@ def export_model_esp32s3(functions: Dict[str, str], statements: List, bufs: Dict
   inter = {k: sz for k, (sz, _, _) in bufs.items() if k not in {*bufs_to_save, *input_names, *output_names, *symbolic_vars.values()}}
   offsets, arena_bytes = plan_esp32s3_arena(statements, inter)
   unplanned_bytes, flash_bytes, pfx = sum(inter.values()), sum(cl.nbytes for cl in bufs_to_save.values()), model_name.upper()
-  sig_args = ([f"const {ESP32S3_CTYPE[bufs[n][1]]}* {n}" for n in input_names] + [f"{ESP32S3_CTYPE[bufs[n][1]]} {n}" for n in symbolic_vars.values()]
-              + [f"{ESP32S3_CTYPE[bufs[n][1]]}* {n}" for n in output_names])
+  sig_args = ([f"const {esp32s3_ctype(bufs[n][1])}* {n}" for n in input_names] + [f"{esp32s3_ctype(bufs[n][1])} {n}" for n in symbolic_vars.values()]
+              + [f"{esp32s3_ctype(bufs[n][1])}* {n}" for n in output_names])
   fwd_sig = f"void {model_name}_forward({', '.join(sig_args)})"
   io_defs = "\n".join(f"#define {pfx}_{k.upper()}_BYTES {bufs[k][0]}u\n#define {pfx}_{k.upper()}_NUMEL {bufs[k][0] // bufs[k][1].itemsize}u"
                       for k in input_names + output_names)
