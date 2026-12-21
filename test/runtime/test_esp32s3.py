@@ -128,6 +128,9 @@ class TestESP32S3(unittest.TestCase):
       x = Tensor.empty(16, device="NULL")
       s_f32 = self._render(x.exp2() + x.log2() + x.sin() + x.sqrt() + x.trunc())
       s_round = self._render(x.round())
+      # 3x3 int8 conv padded with the input zero point (NHWC): the pad value becomes the gated 16B load's alt value, no per-lane select
+      s_pad = self._render(Tensor.empty(1, 10, 10, 32, dtype=dtypes.int8, device="NULL").permute(0, 3, 1, 2).pad(((0, 0), (0, 0), (1, 1), (1, 1)),
+        value=-110).conv2d(Tensor.empty(8, 32, 3, 3, dtype=dtypes.int8, device="NULL"), dtype=dtypes.int32).permute(0, 2, 3, 1).contiguous())
       s_half = self._render(Tensor.empty(16, dtype=dtypes.half, device="NULL") * 2.0 + 1.0)
       s_i64 = self._render(Tensor.empty(8, dtype=dtypes.int64, device="NULL") + Tensor.empty(8, dtype=dtypes.int64, device="NULL"))
     for tok in ("__WMMA_1_1_16_i8_i32", "ee.vmulas.s8.accx", "ee.vld.128.ip", "vector_size(16)"): self.assertIn(tok, s_i8)
@@ -138,6 +141,8 @@ class TestESP32S3(unittest.TestCase):
     # round() is recognized as a whole and lowered to the FPU (if Tensor.round's decomposition changes, update _round_half_even_pat)
     self.assertIn("__esp32s3_rintf", s_round)
     self.assertNotIn("__esp32s3_truncf", s_round)
+    self.assertIn("ee.vmulas.s8.accx", s_pad)
+    self.assertNotIn("[15]", s_pad)
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
       self.assertNotIn(bad, s_i8 + s_f32)
     # Compile every rendered kernel with any available real GCC / 32-bit freestanding cross-compiler
@@ -147,7 +152,7 @@ class TestESP32S3(unittest.TestCase):
       cc = shutil.which(name) or (f"/opt/homebrew/bin/{name}" if pathlib.Path(f"/opt/homebrew/bin/{name}").exists() else None)
       if not cc: continue
       with tempfile.TemporaryDirectory() as td:
-        for i, src in enumerate((s_i8, s_i16, s_f32, s_round, s_half, s_i64)):
+        for i, src in enumerate((s_i8, s_i16, s_f32, s_round, s_pad, s_half, s_i64)):
           p = subprocess.run([cc, *flags, "-", "-o", f"{td}/k{i}.o"], input=src.encode(), capture_output=True)
           self.assertEqual(p.returncode, 0, f"{cc} failed:\n{p.stderr.decode()}")
 
@@ -194,6 +199,14 @@ class TestESP32S3(unittest.TestCase):
       px, pw = rng.integers(-32, 32, (64, 32), dtype=np.int8), rng.integers(-32, 32, (32, 32), dtype=np.int8)
       np.testing.assert_array_equal((Tensor(px).matmul(Tensor(pw).T, dtype=dtypes.int32) >> 6).clip(0, 127).sum(axis=0).numpy(),
                                     np.clip((px.astype(np.int32) @ pw.T.astype(np.int32)) >> 6, 0, 127).sum(axis=0))
+      # int8 NHWC 3x3 convs padded with a nonzero zero point (stride 1 and 2)
+      for (h, w, ci, co, st, pv) in [(7, 5, 32, 4, 1, -110), (6, 6, 16, 3, 2, -128)]:
+        cx, cw = rng.integers(-128, 128, (1, h, w, ci), dtype=np.int8), rng.integers(-128, 128, (co, 3, 3, ci), dtype=np.int8)
+        got = Tensor(cx).permute(0, 3, 1, 2).pad(((0, 0), (0, 0), (1, 1), (1, 1)), value=pv).conv2d(Tensor(cw).permute(0, 3, 1, 2), stride=st,
+                                                                                              dtype=dtypes.int32).permute(0, 2, 3, 1).numpy()
+        xp = np.pad(cx.astype(np.int32), ((0, 0), (1, 1), (1, 1), (0, 0)), constant_values=pv)
+        ref = np.array([[[np.einsum("abc,oabc->o", xp[0, i:i+3, j:j+3], cw.astype(np.int32)) for j in range(0, w, st)] for i in range(0, h, st)]])
+        np.testing.assert_array_equal(got, ref)
       u8, wu8 = rng.integers(-64, 64, (35,), dtype=np.int8), rng.integers(-64, 64, (16, 32), dtype=np.int8)
       np.testing.assert_array_equal(Tensor(u8)[1:33].matmul(Tensor(wu8).T, dtype=dtypes.int32).numpy(),
                                     u8[1:33].astype(np.int32) @ wu8.T.astype(np.int32))
