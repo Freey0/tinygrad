@@ -25,30 +25,26 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   TC_MIN_GLOBALS -- do not upcast N when it would drop the specified global count
   """
   # NOTE: unless TC_OPT is > 0, we only trigger tensor cores if there's only one reduce axis
-  is_pie = k.ren.target.device == "ESP32S3" or k.ren.target.renderer == "ESP32S3" or k.ren.target.arch == "xtensa-lx7-pie"
-  if USE_TC > 0 and (len(k.axes_of(reduce=True)) == 1 or (TC_OPT.value >= 1) or (is_pie and len(k.axes_of(reduce=True)) >= 1)):
+  if USE_TC > 0 and (len(k.axes_of(reduce=True)) == 1 or TC_OPT.value >= 1 or (not k.ren.has_local and len(k.axes_of(reduce=True)) >= 1)):
     for axis in range(3):
       tk = k.copy()
       # check TC first and apply hand-coded opts if successful
-      try: rngs = tk.apply_opt(Opt(OptOps.TC, axis, (TC_SELECT.value, max(TC_OPT.value, 1) if is_pie else TC_OPT.value, USE_TC.value)))
+      try: rngs = tk.apply_opt(Opt(OptOps.TC, axis, (TC_SELECT.value, max(TC_OPT.value, 1) if not k.ren.has_local else TC_OPT.value, USE_TC.value)))
       except KernelOptError: continue
       def split(idx, size, atype): rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
       if TC_MIN_GLOBALS and tk.ren.has_local: # attempt to upcast M, local N, upcast N, skipping upcast N if we'd end up with too few globals
-        if rngs[1].op is Ops.RANGE and (size:=next(filter(lambda sz: rngs[1].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None:
-          split(1, size, AxisType.UPCAST)
-        if rngs[0].op is Ops.RANGE and (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [4,2]), None)) is not None:
-          split(0, size, AxisType.LOCAL)
-        if (rngs[0].op is Ops.RANGE and (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None and
+        if (size:=next(filter(lambda sz: rngs[1].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None: split(1, size, AxisType.UPCAST)
+        if (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [4,2]), None)) is not None: split(0, size, AxisType.LOCAL)
+        if ((size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None and
             resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= size*TC_MIN_GLOBALS.value, False)): split(0, size, AxisType.UPCAST)
-      elif is_pie and rngs[2].vmax > 0: # single hardware ACCX: keep 1 accumulator across K-reduce loop, unroll K
+      elif not tk.ren.has_local and rngs[2].vmax > 0: # single-core SIMD: keep 1 accumulator across K-reduce loop, unroll K
         if (size:=next(filter(lambda sz: rngs[2].src[0].divides(sz) is not None, [4,2]), None)) is not None: split(2, size, AxisType.UPCAST)
       else: # attempt to upcast M, N, local N
         for i in [1,0]:
           if rngs[i].op is Ops.RANGE and (size:=next(filter(lambda sz: rngs[i].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None:
             split(i, size, AxisType.UPCAST)
         if (tk.ren.has_local and rngs[0].op is Ops.RANGE and
-            (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [4,2]), None)) is not None):
-          split(0, size, AxisType.LOCAL)
+            (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [4,2]), None)) is not None): split(0, size, AxisType.LOCAL)
       return tk
 
   # make a copy so it does not mutate the input

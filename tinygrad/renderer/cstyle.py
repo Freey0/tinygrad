@@ -632,52 +632,13 @@ class QCOMCLRenderer(OpenCLRenderer):
     if not (IMAGE and FLOAT16): unsupported.add(dtypes.half)
     return Renderer.supported_dtypes(self) - unsupported
 
-def _esp32s3_base_buf(u:UOp) -> UOp|None:
-  while u.op is Ops.AFTER: u = u.src[0]
-  return u if u.op is Ops.BUFFER else None
-
 def _esp32s3_is_zero(u:UOp) -> bool:
-  if u.op is Ops.STACK: return all(_esp32s3_is_zero(s) for s in u.src)
-  return (u.op is Ops.CAST and u.src[0].op is Ops.CONST and u.src[0].val == 0) or (u.op is Ops.CONST and u.val == 0)
-
-def _esp32s3_direct_16b(u:UOp) -> bool:
-  return (u.op is Ops.LOAD and len(u.src) == 1 and u.src[0].op is Ops.SHRINK and u.src[0].src[1].op is not Ops.WHERE
-          and u.src[0].src[0].addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL) and u.max_numel() * u.dtype.itemsize == 16)
-
-def _esp32s3_split_accx(u:UOp, buf:UOp) -> tuple[UOp, list[UOp], set[UOp]]|None:
-  ld, wmmas, internal, stack = None, [], set(), [u]
-  while stack:
-    cur = stack.pop()
-    if cur.op is Ops.ADD:
-      internal.add(cur)
-      stack.extend(cur.src)
-    elif cur.op is Ops.LOAD and cur.src[0].op is Ops.INDEX and _esp32s3_base_buf(cur.src[0].src[0]) is buf:
-      if ld is not None: return None
-      ld = cur
-    elif cur.op is Ops.INDEX and cur.src[0].op is Ops.WMMA and _esp32s3_is_zero(cur.src[0].src[2]):
-      internal.add(cur)
-      wmmas.append(cur.src[0])
-    elif cur.op is Ops.WMMA and _esp32s3_is_zero(cur.src[2]): wmmas.append(cur)
-    else: return None
-  return (ld, wmmas, internal) if ld is not None and wmmas else None
-
-def _esp32s3_wmma_sum(u:UOp) -> tuple[list[UOp], set[UOp]]|None:
-  wmmas, internal, stack = [], set(), [u]
-  while stack:
-    cur = stack.pop()
-    if cur.op is Ops.ADD:
-      internal.add(cur)
-      stack.extend(cur.src)
-    elif cur.op is Ops.INDEX and cur.src[0].op is Ops.WMMA and _esp32s3_is_zero(cur.src[0].src[2]):
-      internal.add(cur)
-      wmmas.append(cur.src[0])
-    elif cur.op is Ops.WMMA and _esp32s3_is_zero(cur.src[2]): wmmas.append(cur)
-    else: return None
-  return (wmmas, internal) if len(wmmas) >= 2 else None
+  return all(_esp32s3_is_zero(s) for s in u.src) if u.op is Ops.STACK else (c := u.src[0] if u.op is Ops.CAST else u).op is Ops.CONST and c.val == 0
 
 class ESP32S3Renderer(ClangRenderer):
   # Xtensa LX7 (32-bit ILP32, single-precision FPU, 128-bit PIE SIMD), compatible with xtensa-esp32s3-elf-gcc and clang
   has_local, has_shared, packed_args = False, False, False
+  vec_widths = {dtypes.int8: (16, 8, 4, 2), dtypes.uint8: (16, 8, 4, 2), dtypes.int16: (8, 4, 2), dtypes.uint16: (8, 4, 2)}
   barrier = {**CStyleLanguage.barrier, None: "__sync_synchronize();", "system": "__sync_synchronize();"}
   type_map = {**ClangRenderer.type_map, dtypes.i64: "long long", dtypes.u64: "unsigned long long"}
   code_for_op = {**{k:v for k,v in ClangRenderer.code_for_op.items() if k not in (Ops.SQRT, Ops.TRUNC)},
@@ -711,102 +672,90 @@ class ESP32S3Renderer(ClangRenderer):
     pos, consumers = {u: i for i, u in enumerate(uops)}, defaultdict(list)
     for u in uops:
       for s in u.src: consumers[s].append(u)
-    # 1) Find single-element int32 REG accumulators exclusively fed by WMMA (safe to hoist into hardware ACCX)
+    def ncall(code:str, *args:UOp, dt:DType=dtypes.void, inline:bool=False) -> UOp:
+      return UOp.native(code, dtype=dt, fmt=True).call(*args, inline=inline)
+    def direct_16b(u:UOp) -> bool:
+      return (u.op is Ops.LOAD and len(u.src) == 1 and u.src[0].op is Ops.SHRINK and u.src[0].src[1].op is not Ops.WHERE
+              and u.src[0].src[0].addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL) and u.max_numel() * u.dtype.itemsize == 16)
+    def wmma_tree(u:UOp, buf:UOp|None=None) -> tuple[UOp|None, list[UOp], set[UOp]]|None:
+      ld, ws, inter, stk = None, [], set(), [u]
+      while stk:
+        if (cur := stk.pop()).op is Ops.ADD:
+          inter.add(cur)
+          stk.extend(cur.src)
+        elif buf is not None and cur.op is Ops.LOAD and cur.src[0].op is Ops.INDEX and cur.src[0].src[0].without_after is buf:
+          if ld is not None: return None
+          ld = cur
+        elif (w := cur.src[0] if cur.op is Ops.INDEX else cur).op is Ops.WMMA and _esp32s3_is_zero(w.src[2]):
+          if cur.op is Ops.INDEX: inter.add(cur)
+          ws.append(w)
+        else: return None
+      return (ld, ws, inter) if (ld is not None and ws if buf is not None else len(ws) >= 2) else None
     accx_init: dict[UOp, UOp] = {}
     accx_mac: dict[UOp, UOp] = {}
     accx_read: dict[UOp, UOp] = {}
+    accx_pre: dict[UOp, tuple[UOp, UOp]] = {}
     skip: set[UOp] = set()
-    used_spans: list[tuple[int, int]] = []
+    used: list[tuple[int, int]] = []
+    def claim(lo:int, hi:int, ws:set[UOp]) -> bool:
+      if (any(pos[w] < lo or pos[w] > hi for w in ws) or any(not (hi < a or lo > b) for a, b in used)
+          or any(uops[i].op is Ops.WMMA and uops[i] not in ws for i in range(lo, hi + 1))): return False
+      used.append((lo, hi))
+      return True
+    # 1) Hoist single-element int32 REG accumulators & straight-line unrolled WMMA sums into hardware ACCX
     for b in uops:
       if not (b.op is Ops.BUFFER and b.addrspace is AddrSpace.REG and b.max_numel() == 1 and b.dtype == dtypes.int32): continue
-      inits, accs, wmmas, internal, reads, ok = [], [], set(), set(), [], True
+      inits: list[UOp] = []
+      accs, reads, wmmas, inter, ok = [], [], set(), set[UOp](), True
       for u in uops:
-        if u.op is Ops.STORE and u.src[0].op is Ops.INDEX and _esp32s3_base_buf(u.src[0].src[0]) is b:
+        if u.op is Ops.STORE and u.src[0].op is Ops.INDEX and u.src[0].src[0].without_after is b:
           if _esp32s3_is_zero(u.src[1]): inits.append(u)
-          elif (sp := _esp32s3_split_accx(u.src[1], b)) is not None:
-            ld, ws, inter = sp
-            if all(len(consumers[x]) == 1 for x in (*inter, ld, *ws)):
-              accs.append(u)
-              wmmas.update(ws)
-              internal.update(inter)
-              internal.add(ld)
-            else: ok = False
+          elif (t := wmma_tree(u.src[1], b)) is not None and t[0] is not None and all(len(consumers[x]) == 1 for x in (*t[2], t[0], *t[1])):
+            accs.append(u)
+            wmmas.update(t[1])
+            inter.update((*t[2], t[0]))
           else: ok = False
-        elif u.op is Ops.LOAD and u.src[0].op is Ops.INDEX and _esp32s3_base_buf(u.src[0].src[0]) is b:
-          reads.append(u)
-      reads = [r for r in reads if r not in internal]
-      if not (ok and inits and accs and reads): continue
-      lo, hi = min(pos[x] for x in inits), max(pos[x] for x in reads)
-      if any(pos[w] < lo or pos[w] > hi for w in wmmas): continue
-      if any(u.op is Ops.WMMA and u not in wmmas and lo <= i <= hi for i, u in enumerate(uops)): continue
-      if any(not (hi < s_lo or lo > s_hi) for s_lo, s_hi in used_spans): continue
-      used_spans.append((lo, hi))
-      for x in inits: accx_init[x] = b
-      for w in wmmas: accx_mac[w] = b
-      for r in reads: accx_read[r] = b
-      skip.update(accs)
-      skip.update(internal)
-    # 1b) Also hoist unrolled straight-line ADD trees of >=2 zero-init WMMAs into one ACCX span
-    accx_pre: dict[UOp, UOp] = {}
-    accx_var_i = 0
-    def ncall(code:str, *args:UOp, dt:DType=dtypes.void, inline:bool=False) -> UOp:
-      return UOp.native(code, dtype=dt, fmt=True).call(*args, inline=inline)
+        elif u.op is Ops.LOAD and u.src[0].op is Ops.INDEX and u.src[0].src[0].without_after is b: reads.append(u)
+      reads = [r for r in reads if r not in inter]
+      if ok and inits and accs and reads and claim(min(pos[x] for x in inits), max(pos[x] for x in reads), wmmas):
+        for x in inits: accx_init[x] = b
+        for w in wmmas: accx_mac[w] = b
+        for r in reads: accx_read[r] = b
+        skip.update(accs, inter)
     for u in uops:
-      if u.op is not Ops.ADD or u in skip or u.dtype != dtypes.int32: continue
-      if any(c.op is Ops.ADD and _esp32s3_wmma_sum(c) is not None for c in consumers[u]): continue
-      if (wsp := _esp32s3_wmma_sum(u)) is None: continue
-      ws, inter = wsp
-      if any(w in accx_mac for w in ws) or not all(len(consumers[x]) == 1 for x in (*ws, *(inter - {u}))): continue
-      lo, hi = min(pos[w] for w in ws), pos[u]
-      if any(uops[i].op in (Ops.RANGE, Ops.END, Ops.IF, Ops.ENDIF, Ops.BACKEDGE) for i in range(lo, hi + 1)): continue
-      if any(uops[i].op is Ops.WMMA and uops[i] not in ws for i in range(lo, hi + 1)): continue
-      if any(not (hi < s_lo or lo > s_hi) for s_lo, s_hi in used_spans): continue
-      used_spans.append((lo, hi))
-      aname, accx_var_i = f"_accx{accx_var_i}", accx_var_i + 1
+      if u.op is not Ops.ADD or u in skip or u.dtype != dtypes.int32 or any(c.op is Ops.ADD and wmma_tree(c) for c in consumers[u]): continue
+      if (t := wmma_tree(u)) is None or any(w in accx_mac for w in t[1]) or not all(len(consumers[x]) == 1 for x in (*t[1], *(t[2] - {u}))): continue
+      lo, hi = min(pos[w] for w in t[1]), pos[u]
+      if any(uops[i].op in (Ops.RANGE, Ops.END, Ops.IF, Ops.ENDIF, Ops.BACKEDGE) for i in range(lo, hi + 1)) or not claim(lo, hi, set(t[1])): continue
+      aname = f"_accx{len(accx_pre)}"
       aptr = ncall(f"&{aname}", inline=True)
-      accx_pre[uops[lo]] = ncall(f"int {aname}; __esp32s3_accx_zero(&{aname});")
-      for w in ws: accx_mac[w] = aptr
+      accx_pre[uops[lo]] = (ncall(f"int {aname}; __esp32s3_accx_zero(&{aname});"), aptr)
+      for w in t[1]: accx_mac[w] = aptr
       accx_read[u] = aptr
-      skip.update(inter - {u})
-    # 2) Direct 16-byte aligned pointers for WMMA operands (skip redundant vector loads, align non-direct vectors once right after def)
-    skip.update(op for u in uops if u.op is Ops.WMMA for op in u.src[:2]
-                if _esp32s3_direct_16b(op) and all(c.op is Ops.WMMA for c in consumers[op]))
+      skip.update(t[2] - {u})
+    # 2) Pass 16B-aligned SHRINK loads directly as pointers to ee.vld.128.ip; align non-direct vectors once right after def
+    skip.update(op for u in uops if u.op is Ops.WMMA for op in u.src[:2] if direct_16b(op) and all(c.op is Ops.WMMA for c in consumers[op]))
     skip.update(u.src[2] for u in accx_mac if all(c in accx_mac for c in consumers[u.src[2]]))
-    need_align = {op for u in uops if u.op is Ops.WMMA for op in u.src[:2] if not _esp32s3_direct_16b(op)}
+    need_align = {op for u in uops if u.op is Ops.WMMA for op in u.src[:2] if not direct_16b(op)}
     out: list[UOp] = []
     subs: dict[UOp, UOp] = {}
-    aligned_ptr: dict[UOp, UOp] = {}
-    tmp_i = 0
-    def ptr_of(op:UOp) -> UOp: return subs.get(op.src[0], op.src[0]) if _esp32s3_direct_16b(op) else aligned_ptr[op]
+    aligned: dict[UOp, UOp] = {}
+    def ptr(op:UOp) -> UOp: return subs.get(op.src[0], op.src[0]) if direct_16b(op) else aligned[op]
     for u in uops:
       if u in skip: continue
-      if u in accx_pre:
-        out.append(accx_pre[u])
-        out.append(accx_mac[u])
-      if u in accx_init:
-        c = ncall("__esp32s3_accx_zero({0});", accx_init[u])
-        subs[u] = c
-        out.append(c)
-      elif u in accx_read:
-        c = ncall("__esp32s3_accx_read({0})", accx_read[u], dt=dtypes.int32)
-        subs[u] = c
-        out.append(c)
-      elif u in accx_mac:
-        c = ncall(f"__{_wmma_name(u)}_acc({{0}}, {{1}}, {{2}});", accx_mac[u], ptr_of(u.src[0]), ptr_of(u.src[1]))
-        subs[u] = c
-        out.append(c)
+      if u in accx_pre: out.extend(accx_pre[u])
+      if u in accx_init: c = ncall("__esp32s3_accx_zero({0});", accx_init[u])
+      elif u in accx_read: c = ncall("__esp32s3_accx_read({0})", accx_read[u], dt=dtypes.int32)
+      elif u in accx_mac: c = ncall(f"__{_wmma_name(u)}_acc({{0}}, {{1}}, {{2}});", accx_mac[u], ptr(u.src[0]), ptr(u.src[1]))
       elif u.op is Ops.WMMA:
-        c = ncall(f"__{_wmma_name(u)}({{0}}, {{1}}, {{2}})", ptr_of(u.src[0]), ptr_of(u.src[1]), subs.get(u.src[2], u.src[2]), dt=u.dtype)
-        subs[u] = c
-        out.append(c)
-      else:
-        nu = u.replace(src=tuple(subs.get(s, s) for s in u.src)) if any(s in subs for s in u.src) else u
-        if nu is not u: subs[u] = nu
-        out.append(nu)
-        if u in need_align:
-          vname, tmp_i = f"_p{tmp_i}", tmp_i + 1
-          out.append(ncall(f"{self.render_type(u)} {vname} __attribute__((aligned(16))) = {{0}};", nu))
-          out.append(aligned_ptr.setdefault(u, ncall(f"&{vname}", inline=True)))
+        c = ncall(f"__{_wmma_name(u)}({{0}}, {{1}}, {{2}})", ptr(u.src[0]), ptr(u.src[1]), subs.get(u.src[2], u.src[2]), dt=u.dtype)
+      else: c = u.replace(src=tuple(subs.get(s, s) for s in u.src)) if any(s in subs for s in u.src) else u
+      if c is not u: subs[u] = c
+      out.append(c)
+      if u in need_align:
+        v = f"_p{len(aligned)}"
+        out.append(ncall(f"{self.render_type(u)} {v} __attribute__((aligned(16))) = {{0}};", c))
+        out.append(aligned.setdefault(u, ncall(f"&{v}", inline=True)))
     return out
 
   def _render(self, uops:list[UOp]): return super()._render(self._rewrite_pie_uops(uops))
@@ -816,31 +765,20 @@ class ESP32S3Renderer(ClangRenderer):
     if any(u.op is Ops.TRUNC for u in uops):
       defines.append("#ifndef TINYGRAD_ESP32S3_TRUNCF\n#define TINYGRAD_ESP32S3_TRUNCF\nstatic inline float __esp32s3_truncf(float x) {\n"
         "  union { float f; unsigned int u; } v = { x }; int e = (int)((v.u >> 23) & 0xFFu) - 127;\n"
-        "  if (e >= 23) return x; if (e < 0) { v.u &= 0x80000000u; return v.f; }\n"
-        "  v.u &= ~(0x7FFFFFu >> e); return v.f;\n}\n#endif")
+        "  if (e >= 23) return x; if (e < 0) { v.u &= 0x80000000u; return v.f; }\n  v.u &= ~(0x7FFFFFu >> e); return v.f;\n}\n#endif")
     if wmmas := wmma_args(uops):
-      defines.append("#ifndef TINYGRAD_ESP32S3_ACCX\n#define TINYGRAD_ESP32S3_ACCX\n"
-        "#if defined(__XTENSA__) && !defined(ESP32S3_NO_PIE)\n"
+      defines.append("#ifndef TINYGRAD_ESP32S3_ACCX\n#define TINYGRAD_ESP32S3_ACCX\n#if defined(__XTENSA__) && !defined(ESP32S3_NO_PIE)\n"
         "static inline void __esp32s3_accx_zero(int *s) { (void)s; __asm__ volatile(\"ee.zero.accx\"); }\n"
-        "static inline int __esp32s3_accx_read(int *s) { (void)s; int r; __asm__ volatile(\"rur.accx_0 %0\" : \"=r\"(r)); return r; }\n"
-        "#else\n"
-        "static inline void __esp32s3_accx_zero(int *s) { *s = 0; }\n"
-        "static inline int __esp32s3_accx_read(int *s) { return *s; }\n"
-        "#endif\n#endif")
+        "static inline int __esp32s3_accx_read(int *s) { (void)s; int r; __asm__ volatile(\"rur.accx_0 %0\" : \"=r\"(r)); return r; }\n#else\n"
+        "static inline void __esp32s3_accx_zero(int *s) { *s = 0; }\nstatic inline int __esp32s3_accx_read(int *s) { return *s; }\n#endif\n#endif")
     for name, (_, _, K), dtype_in, dtype_out, _ in wmmas:
       ctype_in, dstr_out = self.render_dtype(dtype_in), self.render_dtype(dtype_out)
       pie_op = "ee.vmulas.s8.accx" if dtype_in == dtypes.int8 else "ee.vmulas.s16.accx"
-      defines.append(
-        f"#ifndef TINYGRAD_{name}\n#define TINYGRAD_{name}\n"
-        f"static inline void __{name}_acc(int *s, const void *a, const void *b) {{\n"
-        "#if defined(__XTENSA__) && !defined(ESP32S3_NO_PIE)\n  (void)s;\n"
-        f'  __asm__ volatile("ee.vld.128.ip q0,%0,0\\nee.vld.128.ip q1,%1,0\\n{pie_op} q0,q1\\n"\n'
-        '    :: "r"(a), "r"(b), "m"(*(const char (*)[16])a), "m"(*(const char (*)[16])b));\n#else\n'
+      defines.append(f"#ifndef TINYGRAD_{name}\n#define TINYGRAD_{name}\nstatic inline void __{name}_acc(int *s, const void *a, const void *b) {{\n"
+        f'#if defined(__XTENSA__) && !defined(ESP32S3_NO_PIE)\n  (void)s;\n  __asm__ volatile("ee.vld.128.ip q0,%0,0\\nee.vld.128.ip q1,%1,0\\n'
+        f'{pie_op} q0,q1\\n" :: "r"(a), "r"(b), "m"(*(const char (*)[16])a), "m"(*(const char (*)[16])b));\n#else\n'
         f"  const {ctype_in} *pa = (const {ctype_in} *)a, *pb = (const {ctype_in} *)b;\n"
         f"  int acc = *s; for (int i = 0; i < {K}; i++) acc += (int)pa[i] * (int)pb[i]; *s = acc;\n#endif\n}}\n"
         f"static inline {dstr_out} __{name}(const void *a, const void *b, {dstr_out} c) {{\n"
-        "#if defined(__XTENSA__) && !defined(ESP32S3_NO_PIE)\n  int acc;\n"
-        f'  __asm__ volatile("ee.zero.accx\\nee.vld.128.ip q0,%1,0\\nee.vld.128.ip q1,%2,0\\n{pie_op} q0,q1\\nrur.accx_0 %0\\n"\n'
-        '    : "=r"(acc) : "r"(a), "r"(b), "m"(*(const char (*)[16])a), "m"(*(const char (*)[16])b));\n  return c + acc;\n#else\n'
-        f"  int acc = c; __{name}_acc(&acc, a, b); return acc;\n#endif\n}}\n#endif")
+        f"  int s; __esp32s3_accx_zero(&s); __{name}_acc(&s, a, b); return c + __esp32s3_accx_read(&s);\n}}\n#endif")
     return defines

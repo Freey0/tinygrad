@@ -150,13 +150,12 @@ class Scheduler:
     elif opt.op is OptOps.SWAP:
       check(type(opt.arg) is int and 0 <= opt.arg < self.shape_len, f"invalid swap axis on {opt.arg=} {self.shape_len=}")
       altrng:UOp = self.rngs[opt.arg]
-      if self.ren.has_local:
-        check(rng.axis_type == AxisType.GLOBAL and altrng.axis_type == AxisType.GLOBAL, "swap only for globals")
+      if self.ren.has_local: check(rng.axis_type == AxisType.GLOBAL and altrng.axis_type == AxisType.GLOBAL, "swap only for globals")
       else:
         ends = [s.src[1:] for s in self.ast.src if s.op is Ops.END]
-        check(rng is not altrng and rng.axis_type == AxisType.WEAK and altrng.axis_type == AxisType.WEAK and rng not in self.reduce_ranges
-              and altrng not in self.reduce_ranges and bool(ends) and all(rng in e and altrng in e for e in ends)
-              and not any(u.op is Ops.STAGE for u in self.ast.backward_slice), "swap only for outer loops")
+        check(rng is not altrng and rng.axis_type == altrng.axis_type == AxisType.WEAK and not ({rng, altrng} & self.reduce_ranges)
+              and bool(ends) and all(rng in e and altrng in e for e in ends) and not any(u.op is Ops.STAGE for u in self.ast.backward_slice),
+              "swap only for outer loops")
       self.ast = self.ast.substitute({rng:rng.replace(arg=(rng.axis_type, *altrng.axis_id)),
                                       altrng:altrng.replace(arg=(altrng.axis_type, *rng.axis_id))},
                                       name=f"swap {rng.axis_id} {altrng.axis_id}", walk=True)
