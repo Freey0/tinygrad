@@ -115,8 +115,6 @@ def _host_lib(src:str) -> bytes:
   with tempfile.TemporaryDirectory() as td:
     return _run([cc, "-x", "c", "-O2", "-fPIC", "-shared", "-Wall", "-Wno-unused-variable", "-", "-o", f"{td}/k.so"], src)
 
-def _on_board(interface:str) -> bool: return interface in ("SERIAL", "RPC") or bool(os.environ.get("ESP32S3_PORT") or os.environ.get("ESP32S3_ADDR"))
-
 class ESP32S3Compiler(Compiler):
   # for the simulator a host library. For the board the C source (a host mock board builds that) and, with the Xtensa toolchain, its object:
   # compiled in to_program, so BEAM's worker processes compile candidates in parallel and the disk cache keeps them
@@ -127,7 +125,8 @@ class ESP32S3Compiler(Compiler):
     if not self.board: return _host_lib(src)
     return struct.pack("<I", len(b:=src.encode())) + b + (_xtensa_obj(src) if _xtensa_gcc() is not None else b"")
 
-def get_esp32s3_compiler(target:Target) -> Compiler: return Compiler() if target.device == "NULL" else ESP32S3Compiler(_on_board(target.interface))
+# the board is SERIAL+ESP32S3 (over serial or TCP), ESP32S3 alone is the simulator: the compiler only depends on the target, as the caches expect
+def get_esp32s3_compiler(target:Target) -> Compiler: return Compiler() if target.device == "NULL" else ESP32S3Compiler(target.interface == "SERIAL")
 
 # ***** Simulator: the kernels compiled for the host *****
 
@@ -199,7 +198,7 @@ class ESP32S3Device(Compiled):
   renderers = [ESP32S3Renderer]
   def __init__(self, device:str=""):
     self.rpc: ESP32S3RPCClient|None = None
-    if not _on_board(DEV.target("ESP32S3").interface):
+    if DEV.target("ESP32S3").interface != "SERIAL":
       super().__init__(device, ESP32S3SimAllocator(self), ESP32S3SimProgram, arch="xtensa-lx7-pie")
       return
     port, addr = os.environ.get("ESP32S3_PORT", ""), os.environ.get("ESP32S3_ADDR", "")
