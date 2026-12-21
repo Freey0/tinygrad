@@ -127,6 +127,7 @@ class TestESP32S3(unittest.TestCase):
         Tensor.empty(24, 10, dtype=dtypes.int16, device="NULL"), dtype=dtypes.int32))
       x = Tensor.empty(16, device="NULL")
       s_f32 = self._render(x.exp2() + x.log2() + x.sin() + x.sqrt() + x.trunc())
+      s_round = self._render(x.round())
       s_half = self._render(Tensor.empty(16, dtype=dtypes.half, device="NULL") * 2.0 + 1.0)
       s_i64 = self._render(Tensor.empty(8, dtype=dtypes.int64, device="NULL") + Tensor.empty(8, dtype=dtypes.int64, device="NULL"))
     for tok in ("__WMMA_1_1_16_i8_i32", "ee.vmulas.s8.accx", "ee.vld.128.ip", "vector_size(16)"): self.assertIn(tok, s_i8)
@@ -134,6 +135,9 @@ class TestESP32S3(unittest.TestCase):
       for tok in ("__esp32s3_accx_zero", "__WMMA_1_1_16_i8_i32_acc", "__esp32s3_accx_read"): self.assertIn(tok, src)
     for tok in ("__WMMA_1_1_8_i16_i32", "ee.vmulas.s16.accx", "vector_size(16)"): self.assertIn(tok, s_i16)
     self.assertIn("__esp32s3_truncf", s_f32)
+    # round() is recognized as a whole and lowered to the FPU (if Tensor.round's decomposition changes, update _round_half_even_pat)
+    self.assertIn("__esp32s3_rintf", s_round)
+    self.assertNotIn("__esp32s3_truncf", s_round)
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
       self.assertNotIn(bad, s_i8 + s_f32)
     # Compile every rendered kernel with any available real GCC / 32-bit freestanding cross-compiler
@@ -143,7 +147,7 @@ class TestESP32S3(unittest.TestCase):
       cc = shutil.which(name) or (f"/opt/homebrew/bin/{name}" if pathlib.Path(f"/opt/homebrew/bin/{name}").exists() else None)
       if not cc: continue
       with tempfile.TemporaryDirectory() as td:
-        for i, src in enumerate((s_i8, s_i16, s_f32, s_half, s_i64)):
+        for i, src in enumerate((s_i8, s_i16, s_f32, s_round, s_half, s_i64)):
           p = subprocess.run([cc, *flags, "-", "-o", f"{td}/k{i}.o"], input=src.encode(), capture_output=True)
           self.assertEqual(p.returncode, 0, f"{cc} failed:\n{p.stderr.decode()}")
 
@@ -164,6 +168,15 @@ class TestESP32S3(unittest.TestCase):
       np.testing.assert_array_equal(np.isnan(to), np.isnan(np.trunc(tv)))
       np.testing.assert_array_equal(to[~np.isnan(tv)], np.trunc(tv)[~np.isnan(tv)])
       self.assertTrue(np.signbit(to[1]) and not np.signbit(to[0]))
+
+      # __esp32s3_rintf: round half to even (ties, signed zero, the 2^22..2^23 range, inf, nan) as numpy
+      rv = np.array([-3.5, -2.5, -1.5, -0.5, -0.25, -0.0, 0.0, 0.25, 0.5, 1.5, 2.5, 3.5, 0.49999997, -0.49999997, 2.5000002,
+                     4194303.5, -4194304.5, 6291455.5, 8388607.0, 8388608.0, 1e9, -1e9, np.inf, -np.inf, np.nan], dtype=np.float32)
+      rv = np.concatenate([rv, (rng.standard_normal(4096) * 1000).astype(np.float32), rng.integers(-2000, 2000, 4096).astype(np.float32) / 4])
+      ro, rr = Tensor(rv).round().numpy(), np.round(rv)
+      np.testing.assert_array_equal(np.isnan(ro), np.isnan(rr))
+      np.testing.assert_array_equal(ro[~np.isnan(rv)], rr[~np.isnan(rv)])
+      np.testing.assert_array_equal(np.signbit(ro), np.signbit(rr))
 
       # PIE int8 & int16 exact matmul (including fused broadcasted bias add)
       for dt, np_dt, shapes in [(dtypes.int8, np.int8, [(4, 16, 4), (8, 32, 12), (5, 48, 7)]),

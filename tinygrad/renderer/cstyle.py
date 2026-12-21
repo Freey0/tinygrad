@@ -635,6 +635,15 @@ class QCOMCLRenderer(OpenCLRenderer):
 def _esp32s3_is_zero(u:UOp) -> bool:
   return all(_esp32s3_is_zero(s) for s in u.src) if u.op is Ops.STACK else (c := u.src[0] if u.op is Ops.CAST else u).op is Ops.CONST and c.val == 0
 
+def _round_half_even_pat() -> UPat:
+  # Tensor.round() as it reaches the final rewrite: where((0 < x) == (trunc(trunc(x)*0.5) == trunc(x)*0.5), ceil(x-0.5), floor(x+0.5)),
+  # ceil and floor themselves built from trunc. Four TRUNCs and a chain of compares, where the FPU needs two adds (__esp32s3_rintf).
+  x = UPat.var("x", dtypes.float32)
+  h = UPat(Ops.TRUNC, src=(x,)) * 0.5
+  lo, hi = x + -0.5, x + 0.5
+  tl, th = UPat(Ops.TRUNC, src=(lo,)), UPat(Ops.TRUNC, src=(hi,))
+  return (UPat.cvar(arg=0.0) < x).eq(UPat(Ops.TRUNC, src=(h,)).eq(h)).where((tl < lo).where(tl + 1.0, tl), (hi < th).where(th + -1.0, th))
+
 class ESP32S3Renderer(ClangRenderer):
   # Xtensa LX7 (32-bit ILP32, single-precision FPU, 128-bit PIE SIMD), compatible with xtensa-esp32s3-elf-gcc and clang
   has_local, has_shared, packed_args = False, False, False
@@ -643,7 +652,9 @@ class ESP32S3Renderer(ClangRenderer):
   type_map = {**ClangRenderer.type_map, dtypes.i64: "long long", dtypes.u64: "unsigned long long"}
   code_for_op = {**{k:v for k,v in ClangRenderer.code_for_op.items() if k not in (Ops.SQRT, Ops.TRUNC)},
                  Ops.TRUNC: lambda x,dtype: f"__esp32s3_truncf({x})"}
-  extra_matcher = pm_narrow_uint
+  extra_matcher = pm_narrow_uint + PatternMatcher([
+    (_round_half_even_pat(), lambda x: UOp.native("__esp32s3_rintf({0})", dtype=dtypes.float32, fmt=True).call(x)),
+  ])
   string_rewrite = PatternMatcher([
     (UPat.cvar("c").cast(dtypes.int64), lambda ctx,c: f"({c.val+1}ll-1)" if c.val == dtypes.int64.min else f"{c.val}ll"),
     (UPat.cvar("c").cast(dtypes.uint64, name="x"), lambda ctx,x,c: f"{truncate[x.dtype](c.val)}ull"),
@@ -766,6 +777,12 @@ class ESP32S3Renderer(ClangRenderer):
       defines.append("#ifndef TINYGRAD_ESP32S3_TRUNCF\n#define TINYGRAD_ESP32S3_TRUNCF\nstatic inline float __esp32s3_truncf(float x) {\n"
         "  union { float f; unsigned int u; } v = { x }; int e = (int)((v.u >> 23) & 0xFFu) - 127;\n"
         "  if (e >= 23) return x; if (e < 0) { v.u &= 0x80000000u; return v.f; }\n  v.u &= ~(0x7FFFFFu >> e); return v.f;\n}\n#endif")
+    if any(u.op is Ops.CALL and u.body.op is Ops.NATIVE and str(u.body.arg.code).startswith("__esp32s3_rintf") for u in uops):
+      # round half to even with the FPU's default IEEE rounding: adding +-2^23 rounds the fraction away (exact for |x| < 2^23);
+      # larger |x|, inf and nan are already integral. -ffast-math reassociates (x + t) - t into x, so there x + t goes through a volatile.
+      defines.append("#ifndef TINYGRAD_ESP32S3_RINTF\n#define TINYGRAD_ESP32S3_RINTF\nstatic inline float __esp32s3_rintf(float x) {\n"
+        "  if (!(__builtin_fabsf(x) < 8388608.0f)) return x;\n  float t = __builtin_copysignf(8388608.0f, x);\n"
+        "#ifdef __FAST_MATH__\n  volatile\n#endif\n  float y = x + t;\n  return __builtin_copysignf(y - t, x);\n}\n#endif")
     if wmmas := wmma_args(uops):
       defines.append("#ifndef TINYGRAD_ESP32S3_ACCX\n#define TINYGRAD_ESP32S3_ACCX\n#if defined(__XTENSA__) && !defined(ESP32S3_NO_PIE)\n"
         "static inline void __esp32s3_accx_zero(int *s) { (void)s; __asm__ volatile(\"ee.zero.accx\"); }\n"
