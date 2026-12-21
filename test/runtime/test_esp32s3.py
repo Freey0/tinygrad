@@ -16,7 +16,7 @@ class _MockPipeRPC:
     self.c2s_r, self.c2s_w = os.pipe()
     self.s2c_r, self.s2c_w = os.pipe()
     self.bufs: dict[int, tuple[ctypes.Array, int, int]] = {}  # id -> (raw, aligned_ptr, vaddr)
-    self.libs: dict[int, tuple[tempfile.TemporaryDirectory, object, list[tuple[bool, str]]]] = {}
+    self.libs: dict[int, tuple[tempfile.TemporaryDirectory, object, str]] = {}
     self.nid, self.vaddr = 1, 0x3FC80000
     self.t = threading.Thread(target=self._serve, daemon=True)
     self.t.start()
@@ -71,24 +71,21 @@ class _MockPipeRPC:
       bid, off, sz = struct.unpack("<III", p)
       return bytes(to_mv(self.bufs[bid][1] + off, sz))
     if cmd == CMD_EXEC:
-      cid, _, nargs, mask = struct.unpack("<IIII", p[:16])
+      cid, _, nargs, _ = struct.unpack("<IIII", p[:16])
       rargs = struct.unpack(f"<{nargs}I", p[16:16+4*nargs]) if nargs else ()
       if cid not in self.libs:
         raw, ptr, _ = self.bufs[cid]
         blob = bytes(to_mv(ptr, len(raw) - 15))
         mlen, = struct.unpack("<I", blob[:4])
-        meta = blob[4:4+mlen]
-        nlen, = struct.unpack("<I", meta[:4])
-        name, (nsig,) = meta[4:4+nlen].decode(), struct.unpack("<I", meta[4+nlen:8+nlen])
-        spec = [(bool(a), chr(f)) for a, f in struct.iter_unpack("<BB", meta[8+nlen:8+nlen+2*nsig])]
+        name, _, sig = blob[4:4+mlen].decode().partition(" ")
         td = tempfile.TemporaryDirectory()
-        (lp := pathlib.Path(td.name) / f"{name}{'.dylib' if OSX else '.so'}").write_bytes(blob[4+mlen:])
+        (lp := pathlib.Path(td.name) / f"{name}.so").write_bytes(blob[4+mlen:])
         fn = getattr(ctypes.CDLL(str(lp)), name)
-        fn.restype, fn.argtypes = None, [FMT_TO_CT[f] if is_alu else ctypes.c_void_p for is_alu, f in spec]
-        self.libs[cid] = (td, fn, spec)
-      _, fn, spec = self.libs[cid]
-      cargs = [struct.unpack(f"<{f}", struct.pack("<I", v)[:struct.calcsize(f"<{f}")])[0] if is_alu else ctypes.c_void_p(self._resolve(v))
-               for i, (v, (is_alu, f)) in enumerate(zip(rargs, spec)) if is_alu or ((mask >> i) & 1)]
+        fn.restype, fn.argtypes = None, [ctypes.c_void_p if f == "p" else FMT_TO_CT[f] for f in sig]
+        self.libs[cid] = (td, fn, sig)
+      _, fn, sig = self.libs[cid]
+      cargs = [ctypes.c_void_p(self._resolve(v)) if f == "p" else struct.unpack(f"<{f}", struct.pack("<I", v)[:struct.calcsize(f"<{f}")])[0]
+               for v, f in zip(rargs, sig)]
       st = time.perf_counter()
       fn(*cargs)  # type: ignore[operator]
       return struct.pack("<iQ", 0, int((time.perf_counter() - st) * 1e6))
