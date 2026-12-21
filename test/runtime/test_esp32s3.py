@@ -174,6 +174,8 @@ class TestESP32S3(unittest.TestCase):
     self.assertNotIn("__esp32s3_truncf", s_round)
     self.assertIn("ee.vmulas.s8.accx", s_pad)
     self.assertNotIn("[15]", s_pad)
+    # and gets an output tile (channels x pixels): one ACCX chain per output reuses each loaded input vector
+    self.assertGreaterEqual(s_pad.count("__esp32s3_accx_zero(&"), 16)
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
       self.assertNotIn(bad, s_i8 + s_f32)
     # Compile every rendered kernel with any available real GCC / 32-bit freestanding cross-compiler
