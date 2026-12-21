@@ -163,7 +163,7 @@ class TestESP32S3(unittest.TestCase):
       s_pad = self._render(Tensor.empty(1, 10, 10, 32, dtype=dtypes.int8, device="NULL").permute(0, 3, 1, 2).pad(((0, 0), (0, 0), (1, 1), (1, 1)),
         value=-110).conv2d(Tensor.empty(8, 32, 3, 3, dtype=dtypes.int8, device="NULL"), dtype=dtypes.int32).permute(0, 2, 3, 1).contiguous())
       # with OHWI weights an output's K chunks are contiguous in both operands: one asm chain per output (each MAC loads the next vector),
-      # and the chains sharing an input pixel load its vectors into q registers once
+      # and the chains sharing an input pixel load its vectors into q registers once, each adding into its accumulator in ACCX
       s_chain = self._render(Tensor.empty(1, 10, 10, 32, dtype=dtypes.int8, device="NULL").permute(0, 3, 1, 2).pad(((0, 0), (0, 0), (1, 1), (1, 1)),
         value=-110).conv2d(Tensor.empty(8, 3, 3, 32, dtype=dtypes.int8, device="NULL").permute(0, 3, 1, 2), dtype=dtypes.int32).permute(0, 2, 3, 1)
         .contiguous())
@@ -182,7 +182,8 @@ class TestESP32S3(unittest.TestCase):
     # and gets an output tile (channels x pixels): one ACCX chain per output reuses each loaded input vector
     self.assertGreaterEqual(s_pad.count("__esp32s3_accx_zero(&"), 16)
     self.assertIn("ee.vmulas.s8.accx.ld.ip", s_chain)
-    self.assertGreaterEqual(s_chain.count("= __esp32s3_dot_held_s8_2("), 16)
+    self.assertGreaterEqual(s_chain.count("__esp32s3_dot_held_acc_s8_2((buf"), 16)
+    self.assertIn("wur.accx_0", s_chain)
     self.assertGreaterEqual(s_chain.count("__esp32s3_qhold_2("), 2)
     self.assertNotIn("__esp32s3_accx_zero(&_accx", s_chain)
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):

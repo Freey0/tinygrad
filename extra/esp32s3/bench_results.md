@@ -16,6 +16,7 @@ esp-nn 1.6.0 (`CONFIG_NN_OPTIMIZED`, bit-exact requant). Times are the sum over 
 | 4 | gated int8 vectors feed ee.vld.128.ip through a pointer select (data or a pad-value block), no stack copy | 4706 | 1435 | 3.28x | 1222 (4.63x) | 3484 (2.98x) | 1 |
 | 5 | an unrolled ACCX sum over contiguous int8 vectors is one asm chain: each MAC loads the next vector (ee.vmulas.s8.accx.ld.ip) | 4221 | 1435 | 2.94x | 1214 (4.60x) | 3006 (2.57x) | 1 |
 | 6 | chains sharing an operand of <= 6 vectors load it into q2..q7 once; each MAC is one ee.vmulas.s8.accx.ld.ip | 4139 | 1435 | 2.88x | 1214 (4.60x) | 2924 (2.50x) | 1 |
+| 7 | a held chain adds into its int32 accumulator in ACCX (ee.zero.accx + wur.accx_0 ... rur.accx_0), no C load/add/store | 4098 | 1435 | 2.86x | 1214 (4.60x) | 2884 (2.46x) | 1 |
 
 BEAM=2 checkpoints (same setup with `--beam 2`, `IGNORE_BEAM_CACHE=1`; search time is the whole 40-shape run on the board):
 
