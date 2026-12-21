@@ -174,9 +174,11 @@ class Scheduler:
           in0_ranges = sorted([u for u in in0.ranges if u not in in1.ranges], key=lambda x: x.arg, reverse=True)
           in1_ranges = sorted([u for u in in1.ranges if u not in in0.ranges], key=lambda x: x.arg, reverse=True)
           red_ranges = sorted(reduceop.src[1:], key=lambda x: x.arg, reverse=True)
+          if not in0_ranges and tc.dims[1] == 1: in0_ranges = [UOp.const(0, dtypes.int)]
+          if not in1_ranges and tc.dims[0] == 1: in1_ranges = [UOp.const(0, dtypes.int)]
           if DEBUG >= 3:
-            print(f"TC({axis}): {[(x.axis_id,x.vmax+1) for x in in0_ranges]}",
-                              f"{[(x.axis_id,x.vmax+1) for x in in1_ranges]} {[(x.axis_id,x.vmax+1) for x in red_ranges]}")
+            print(f"TC({axis}): {[(x.axis_id,x.vmax+1) for x in in0_ranges if x.op is Ops.RANGE]}",
+                              f"{[(x.axis_id,x.vmax+1) for x in in1_ranges if x.op is Ops.RANGE]} {[(x.axis_id,x.vmax+1) for x in red_ranges]}")
           if not len(in0_ranges) or not len(in1_ranges) or not len(red_ranges): continue
 
           # pick ranges

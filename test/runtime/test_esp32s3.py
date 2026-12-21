@@ -116,6 +116,8 @@ class TestESP32S3(unittest.TestCase):
     with Context(DEV="NULL:ESP32S3"):
       s_i8 = self._render(Tensor.empty(8, 32, dtype=dtypes.int8, device="NULL").matmul(
         Tensor.empty(32, 12, dtype=dtypes.int8, device="NULL"), dtype=dtypes.int32))
+      s_gemv = self._render(Tensor.empty(128, dtype=dtypes.int8, device="NULL").matmul(
+        Tensor.empty(128, 128, dtype=dtypes.int8, device="NULL").T, dtype=dtypes.int32))
       s_i16 = self._render(Tensor.empty(6, 24, dtype=dtypes.int16, device="NULL").matmul(
         Tensor.empty(24, 10, dtype=dtypes.int16, device="NULL"), dtype=dtypes.int32))
       x = Tensor.empty(16, device="NULL")
@@ -123,6 +125,7 @@ class TestESP32S3(unittest.TestCase):
       s_half = self._render(Tensor.empty(16, dtype=dtypes.half, device="NULL") * 2.0 + 1.0)
       s_i64 = self._render(Tensor.empty(8, dtype=dtypes.int64, device="NULL") + Tensor.empty(8, dtype=dtypes.int64, device="NULL"))
     for tok in ("__WMMA_1_1_16_i8_i32", "ee.vmulas.s8.accx", "ee.vld.128.ip", "vector_size(16)"): self.assertIn(tok, s_i8)
+    for tok in ("__esp32s3_accx_zero", "__WMMA_1_1_16_i8_i32_acc", "__esp32s3_accx_read"): self.assertIn(tok, s_gemv)
     for tok in ("__WMMA_1_1_8_i16_i32", "ee.vmulas.s16.accx", "vector_size(16)"): self.assertIn(tok, s_i16)
     self.assertIn("__esp32s3_truncf", s_f32)
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
@@ -164,6 +167,12 @@ class TestESP32S3(unittest.TestCase):
           bias = rng.integers(-50, 50, (N,), dtype=np.int32)
           np.testing.assert_array_equal((Tensor(a).matmul(Tensor(b), dtype=dtypes.int32) + Tensor(bias)).numpy(),
                                         a.astype(np.int32) @ b.astype(np.int32) + bias)
+      # Batch=1 GEMV (hoisted ACCX) & unaligned-slice safety
+      v8, w8 = rng.integers(-64, 64, (128,), dtype=np.int8), rng.integers(-64, 64, (128, 128), dtype=np.int8)
+      np.testing.assert_array_equal(Tensor(v8).matmul(Tensor(w8).T, dtype=dtypes.int32).numpy(), v8.astype(np.int32) @ w8.T.astype(np.int32))
+      u8, wu8 = rng.integers(-64, 64, (35,), dtype=np.int8), rng.integers(-64, 64, (16, 32), dtype=np.int8)
+      np.testing.assert_array_equal(Tensor(u8)[1:33].matmul(Tensor(wu8).T, dtype=dtypes.int32).numpy(),
+                                    u8[1:33].astype(np.int32) @ wu8.T.astype(np.int32))
 
       # Emulated half / bf16 / fp8 / int64 + symbolic Variable
       np.testing.assert_allclose((Tensor([1.5, -2.25, 0.0, 4.0], dtype=dtypes.half) * 3.0 - 0.5).float().numpy(), [4.0, -7.25, -0.5, 11.5], atol=1e-2)
