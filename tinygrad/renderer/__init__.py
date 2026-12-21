@@ -116,6 +116,8 @@ class Renderer:
   global_max: tuple[int, ...]|None = (0x8FFFFFFF,) * (3) # TODO: Ops.SPECIAL int32 indexes right now
   local_max: tuple[int, ...]|None = (0x8FFFFFFF,) * (3) # TODO: Ops.SPECIAL int32 indexes right now
   global_prod_max: tuple[int, ...]|None = None
+  # BEAM times candidates on the first 1/beam_loop_div of their outermost output loop (for global axes that are loops in the kernel)
+  beam_loop_div: int = 1
   shared_max: int = 32768
   tensor_cores: list[TensorCore] = []
   extra_matcher: PatternMatcher = PatternMatcher([])

@@ -121,6 +121,29 @@ class TestESP32S3(unittest.TestCase):
       upat_compile(pat, fxn)
       self.assertLess(time.perf_counter() - st, 1.0, f"pattern at {pat.location} compiles slowly")
 
+  def test_beam_samples_outer_loop(self):
+    # BEAM times an ESP32-S3 candidate on 1/8 of its outermost output loop and scales the time by the loop's n/m
+    from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
+    from tinygrad.codegen.opt.postrange import Scheduler
+    from tinygrad.codegen.opt.search import _sample_outer_loop
+    from tinygrad.uop.ops import Ops
+    with Context(DEV="NULL:ESP32S3"):
+      ren = Device["NULL"].renderer
+      self.assertEqual(ren.beam_loop_div, 8)
+      t = Tensor.empty(1, 12, 20, 16, dtype=dtypes.int8, device="NULL").permute(0, 3, 1, 2).pad(((0, 0), (0, 0), (1, 1), (1, 1)), value=-110)
+      ast = t.conv2d(Tensor.empty(8, 16, 3, 3, dtype=dtypes.int8, device="NULL"), dtype=dtypes.int32).schedule_linear().src[0].body
+      oast = hand_coded_optimizations(Scheduler(ast, ren)).get_optimized_ast(name_override="test")
+      sampled, factor = _sample_outer_loop(oast, 8)
+      reduced = {r.arg for u in oast.toposort() if u.op is Ops.REDUCE for r in u.src[1:]}
+      before, after = ({r.arg: r.src[0].arg for r in a.toposort() if r.op is Ops.RANGE} for a in (oast, sampled))
+      changed = [k for k in before if before[k] != after[k]]
+      self.assertEqual(len(changed), 1)
+      self.assertNotIn(changed[0], reduced)
+      self.assertEqual(changed[0], min(k for k in before if k not in reduced and before[k] > 1))
+      self.assertEqual((after[changed[0]], factor), (max(1, before[changed[0]] // 8), before[changed[0]] / after[changed[0]]))
+      self.assertIn("ee.vmulas.s8.accx", to_program(sampled, ren).src[2].arg)
+      self.assertEqual(_sample_outer_loop(oast, 1), (oast, 1.0))
+
   def test_codegen_pie_freestanding_and_gcc(self):
     with Context(DEV="NULL:ESP32S3"):
       s_i8 = self._render(Tensor.empty(8, 32, dtype=dtypes.int8, device="NULL").matmul(

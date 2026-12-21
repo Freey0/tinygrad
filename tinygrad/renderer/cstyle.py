@@ -653,6 +653,8 @@ def _lower_round_half_even(w:UOp) -> UOp|None:
 class ESP32S3Renderer(ClangRenderer):
   # Xtensa LX7 (32-bit ILP32, single-precision FPU, 128-bit PIE SIMD), compatible with xtensa-esp32s3-elf-gcc and clang
   has_local, has_shared, packed_args = False, False, False
+  # a 240 MHz core runs every BEAM candidate: time an eighth of the outermost loop
+  beam_loop_div = 8
   vec_widths = {dtypes.int8: (16, 8, 4, 2), dtypes.uint8: (16, 8, 4, 2), dtypes.int16: (8, 4, 2), dtypes.uint16: (8, 4, 2)}
   barrier = {**CStyleLanguage.barrier, None: "__sync_synchronize();", "system": "__sync_synchronize();"}
   type_map = {**ClangRenderer.type_map, dtypes.i64: "long long", dtypes.u64: "unsigned long long"}

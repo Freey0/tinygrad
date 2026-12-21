@@ -45,12 +45,24 @@ def _time_program(prg:UOp, var_vals:dict[str, int], args:list[UOp], early_stop:f
     if early_stop is not None and early_stop < min(tms): break
   return tms
 
+def _sample_outer_loop(ast:UOp, div:int) -> tuple[UOp, float]:
+  # where the global axes are loops in the kernel (no launch dims to shrink, see get_test_global_size), time the first 1/div of the
+  # outermost output loop and scale the time back up
+  if div <= 1: return ast, 1.0
+  reduced = {r for u in ast.backward_slice if u.op is Ops.REDUCE for r in u.src[1:]}
+  loops = [r for r in ast.backward_slice if r.op is Ops.RANGE and r not in reduced and r.arg[0] in (AxisType.GLOBAL, AxisType.WEAK, AxisType.LOOP)
+           and r.src[0].op is Ops.CONST and r.src[0].arg > 1]
+  if not loops: return ast, 1.0
+  r = min(loops, key=lambda r: r.arg)
+  if (n:=r.src[0].arg) == (m:=max(1, n // div)): return ast, 1.0
+  return ast.substitute({r: r.replace(src=(r.src[0].replace(arg=m), *r.src[1:]))}), n / m
+
 class TimeoutException(Exception): pass
 def timeout_handler(signum, frame):
   if DEBUG >= 2: print("*** BEAM COMPILE TIMEOUT")
   raise TimeoutException()
 
-def _try_compile(x:tuple[int,Scheduler]) -> tuple[int, tuple[UOp, float]|None]:
+def _try_compile(x:tuple[int,Scheduler,int]) -> tuple[int, tuple[UOp, float, float]|None]:
   if hasattr(signal, "alarm"):
     old_handler = signal.signal(getattr(signal, 'SIGALRM'), timeout_handler)
     # set timeout
@@ -59,6 +71,7 @@ def _try_compile(x:tuple[int,Scheduler]) -> tuple[int, tuple[UOp, float]|None]:
   try:
     st = time.perf_counter()
     ast, dev = x[1].get_optimized_ast(name_override="test"), x[1].ren.target.device
+    ast, factor = _sample_outer_loop(ast, x[2])
     prg = to_program(ast.substitute({p: p.replace(arg=replace(p.arg, device=dev)) for p in ast.toposort()
                                      if p.op is Ops.PARAM and p.addrspace is not AddrSpace.ALU}), x[1].ren)
     et = time.perf_counter() - st
@@ -66,7 +79,7 @@ def _try_compile(x:tuple[int,Scheduler]) -> tuple[int, tuple[UOp, float]|None]:
     if len(uops) >= (uops_max:=getenv("BEAM_UOPS_MAX", 3000)) > 0:
       if getenv("BEAM_LOG_SURPASS_MAX"): print(f"too many uops. {len(uops)=}, {uops_max=}")
       raise RuntimeError("too many uops")
-    ret = (prg, et)
+    ret = (prg, et, factor)
   except RuntimeError:
     if DEBUG >= 4: traceback.print_exc()
   except Exception as e:
@@ -127,25 +140,26 @@ def beam_search(s:Scheduler, amt:int, allow_test_size=True):
     for i,p in params.items():
       args[i] = UOp.const(var_vals[p.expr], p.dtype) if p.addrspace is AddrSpace.ALU else UOp.new_buffer(s.ren.target.device, p.max_numel(), p.dtype)
     exiting, st = False, time.perf_counter()
+    loop_div = getenv("BEAM_LOOP_DIV", s.ren.beam_loop_div) if allow_test_size else 1
     dev = Device[s.ren.target.device]
     while not exiting:
       candidates: list[Scheduler] = flatten([get_kernel_actions(si, include_0=False).values() for si,_ in beam])
       timed: list[tuple[Scheduler, float]] = []
       least_compute_ops = math.inf
-      for i, proc in ((map if pool is None else pool.imap_unordered)(_try_compile, enumerate(candidates))):
+      for i, proc in ((map if pool is None else pool.imap_unordered)(_try_compile, ((i, c, loop_div) for i, c in enumerate(candidates)))):
         if proc is None: continue
-        prg, compile_et = proc
+        prg, compile_et, factor = proc
         if (lib:=prg.src[3].arg) in seen_libs: continue
         # filter out kernels that use 1000x more compute than the smallest
         estimates = prg.src[0].arg.estimates
-        least_compute_ops = min(this_compute_ops:=sym_infer(estimates.ops if estimates is not None else 0, var_vals), least_compute_ops)
+        least_compute_ops = min(this_compute_ops:=sym_infer(estimates.ops if estimates is not None else 0, var_vals)*factor, least_compute_ops)
         if least_compute_ops*1000 < this_compute_ops:
           if getenv("BEAM_LOG_SURPASS_MAX"): print(f"too much compute. {this_compute_ops} when least is {least_compute_ops}")
           continue
         seen_libs.add(lib)
-        try: tms = _time_program(prg, var_vals, args, early_stop=beam[0][1]*3,
-                                 allow_test_size=allow_test_size, clear_l2=hasattr(dev, 'invalidate_caches'),
-                                 dev_timeout=getenv("BEAM_DEV_TIMEOUT", 1))
+        try: tms = [t*factor for t in _time_program(prg, var_vals, args, early_stop=beam[0][1]*3/factor,
+                                                    allow_test_size=allow_test_size, clear_l2=hasattr(dev, 'invalidate_caches'),
+                                                    dev_timeout=getenv("BEAM_DEV_TIMEOUT", 1))]
         except Exception as e:
           if BEAM_DEBUG: print(f"BEAM failed for opts: {candidates[i].applied_opts}\n{e}")
           if isinstance(e, RuntimeError): continue
