@@ -632,6 +632,23 @@ class QCOMCLRenderer(OpenCLRenderer):
     if not (IMAGE and FLOAT16): unsupported.add(dtypes.half)
     return Renderer.supported_dtypes(self) - unsupported
 
+def _esp32s3_dot_s8(n:int) -> str:
+  # sum of n int8 16-lane dot products over contiguous vectors in one ACCX chain: each MAC also loads the next a vector (.ld.ip), and the b
+  # vector load before it is the only other instruction, so a MAC costs two; q0/q1 and q2/q3 alternate so no load feeds the next instruction
+  asm = ["ee.zero.accx", "ee.vld.128.ip q0,%[a],16", "ee.vld.128.ip q1,%[b],16"]
+  for i in range(n - 1):
+    x, y = (0, 1) if i % 2 == 0 else (2, 3)
+    asm += [f"ee.vld.128.ip q{y ^ 2},%[b],16", f"ee.vmulas.s8.accx.ld.ip q{x ^ 2},%[a],16,q{x},q{y}"]
+  x, y = (0, 1) if (n - 1) % 2 == 0 else (2, 3)
+  asm += [f"ee.vmulas.s8.accx q{x},q{y}", "rur.accx_0 %[r]"]
+  code = "\\n".join(asm)
+  return (f"#ifndef TINYGRAD_ESP32S3_DOT_S8_{n}\n#define TINYGRAD_ESP32S3_DOT_S8_{n}\n"
+          f"static inline int __esp32s3_dot_s8_{n}(const void *a, const void *b) {{\n#if defined(__XTENSA__) && !defined(ESP32S3_NO_PIE)\n  int r;\n"
+          f'  __asm__ volatile("{code}" : [r]"=r"(r), [a]"+r"(a), [b]"+r"(b) : '
+          f'"m"(*(const char (*)[{16*n}])a), "m"(*(const char (*)[{16*n}])b));\n  return r;\n#else\n'
+          f"  const signed char *pa = (const signed char *)a, *pb = (const signed char *)b;\n  int r = 0;\n"
+          f"  for (int i = 0; i < {16*n}; i++) r += pa[i] * pb[i];\n  return r;\n#endif\n}}\n#endif")
+
 def _esp32s3_is_zero(u:UOp) -> bool:
   return all(_esp32s3_is_zero(s) for s in u.src) if u.op is Ops.STACK else (c := u.src[0] if u.op is Ops.CAST else u).op is Ops.CONST and c.val == 0
 
@@ -694,6 +711,7 @@ class ESP32S3Renderer(ClangRenderer):
     return self[buf] if (buf.addrspace == AddrSpace.ALU or buf.op is Ops.CALL) and buf.max_numel() == 1 else super().render_index(x, buf, idx)
 
   def _rewrite_pie_uops(self, uops:list[UOp]) -> list[UOp]:
+    self._dot_s8: set[int] = set()  # chain lengths rendered, for _render_defines (which sees the uops before this rewrite)
     if not any(u.op is Ops.WMMA for u in uops): return uops
     pos, consumers = {u: i for i, u in enumerate(uops)}, defaultdict(list)
     for u in uops:
@@ -728,6 +746,30 @@ class ESP32S3Renderer(ClangRenderer):
           or any(uops[i].op is Ops.WMMA and uops[i] not in ws for i in range(lo, hi + 1))): return False
       used.append((lo, hi))
       return True
+    # gated 16B int8 loads feeding only WMMAs: select a pointer (the data, or a 16B stack copy of the constant alt) instead of the vector
+    def gated_alt(u:UOp) -> int|None:
+      if not (u.op is Ops.LOAD and len(u.src) == 3 and u.src[0].op is Ops.SHRINK and u.src[0].src[1].op is not Ops.WHERE
+              and u.dtype in (dtypes.int8, dtypes.uint8) and u.src[0].src[0].addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL)
+              and u.max_numel() == 16 and u.src[1].op is Ops.STACK): return None
+      vals = {(s.src[0] if s.op is Ops.CAST else s).arg for s in u.src[1].src if (s.src[0] if s.op is Ops.CAST else s).op is Ops.CONST}
+      return int(vals.pop()) & 0xFF if len(vals) == 1 and len(u.src[1].src) == 16 else None
+    gptr = {op: a for u in uops if u.op is Ops.WMMA for op in u.src[:2]
+            if (a := gated_alt(op)) is not None and all(c.op is Ops.WMMA for c in consumers[op])}
+    skip.update(gptr)
+    first_stmt = min((i for i, u in enumerate(uops) if u.op is Ops.RANGE or u in gptr), default=-1)
+    # an unrolled ACCX sum over contiguous 16B int8 vector pairs (K chunks of one pixel and one weight row) becomes one asm chain
+    def vec_at(op:UOp) -> tuple[tuple, int]|None:
+      if not (direct_16b(op) or op in gptr) or op.dtype != dtypes.int8: return None
+      terms = [t.src[0] if t.op is Ops.CAST and t.src[0].op is Ops.CONST else t for t in op.src[0].src[1].split_uop(Ops.ADD)]
+      base = tuple(sorted((t for t in terms if t.op is not Ops.CONST), key=id))
+      return (op.src[0].src[0], base, frozenset(op.src[2].split_uop(Ops.AND)) if op in gptr else None), sum(t.arg for t in terms if t.op is Ops.CONST)
+    def dot_chain(ws:list[UOp]) -> tuple[int, UOp, UOp]|None:
+      if len(pairs := [(vec_at(w.src[0]), vec_at(w.src[1])) for w in ws]) < 2 or any(a is None or b is None for a, b in pairs): return None
+      order = sorted(range(len(ws)), key=lambda i: pairs[i][0][1])  # type: ignore[index]
+      a0, b0 = pairs[order[0]]
+      if not all(pairs[j] == ((a0[0], a0[1] + 16*i), (b0[0], b0[1] + 16*i)) for i, j in enumerate(order)): return None  # type: ignore[index]
+      return len(ws), ws[order[0]].src[0], ws[order[0]].src[1]
+    chain: dict[UOp, tuple[int, UOp, UOp]] = {}
     # 1) Hoist single-element int32 REG accumulators & straight-line unrolled WMMA sums into hardware ACCX
     for b in uops:
       if not (b.op is Ops.BUFFER and b.addrspace is AddrSpace.REG and b.max_numel() == 1 and b.dtype == dtypes.int32): continue
@@ -753,6 +795,10 @@ class ESP32S3Renderer(ClangRenderer):
       if (t := wmma_tree(u)) is None or any(w in accx_mac for w in t[1]) or not all(len(consumers[x]) == 1 for x in (*t[1], *(t[2] - {u}))): continue
       lo, hi = min(pos[w] for w in t[1]), pos[u]
       if any(uops[i].op in (Ops.RANGE, Ops.END, Ops.IF, Ops.ENDIF, Ops.BACKEDGE) for i in range(lo, hi + 1)) or not claim(lo, hi, set(t[1])): continue
+      if (ch := dot_chain(t[1])) is not None:
+        chain[u] = ch
+        skip.update(t[1], t[2] - {u})
+        continue
       aname = f"_accx{len(accx_pre)}"
       aptr = ncall(f"&{aname}", inline=True)
       accx_pre[uops[lo]] = (ncall(f"int {aname}; __esp32s3_accx_zero(&{aname});"), aptr)
@@ -761,17 +807,6 @@ class ESP32S3Renderer(ClangRenderer):
       skip.update(t[2] - {u})
     # 2) Pass 16B-aligned SHRINK loads directly as pointers to ee.vld.128.ip; align non-direct vectors once right after def
     skip.update(op for u in uops if u.op is Ops.WMMA for op in u.src[:2] if direct_16b(op) and all(c.op is Ops.WMMA for c in consumers[op]))
-    # gated 16B int8 loads feeding only WMMAs: select a pointer (the data, or a 16B stack copy of the constant alt) instead of the vector
-    def gated_alt(u:UOp) -> int|None:
-      if not (u.op is Ops.LOAD and len(u.src) == 3 and u.src[0].op is Ops.SHRINK and u.src[0].src[1].op is not Ops.WHERE
-              and u.dtype in (dtypes.int8, dtypes.uint8) and u.src[0].src[0].addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL)
-              and u.max_numel() == 16 and u.src[1].op is Ops.STACK): return None
-      vals = {(s.src[0] if s.op is Ops.CAST else s).arg for s in u.src[1].src if (s.src[0] if s.op is Ops.CAST else s).op is Ops.CONST}
-      return int(vals.pop()) & 0xFF if len(vals) == 1 and len(u.src[1].src) == 16 else None
-    gptr = {op: a for u in uops if u.op is Ops.WMMA for op in u.src[:2]
-            if (a := gated_alt(op)) is not None and all(c.op is Ops.WMMA for c in consumers[op])}
-    skip.update(gptr)
-    first_stmt = min((i for i, u in enumerate(uops) if u.op is Ops.RANGE or u in gptr), default=-1)
     skip.update(u.src[2] for u in accx_mac if all(c in accx_mac for c in consumers[u.src[2]]))
     need_align = {op for u in uops if u.op is Ops.WMMA for op in u.src[:2] if not direct_16b(op)}
     need_align -= set(gptr)
@@ -782,8 +817,10 @@ class ESP32S3Renderer(ClangRenderer):
     for u in uops:
       if pos[u] == first_stmt:
         for pv in sorted(set(gptr.values())):
-          init = ", ".join([str(pv - 256 if pv > 127 else pv)] * 16)
-          out.append(ncall(f"signed char __esp32s3_pad_{pv:02x}[16] __attribute__((aligned(16))) = {{{{{init}}}}};"))
+          # a chain's pointer walks K vectors; filled through volatile words so gcc emits no memset/memcpy call (freestanding)
+          nw, pn = 4 * max([1, *(k for k, _, _ in chain.values())]), f"__esp32s3_pad_{pv:02x}"
+          out.append(ncall(f"unsigned int {pn}[{nw}] __attribute__((aligned(16))); for (int _i = 0; _i < {nw}; _i++) "
+                           f"((volatile unsigned int *){pn})[_i] = 0x{pv:02x}{pv:02x}{pv:02x}{pv:02x}u;"))
       if u in gptr:
         out.append(ncall(f"const void *_g{len(aligned)} = {{0}} ? (const void*){{1}} : (const void*)__esp32s3_pad_{gptr[u]:02x};",
                          subs.get(u.src[2], u.src[2]), subs.get(u.src[0], u.src[0])))
@@ -793,6 +830,9 @@ class ESP32S3Renderer(ClangRenderer):
       if u in accx_pre: out.extend(accx_pre[u])
       if u in accx_init: c = ncall("__esp32s3_accx_zero({0});", accx_init[u])
       elif u in accx_read: c = ncall("__esp32s3_accx_read({0})", accx_read[u], dt=dtypes.int32)
+      elif u in chain:
+        self._dot_s8.add(chain[u][0])
+        c = ncall(f"__esp32s3_dot_s8_{chain[u][0]}({{0}}, {{1}})", ptr(chain[u][1]), ptr(chain[u][2]), dt=dtypes.int32)
       elif u in accx_mac: c = ncall(f"__{_wmma_name(u)}_acc({{0}}, {{1}}, {{2}});", accx_mac[u], ptr(u.src[0]), ptr(u.src[1]))
       elif u.op is Ops.WMMA:
         c = ncall(f"__{_wmma_name(u)}({{0}}, {{1}}, {{2}})", ptr(u.src[0]), ptr(u.src[1]), subs.get(u.src[2], u.src[2]), dt=u.dtype)
@@ -819,6 +859,7 @@ class ESP32S3Renderer(ClangRenderer):
       defines.append("#ifndef TINYGRAD_ESP32S3_RINTF\n#define TINYGRAD_ESP32S3_RINTF\nstatic inline float __esp32s3_rintf(float x) {\n"
         "  if (!(__builtin_fabsf(x) < 8388608.0f)) return x;\n  float t = __builtin_copysignf(8388608.0f, x);\n"
         "#ifdef __FAST_MATH__\n  volatile\n#endif\n  float y = x + t;\n  return __builtin_copysignf(y - t, x);\n}\n#endif")
+    defines += [_esp32s3_dot_s8(n) for n in sorted(getattr(self, "_dot_s8", ()))]
     if wmmas := wmma_args(uops):
       defines.append("#ifndef TINYGRAD_ESP32S3_ACCX\n#define TINYGRAD_ESP32S3_ACCX\n#if defined(__XTENSA__) && !defined(ESP32S3_NO_PIE)\n"
         "static inline void __esp32s3_accx_zero(int *s) { (void)s; __asm__ volatile(\"ee.zero.accx\"); }\n"

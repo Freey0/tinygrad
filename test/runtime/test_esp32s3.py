@@ -162,6 +162,10 @@ class TestESP32S3(unittest.TestCase):
       # 3x3 int8 conv padded with the input zero point (NHWC): the pad value becomes the gated 16B load's alt value, no per-lane select
       s_pad = self._render(Tensor.empty(1, 10, 10, 32, dtype=dtypes.int8, device="NULL").permute(0, 3, 1, 2).pad(((0, 0), (0, 0), (1, 1), (1, 1)),
         value=-110).conv2d(Tensor.empty(8, 32, 3, 3, dtype=dtypes.int8, device="NULL"), dtype=dtypes.int32).permute(0, 2, 3, 1).contiguous())
+      # with OHWI weights an output's K chunks are contiguous in both operands: one asm chain per output (each MAC loads the next vector)
+      s_chain = self._render(Tensor.empty(1, 10, 10, 32, dtype=dtypes.int8, device="NULL").permute(0, 3, 1, 2).pad(((0, 0), (0, 0), (1, 1), (1, 1)),
+        value=-110).conv2d(Tensor.empty(8, 3, 3, 32, dtype=dtypes.int8, device="NULL").permute(0, 3, 1, 2), dtype=dtypes.int32).permute(0, 2, 3, 1)
+        .contiguous())
       s_half = self._render(Tensor.empty(16, dtype=dtypes.half, device="NULL") * 2.0 + 1.0)
       s_i64 = self._render(Tensor.empty(8, dtype=dtypes.int64, device="NULL") + Tensor.empty(8, dtype=dtypes.int64, device="NULL"))
     for tok in ("__WMMA_1_1_16_i8_i32", "ee.vmulas.s8.accx", "ee.vld.128.ip", "vector_size(16)"): self.assertIn(tok, s_i8)
@@ -176,6 +180,9 @@ class TestESP32S3(unittest.TestCase):
     self.assertNotIn("[15]", s_pad)
     # and gets an output tile (channels x pixels): one ACCX chain per output reuses each loaded input vector
     self.assertGreaterEqual(s_pad.count("__esp32s3_accx_zero(&"), 16)
+    self.assertIn("ee.vmulas.s8.accx.ld.ip", s_chain)
+    self.assertGreaterEqual(s_chain.count("= __esp32s3_dot_s8_2("), 16)
+    self.assertNotIn("__esp32s3_accx_zero(&_accx", s_chain)
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
       self.assertNotIn(bad, s_i8 + s_f32)
     # Compile every rendered kernel with any available real GCC / 32-bit freestanding cross-compiler
