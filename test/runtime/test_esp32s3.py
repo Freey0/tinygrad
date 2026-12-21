@@ -105,6 +105,8 @@ class _MockPipeRPC:
         while mv: mv = mv[os.write(self.s2c_w, mv):]
       except OSError: break
 
+def kernel_body(src:str) -> str: return "\n".join(k.split("\nvoid ", 1)[1] for k in src.split("#ifdef TINYGRAD_ESP32S3_ENTRY") if "\nvoid " in k)
+
 class TestESP32S3(unittest.TestCase):
   def _render(self, t:Tensor) -> str:
     ren = Device["NULL"].renderer
@@ -169,29 +171,34 @@ class TestESP32S3(unittest.TestCase):
         .contiguous())
       s_half = self._render(Tensor.empty(16, dtype=dtypes.half, device="NULL") * 2.0 + 1.0)
       s_i64 = self._render(Tensor.empty(8, dtype=dtypes.int64, device="NULL") + Tensor.empty(8, dtype=dtypes.int64, device="NULL"))
-    for tok in ("__WMMA_1_1_16_i8_i32", "ee.vmulas.s8.accx", "ee.vld.128.ip", "vector_size(16)"): self.assertIn(tok, s_i8)
-    for src in (s_gemv, s_fc32, s_pw_gap):
-      for tok in ("__esp32s3_accx_zero", "__WMMA_1_1_16_i8_i32_acc", "__esp32s3_accx_read"): self.assertIn(tok, src)
-    for tok in ("__WMMA_1_1_8_i16_i32", "ee.vmulas.s16.accx", "vector_size(16)"): self.assertIn(tok, s_i16)
-    self.assertIn("__esp32s3_truncf", s_f32)
-    # round() is recognized as a whole and lowered to the FPU (if Tensor.round's decomposition changes, update _round_half_even_pat)
-    self.assertIn("__esp32s3_rintf", s_round)
-    self.assertNotIn("__esp32s3_truncf", s_round)
-    self.assertIn("ee.vmulas.s8.accx", s_pad)
-    self.assertNotIn("[15]", s_pad)
+    # the helpers are in every kernel, the calls show what the kernel uses
+    b_i8, b_i16, b_f32, b_round, b_pad, b_chain = map(kernel_body, (s_i8, s_i16, s_f32, s_round, s_pad, s_chain))
+    self.assertIn("__WMMA_1_1_16_i8_i32", b_i8)
+    for src in (s_i8, s_i16): self.assertIn("vector_size(16)", src)
+    # GEMV keeps its register accumulator in ACCX, the K=32 FC is one asm chain, and PW+GAP's chains share the held pixel
+    for tok in ("__esp32s3_accx_zero(", "__WMMA_1_1_16_i8_i32_acc(", "__esp32s3_accx_read("): self.assertIn(tok, kernel_body(s_gemv))
+    self.assertIn("__esp32s3_dot_s8_2(", kernel_body(s_fc32))
+    for tok in ("__esp32s3_qhold_2(", "__esp32s3_dot_held_acc_s8_2("): self.assertIn(tok, kernel_body(s_pw_gap))
+    self.assertIn("__WMMA_1_1_8_i16_i32", b_i16)
+    self.assertIn("__esp32s3_truncf(", b_f32)
+    # round() is recognized as a whole and lowered to the FPU (if Tensor.round's decomposition changes, update _rint_pat)
+    self.assertIn("__esp32s3_rintf(", b_round)
+    self.assertNotIn("__esp32s3_truncf(", b_round)
+    self.assertIn("__WMMA_1_1_16_i8_i32", b_pad)
+    self.assertNotIn("[15]", b_pad)
     # and gets an output tile (channels x pixels): one ACCX chain per output reuses each loaded input vector
-    self.assertGreaterEqual(s_pad.count("__esp32s3_accx_zero(&"), 16)
+    self.assertGreaterEqual(b_pad.count("__esp32s3_accx_zero(&"), 16)
     self.assertIn("ee.vmulas.s8.accx.ld.ip", s_chain)
-    self.assertGreaterEqual(s_chain.count("__esp32s3_dot_held_acc_s8_2((buf"), 16)
+    self.assertGreaterEqual(b_chain.count("__esp32s3_dot_held_acc_s8_2((buf"), 16)
     self.assertIn("wur.accx_0", s_chain)
-    self.assertGreaterEqual(s_chain.count("__esp32s3_qhold_2("), 2)
-    self.assertNotIn("__esp32s3_accx_zero(&_accx", s_chain)
+    self.assertGreaterEqual(b_chain.count("__esp32s3_qhold_2("), 2)
+    self.assertNotIn("__esp32s3_accx_zero(&_accx", b_chain)
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
       self.assertNotIn(bad, s_i8 + s_f32)
     # Compile every rendered kernel with any available real GCC / 32-bit freestanding cross-compiler
     for name, flags in [("gcc-16", ["-c", "-x", "c", "-O2", "-Wall", "-Wno-unused-variable"]),
                         ("arm-none-eabi-gcc", ["-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-Wall", "-Wno-unused-variable"]),
-                        ("xtensa-esp32s3-elf-gcc", ["-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-DESP32S3_PIE=1"])]:
+                        ("xtensa-esp32s3-elf-gcc", ["-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls"])]:
       cc = shutil.which(name) or (f"/opt/homebrew/bin/{name}" if pathlib.Path(f"/opt/homebrew/bin/{name}").exists() else None)
       if not cc: continue
       with tempfile.TemporaryDirectory() as td:

@@ -13,7 +13,7 @@ CMD_PING, CMD_ALLOC, CMD_FREE, CMD_WRITE, CMD_READ, CMD_EXEC, CMD_RESET = range(
 CAP_DATA, CAP_EXEC, CAP_PSRAM, ARCH_ESP32S3, ARCH_HOST_MOCK = 0, 1, 2, 1, 0xFF
 FMT_TO_CT: dict[str, Any] = {"?": ctypes.c_bool, "b": ctypes.c_int8, "B": ctypes.c_uint8, "h": ctypes.c_int16,
                              "H": ctypes.c_uint16, "i": ctypes.c_int32, "I": ctypes.c_uint32, "f": ctypes.c_float}
-XTENSA_CFLAGS = ("-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-DESP32S3_PIE=1")
+XTENSA_CFLAGS = ("-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls")
 
 def rpc_pack(cmd:int, payload:bytes=b"", flags:int=0, seq:int=0) -> bytes:
   body = RPC_HDR.pack(b"TG", cmd, flags, seq & 0xFFFF, len(payload)) + payload
