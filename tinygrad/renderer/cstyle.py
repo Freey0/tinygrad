@@ -631,3 +631,53 @@ class QCOMCLRenderer(OpenCLRenderer):
     unsupported = {*dtypes.fp8s, dtypes.bfloat16, dtypes.double, dtypes.long, dtypes.ulong}
     if not (IMAGE and FLOAT16): unsupported.add(dtypes.half)
     return Renderer.supported_dtypes(self) - unsupported
+
+class ESP32S3Renderer(ClangRenderer):
+  # Xtensa LX7 (32-bit ILP32, single-precision FPU, 128-bit PIE SIMD), compatible with xtensa-esp32s3-elf-gcc and clang
+  has_local, has_shared, packed_args = False, False, False
+  barrier = {**CStyleLanguage.barrier, None: "__sync_synchronize();", "system": "__sync_synchronize();"}
+  type_map = {**ClangRenderer.type_map, dtypes.i64: "long long", dtypes.u64: "unsigned long long"}
+  code_for_op = {**{k:v for k,v in ClangRenderer.code_for_op.items() if k not in (Ops.SQRT, Ops.TRUNC)},
+                 Ops.TRUNC: lambda x,dtype: f"__esp32s3_truncf({x})"}
+  extra_matcher = pm_narrow_uint
+  string_rewrite = PatternMatcher([
+    (UPat.cvar("c").cast(dtypes.int64), lambda ctx,c: f"({c.val+1}ll-1)" if c.val == dtypes.int64.min else f"{c.val}ll"),
+    (UPat.cvar("c").cast(dtypes.uint64, name="x"), lambda ctx,x,c: f"{truncate[x.dtype](c.val)}ull"),
+    (UPat(Ops.BITCAST, name="x"), lambda ctx,x: None if x.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL) else
+      f"((union {{{ctx.render_type(x.src[0])} a; {ctx.render_type(x)} b;}}){{{ctx[x.src[0]]}}}.b)"),
+  ]) + base_rewrite
+
+  def __init__(self, target:Target):
+    CStyleLanguage.__init__(self, target)
+    from tinygrad.runtime.ops_esp32s3 import get_esp32s3_compiler
+    self.compiler, self.tensor_cores = get_esp32s3_compiler(target), tc.esp32s3
+
+  def supported_dtypes(self):
+    return Renderer.supported_dtypes(self) - {*dtypes.fp8s, dtypes.bfloat16, dtypes.half, dtypes.double, dtypes.long, dtypes.ulong}
+
+  def render_vector_prefix(self, dt:DType, count:int) -> str:
+    vec = self._render_dtype(dt, count, AddrSpace.REG)
+    return (f"#ifndef TINYGRAD_VEC_{vec}\n#define TINYGRAD_VEC_{vec}\n"
+            f"typedef {self.render_dtype(dt)} {vec} __attribute__((aligned({dt.itemsize}), vector_size({dt.itemsize * count})));\n#endif")
+
+  def render_index(self, x:UOp, buf:UOp, idx:UOp):
+    return self[buf] if buf.addrspace == AddrSpace.ALU and buf.max_numel() == 1 else super().render_index(x, buf, idx)
+
+  def _render_defines(self, uops) -> list[str]:
+    defines = super()._render_defines(uops)
+    if any(u.op is Ops.TRUNC for u in uops):
+      defines.append("#ifndef TINYGRAD_ESP32S3_TRUNCF\n#define TINYGRAD_ESP32S3_TRUNCF\nstatic inline float __esp32s3_truncf(float x) {\n"
+        "  union { float f; unsigned int u; } v = { x }; int e = (int)((v.u >> 23) & 0xFFu) - 127;\n"
+        "  if (e >= 23) return x; if (e < 0) { v.u &= 0x80000000u; return v.f; }\n"
+        "  v.u &= ~(0x7FFFFFu >> e); return v.f;\n}\n#endif")
+    for name, (_, _, K), dtype_in, dtype_out, _ in wmma_args(uops):
+      dstr_in, dstr_out = self._render_dtype(dtype_in, K, AddrSpace.REG), self.render_dtype(dtype_out)
+      pie_op = "ee.vmulas.s8.accx" if dtype_in == dtypes.int8 else "ee.vmulas.s16.accx"
+      defines.append(
+        f"#ifndef TINYGRAD_{name}\n#define TINYGRAD_{name}\nstatic inline {dstr_out} __{name}({dstr_in} a, {dstr_in} b, {dstr_out} c) {{\n"
+        "#if defined(__XTENSA__) && !defined(ESP32S3_NO_PIE)\n"
+        f"  {dstr_in} va __attribute__((aligned(16))) = a, vb __attribute__((aligned(16))) = b; int acc;\n"
+        f'  __asm__ volatile("ee.zero.accx\\nee.vld.128.ip q0,%1,0\\nee.vld.128.ip q1,%2,0\\n{pie_op} q0,q1\\nrur.accx_0 %0\\n"\n'
+        '    : "=r"(acc) : "r"(&va), "r"(&vb) : "memory");\n  return c + acc;\n#else\n'
+        f"  int acc = c; for (int i = 0; i < {K}; i++) acc += (int)a[i] * (int)b[i]; return acc;\n#endif\n}}\n#endif")
+    return defines
