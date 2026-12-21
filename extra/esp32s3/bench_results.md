@@ -12,3 +12,9 @@ esp-nn 1.6.0 (`CONFIG_NN_OPTIMIZED`, bit-exact requant). Times are the sum over 
 | 0 | baseline (benchmark added) | 11679 | 1435 | 8.14x | 1774 (6.71x) | 9906 (8.46x) | 1 |
 | 1 | round() lowered to the FPU (`__esp32s3_rintf`) | 10278 | 1435 | 7.16x | 1222 (4.63x) | 9057 (7.74x) | 1 |
 | 2 | constant pad value folded into the gated vector load (no per-lane select) | 9096 | 1435 | 6.34x | 1222 (4.63x) | 7874 (6.73x) | 1 |
+
+BEAM=2 checkpoints (same setup with `--beam 2`, `IGNORE_BEAM_CACHE=1`; search time is the whole 40-shape run on the board):
+
+| after step | tinygrad ms | esp-nn ms | gap | 1x1 convs ms (gap) | 3x3 convs ms (gap) | diff | BEAM search |
+|---|---|---|---|---|---|---|---|
+| 2, BEAM fixed (sampled timing, parallel Xtensa compile) | 3396 | 1435 | 2.37x | 706 (2.67x) | 2690 (2.30x) | 1 | 18 min |

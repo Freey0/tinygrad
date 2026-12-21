@@ -675,6 +675,13 @@ class ESP32S3Renderer(ClangRenderer):
     from tinygrad.runtime.ops_esp32s3 import get_esp32s3_compiler
     self.compiler, self.tensor_cores = get_esp32s3_compiler(target), tc.esp32s3
 
+  def _render_entry(self, function_name:str, bufs:list[tuple[str,tuple[UOp,bool]]]) -> str:
+    # flat-binary entry for the RPC board (its objects are built with -DTINYGRAD_ESP32S3_ENTRY): the args come as one array of 32-bit words
+    args = [f"*(const {self.render_dtype(u.dtype)}*)(const void*)&a[{i}]" if u.addrspace is AddrSpace.ALU else f"(void*)(unsigned int)a[{i}]"
+            for i, (_, (u, _)) in enumerate(bufs)]
+    return (f'#ifdef TINYGRAD_ESP32S3_ENTRY\n__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a) {{ '
+            f'{function_name}({", ".join(args)}); }}\n#endif')
+
   def supported_dtypes(self):
     return Renderer.supported_dtypes(self) - {*dtypes.fp8s, dtypes.bfloat16, dtypes.half, dtypes.double, dtypes.long, dtypes.ulong}
 

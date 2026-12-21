@@ -3,12 +3,11 @@ from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, Variable, dtypes
 from tinygrad.codegen import to_program
-from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import OSX, round_up, to_mv
 from tinygrad.renderer.cstyle import ESP32S3Renderer
 from tinygrad.runtime.ops_esp32s3 import (
   ARCH_HOST_MOCK, CAP_DATA, CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE, FMT_TO_CT,
-  ESP32S3RPCClient, ESP32S3SimAllocator, build_xtensa_entry_wrapper, rpc_pack, rpc_read,
+  ESP32S3RPCClient, ESP32S3SimAllocator, rpc_pack, rpc_read,
 )
 
 class _MockPipeRPC:
@@ -302,12 +301,12 @@ class TestESP32S3(unittest.TestCase):
     bad[-1] ^= 0xFF
     with self.assertRaisesRegex(RuntimeError, "CRC mismatch"): rpc_read(_rd(bytes(bad), [0]))
 
-    # Xtensa flat-binary entry wrapper
-    sig = ((None, AddrSpace.GLOBAL, dtypes.int32, (96,)), ("n", AddrSpace.ALU, dtypes.int32, ()))
-    w = build_xtensa_entry_wrapper("void k(int* a, int n) {}", "k", sig)
-    self.assertIn('section(".text.entry")', w)
+    # Xtensa flat-binary entry, rendered with the kernel and compiled in only for the RPC board
+    with Context(DEV="NULL:ESP32S3"):
+      w = self._render((Tensor.empty(96, dtype=dtypes.int32, device="NULL") * Variable("n", 1, 10).bind(3)).contiguous())
+    self.assertIn('#ifdef TINYGRAD_ESP32S3_ENTRY\n__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a)', w)
     self.assertIn("(void*)(unsigned int)a[0]", w)
-    self.assertIn("*(const int*)(const void*)&a[1]", w)
+    self.assertIn("(void*)(unsigned int)a[1], *(const int*)(const void*)&a[2]); }", w)
 
     # Full chunked client + DEV=SERIAL+ESP32S3 execution over OS-pipe binary RPC wire protocol
     srv = _MockPipeRPC()
