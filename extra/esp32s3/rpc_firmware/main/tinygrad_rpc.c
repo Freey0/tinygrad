@@ -4,10 +4,7 @@
 #include <string.h>
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
-#if !defined(TINYGRAD_NO_SMP) && !defined(CONFIG_FREERTOS_UNICORE)
-#include "freertos/task.h"
-#define TINYGRAD_HAS_SMP 1
-#endif
+#include "../../esp32s3_smp.h"
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
@@ -48,20 +45,6 @@ static uint32_t IRAM_ATTR g_iram_pool[IRAM_POOL_SIZE / 4];
 static uint8_t g_rx[sizeof(rpc_hdr_t) + RPC_MAX_PAYLOAD];
 static uint8_t g_tx[sizeof(rpc_hdr_t) + RPC_MAX_PAYLOAD + 4];
 #define RPC_TX_BODY (g_tx + sizeof(rpc_hdr_t))
-
-#ifdef TINYGRAD_HAS_SMP
-static volatile struct { void (*fn)(const uint32_t *, int); const uint32_t *args; } g_job;
-static TaskHandle_t g_c0_task, g_c1_task;
-static void core1_worker(void *arg) {
-  (void)arg;
-  for (;;) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    __asm__ volatile("isync" ::: "memory");
-    g_job.fn(g_job.args, 1);
-    xTaskNotifyGive(g_c0_task);
-  }
-}
-#endif
 
 static void io_read(uint8_t *dst, size_t n) {
   for (size_t got = 0; got < n;) {
@@ -195,29 +178,16 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
         send_err(cmd, seq, 5, "bad exec");
         return;
       }
-      uint32_t kargs[MAX_ARGS];
+      uintptr_t kargs[MAX_ARGS];
       if (u[2]) memcpy(kargs, p + 16, u[2] * 4);
       __asm__ volatile("isync; dsync" ::: "memory");
 #ifdef TINYGRAD_HAS_ESP_CACHE
       (void)esp_cache_msync(b->ptr, b->size, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
 #endif
-      void (*entry)(const uint32_t *, int) = (void (*)(const uint32_t *, int))((uintptr_t)b->ptr + u[1]);
-      uint32_t ncores = u[3] == 2 ? 2 : 1;
+      void (*entry)(const uintptr_t *, int) = (void (*)(const uintptr_t *, int))((uintptr_t)b->ptr + u[1]);
       int64_t t0 = esp_timer_get_time();
-#ifdef TINYGRAD_HAS_SMP
-      if (ncores == 2 && g_c1_task) {
-        g_job.fn = entry;
-        g_job.args = kargs;
-        __asm__ volatile("memw" ::: "memory");
-        xTaskNotifyGive(g_c1_task);
-        entry(kargs, 0);
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-      } else {
-        for (uint32_t g = 0; g < ncores; g++) entry(kargs, (int)g);
-      }
-#else
-      for (uint32_t g = 0; g < ncores; g++) entry(kargs, (int)g);
-#endif
+      if (u[3] == 2) _tg_run2(entry, kargs);
+      else entry(kargs, 0);
       int64_t dt = esp_timer_get_time() - t0;
       struct __attribute__((packed)) { int32_t st; uint64_t us; } out = { 0, (uint64_t)(dt > 0 ? dt : 0) };
       send_frame(cmd, 0, seq, &out, sizeof(out));
@@ -234,10 +204,6 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
 
 void app_main(void) {
   io_init();
-#ifdef TINYGRAD_HAS_SMP
-  g_c0_task = xTaskGetCurrentTaskHandle();
-  xTaskCreatePinnedToCore(core1_worker, "tg1", 8192, NULL, uxTaskPriorityGet(NULL), &g_c1_task, 1);
-#endif
   for (;;) {
     g_rx[0] = g_rx[1] = 0;
     while (g_rx[0] != 'T' || g_rx[1] != 'G') { g_rx[0] = g_rx[1]; io_read(g_rx + 1, 1); }

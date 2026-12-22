@@ -95,38 +95,66 @@ def _run(cmd:list[str], src:str|None=None) -> bytes:
   if p.returncode: raise CompileError(f"ESP32S3 {pathlib.Path(cmd[0]).name} failed:\n{p.stderr.decode()}")
   return pathlib.Path(cmd[-1]).read_bytes()
 
-def _elf32_sections(elf:bytes, nobits:bool=False) -> tuple[int, dict[str, bytes]]:
+_LINK_TEXT_BASE, _LINK_DATA_BASE = 0x40000000, 0x3F000000
+
+def _elf32_shs(elf:bytes) -> tuple[int, list[tuple[int, ...]], dict[str, int]]:
   e_entry, _, e_shoff = struct.unpack_from("<III", elf, 24)
   e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", elf, 46)
   shs = [struct.unpack_from("<10I", elf, e_shoff + i * e_shentsize) for i in range(e_shnum)]
   strtab = shs[e_shstrndx][4]
-  secs: dict[str, bytes] = {}
-  for sh_name, sh_type, _, _, sh_off, sh_size, *_ in shs:
-    if sh_size and (sh_type == 1 or (nobits and sh_type == 8)):
-      name = elf[strtab + sh_name:elf.index(b"\0", strtab + sh_name)].decode()
-      secs[name] = elf[sh_off:sh_off + sh_size] if sh_type == 1 else b"\0" * sh_size
-  return e_entry, secs
+  names = {elf[strtab + sh[0]:elf.index(b"\0", strtab + sh[0])].decode(): i for i, sh in enumerate(shs) if sh[0]}
+  return e_entry, shs, names
 
-@functools.lru_cache(maxsize=64)
-def xtensa_link(obj:bytes, text_addr:int, data_addr:int=0) -> tuple[bytes, int, bytes]:
-  """Link an Xtensa .o at text_addr (and optional DRAM data_addr for .rodata/.data/.bss) without objcopy."""
-  gcc = unwrap(_xtensa_gcc())
-  data_sec = (f". = 0x{data_addr:08x}; " if data_addr else ". = ALIGN(16); ") + ".data : { *(.rodata*) *(.data*) *(.bss*) *(COMMON) }"
-  with tempfile.TemporaryDirectory() as td:
-    pathlib.Path(f"{td}/k.o").write_bytes(obj)
-    pathlib.Path(f"{td}/k.ld").write_text(f"ENTRY(__tiny_entry)\nSECTIONS {{ . = 0x{text_addr:08x}; .text : {{ *(.literal*) *(.text.entry) "
-                                          f"*(.text*) }} {data_sec} /DISCARD/ : {{ *(.comment) *(.xtensa.info) *(.xt.*) }} }}\n")
-    elf = _run([gcc, "-nostdlib", f"-T{td}/k.ld", "-Wl,--gc-sections", f"{td}/k.o", "-lgcc", "-o", f"{td}/k.elf"])
-  entry, secs = _elf32_sections(elf, nobits=True)
-  return secs.get(".text", b""), entry - text_addr, secs.get(".data", b"")
+def _elf32_sizes(elf:bytes) -> tuple[int, int]:
+  _, shs, names = _elf32_shs(elf)
+  return (shs[names[".text"]][5] if ".text" in names else 0), (shs[names[".data"]][5] if ".data" in names else 0)
+
+def xtensa_relocate(elf:bytes, text_addr:int, data_addr:int=0) -> tuple[bytes, int, bytes]:
+  """Relocate a pre-linked --emit-relocs Xtensa ELF to (text_addr, data_addr) in pure Python (zero subprocesses)."""
+  assert text_addr % 4 == 0 and data_addr % 4 == 0, f"Xtensa sections must be 4-byte aligned: {text_addr:#x}, {data_addr:#x}"
+  e_entry, shs, names = _elf32_shs(elf)
+  text_i, data_i = names.get(".text"), names.get(".data")
+  assert text_i is not None, "ESP32S3 ELF missing .text section"
+  text_vaddr, text_off, text_sz = shs[text_i][3], shs[text_i][4], shs[text_i][5]
+  text = bytearray(elf[text_off:text_off + text_sz])
+  if data_i is not None and shs[data_i][5]:
+    data_type, data_vaddr, data_off, data_sz = shs[data_i][1], shs[data_i][3], shs[data_i][4], shs[data_i][5]
+    data = bytearray(elf[data_off:data_off + data_sz] if data_type == 1 else b"\0" * data_sz)
+  else:
+    data_i, data_vaddr, data = None, 0, bytearray()
+  delta_text, delta_data = text_addr - text_vaddr, (data_addr - data_vaddr) if data_i is not None else 0
+  for _, sh_type, _, _, sh_off, sh_size, sh_link, sh_info, _, sh_entsize in shs:
+    if sh_type != 4 or sh_info not in (text_i, data_i): continue  # SHT_RELA targeting .text or .data
+    buf, base = (text, text_vaddr) if sh_info == text_i else (data, data_vaddr)
+    sym_off, sym_ent = shs[sh_link][4], shs[sh_link][9] or 16
+    for pos in range(sh_off, sh_off + sh_size, sh_entsize or 12):
+      r_offset, r_info, _ = struct.unpack_from("<IIi", elf, pos)
+      r_sym, r_type = r_info >> 8, r_info & 0xFF
+      if r_type == 0: continue  # R_XTENSA_NONE
+      st_shndx = struct.unpack_from("<H", elf, sym_off + r_sym * sym_ent + 14)[0]
+      if r_type in (17, 18, 19, 20):  # R_XTENSA_DIFF8/16/32 and PC-relative R_XTENSA_SLOT0_OP (l32r/call/j/br)
+        if st_shndx != sh_info: raise RuntimeError(f"ESP32S3 cross-section PC-rel reloc type={r_type} ({st_shndx} != {sh_info})")
+      elif r_type in (1, 64):  # R_XTENSA_32 / R_XTENSA_32_ABS
+        delta = delta_text if st_shndx == text_i else delta_data if st_shndx == data_i else None
+        if delta is None: raise RuntimeError(f"ESP32S3 reloc target in unexpected section {st_shndx}")
+        off = r_offset - base
+        struct.pack_into("<I", buf, off, (struct.unpack_from("<I", buf, off)[0] + delta) & 0xFFFFFFFF)
+      else:
+        raise RuntimeError(f"ESP32S3 unsupported Xtensa relocation type {r_type}")
+  return bytes(text), e_entry - text_vaddr, bytes(data)
 
 class ESP32S3Compiler(Compiler):
-  def __init__(self): super().__init__("compile_esp32s3_xtensa")
+  def __init__(self): super().__init__("compile_esp32s3_xtensa_elf")
 
   def compile(self, src:str) -> bytes:
     if (cc:=_xtensa_gcc()) is None: raise CompileError("xtensa-esp32s3-elf-gcc not found")
     with tempfile.TemporaryDirectory() as td:
-      return _run([cc, "-x", "c", "-O2", "-c", "-ffreestanding", "-nostdlib", "-mlongcalls", "-DTINYGRAD_ESP32S3_ENTRY", "-", "-o", f"{td}/k.o"], src)
+      pathlib.Path(f"{td}/k.ld").write_text(
+        f"ENTRY(__tiny_entry)\nSECTIONS {{ . = 0x{_LINK_TEXT_BASE:08x}; .text : {{ *(.literal*) *(.text.entry) *(.text*) }} "
+        f". = 0x{_LINK_DATA_BASE:08x}; .data : {{ *(.rodata*) *(.data*) *(.bss*) *(COMMON) }} "
+        f"/DISCARD/ : {{ *(.comment) *(.xtensa.info) *(.xt.*) }} }}\n")
+      return _run([cc, "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-DTINYGRAD_ESP32S3_ENTRY",
+                   f"-T{td}/k.ld", "-Wl,--gc-sections,--emit-relocs", "-", "-x", "none", "-lgcc", "-o", f"{td}/k.elf"], src)
 
 class ESP32S3RPCAllocator(Allocator['ESP32S3Device']):
   def _alloc(self, sz:int, options:BufferSpec):
@@ -145,38 +173,23 @@ class ESP32S3RPCProgram(Program['ESP32S3Device']):
 
   def _load(self):
     rpc, loaded = unwrap(self.dev.rpc), self.dev.loaded
-    est = min(self.dev.iram_size, round_up(sum(len(v) for v in _elf32_sections(self.lib)[1].values()) + 2048, 16))
+    text_sz, data_sz = _elf32_sizes(self.lib)
+    need = max(round_up(text_sz, 16), 16)
+    while (off:=self.dev._iram_gap(need)[0]) is None:
+      if not loaded: raise RuntimeError(f"ESP32S3 kernel too large for {self.dev.iram_size} B IRAM pool")
+      _, _, old_ro = loaded.pop(next(iter(loaded)))
+      if old_ro is not None: rpc.free(old_ro)
+    ro_id, ro_addr = rpc.alloc(max(round_up(data_sz, 16), 16), CAP_DATA) if data_sz else (None, 0)
     try:
-      while True:
-        off, gap = self.dev._iram_gap(est)
-        if off is None:
-          if not loaded: raise RuntimeError(f"ESP32S3 kernel too large for {self.dev.iram_size} B IRAM pool")
-          _, _, old_ro = loaded.pop(next(iter(loaded)))
-          if old_ro is not None: rpc.free(old_ro)
-          continue
-        text, entry_off, rodata = xtensa_link(self.lib, self.dev.iram_base + off)
-        ro_id: int|None = None
-        try:
-          if rodata:
-            # Keep .rodata/.data/.bss in DRAM so non-32-bit loads/stores never hit IRAM
-            ro_sz = max(round_up(len(rodata), 16), 16)
-            ro_id, ro_addr = rpc.alloc(ro_sz, CAP_DATA)
-            text, entry_off, rodata = xtensa_link(self.lib, self.dev.iram_base + off, ro_addr)
-            if len(rodata) > ro_sz: raise RuntimeError(f"ESP32S3 .data grew after relocation ({len(rodata)} > {ro_sz})")
-            rpc.write(ro_id, 0, rodata)
-          need = max(round_up(len(text), 16), 16)
-          if need <= gap:
-            rpc.write(self.dev.iram_id, off, text)
-            self.entry_off = off + entry_off
-            loaded[self] = (off, need, ro_id)
-            return
-        except BaseException:
-          if ro_id is not None:
-            with contextlib.suppress(Exception): rpc.free(ro_id)
-          raise
-        if ro_id is not None: rpc.free(ro_id)
-        est = need
-    except CompileError as e: raise RuntimeError(str(e)) from e
+      text, entry_off, data = xtensa_relocate(self.lib, self.dev.iram_base + off, ro_addr)
+      if data: rpc.write(unwrap(ro_id), 0, data)
+      rpc.write(self.dev.iram_id, off, text)
+      self.entry_off = off + entry_off
+      loaded[self] = (off, need, ro_id)
+    except BaseException:
+      if ro_id is not None:
+        with contextlib.suppress(Exception): rpc.free(ro_id)
+      raise
 
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), wait:bool=False, **kw) -> float|None:
     if (entry:=self.dev.loaded.pop(self, None)) is None: self._load()

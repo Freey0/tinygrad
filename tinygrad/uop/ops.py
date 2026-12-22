@@ -904,8 +904,13 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if out.op is not Ops.INDEX or len(out.src)-1 != len((b:=out.src[0]).shape): return None
     offset = (sum(i*s for i,s in zip(out.src[1:], strides_for_shape(b.shape))) - rng).ssimplify()
     if not isinstance(offset, int): return None
-    # ESP32-S3 PIE SIMD ignores the low 4 address bits, so non-16B-aligned views cannot be zero-copy
-    if dev is not None and any(d.startswith("ESP32S3") for d in to_tuple(dev)) and (offset * b.element_size()) % 16 != 0: return None
+    if dev is not None:
+      from tinygrad.device import Device
+      def _va(d:str) -> int:
+        if d.split(":")[0] in ("DISK", "NPY", "PYTHON"): return 1
+        if d.startswith("NULL"): return getattr(Device.renderer_for(d), "view_align", 1)
+        return getattr(rs[0], "view_align", 1) if (rs:=getattr(Device.get_class(d), "renderers", ())) else 1
+      if (align:=max((_va(d) for d in to_tuple(dev)), default=1)) > 1 and (offset * b.element_size()) % align != 0: return None
     if b.op is not Ops.BITCAST: return b, offset
     osz, isz = b.element_size(), b.src[0].element_size()
     if (offset*osz) % isz or (self.numel()*osz) % isz: return b, offset

@@ -1,10 +1,10 @@
 import itertools, math
 from typing import Callable, NamedTuple, Sequence
 from tinygrad.codegen.decomp.op import pm_trunc_decomp
-from tinygrad.codegen.opt import Opt, OptOps
+from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.helpers import Target, getenv, prod, round_up
+from tinygrad.helpers import Target, getenv, prod, round_up, unwrap
 from tinygrad.renderer import Compiler, Renderer
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, pm_narrow_uint
 from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, UOp, UPat, graph_rewrite
@@ -48,7 +48,8 @@ def _pie_qld(i:int, n:int) -> str:
                f'__asm__ volatile("{ld}" : [a]"+r"(a) : "m"(*(const char (*)[{16*n}])a));')
 
 def _pie_qdot(op:str, dt:str, n:int, m:int, mock:bool=False) -> str:
-  # 64-bit ACCX slots: ee.ld/st.accx.ip (1 cycle/row on silicon). QEMU 9.2.2 drops ACCX sign on ee.ld.accx.ip, so MOCK accumulates via rur.accx_0.
+  # 64-bit ACCX slots: ee.ld/st.accx.ip (1 cycle/row on silicon). QEMU 9.2.2 fails to sign-extend bit 7 of accx_1 on both ee.ld.accx.ip and
+  # wur.accx_1 (loading 0x00ff instead of -1, saturating to 0x7f_ffff_ffff on the next MAC), so MOCK accumulates via rur.accx_0.
   q_reload = mock and op == "qdot"
   init = "ee.zero.accx" if (op == "qdotz" or q_reload) else "ee.ld.accx.ip %[s],0"
   end_row = (["rur.accx_0 %[t]", "l32i %[v],%[s],0", "add %[t],%[t],%[v]", "s32i %[t],%[s],0", "addi %[s],%[s],8"]
@@ -95,6 +96,49 @@ def _unwrap_dot(r:UOp) -> tuple[UOp, UOp, DType]|None:
   return (a, b, a.dtype) if a.dtype == b.dtype and a.dtype in (dtypes.int8, dtypes.int16) else None
 
 # ***** Pre-expand symbolic PIE lowering (no 2D TensorCore / WMMA) *****
+
+class PIEPlan(NamedTuple):
+  """Pure read-only PIE lowering plan shared by the scheduler (_optimize_esp32s3) and pre-expand lowering (_PIELower)."""
+  a_expr: UOp
+  b_expr: UOp
+  dt: DType
+  vlen: int
+  k_rngs: list[UOp]
+  own_b: list[UOp]
+  outer_up: list[UOp]
+  red_weak: list[UOp]
+
+def plan_pie(r:UOp) -> PIEPlan|None:
+  """Single source of truth: return a PIEPlan iff REDUCE r can be lowered to 128-bit PIE SIMD."""
+  if (dot:=_unwrap_dot(r)) is None: return None
+  a_expr, b_expr, dt = dot
+  vlen = SIMD_BYTES // dt.itemsize
+  red_up = sorted([u for u in r.src[1:] if _is_const_rng(u) and u.axis_type is AxisType.UPCAST], key=lambda u: u.arg)
+  red_weak = [u for u in r.src[1:] if u not in red_up and not (_is_const_rng(u) and _rlen(u) == 1)]
+  if not red_up: return None
+  k_total = prod(_rlen(u) for u in red_up)
+
+  only_a = sorted([u for u in a_expr.ranges if _is_const_rng(u) and u.axis_type is AxisType.UPCAST and u not in red_up and u not in b_expr.ranges],
+                  key=lambda u: u.arg)
+  only_b = sorted([u for u in b_expr.ranges if _is_const_rng(u) and u.axis_type is AxisType.UPCAST and u not in red_up and u not in a_expr.ranges],
+                  key=lambda u: u.arg)
+  if only_b: own_b = only_b
+  elif only_a: a_expr, b_expr, own_b = b_expr, a_expr, only_a
+  else: own_b = []
+
+  if k_total % vlen != 0 and not (dt == dtypes.int8 and k_total >= 8 and not red_weak and bool(own_b)): return None
+  outer_up = sorted([u for u in (set(a_expr.ranges) | set(b_expr.ranges))
+                     if _is_const_rng(u) and u.axis_type is AxisType.UPCAST and u not in red_up and u not in own_b], key=lambda u: u.arg)
+  if not own_b:
+    pa, pb = _parse_access(a_expr), _parse_access(b_expr)
+    if pb is not None and pb[2] is not UOp.const(True) and (pa is None or pa[2] is UOp.const(True)): a_expr, b_expr = b_expr, a_expr
+  # Order k_rngs by b's descending memory stride so b's vectors are contiguous
+  if (pb:=_parse_access(b_expr)) is not None:
+    strides = {u: s if (s:=_linear_stride(pb[1], u)) is not None else 10**9 for u in red_up}
+    k_rngs = sorted(red_up, key=lambda u: (-abs(strides[u]), u.arg))
+  else:
+    k_rngs = red_up
+  return PIEPlan(a_expr, b_expr, dt, vlen, k_rngs, own_b, outer_up, red_weak)
 
 class Vec(NamedTuple):
   """16-byte aligned slice in memory; key includes pad so different pad constants never merge into one qld run."""
@@ -242,33 +286,8 @@ class _PIELower:
     return [Vec((tmp,), i * SIMD_BYTES, tmp.index(UOp.const(i * vlen, dtypes.weakint))) for i in range(n_rows * nk // vlen)]
 
   def lower(self, r:UOp):
-    if (dot:=_unwrap_dot(r)) is None: return
-    a_expr, b_expr, dt = dot
-    vlen = SIMD_BYTES // dt.itemsize
-    red_up = sorted([u for u in r.src[1:] if u.op is Ops.RANGE and u.axis_type is AxisType.UPCAST], key=lambda u: u.arg)
-    red_weak = [u for u in r.src[1:] if u not in red_up]
-    if not red_up: return
-    k_total = prod(_rlen(u) for u in red_up)
-
-    only_a = sorted([u for u in a_expr.ranges if u.axis_type is AxisType.UPCAST and u not in red_up and u not in b_expr.ranges], key=lambda u: u.arg)
-    only_b = sorted([u for u in b_expr.ranges if u.axis_type is AxisType.UPCAST and u not in red_up and u not in a_expr.ranges], key=lambda u: u.arg)
-    if only_b: own_b = only_b
-    elif only_a: a_expr, b_expr, own_b = b_expr, a_expr, only_a
-    else: own_b = []
-
-    if k_total % vlen != 0 and not (dt == dtypes.int8 and k_total >= 8 and not red_weak and bool(own_b)): return
-    outer_up = sorted([u for u in (set(a_expr.ranges) | set(b_expr.ranges))
-                       if u.axis_type is AxisType.UPCAST and u not in red_up and u not in own_b], key=lambda u: u.arg)
-    if not own_b:
-      pa, pb = _parse_access(a_expr), _parse_access(b_expr)
-      if pb is not None and pb[2] is not UOp.const(True) and (pa is None or pa[2] is UOp.const(True)): a_expr, b_expr = b_expr, a_expr
-
-    # Order k_rngs by b's descending memory stride so b's vectors are contiguous
-    if (pb:=_parse_access(b_expr)) is not None:
-      strides = {u: s if (s:=_linear_stride(pb[1], u)) is not None else 10**9 for u in red_up}
-      k_rngs = sorted(red_up, key=lambda u: (-abs(strides[u]), u.arg))
-    else:
-      k_rngs = red_up
+    if (p:=plan_pie(r)) is None: return
+    a_expr, b_expr, dt, vlen, k_rngs, own_b, outer_up, red_weak = p
 
     n_rows, m_tiles = prod(_rlen(u) for u in own_b), prod(_rlen(u) for u in outer_up)
     n_slots = round_up(2 * m_tiles * n_rows, 4)
@@ -358,12 +377,22 @@ def _apply_multicore(k):
   if prod(s for s in k.full_shape if isinstance(s, int)) < MULTICORE_MIN_WORK: return k
   if not k.ast.src or not all(s.op is Ops.END for s in k.ast.src): return k
   ends = [s.src[1:] for s in k.ast.src]
-  cands = [i for i in k.axes_of(AxisType.WEAK, reduce=False)
-           if _is_const_rng(k.rngs[i]) and k.full_shape[i] % nc == 0 and all(k.rngs[i] in e for e in ends)]
-  if not cands: return k
-  axis = min(cands, key=lambda i: (any(k.rngs[i] in b.src[1].ranges and not any(k.rngs[j] in b.src[1].ranges for j in cands if j != i)
-                                       for b in k.bufs[1:]), i))
-  k.apply_opt(Opt(OptOps.SPLIT, axis, (nc, AxisType.GLOBAL, True)))
+  shared = [i for i in k.axes_of(AxisType.WEAK, reduce=False) if _is_const_rng(k.rngs[i]) and all(k.rngs[i] in e for e in ends)]
+  even = [i for i in shared if k.full_shape[i] % nc == 0]
+  if even:
+    axis = min(even, key=lambda i: (any(k.rngs[i] in b.src[1].ranges and not any(k.rngs[j] in b.src[1].ranges for j in even if j != i)
+                                        for b in k.bufs[1:]), i))
+    k.apply_opt(Opt(OptOps.SPLIT, axis, (nc, AxisType.GLOBAL, True)))
+  elif (odd:=[i for i in shared if k.full_shape[i] >= 3]):
+    # Pad the largest shared odd outer axis up to a multiple of nc so odd shapes still split across both cores
+    axis = max(odd, key=lambda i: (k.full_shape[i], -i))
+    had_pie = [r_i for r_i, r in enumerate(k.reduceops) if plan_pie(r) is not None]
+    tk = k.copy()
+    try:
+      tk.apply_opt(Opt(OptOps.PADTO, axis, nc))
+      tk.apply_opt(Opt(OptOps.SPLIT, axis, (nc, AxisType.GLOBAL, True)))
+      if all(plan_pie(tk.reduceops[r_i]) is not None for r_i in had_pie): return tk
+    except KernelOptError: pass
   return k
 
 def _optimize_esp32s3(k):
@@ -411,7 +440,7 @@ def _optimize_esp32s3(k):
         if (tile:=max(d for d in range(1, n + 1) if n % d == 0 and (d == 1 or own * d <= DCACHE_BYTES * n))) < n:
           if tile > 1: tk.apply_opt(Opt(OptOps.SPLIT, pos[-1], (tile, AxisType.LOOP)))
           for aa, bb in reversed(list(zip(pos, pos[1:]))): tk.apply_opt(Opt(OptOps.SWAP, aa, bb))
-      return _apply_multicore(tk)
+      if plan_pie(tk.reduceops[r_idx]) is not None: return _apply_multicore(tk)
 
     # Path 2: short non-16B-aligned int8 reduction (e.g. 3x3x3 = 27) with contiguous weight rows
     outer_i = [i for i in k.axes_of(AxisType.WEAK, reduce=False) if _is_const_rng(k.rngs[i])]
@@ -423,14 +452,19 @@ def _optimize_esp32s3(k):
         tk = k.copy()
         for r in reds: tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(r), (0, AxisType.UPCAST)))
         if (d:=_factor(_rlen(out), OUT_TILE)) > 1: tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(out), (d, AxisType.UPCAST)))
-        return _apply_multicore(tk)
+        if plan_pie(tk.reduceops[r_idx]) is not None: return _apply_multicore(tk)
 
   return _apply_multicore(hand_coded_optimizations(k))
 
-_X = UPat.var("x", dtypes.float32)
-_H, _RL, _RH = UPat(Ops.TRUNC, src=(_X,)) * 0.5, _X + -0.5, _X + 0.5
-_TL, _TH = UPat(Ops.TRUNC, src=(_RL,)), UPat(Ops.TRUNC, src=(_RH,))
-_RINT = (UPat.cvar(arg=0.0) < _X).eq(UPat(Ops.TRUNC, src=(_H,)).eq(_H)).where((_TL < _RL).where(_TL + 1.0, _TL), (_RH < _TH).where(_TH + -1.0, _TH))
+# Programmatically derive _RINT from UOp.round() (single source of truth; zero new core IR ops, tracks elementwise.py automatically)
+def _uop_to_upat(u:UOp, vmap:dict[UOp, UPat]) -> UPat:
+  if u in vmap: return vmap[u]
+  if u.op is Ops.CONST: return UPat.const(u.arg, u.dtype)
+  return UPat(u.op, u.dtype, src=tuple(_uop_to_upat(s, vmap) for s in u.src), arg=u.arg)
+
+_VX = UOp.variable("_esp_rx", -1e9, 1e9, dtypes.float32)
+_RINT = _uop_to_upat(graph_rewrite(_VX.round(), sym), {_VX: UPat.var("x", dtypes.float32)})
+_RINT_GATE = UPat(_RINT.op, dtypes.float32, src=tuple(UPat(s.op) for s in unwrap(_RINT.src)[0]), name="w")
 _LO = (UPat.var("v", dtypes.float32) < UPat.cvar("lo")).where(UPat.cvar("lo"), UPat.var("v", dtypes.float32))
 
 def _match_rint_clamp(v:UOp, lo:UOp, hi:UOp, out:UOp) -> UOp|None:
@@ -443,7 +477,7 @@ def _match_rint_clamp(v:UOp, lo:UOp, hi:UOp, out:UOp) -> UOp|None:
   return _ncall(("rint_clamp", "s8" if out.dtype == dtypes.int8 else "s16", lo_i, hi_i, int(cv)), r.src[1], dtype=out.dtype)
 
 class ESP32S3Renderer(ClangRenderer):
-  has_shared, packed_args, supports_float4 = False, False, False
+  has_shared, packed_args, supports_float4, view_align = False, False, False, SIMD_BYTES
   code_for_workitem = {"g": lambda x: f"__gidx{x}"}
   code_for_op = {k: v for k, v in ClangRenderer.code_for_op.items() if k not in (Ops.SQRT, Ops.TRUNC)}
   string_rewrite = PatternMatcher([
@@ -455,8 +489,7 @@ class ESP32S3Renderer(ClangRenderer):
     (UPat(Ops.SINK, name="sink"), _lower_pie),
   ])
   extra_matcher = pm_narrow_uint + PatternMatcher([
-    (UPat(Ops.WHERE, dtypes.float32, src=(UPat(Ops.CMPEQ), UPat(Ops.WHERE), UPat(Ops.WHERE)), name="w"),
-     lambda w: next((_ncall(("rintf",), m["x"], dtype=dtypes.float32) for m in _RINT.match(w, {})), None)),
+    (_RINT_GATE, lambda w: next((_ncall(("rintf",), m["x"], dtype=dtypes.float32) for m in _RINT.match(w, {})), None)),
     ((UPat.cvar("hi") < _LO).where(UPat.cvar("hi"), _LO).cast((dtypes.int8, dtypes.int16), name="out"), _match_rint_clamp),
     (UPat(Ops.SINK, name="sink"), lambda sink: graph_rewrite(sink, pm_trunc_decomp) if any(u.op is Ops.TRUNC for u in sink.toposort()) else None),
   ])
@@ -467,6 +500,7 @@ class ESP32S3Renderer(ClangRenderer):
     cores = target.get("cores", 1 if ",1c" in target.arch else getenv("ESP32S3_CORES", 2))
     self.global_max = (max(1, min(2, cores)), 0, 0)
     self.suffix = f"{'MOCK_' if target.interface == 'MOCK' else ''}{self.global_max[0]}c"
+    if target.get("aot", 0): self.kernel_typedef = "static __attribute__((noinline)) void"
     self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler()
 
   def optimize(self, k): return _optimize_esp32s3(k)
@@ -500,7 +534,7 @@ class ESP32S3Renderer(ClangRenderer):
                 (self.var_suffix if u.addrspace == AddrSpace.ALU else self.buffer_suffix)) for name, (u, mutable) in bufs]
     args = ", ".join([f"{t} {name}" for name, t in buftypes] + (["int __gidx0"] if has_gidx else []))
     body = ("\n".join(hdr) + "\n" if hdr else "") + f"{self.kernel_typedef} {function_name}({args}) {{\n" + "\n".join(kernel) + "\n}"
-    return defines + "\n" + body + "\n" + self._render_entry(function_name, bufs, has_gidx)
+    return defines + "\n" + body + ("" if self.target.get("aot", 0) else "\n" + self._render_entry(function_name, bufs, has_gidx))
 
   def _render_entry(self, function_name:str, bufs:list[tuple[str, tuple[UOp, bool]]], has_gidx:bool=False) -> str:
     a = ", ".join([*(f"*(const {self.render_dtype(u.dtype)}*)(const void*)&a[{i}]" if u.addrspace is AddrSpace.ALU

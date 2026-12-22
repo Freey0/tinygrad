@@ -146,8 +146,19 @@ def beam_search(s:Scheduler, amt:int, allow_test_size=True):
     for i,p in params.items():
       args[i] = UOp.const(var_vals[p.expr], p.dtype) if p.addrspace is AddrSpace.ALU else UOp.new_buffer(s.ren.target.device, p.max_numel(), p.dtype)
     exiting, st = False, time.perf_counter()
-    max_work = getenv("BEAM_MAX_LOOP_WORK", 65536 if s.ren.target.device == "ESP32S3" else 0) if allow_test_size else 0
     dev = Device[s.ren.target.device]
+    max_work = getenv("BEAM_MAX_LOOP_WORK", -1) if allow_test_size else 0
+    if max_work < 0:
+      max_work = 0
+      if not s.ren.has_local and (probe:=_try_compile((0, s, 65536))[1]) is not None:
+        # On slow no-local devices (>50 ms estimated baseline run), scale outer loop sampling to ~50 ms/candidate
+        try:
+          t_est = min(_time_program(probe[0], var_vals, args, cnt=1, allow_test_size=False, clear_l2=hasattr(dev, 'invalidate_caches'))) * probe[2]
+          if t_est > 0.05:
+            total = max((prod(r.src[0].arg for r in st_u.backward_slice if r.op is Ops.RANGE and r.src[0].op is Ops.CONST and r.src[0].arg > 1)
+                         for st_u in s.ast.src), default=0)
+            max_work = max(1, int(total * 0.05 / t_est))
+        except Exception: pass
     while not exiting:
       candidates: list[Scheduler] = flatten([get_kernel_actions(si, include_0=False).values() for si,_ in beam])
       timed: list[tuple[Scheduler, float]] = []

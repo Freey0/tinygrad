@@ -183,6 +183,8 @@ class TestESP32S3(unittest.TestCase):
       s_symk = self._render(E(4, 32)[:, :Variable("k", 1, 32).bind(16)].matmul(E(32, 8)[:Variable("k", 1, 32).bind(16), :], dtype=dtypes.int32))
       s_inf = self._render(x.round().add(float("inf")).clip(-128.0, 127.0).cast(dtypes.int8))
       s_nan = self._render(x.round().clip(float("nan"), 127.0).cast(dtypes.int8))
+      # Odd outer axes >= 3 split across both cores via PADTO + GLOBAL(2) while keeping PIE SIMD
+      s_odd_smp = self._render(E(7, 7, 128).matmul(E(15, 128).T, dtype=dtypes.int32))
     # helpers are emitted strictly on demand; simple elementwise kernels have zero prelude and stay single-core
     self.assertNotIn("__esp32s3_", s_add)
     self.assertNotIn("__gidx0", s_add)
@@ -221,13 +223,15 @@ class TestESP32S3(unittest.TestCase):
     self.assertIn("int n = 0;", s_odd3)
     self.assertEqual(s_odd3.split("1:", 1)[1].count(".ld."), 1)
     self.assertNotIn("__esp32s3_rint_", s_inf + s_nan)
+    self.assertIn("int __gidx0", s_odd_smp)
+    self.assertIn("ee.vmulas.s8.accx", s_odd_smp)
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
       self.assertNotIn(bad, s_i8 + s_f32)
     # Compile every rendered kernel with xtensa-esp32s3-elf-gcc when available
     if (cc:=_xtensa_gcc()) is not None:
       with tempfile.TemporaryDirectory() as td:
         for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_first, s_i16, s_f32, s_round, s_pad, s_half, s_i64, s_add,
-                                 s_mask, s_odd1, s_odd3, s_symk, s_inf, s_nan)):
+                                 s_mask, s_odd1, s_odd3, s_symk, s_inf, s_nan, s_odd_smp)):
           p = subprocess.run([cc, "-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-", "-o", f"{td}/k{i}.o"],
                              input=src.encode(), capture_output=True)
           self.assertEqual(p.returncode, 0, f"{cc} failed:\n{p.stderr.decode()}")
@@ -299,11 +303,12 @@ class TestESP32S3(unittest.TestCase):
       ma, mw = rng.integers(-64, 64, (4, 32), dtype=np.int8), rng.integers(-64, 64, (8, 32), dtype=np.int8)
       np.testing.assert_array_equal(Tensor(mb).where(Tensor(ma), 0).matmul(Tensor(mw).T, dtype=dtypes.int32).numpy(),
                                     np.where(mb, ma, 0).astype(np.int32) @ mw.T.astype(np.int32))
-      # Symbolic Variable K on int8 matmul
+      # Symbolic Variable K on int8 matmul + odd-axis dual-core PIE matmul (PADTO + GLOBAL)
       vk = Variable("vk", 1, 32).bind(16)
       sa, sb = rng.integers(-64, 64, (4, 32), dtype=np.int8), rng.integers(-64, 64, (32, 8), dtype=np.int8)
       np.testing.assert_array_equal(Tensor(sa).realize()[:, :vk].matmul(Tensor(sb).realize()[:vk, :], dtype=dtypes.int32).numpy(),
                                     sa[:, :16].astype(np.int32) @ sb[:16, :].astype(np.int32))
+      assert_mm(Tensor(rng.integers(-32, 32, (7, 7, 128), dtype=np.int8)), Tensor(rng.integers(-32, 32, (15, 128), dtype=np.int8)).T)
 
       # Emulated half / bf16 / fp8 / int64 + symbolic Variable
       np.testing.assert_allclose((Tensor([1.5, -2.25, 0.0, 4.0], dtype=dtypes.half) * 3.0 - 0.5).float().numpy(), [4.0, -7.25, -0.5, 11.5], atol=1e-2)
@@ -327,10 +332,14 @@ class TestESP32S3(unittest.TestCase):
       # 3) Dual-core INT8 matmul (static zero-malloc FreeRTOS worker + uniform uintptr_t wrapper, no per-statement structs)
       wc = Tensor(rng.integers(-32, 32, (16, 64), dtype=np.int8)).realize()
       def i8smp(x:Tensor): return x.matmul(wc.T, dtype=dtypes.int32)
+      # 4) Unaligned slice view inside AOT model (NULL:ESP32S3 trace must enforce view_align=16 and copy rather than aliasing)
+      wd = Tensor(rng.integers(-32, 32, (16, 32), dtype=np.int8)).realize()
+      def i8slice(x:Tensor): return x[1:33].contiguous().matmul(wd.T, dtype=dtypes.int32)
       cases = [
         ("esp_mlp", mlp, rng.standard_normal((2, 16)).astype(np.float32), np.float32, "esp_mlp_arena"),
         ("esp_i8", i8net, rng.integers(-64, 64, (4, 32), dtype=np.int8), np.int32, "ee.vmulas.s8.accx"),
         ("esp_smp", i8smp, rng.integers(-64, 64, (64, 64), dtype=np.int8), np.int32, "xTaskCreateStaticPinnedToCore"),
+        ("esp_slc", i8slice, rng.integers(-64, 64, (48,), dtype=np.int8), np.int32, "ee.vmulas.s8.accx"),
       ]
       for name, fn, x_test, out_dt, check_tok in cases:
         y_ref = fn(Tensor(x_test)).numpy()
@@ -378,22 +387,23 @@ class TestESP32S3(unittest.TestCase):
                                   capture_output=True)
               self.assertEqual(ps.returncode, 0, ps.stderr.decode())
           if _has_target() and (xt:=_xtensa_gcc()) is not None:
-            # Compile & run the real Xtensa AOT component on QEMU or board (.text in IRAM, .rodata/.bss in DRAM)
-            from tinygrad.runtime.ops_esp32s3 import _run, xtensa_link
+            # Compile once & relocate in pure Python (.text in IRAM, .rodata/.bss in DRAM) and run on QEMU or board
+            from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, _elf32_sizes, xtensa_relocate
             inc = f'#include "{name}.h"'
-            src_aot = (f'#undef TINYGRAD_ESP32S3_ENTRY\n{src_txt.replace(inc, info["header"].read_text())}\n'
+            src_aot = (f'{src_txt.replace(inc, info["header"].read_text())}\n'
                        f'__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) '
                        f'{{ (void)gidx0; {name}_forward((const void*)(unsigned int)a[0], (void*)(unsigned int)a[1]); }}\n')
+            elf = ESP32S3Compiler().compile(src_aot)
+            _, data_sz = _elf32_sizes(elf)
             with open_esp32s3(_target_dev()):
               dev = Device["ESP32S3"]
               rpc = dev.rpc
               assert rpc is not None
-              obj = _run([xt, "-x", "c", "-O2", "-c", "-ffreestanding", "-nostdlib", "-mlongcalls", "-", "-o", f"{td}/aot.o"], src_aot)
               dev.loaded.clear()
-              did, daddr = rpc.alloc(max(round_up(info["flash_weight_bytes"] + info["sram_arena_bytes"] + 1024, 16), 16), CAP_DATA)
-              tbin, entry_off, dbin = xtensa_link(obj, dev.iram_base, daddr)
+              did, daddr = rpc.alloc(max(round_up(data_sz, 16), 16), CAP_DATA) if data_sz else (None, 0)
+              tbin, entry_off, dbin = xtensa_relocate(elf, dev.iram_base, daddr)
               rpc.write(dev.iram_id, 0, tbin)
-              if dbin: rpc.write(did, 0, dbin)
+              if dbin and did is not None: rpc.write(did, 0, dbin)
               xin_id, xin_addr = rpc.alloc(max(round_up(x_test.nbytes, 16), 16), CAP_DATA)
               yout_id, yout_addr = rpc.alloc(max(round_up(y_ref.nbytes, 16), 16), CAP_DATA)
               rpc.write(xin_id, 0, x_test.tobytes())
@@ -447,18 +457,36 @@ class TestESP32S3(unittest.TestCase):
       with self.assertRaisesRegex(RuntimeError, "ESP32S3 RPC error"): cli.read(bid, 0, 16)
     finally: board.stop()
 
-    # xtensa_link separates both .rodata and .bss into .data on pass 1 and pass 2
-    if (xt:=_xtensa_gcc()) is not None:
-      from tinygrad.runtime.ops_esp32s3 import _run, xtensa_link
-      with tempfile.TemporaryDirectory() as td:
-        obj = _run([xt, "-x", "c", "-O2", "-c", "-ffreestanding", "-nostdlib", "-mlongcalls", "-", "-o", f"{td}/ro.o"],
-                   'static const unsigned char tbl[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};\n'
-                   'static int bss_acc[8];\n'
-                   '__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int g) {\n'
-                   '  ((int*)(unsigned int)a[0])[0] = tbl[g & 15] + bss_acc[g & 7]; bss_acc[g & 7]++;\n}\n')
-      t1, _, d1 = xtensa_link(obj, 0x40380000)
-      t2, _, d2 = xtensa_link(obj, 0x40380000, 0x3FC80000)
-      self.assertTrue(len(t1) > 0 and len(t2) > 0 and len(d1) >= 48 and len(d2) <= round_up(len(d1), 16))
+    # Pure-Python ELF relocator patches .rodata + .bss pointers cleanly to arbitrary (text_addr, data_addr) with zero ld subprocesses
+    if _xtensa_gcc() is not None:
+      from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, xtensa_relocate
+      elf = ESP32S3Compiler().compile(
+        'static const unsigned char tbl[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};\n'
+        'static int bss_acc[8];\n'
+        '__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int g) {\n'
+        '  ((int*)(unsigned int)a[0])[0] = tbl[g & 15] + bss_acc[g & 7]; bss_acc[g & 7]++;\n}\n')
+      t1, eo1, d1 = xtensa_relocate(elf, 0x40380000, 0x3FC80000)
+      t2, eo2, d2 = xtensa_relocate(elf, 0x40381230, 0x3FC90000)
+      self.assertEqual((len(t1), eo1, len(d1)), (len(t2), eo2, len(d2)))
+      self.assertTrue(len(t1) > 0 and len(d1) >= 48 and t1 != t2)
+      if _has_target():
+        with open_esp32s3(_target_dev()):
+          dev = Device["ESP32S3"]
+          rpc = dev.rpc
+          assert rpc is not None
+          dev.loaded.clear()
+          did, daddr = rpc.alloc(max(round_up(len(d1), 16), 16), CAP_DATA)
+          oid, oaddr = rpc.alloc(16, CAP_DATA)
+          tb, eo, db = xtensa_relocate(elf, dev.iram_base + 0x100, daddr)
+          rpc.write(dev.iram_id, 0x100, tb)
+          # Run twice at g=0: first gives tbl[0]+0=1, second gives tbl[0]+1=2 (verifies .rodata read + .bss write!)
+          rpc.write(did, 0, db)
+          got_vals = []
+          for _ in range(2):
+            st, _ = struct.unpack("<iQ", rpc.call(CMD_EXEC, struct.pack("<5I", dev.iram_id, 0x100 + eo, 1, 0, oaddr)))
+            self.assertEqual(st, 0)
+            got_vals.append(struct.unpack("<i", rpc.read(oid, 0, 4))[0])
+          self.assertEqual(got_vals, [1, 2])
 
     # DEV=SERIAL+ESP32S3 keeps tensors in the board's buffers (running kernels needs the board itself, see bench_yolo_espnn.py)
     board = MockBoard()
@@ -476,6 +504,7 @@ class TestESP32S3(unittest.TestCase):
     with open_esp32s3(_target_dev()):
       check_wmma_operands()
       assert_mm(Tensor(rng.integers(-64, 64, (1024,), dtype=np.int8)), Tensor(rng.integers(-64, 64, (1024,), dtype=np.int8)))
+      assert_mm(Tensor(rng.integers(-128, 128, (4, 256), dtype=np.int8)), Tensor(rng.integers(-128, 128, (32, 256), dtype=np.int8)).T)
       assert_mm(Tensor(rng.integers(-64, 64, (128,), dtype=np.int8)), Tensor(rng.integers(-64, 64, (128, 128), dtype=np.int8)).T)
       assert_mm(Tensor(rng.integers(-64, 64, (6, 24), dtype=np.int16)), Tensor(rng.integers(-64, 64, (24, 10), dtype=np.int16)))
       for h, w, ci, co, st, pv in [(8, 8, 32, 32, 1, -110), (10, 10, 3, 16, 2, -128)]:

@@ -1,6 +1,7 @@
 """Export a tinygrad model as a standalone ESP32-S3 C/H component (ESP-IDF / Arduino / PlatformIO)."""
 from __future__ import annotations
 import pathlib, sys
+from dataclasses import replace
 from typing import Any
 from tinygrad import Context, Tensor, dtypes
 from tinygrad.codegen import create_linear
@@ -8,7 +9,7 @@ from tinygrad.dtype import DType
 from tinygrad.engine.realize import link_linear
 from tinygrad.helpers import Target, round_up, unwrap
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
-from tinygrad.uop.ops import UOp
+from tinygrad.uop.ops import Ops, UOp
 from extra.export_model import compile_net
 
 def ctype(dt:DType) -> str: return "float" if dt == dtypes.float32 else f"{'' if dt in dtypes.sints else 'u'}int{8*dt.itemsize}_t"
@@ -35,42 +36,7 @@ def _pack_tier(items:list[tuple[str, int, int, int]], budget:int) -> tuple[dict[
     else: placed[name] = ("psram", unwrap(place(psram_pool, sz, lo, hi, sys.maxsize)))
   return placed, max((b for _, b, _, _ in sram_pool), default=0), max((b for _, b, _, _ in psram_pool), default=0)
 
-_SMP_HELPER = """#if defined(ESP_PLATFORM) && !defined(CONFIG_FREERTOS_UNICORE)
-#include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
-#include "freertos/task.h"
-static volatile struct { void (*fn)(const uintptr_t *, int); const uintptr_t *args; } _tg_job;
-static StackType_t _tg_c1_stack[8192] __attribute__((aligned(16)));
-static StaticTask_t _tg_c1_tcb;
-static TaskHandle_t _tg_c1_task;
-static StaticSemaphore_t _tg_done_buf;
-static SemaphoreHandle_t _tg_done;
-static void _tg_c1(void *p) {
-  (void)p;
-  for (;;) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    void (*fn)(const uintptr_t *, int) = _tg_job.fn;
-    const uintptr_t *args = _tg_job.args;
-    fn(args, 1);
-    xSemaphoreGive(_tg_done);
-  }
-}
-static inline void _tg_run2(void (*fn)(const uintptr_t *, int), const uintptr_t *args) {
-  if (!_tg_c1_task) {
-    if (!_tg_done) _tg_done = xSemaphoreCreateBinaryStatic(&_tg_done_buf);
-    _tg_c1_task = xTaskCreateStaticPinnedToCore(_tg_c1, "tg1", sizeof(_tg_c1_stack) / sizeof(StackType_t),
-                                                NULL, uxTaskPriorityGet(NULL), _tg_c1_stack, &_tg_c1_tcb, 1 - xPortGetCoreID());
-  }
-  if (!_tg_c1_task || !_tg_done) { fn(args, 0); fn(args, 1); return; }
-  _tg_job.fn = fn; _tg_job.args = args;
-  __asm__ volatile("memw" ::: "memory");
-  xTaskNotifyGive(_tg_c1_task);
-  fn(args, 0);
-  xSemaphoreTake(_tg_done, portMAX_DELAY);
-}
-#else
-static inline void _tg_run2(void (*fn)(const uintptr_t *, int), const uintptr_t *args) { fn(args, 0); fn(args, 1); }
-#endif"""
+_SMP_HELPER = (pathlib.Path(__file__).with_name("esp32s3_smp.h")).read_text().strip()
 
 def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budget:int=196608) -> tuple[str, str, dict[str, int]]:
   """The model as C (header, source, stats): Flash weights, 16B-aligned SRAM/PSRAM arenas (sram_budget=0 spills all to PSRAM, <0 unlimited),
@@ -80,9 +46,16 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
   outs = [o.contiguous() for o in ([out] if isinstance(out, Tensor) else out)]
   fn, externs = Tensor.export(*outs)
   in_uops = [x.uop.base for x in in_ts]
-  repl = [UOp.param(in_uops.index(e), e.dtype, e.max_numel(), e.device) if e in in_uops else e for e in externs]
-  with Context(NO_MEMORY_PLANNER=1): linked = link_linear(create_linear(fn), repl)
-  ren, out_bufs = ESP32S3Renderer(Target("NULL", "ESP32S3", "xtensa-lx7-pie")), [o.uop.base.buffer for o in outs]
+  repl = [UOp.param(in_uops.index(e), e.dtype, e.max_numel(), "NULL") if e in in_uops else e for e in externs]
+  # Retarget graph to NULL:ESP32S3 so create_linear/pm_contiguous_views enforce ESP32S3Renderer.view_align (16B) while weights stay readable on host
+  fn_esp = fn.substitute({u: u.replace(arg=replace(u.arg, device="NULL")) for u in fn.toposort()
+                          if hasattr(u.arg, "device") and u.arg.device is not None})
+  with Context(DEV="NULL:ESP32S3", NO_MEMORY_PLANNER=1):
+    linear = create_linear(fn_esp)
+    linear = linear.substitute({u: u.replace(arg=replace(u.arg, device=repl[u.arg.slot].device))
+                                for u in linear.toposort() if u.op is Ops.EXTERN and u.arg.name is None})
+    linked = link_linear(linear, repl)
+  ren, out_bufs = ESP32S3Renderer(Target("NULL", "ESP32S3", "xtensa-lx7-pie", props="aot=1")), [o.uop.base.buffer for o in outs]
   functions, statements, bufs, weights = compile_net(linked, out_bufs, renderer=ren)
   ins, outs_n, syms = [f"input{i}" for i in range(len(inputs))], [f"output{i}" for i in range(len(out_bufs))], {}
   io_info = {**{f"input{i}": (t.nbytes(), t.dtype) for i, t in enumerate(in_ts)},
@@ -147,7 +120,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
     f'#ifndef {pfx}_PSRAM_ATTR\n#ifdef ESP_PLATFORM\n#include "esp_attr.h"\n#define {pfx}_PSRAM_ATTR EXT_RAM_BSS_ATTR\n#else\n'
     f'#define {pfx}_PSRAM_ATTR\n#endif\n#endif',
     *([_SMP_HELPER] if wrappers else []),
-    *(src.replace(f"void {kfn}(", f"static __attribute__((noinline)) void {kfn}(", 1) for kfn, src in functions.items()),
+    *functions.values(),
     *(f"static const unsigned char {k}_flash[{b.nbytes}] __attribute__((aligned(16))) = {{\n{_hexdump(bytes(b.as_memoryview()))}\n}};"
       for k, b in weights.items()),
     *arenas, *wrappers.values(), f"{fwd} {{\n{check}" + "".join(calls) + "}\n"])
