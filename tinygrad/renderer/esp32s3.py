@@ -425,7 +425,7 @@ class ESP32S3Renderer(ClangRenderer):
   def __init__(self, target:Target):
     from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler
     self.target = target
-    self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler(target.interface == "SERIAL")
+    self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler(bool(target.interface))
 
   def supported_dtypes(self):
     return Renderer.supported_dtypes(self) - {*dtypes.fp8s, dtypes.bfloat16, dtypes.half, dtypes.double, dtypes.long, dtypes.ulong}

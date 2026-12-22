@@ -141,20 +141,26 @@ class ESP32S3RPCAllocator(Allocator['ESP32S3Device']):
 
 class ESP32S3RPCProgram(Program['ESP32S3Device']):
   def __init__(self, dev:'ESP32S3Device', obj:TinyELF, links:dict[str, Program['ESP32S3Device']]):
-    self.dev, self.signature = dev, obj.signature
-    rpc = unwrap(dev.rpc)
+    self.dev, self.signature, self.lib = dev, obj.signature, obj.lib
+
+  def _load(self):
+    rpc, loaded, probe = unwrap(self.dev.rpc), self.dev.loaded, self.dev.exec_addr
     try:
-      probe = dev.exec_addr
-      blob, self.entry_off = _xtensa_flat(obj.lib, probe)
-      self.code_id, dev.exec_addr = rpc.alloc(round_up(len(blob) + 256, 16), CAP_EXEC)
-      if dev.exec_addr != probe: blob, self.entry_off = _xtensa_flat(obj.lib, dev.exec_addr)
+      blob, self.entry_off = _xtensa_flat(self.lib, probe)
+      while True:
+        try: self.code_id, self.dev.exec_addr = rpc.alloc(round_up(len(blob) + 256, 16), CAP_EXEC)
+        except RuntimeError:
+          # the code memory is full: the program that ran the longest ago leaves it, and is loaded again when it runs
+          if not loaded: raise
+          rpc.free(loaded.pop(next(iter(loaded))))
+        else: break
+      if self.dev.exec_addr != probe: blob, self.entry_off = _xtensa_flat(self.lib, self.dev.exec_addr)
       rpc.write(self.code_id, 0, blob)
     except CompileError as e: raise RuntimeError(str(e)) from e
 
-  def __del__(self):
-    with contextlib.suppress(Exception): unwrap(self.dev.rpc).free(self.code_id)
-
   def __call__(self, *args, wait:bool=False, **kw) -> float|None:
+    if self.dev.loaded.pop(self, None) is None: self._load()
+    self.dev.loaded[self] = self.code_id
     kargs = [struct.unpack("<I", struct.pack(f"<{unwrap(dt.fmt)}", x).ljust(4, b"\0")[:4])[0] if a is AddrSpace.ALU else x.addr
              for x, (_, a, dt, _) in zip(args, self.signature)]
     resp = unwrap(self.dev.rpc).call(CMD_EXEC, struct.pack(f"<4I{len(kargs)}I", self.code_id, self.entry_off, len(kargs), 0, *kargs))
@@ -166,13 +172,13 @@ class ESP32S3Device(Compiled):
   renderers = [ESP32S3Renderer]
   def __init__(self, device:str=""):
     self.rpc: ESP32S3RPCClient|None = None
-    if DEV.target("ESP32S3").interface == "SERIAL":
+    if DEV.target("ESP32S3").interface:
       port, addr = os.environ.get("ESP32S3_PORT", ""), os.environ.get("ESP32S3_ADDR", "")
       if not (port or addr): raise RuntimeError("SERIAL+ESP32S3 requires ESP32S3_PORT=/dev/... or ESP32S3_ADDR=host:port")
       self.rpc = ESP32S3RPCClient(*(_open_tcp(addr) if addr else _open_serial(port, 921600)))
       self.rpc.ping()
       self.rpc.reset()
-      self.exec_addr = 0x40380000
+      self.exec_addr, self.loaded = 0x40380000, dict[ESP32S3RPCProgram, int]()
       self.data_caps = CAP_PSRAM if getenv("ESP32S3_PSRAM", 0) else CAP_DATA
       self.sram_max = getenv("ESP32S3_SRAM_MAX", 0)
     super().__init__(device, ESP32S3RPCAllocator(self) if self.rpc else HostAllocator(self),
@@ -186,3 +192,5 @@ class ESP32S3Device(Compiled):
     rpc, self.rpc = self.rpc, None
     with contextlib.suppress(Exception): rpc.reset()
     rpc.close()
+
+if DEV.target("ESP32S3").interface == "MOCK": import test.mockgpu.esp32s3.qemu  # noqa: F401  # pylint: disable=unused-import

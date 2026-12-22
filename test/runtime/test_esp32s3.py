@@ -1,9 +1,10 @@
 import ctypes, itertools, os, pathlib, shutil, socket, struct, subprocess, sys, tempfile, threading, time, unittest
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, Variable, dtypes
 from tinygrad.codegen import to_program
+from tinygrad.engine.realize import runtime_cache
 from tinygrad.helpers import round_up
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.ops_esp32s3 import (CAP_DATA, CMD_ALLOC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE, ESP32S3RPCClient, _xtensa_gcc,
@@ -46,9 +47,17 @@ class MockBoard:
     else: raise RuntimeError(f"unknown cmd {cmd}")
     return b""
 
-def reopen_esp32s3():
-  if "ESP32S3" in Device._opened_devices: Device._opened_devices.pop("ESP32S3").finalize()
-  Device._Device__get_canonicalized_item.cache_clear()
+@contextmanager
+def open_esp32s3(dev:str):
+  # the simulator and the board are the same device to tinygrad, that opens it once
+  def close():
+    if "ESP32S3" in Device._opened_devices: Device._opened_devices.pop("ESP32S3").finalize()
+    Device._Device__get_canonicalized_item.cache_clear()
+    runtime_cache.clear()
+  close()
+  try:
+    with Context(DEV=dev): yield
+  finally: close()
 
 def E(*shape, dt=dtypes.int8) -> Tensor: return Tensor.empty(*shape, dtype=dt)
 def conv(x:Tensor, w:Tensor, pad=-110, **kw) -> Tensor:  # an NHWC 3x3 conv, padded with the input zero point
@@ -157,7 +166,7 @@ class TestESP32S3(unittest.TestCase):
 
   def test_sim_ops_pie_dtypes_trunc_var_and_sram(self):
     rng = np.random.default_rng(7)
-    with Context(DEV="ESP32S3"):
+    with open_esp32s3("ESP32S3"):
       # MLP + SiLU + Softmax
       x_np, w1_np, b1_np, w2_np = [rng.standard_normal(s).astype(np.float32) * 0.2 for s in ((2, 16), (16, 24), (24,), (24, 8))]
       out = ((Tensor(x_np) @ Tensor(w1_np) + Tensor(b1_np)).silu() @ Tensor(w2_np)).softmax(axis=-1).numpy()
@@ -223,7 +232,7 @@ class TestESP32S3(unittest.TestCase):
     from extra.esp32s3.export_esp32s3 import export_esp32s3_component
     rng, cc = np.random.default_rng(123), shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
     assert cc is not None
-    with Context(DEV="ESP32S3"):
+    with open_esp32s3("ESP32S3"):
       # 1) Multi-layer float32 MLP (Flash weights + arena reuse + same-shape ReLU/linear kernel-name collision)
       ws = [Tensor(rng.standard_normal(s).astype(np.float32) * 0.25).realize() for s in ((16, 16), (16,), (16, 16), (16,), (16, 16))]
       def mlp(x:Tensor): return ((x @ ws[0] + ws[1]).relu() @ ws[2] + ws[3]).relu() @ ws[4]
@@ -293,40 +302,42 @@ class TestESP32S3(unittest.TestCase):
 
     # DEV=SERIAL+ESP32S3 keeps tensors in the board's buffers (running kernels needs the board itself, see bench_yolo_espnn.py)
     board = MockBoard()
-    reopen_esp32s3()
     try:
       with patch("tinygrad.runtime.ops_esp32s3._open_tcp", return_value=board.transport()), \
-           patch.dict(os.environ, {"ESP32S3_ADDR": "mock:1"}), Context(DEV="SERIAL+ESP32S3"):
+           patch.dict(os.environ, {"ESP32S3_ADDR": "mock:1"}), open_esp32s3("SERIAL+ESP32S3"):
         a = np.arange(5000, dtype=np.float32)
         np.testing.assert_equal(Tensor(a).numpy(), a)
-    finally:
-      reopen_esp32s3()
-      board.stop()
+    finally: board.stop()
 
   @unittest.skipUnless(os.environ.get("ESP32S3_PORT") or os.environ.get("ESP32S3_ADDR"), "requires ESP32-S3 board")
   def test_board_pie_asm_smoke(self):
     # Exercises the real #ifdef __XTENSA__ inline assembly primitives on hardware (dot_acc, qld/qdot/qdotz, pack, round.s/clamps, i16 WMMA, truncf)
     rng = np.random.default_rng(42)
-    reopen_esp32s3()
-    try:
-      with Context(DEV="SERIAL+ESP32S3"):
-        assert_mm(Tensor(rng.integers(-64, 64, (1024,), dtype=np.int8)), Tensor(rng.integers(-64, 64, (1024,), dtype=np.int8)))
-        assert_mm(Tensor(rng.integers(-64, 64, (128,), dtype=np.int8)), Tensor(rng.integers(-64, 64, (128, 128), dtype=np.int8)).T)
-        assert_mm(Tensor(rng.integers(-64, 64, (6, 24), dtype=np.int16)), Tensor(rng.integers(-64, 64, (24, 10), dtype=np.int16)))
-        for h, w, ci, co, st, pv in [(8, 8, 32, 32, 1, -110), (10, 10, 3, 16, 2, -128)]:
-          cx, cw = rng.integers(-64, 64, (1, h, w, ci), dtype=np.int8), rng.integers(-64, 64, (co, 3, 3, ci), dtype=np.int8)
-          got = conv(Tensor(cx), Tensor(cw).permute(0, 3, 1, 2), pad=pv, stride=st).numpy()
-          xp = np.pad(cx.astype(np.int32), ((0, 0), (1, 1), (1, 1), (0, 0)), constant_values=pv)
-          ref = np.array([[[np.einsum("abc,oabc->o", xp[0, i:i+3, j:j+3], cw.astype(np.int32)) for j in range(0, w, st)] for i in range(0, h, st)]])
-          np.testing.assert_array_equal(got, ref)
-        fv = np.array([-3.5, -2.5, -0.5, -0.0, 0.0, 0.5, 1.5, 2.5, 4194303.5], dtype=np.float32)
-        np.testing.assert_array_equal(Tensor(fv).round().numpy(), np.round(fv))
-        np.testing.assert_array_equal(Tensor(fv).trunc().numpy(), np.trunc(fv))
-        rq = np.array([-500.0, -128.6, -127.5, -0.5, 0.5, 126.5, 127.4, 500.0], dtype=np.float32)
-        np.testing.assert_array_equal(Tensor(rq).round().add(-10).clip(-128, 127).cast(dtypes.int8).numpy(),
-                                      np.clip(np.round(rq) - 10, -128, 127).astype(np.int8))
-    finally:
-      reopen_esp32s3()
+    with open_esp32s3("SERIAL+ESP32S3"):
+      assert_mm(Tensor(rng.integers(-64, 64, (1024,), dtype=np.int8)), Tensor(rng.integers(-64, 64, (1024,), dtype=np.int8)))
+      assert_mm(Tensor(rng.integers(-64, 64, (128,), dtype=np.int8)), Tensor(rng.integers(-64, 64, (128, 128), dtype=np.int8)).T)
+      assert_mm(Tensor(rng.integers(-64, 64, (6, 24), dtype=np.int16)), Tensor(rng.integers(-64, 64, (24, 10), dtype=np.int16)))
+      for h, w, ci, co, st, pv in [(8, 8, 32, 32, 1, -110), (10, 10, 3, 16, 2, -128)]:
+        cx, cw = rng.integers(-64, 64, (1, h, w, ci), dtype=np.int8), rng.integers(-64, 64, (co, 3, 3, ci), dtype=np.int8)
+        got = conv(Tensor(cx), Tensor(cw).permute(0, 3, 1, 2), pad=pv, stride=st).numpy()
+        xp = np.pad(cx.astype(np.int32), ((0, 0), (1, 1), (1, 1), (0, 0)), constant_values=pv)
+        ref = np.array([[[np.einsum("abc,oabc->o", xp[0, i:i+3, j:j+3], cw.astype(np.int32)) for j in range(0, w, st)] for i in range(0, h, st)]])
+        np.testing.assert_array_equal(got, ref)
+      fv = np.array([-3.5, -2.5, -0.5, -0.0, 0.0, 0.5, 1.5, 2.5, 4194303.5], dtype=np.float32)
+      np.testing.assert_array_equal(Tensor(fv).round().numpy(), np.round(fv))
+      np.testing.assert_array_equal(Tensor(fv).trunc().numpy(), np.trunc(fv))
+      rq = np.array([-500.0, -128.6, -127.5, -0.5, 0.5, 126.5, 127.4, 500.0], dtype=np.float32)
+      np.testing.assert_array_equal(Tensor(rq).round().add(-10).clip(-128, 127).cast(dtypes.int8).numpy(),
+                                    np.clip(np.round(rq) - 10, -128, 127).astype(np.int8))
+
+  @unittest.skipUnless(os.environ.get("ESP32S3_PORT") or os.environ.get("ESP32S3_ADDR"), "requires ESP32-S3 board")
+  def test_board_code_memory(self):
+    # more programs than the board's 64 KB of code memory holds: the ones that ran the longest ago make room, and run again afterwards
+    with open_esp32s3("SERIAL+ESP32S3"):
+      xs = [Tensor(np.arange(n, dtype=np.float32)).realize() for n in range(20, 44)]
+      for _ in range(2):
+        for x in xs: np.testing.assert_allclose(x.sin().numpy(), np.sin(np.arange(x.shape[0])), atol=1e-5)
+      self.assertLess(len(Device["ESP32S3"].loaded), len(xs))
 
 if __name__ == "__main__":
   unittest.main()

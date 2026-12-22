@@ -20,6 +20,19 @@ DEV=ESP32S3 python3 -c "from tinygrad import Tensor, dtypes; print((Tensor.ones(
 DEV=NULL:ESP32S3 DEBUG=4 python3 -c "from tinygrad import Tensor, dtypes; Tensor.empty(8, 32, dtype=dtypes.int8).matmul(Tensor.empty(32, 8, dtype=dtypes.int8), dtype=dtypes.int32).schedule_linear()"
 ```
 
+### Run the real Xtensa code in QEMU
+
+The host simulation runs the C version of every PIE routine. `DEV=MOCK+ESP32S3` instead compiles the kernels with `xtensa-esp32s3-elf-gcc` and runs
+them, assembly included, in [Espressif's QEMU](https://github.com/espressif/qemu) behind the RPC firmware of section 3. CI runs tinygrad's op tests
+this way.
+
+```bash
+python3 $IDF_PATH/tools/idf_tools.py install xtensa-esp-elf qemu-xtensa
+DEV=MOCK+ESP32S3 PYTHONPATH=. python3 -m pytest -n5 test/test_tiny.py test/runtime/test_ops.py test/runtime/test_esp32s3.py
+```
+
+QEMU counts instructions, not cycles: measure speed on a board.
+
 ## 2. AOT Firmware Export (ESP-IDF / Arduino / PlatformIO)
 
 Exports standalone `.h` + `.c` + `CMakeLists.txt` with Flash-resident `const` weights (16-byte aligned) and the activations in one static SRAM arena laid out by tinygrad's memory planner (zero `malloc`, zero `libm`):
@@ -53,7 +66,8 @@ DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodem1101 python3 your_script.py
 DEV=SERIAL+ESP32S3 ESP32S3_ADDR=127.0.0.1:8323 python3 your_script.py
 ```
 
-To keep every board buffer in PSRAM (instead of internal SRAM first), set `ESP32S3_PSRAM=1`.
+To keep every board buffer in PSRAM (instead of internal SRAM first), set `ESP32S3_PSRAM=1`. To keep only the buffers over N bytes there, set
+`ESP32S3_SRAM_MAX=N`.
 
 ## 4. Benchmark: YOLOv8 int8 convolutions vs esp-nn (real hardware)
 

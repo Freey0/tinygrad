@@ -462,6 +462,50 @@ jobs:
     - name: Run tests
       run: MOCKDSP=1 DEV=DSP python -m pytest -n=auto test/test_tiny.py test/runtime/test_transcendental.py::TestTranscendentalVectorized test/device/dsp
 
+  testesp32s3:
+    name: Linux (ESP32-S3)
+    runs-on: *linux
+    timeout-minutes: 15
+    env:
+      GCC_VERSION: 14.4.0_20261030
+      GCC_SHA256: affc6bad2249c80bf08d524af49d81bcc0fb49f0f47fccd6c7283af6d99a7e0a
+      QEMU_VERSION: 9.2.2_20260417
+      QEMU_SHA256: 0eecb2a34a5586c0e59110f77b9343b7b336e82fdb0e1a30e1dc1bab8a547e35
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v6
+    - name: Setup Environment
+      uses: ./.github/actions/setup-tinygrad
+      with:
+        key: esp32s3-minimal
+        deps: testing
+        llvm: "true"
+    - name: Cache Espressif gcc and qemu
+      id: espressif
+      uses: actions/cache@v5
+      with:
+        path: ~/espressif
+        key: espressif-${{ runner.os }}-${{ runner.arch }}-${{ env.GCC_VERSION }}-${{ env.QEMU_VERSION }}
+    - name: Download Espressif gcc and qemu
+      if: steps.espressif.outputs.cache-hit != 'true'
+      run: |
+        gh=https://github.com/espressif
+        curl -fsSL --retry 3 -o /tmp/gcc.tar.xz $gh/crosstool-NG/releases/download/esp-$GCC_VERSION/xtensa-esp-elf-$GCC_VERSION-x86_64-linux-gnu.tar.xz
+        curl -fsSL --retry 3 -o /tmp/qemu.tar.xz $gh/qemu/releases/download/esp-develop-${QEMU_VERSION/_/-}/qemu-xtensa-softmmu-esp_develop_$QEMU_VERSION-x86_64-linux-gnu.tar.xz
+        echo "$GCC_SHA256  /tmp/gcc.tar.xz" | sha256sum -c
+        echo "$QEMU_SHA256  /tmp/qemu.tar.xz" | sha256sum -c
+        mkdir -p ~/espressif
+        tar xf /tmp/gcc.tar.xz -C ~/espressif
+        tar xf /tmp/qemu.tar.xz -C ~/espressif
+    - name: Install qemu libraries
+      run: sudo apt-get -qq update && sudo apt-get install -y --no-install-recommends libgcrypt20 libpixman-1-0 libsdl2-2.0-0 libslirp0
+    - name: Add Espressif gcc and qemu to PATH
+      run: echo "$HOME/espressif/xtensa-esp-elf/bin:$HOME/espressif/qemu/bin" | tr ':' '\n' >> "$GITHUB_PATH"
+    - name: Run tests on the host simulator
+      run: DEV=ESP32S3 python -m pytest -n=auto test/test_tiny.py test/runtime/test_esp32s3.py --durations=20
+    - name: Run tests on the Xtensa code in qemu
+      run: DEV=MOCK+ESP32S3 python -m pytest -n=auto test/test_tiny.py test/runtime/test_ops.py test/runtime/test_esp32s3.py --durations=20
+
   testlinux:
     strategy:
       fail-fast: false
