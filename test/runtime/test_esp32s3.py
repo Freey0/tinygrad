@@ -400,12 +400,22 @@ class TestESP32S3(unittest.TestCase):
         u = z.clip(-128, 127).cast(dtypes.int8).relu().cat(y, dim=1).permute(0, 2, 3, 1).reshape(40, 48)
         attn = (y.permute(0, 2, 3, 1).reshape(40, 32).float() * 0.05).softmax(1).mul(127).round().clip(-128, 127).cast(dtypes.int8)
         return ((attn.int().T.matmul(u.int()) + 32) >> 6).clip(-128, 127).cast(dtypes.int8)
-      lanes = {"esp_lanes", "esp_ops", "esp_fuse"}
+      # 9) channels that are no multiple of 16: vectors at any address, the last one is written in part, and a concat is cut where its parts start
+      odd = [Tensor(rng.integers(-32, 32, s, dtype=np.int8)).realize() for s in ((24, 16, 1, 1), (24, 1, 3, 3), (19, 24, 3, 3), (9, 59, 1, 1))]
+      obias = [Tensor(rng.integers(-500, 500, (n,), dtype=np.int32)).realize() for n in (24, 24, 19, 9)]
+      def i8odd(x:Tensor):
+        def req(y:Tensor) -> Tensor: return ((y + 32) >> 6).clip(-128, 127).cast(dtypes.int8)
+        a = req(x.int().permute(0, 3, 1, 2).conv2d(odd[0], obias[0]))
+        b = req(a.int().conv2d(odd[1], obias[1], groups=24, padding=1))
+        c = req(b.int().conv2d(odd[2], obias[2], padding=1))
+        return req(x.permute(0, 3, 1, 2).cat(b, c, dim=1).int().conv2d(odd[3], obias[3])).permute(0, 2, 3, 1)
+      lanes = {"esp_lanes", "esp_ops", "esp_fuse", "esp_odd"}
       cases = [
         ("esp_lanes", i8lanes, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.srcmb.s8.qacc"),
         ("esp_wide", i8wide, np.full((1, 2, 2, 128), 127, dtype=np.int8), np.int8, "__esp32s3_qsum("),
         ("esp_ops", i8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vlut("),
         ("esp_fuse", i8fuse, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qflush("),
+        ("esp_odd", i8odd, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vput("),
         ("esp_u8", u8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.uint8, "esp_u8_forward("),
         ("esp_wrap", i8wrap, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.vmulas.s8.accx"),
         ("esp_conv", i8conv, rng.integers(-64, 64, (1, 6, 5, 16), dtype=np.int8), np.int32, "__esp32s3_qdotz_s8_4_16("),

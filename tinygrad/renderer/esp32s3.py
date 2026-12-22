@@ -42,6 +42,12 @@ _HELPERS: dict[str, tuple[str, str]] = {
     "  for (int i = 0; i < 16; i++) { int x = (s[i] + b[i] + add) >> shift; o[i] = x < -128 ? -128 : x > 127 ? 127 : x; }"),
   "vlut": ("void __esp32s3_vlut(void *o, const void *t, const void *a)",
     "for (int i = 0; i < 16; i++) ((char*)o)[i] = ((const char*)t)[((const unsigned char*)a)[i]];"),
+  # the first n bytes of a vector to any address
+  "vput": ("void __esp32s3_vput(void *o, const void *v, int n)",
+    'if ((((unsigned)o | (unsigned)n) & 7) == 0) {\n'
+    '    __asm__ volatile("ee.vld.128.ip q0,%1,0\\nee.vst.l.64.ip q0,%0,8" : "+r"(o), "+r"(v) : : "memory");\n'
+    '    if (n > 8) __asm__ volatile("ee.vst.h.64.ip q0,%0,0" : "+r"(o) : : "memory");\n'
+    '  } else for (int i = 0; i < n; i++) ((char*)o)[i] = ((const char*)v)[i];'),
   "zero": ("void __esp32s3_zero(void *s, int n)",
     '__asm__ volatile("ee.zero.q q0\\n\\tloopgtz %1, 1f\\n\\tee.vst.128.ip q0, %0, 16\\n1:" : "+r"(s) : "r"(n) : "memory");'),
 }
@@ -110,10 +116,20 @@ def _pie_lanes(kind:str, args:list[str]) -> str:
                                        "ee.ld.qacc_h.h.32.ip %0,0"], '"+r"(b)')
   if kind == "qout":  # shift right, saturate to int8
     return asm(kind, "void *o, int s", ["ee.srcmb.s8.qacc q0,%1,0", "ee.vst.128.ip q0,%0,0"], '"+r"(o)', '"r"(s)')
+  # n bytes at any address: the vector from the two aligned ones that they are in, of which the second is the one with the last byte
+  unaligned = ["add %{e},%0,%{e}", "ee.ld.128.usar.ip q0,%0,0", "ee.vld.128.ip q1,%{e},0", "ee.src.q q0,q0,q1"]
+  if kind == "vget":
+    return asm(kind, "void *o, const void *a, int n", [*(x.replace("{e}", "2") for x in unaligned), "ee.vst.128.ip q0,%1,0"],
+               '"+r"(a), "+r"(o), "+r"(e)').replace("{\n  ", "{\n  int e = n - 1;\n  ", 1)
   if (ops:=_VECTOR_OPS.get(kind)) is not None:  # o = op(a, ..), vectors in memory
     names = "abcd"[:ops[0]]
     return asm(kind, "void *o" + "".join(f", const void *{x}" for x in names), [*(f"ee.vld.128.ip q{i},%{i+1},0" for i in range(ops[0])), *ops[1],
                "ee.vst.128.ip q0,%0,0"], ", ".join(f'"+r"({x})' for x in "o" + names))
+  if kind == "qtapsu":  # like qtaps for any address of a, of whose vectors e bytes are used
+    lines = ["loopgtz %2,1f", "add %3,%0,%5", "ee.ld.128.usar.xp q0,%0,%4", "ee.vld.128.ip q1,%3,0", "ee.src.q q0,q0,q1", "ee.vld.128.ip q2,%1,16",
+             "ee.vmulas.s8.qacc q0,q2", "1:"]
+    return asm(kind, "const void *a, const void *w, int s, int n, int e", lines, '"+r"(a), "+r"(w), "+r"(n), "=&r"(t)', '"r"(s), "r"(e - 1)')\
+      .replace("{\n  ", "{\n  int t;\n  ", 1)
   if kind == "qtaps":  # n vectors of a, s bytes apart, each times its own vector of w
     n = int(args[0])
     lines = [x for i in range(min(n, 2)) for x in (f"ee.vld.128.xp q{i},%0,%2", f"ee.vld.128.ip q{2+i},%1,16")]
@@ -414,8 +430,9 @@ def _simplify(x:UOp, at:dict[UOp, UOp]) -> UOp: return graph_rewrite(graph_rewri
 class Lanes:
   """Lowers int8 expressions to PIE calls for LANES consecutive steps of an axis. The calls are done in the order in which they were added, every
   value is a vector in memory. Raises NoLanes if an expression has no lowering"""
-  def __init__(self, ctx:LayoutCtx, lane:UOp, loops:Iterable[UOp]):
+  def __init__(self, ctx:LayoutCtx, lane:UOp, loops:Iterable[UOp], count:UOp|None=None):
     self.ctx, self.lane, self.zero, self.loops = ctx, lane, {lane: lane.const_like(0)}, tuple(loops)
+    self.count = count  # so many lanes are used, None if it is always all of them. The others can have any value
     self.state, self.last = UOp.alloc((LANES,), dtypes.int8, addrspace=AddrSpace.REG), ()  # type: tuple[UOp, tuple[UOp, ...]]
     self.done: dict[tuple[UOp, UOp], UOp] = {}
 
@@ -483,6 +500,8 @@ class Lanes:
     gate = _and(gate, valid)
     if gate.op is Ops.CONST and not gate.val: return
     if (p:=self.aligned(u)) is not None: self.call("__esp32s3_vcopy({1}, {2});", dst, p, gate=gate)
+    elif buf.dtype.itemsize == 1 and _stride(idx, self.lane) == 1:
+      self.call("__esp32s3_vget({1}, {2}, {3});", dst, _at(buf, graph_rewrite(idx.substitute(self.zero), sym)), self.used(), gate=gate)
     elif idx.op is Ops.CAST and idx.src[0].dtype == dtypes.uint8 and u.src[0].max_numel() == 256:
       self.call("__esp32s3_vlut({1}, {2}, {3});", dst, _at(buf, UOp.const(0, dtypes.weakint)), self.value(idx.src[0], gate), gate=gate)
     else: raise NoLanes("the values are not consecutive in memory")
@@ -539,6 +558,7 @@ class Lanes:
     loads, consts = partition(rest, lambda u: _cval(u) is None)
     if len(loads) > 1 or any(u.op is not Ops.INDEX or u.dtype != dtypes.int32 or _stride(u.src[1].get_idx(), self.lane) != 1 for u in loads):
       raise NoLanes("addend")
+    if self.count is not None and any(u.src[0].max_numel() % LANES != 0 for u in loads): raise NoLanes("the addend has no padding")
     return loads[0] if loads else None, sum(unwrap(_cval(c)) for c in consts)
 
   def packed(self, rest:list[UOp]) -> UOp:
@@ -557,6 +577,7 @@ class Lanes:
       self.ctx.cache[key] = table.after(fill.end(*new.values()))
     return _at(self.ctx.cache[key], _flat_index(groups)*12)
 
+  def used(self) -> UOp: return UOp.const(LANES, dtypes.int32) if self.count is None else self.count
   def zeros(self) -> UOp:
     return _at(_once(self.ctx, ("zeros",), (LANES,), dtypes.int32, lambda i: UOp.const(0, dtypes.int32)), UOp.const(0, dtypes.weakint))
 
@@ -594,8 +615,10 @@ class Lanes:
         self.call("__esp32s3_qinit({1});", self.packed([]), gate=gate)
       else: self.call("__esp32s3_qinit({1});", self.packed(rest), gate=gate)
       for i, x in enumerate(runs):
-        code = f"__esp32s3_qtaps_{x.n}({{1}}, {{2}}, {x.step});" if own else f"__esp32s3_qrow_{g}({{1}}, {{2}}, {x.n//g});"
-        self.call(code, x.a, x.w, gate=_and(gate, x.gate), ops=2*LANES*x.n)
+        if not own: code = f"__esp32s3_qrow_{g}({{1}}, {{2}}, {x.n//g});"
+        elif x.step % LANES == 0 and x.a.src[1].divides(LANES) is not None: code = f"__esp32s3_qtaps_{x.n}({{1}}, {{2}}, {x.step});"
+        else: code = f"__esp32s3_qtapsu({{1}}, {{2}}, {x.step}, {x.n}, {{3}});"
+        self.call(code, x.a, x.w, *([self.used()] if "{3}" in code else []), gate=_and(gate, x.gate), ops=2*LANES*x.n)
         if steps and (i == len(runs)-1 or runs[i+1].pos // steps != x.pos // steps): self.call("__esp32s3_qflush({1});", total, gate=gate)
       if not steps: return self.call(f"__esp32s3_qout({{1}}, {shift});", dst, gate=gate)
       at = self.zeros() if (load:=load_add[0]) is None else _at(load.src[0], load.src[1].get_idx().substitute(self.zero))
@@ -638,7 +661,6 @@ class Lanes:
           at, idx = at | {k0: k0.const_like(0)}, graph_rewrite(idx.substitute({k0: k0.const_like(0)}), sym)
         wi = graph_rewrite(w_idx.substitute(at).substitute(at), sym)
         if wi.divides(LANES) is None: raise NoLanes("w is not aligned")
-        if own and idx.divides(LANES) is None: return False
         (root, off), (w_root, w_off) = [(None, int(x.val)) if x.op is Ops.CONST else (x.pop_const()[0], int(x.pop_const()[1])) for x in (idx, wi)]
         step = int(off) - first
         if ret and key == (gate, buf, root, w_root, w_off - ret[-1].n*LANES) and \
@@ -668,14 +690,25 @@ def _load_at(x:UOp, at:dict[UOp, UOp]) -> tuple[UOp, UOp, UOp]|None:
 
 def _lane_store(ctx:LayoutCtx, end:UOp, o:UOp, x:UOp) -> UOp|None:
   """a whole kernel: 16 steps of the axis that is consecutive in the output"""
-  valid = o.src[1].get_valid()
+  x, idx, valid = graph_rewrite(x, sym), o.src[1].get_idx(), graph_rewrite(o.src[1].get_valid(), sym)
   for lane in _const_rngs(AxisType.UPCAST, end.src[1:]):
-    if _rlen(lane) != LANES or lane in valid.ranges or _stride(o.src[1].get_idx(), lane) != 1: continue
+    if _rlen(lane) != LANES or _stride(idx, lane) != 1: continue
     # the calls are not expanded: the other axes have to be loops
     if _const_rngs(AxisType.UPCAST, loops:=[r for r in end.src[1:] if r is not lane]): continue
-    lanes = Lanes(ctx, lane, loops)
-    if (dst:=lanes.aligned(o)) is None: continue
-    try: lanes.into(graph_rewrite(x, sym), dst, valid)
+    # an axis that is no multiple of 16 was padded, its last vector is only valid in part
+    part, rest = partition(valid.split_uop(Ops.AND), lambda g: lane in g.ranges)
+    count, value, at = None, x, {lane: lane.const_like(0)}
+    if part:
+      if len(part) != 1 or part[0].op is not Ops.CMPLT or _stride(part[0].src[0], lane) != 1 or lane in part[0].src[1].ranges: continue
+      count = graph_rewrite((part[0].src[1] - part[0].src[0].substitute(at)).cast(dtypes.int32).minimum(LANES), sym)
+      value = graph_rewrite(x.substitute({part[0]: _TRUE}), sym)
+    lanes, gate = Lanes(ctx, lane, loops, count), graph_rewrite(_TRUE.uand(*rest), sym)
+    dst = _at(o.src[0], graph_rewrite(idx.substitute(at), sym))
+    try:
+      if count is None and dst.src[1].divides(LANES) is not None: lanes.into(value, dst, gate)
+      else:
+        lanes.into(value, t:=lanes.temp(), gate)
+        lanes.call("__esp32s3_vput({1}, {2}, {3});", dst, t, lanes.used(), gate=gate)
     except NoLanes: continue
     if len(lanes.last): return lanes.last[0].end(*loops)
   return None
@@ -715,7 +748,7 @@ def _helper_def(name:str, mock:bool) -> str:
   kind, *args = name.split("_")
   if kind == "qld": return _pie_qld(int(args[0]), int(args[1]))
   if kind in ("qdot", "qdotz"): return _pie_qdot(kind, args[0], int(args[1]), int(args[2]), mock)
-  if kind in ("qinit", "qout", "qtaps", "qrow", *_VECTOR_OPS): return _pie_lanes(kind, args)
+  if kind in ("qinit", "qout", "qtaps", "qtapsu", "qrow", "vget", *_VECTOR_OPS): return _pie_lanes(kind, args)
   if kind == "rint": return _rint_clamp_def(args[0], *[int(a.replace("m", "-")) for a in args[1:]])
   return _cdef(kind.upper(), *_HELPERS[kind])
 
@@ -802,12 +835,14 @@ def _opt_short_rows(ctx, r:UOp, a:UOp, b:UOp):
 def _opt_lanes(k):
   """LANES steps of an output axis at a time"""
   def split(lane:UOp):
-    (tk:=k.copy()).apply_opt(Opt(OptOps.SPLIT, k.rngs.index(lane), (LANES, AxisType.UPCAST)))
+    tk, i = k.copy(), k.rngs.index(lane)
+    if _rlen(lane) % LANES != 0: tk.apply_opt(Opt(OptOps.PADTO, i, LANES))
+    tk.apply_opt(Opt(OptOps.SPLIT, i, (LANES, AxisType.UPCAST)))
     return tk
   if len(k.ast.src) == 1 and (end:=k.ast.src[0]).op is Ops.END and end.src[0].op is Ops.STORE and end.src[0].src[0].op is Ops.INDEX:
     def stride(st:UOp, r:UOp) -> int: return abs(_stride(st.src[0].src[1].get_idx(), r) or 0)
     for lane in _const_rngs(AxisType.WEAK, end.src[1:]):
-      if stride(end.src[0], lane) != 1 or _rlen(lane) % LANES != 0: continue
+      if stride(end.src[0], lane) != 1 or _rlen(lane) <= LANES // 4: continue
       if pm_lane_store.rewrite((tk:=split(lane)).ast.src[0], ctx=_layout_ctx(tk.ast)) is None: continue
       # the output is written consecutively
       order = sorted(axes:=tk.upcastable_dims(), key=lambda i: -stride(tk.ast.src[0].src[0], tk.rngs[i]))
