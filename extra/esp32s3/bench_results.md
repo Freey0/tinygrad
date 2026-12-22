@@ -25,6 +25,7 @@ esp-nn 1.6.0 (`CONFIG_NN_OPTIMIZED`, bit-exact requant). Times are the sum over 
 | 13 | int8 requantization rounds with `round.s` (half to even, saturating) and `clamps`, not an FPU add, `rfr` and `max` | 1767 | 1435 | 1.23x | 336 (1.27x) | 1431 (1.22x) | 1 |
 | 14 | sums over the same vectors of one operand are one group: at most 6 of the shared vectors are held in q2..q7 and multiplied with every row in one hardware loop, one instruction per MAC (it loads two vectors ahead, so no load-use stall), sums in 64-bit slots by `ee.ld/st.accx`. An output's loads go right before its requantization; int32/float loads and int8 stores are not merged into vectors | 1741 | 1435 | 1.21x | 317 (1.20x) | 1425 (1.22x) | 1 |
 | 15 | heuristic: 1x1 and 3x3 convs alike unroll K, then the kx and ky taps, to at most 24 vectors, with 16 output channels, so all of them run as step 14's groups (an accumulator is loaded and stored once per 6 MACs, not every operand streamed). Faster than esp-nn from here on | 1323 | 1435 | 0.92x | 262 (0.99x) | 1061 (0.91x) | 1 |
+| 16 | the first layer (3x3 over 3 channels, 27 values: no 16-byte vector in it, so it was scalar code) is unrolled and packed: the window's values into 2 zero-padded vectors per pixel, the filters into aligned rows once per call, then one group of 16 rows. 413 -> 50 ms (esp-nn 44) | 959 | 1435 | 0.67x | 262 (0.99x) | 697 (0.60x) | 1 |
 
 BEAM=2 checkpoints (same setup with `--beam 2`, `IGNORE_BEAM_CACHE=1`; search time is the whole 40-shape run on the board):
 

@@ -76,6 +76,18 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # make a copy so it does not mutate the input
   k = k.copy()
 
+  # single-core SIMD, a sum of 1 to 2 tensor core vectors of values over more than one axis (a first layer's 3x3 window of 3 channels has 27):
+  # unroll all of it, for up to 16 outputs at once
+  reduce_axes = k.axes_of(AxisType.WEAK, reduce=True)
+  if not k.ren.has_local and k.reduceop is not None and isinstance(n:=prod(k.full_shape[i] for i in reduce_axes), int):
+    mul = k.reduceop.src[0].src[0] if k.reduceop.src[0].op is Ops.CAST else k.reduceop.src[0]
+    if mul.op is Ops.MUL and any(tc.dtype_in == mul.dtype and tc.dims[2] <= n <= 2*tc.dims[2] for tc in k.ren.tensor_cores):
+      outer = [i for i in k.axes_of(AxisType.WEAK) if i not in reduce_axes and isinstance(k.full_shape[i], int)]
+      for i in reduce_axes[::-1]: k.apply_opt(Opt(OptOps.SPLIT, i, (0, AxisType.UPCAST)))
+      if outer and (d:=max(d for d in range(1, 17) if k.full_shape[outer[-1]] % d == 0)) > 1:
+        k.apply_opt(Opt(OptOps.SPLIT, outer[-1], (d, AxisType.UPCAST)))
+      return k
+
   # upcast float4 images, this must be early so we don't accidentally add locals before the upcast
   if IMAGE:
     for buf_index,buf in enumerate(k.bufs):

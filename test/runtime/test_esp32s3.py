@@ -113,6 +113,8 @@ class TestESP32S3(unittest.TestCase):
       # with OHWI weights each window tap's K chunks are contiguous in both operands: an output's whole window is one asm chain per tap
       # (each MAC loads the next vector) adding into its accumulator in ACCX
       s_chain = self._render(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous())
+      # a 3x3 window over 3 channels is 27 values: packed into 2 vectors, as the filters are, once
+      s_first = self._render(conv(E(1, 10, 10, 3), E(32, 3, 3, 3).permute(0, 3, 1, 2)).contiguous())
       s_half = self._render(E(16, dt=dtypes.half) * 2.0 + 1.0)
       s_i64 = self._render(E(8, dt=dtypes.int64) + E(8, dt=dtypes.int64))
     # the helpers are in every kernel, the calls show what the kernel uses
@@ -137,6 +139,8 @@ class TestESP32S3(unittest.TestCase):
     self.assertIn("ee.vmulas.s8.accx.ld.ip", s_chain)
     self.assertEqual((b_chain.count("__esp32s3_qdotz_6_8("), b_chain.count("__esp32s3_qdot_6_8("), b_chain.count("__esp32s3_qld_")), (1, 2, 9))
     self.assertNotIn("__WMMA_1_1_16_i8_i32", b_chain)
+    self.assertEqual(kernel_body(s_first).count("__esp32s3_pack(_r0, data2_864, 32, 27, 32);"), 1)
+    self.assertIn("__esp32s3_qdotz_2_16(", kernel_body(s_first))
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
       self.assertNotIn(bad, s_i8 + s_f32)
     # Compile every rendered kernel with any available real GCC / 32-bit freestanding cross-compiler
@@ -145,7 +149,7 @@ class TestESP32S3(unittest.TestCase):
                       (_xtensa_gcc(), ["-ffreestanding", "-nostdlib", "-mlongcalls"])]:
       if cc is None: continue
       with tempfile.TemporaryDirectory() as td:
-        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_i16, s_f32, s_round, s_pad, s_half, s_i64)):
+        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_first, s_i16, s_f32, s_round, s_pad, s_half, s_i64)):
           p = subprocess.run([cc, "-c", "-x", "c", "-O2", *flags, "-", "-o", f"{td}/k{i}.o"], input=src.encode(), capture_output=True)
           self.assertEqual(p.returncode, 0, f"{cc} failed:\n{p.stderr.decode()}")
 
@@ -191,8 +195,10 @@ class TestESP32S3(unittest.TestCase):
       px, pw = rng.integers(-32, 32, (64, 32), dtype=np.int8), rng.integers(-32, 32, (32, 32), dtype=np.int8)
       np.testing.assert_array_equal((Tensor(px).matmul(Tensor(pw).T, dtype=dtypes.int32) >> 6).clip(0, 127).sum(axis=0).numpy(),
                                     np.clip((px.astype(np.int32) @ pw.T.astype(np.int32)) >> 6, 0, 127).sum(axis=0))
-      # int8 NHWC 3x3 convs padded with a nonzero zero point (stride 1 and 2)
-      for (h, w, ci, co, st, pv) in [(7, 5, 32, 4, 1, -110), (6, 6, 16, 3, 2, -128)]:
+      # int8 NHWC 3x3 convs padded with a nonzero zero point (stride 1 and 2): vectors in runs of 6 and less, an odd number of them in one group and
+      # an odd number of rows, several groups and window loops, and 3 input channels (27 values packed into 2 vectors) for 1 or more loops of rows
+      for (h, w, ci, co, st, pv) in [(7, 5, 32, 4, 1, -110), (6, 6, 16, 3, 2, -128), (4, 5, 80, 32, 1, -110), (4, 4, 128, 16, 1, 5), (3, 3, 16, 7, 1, 0),
+                                     (8, 7, 3, 16, 2, -128), (5, 6, 3, 32, 1, -128), (5, 4, 3, 5, 1, 7), (6, 5, 2, 16, 1, -1)]:
         cx, cw = rng.integers(-128, 128, (1, h, w, ci), dtype=np.int8), rng.integers(-128, 128, (co, 3, 3, ci), dtype=np.int8)
         got = conv(Tensor(cx), Tensor(cw).permute(0, 3, 1, 2), pad=pv, stride=st).numpy()
         xp = np.pad(cx.astype(np.int32), ((0, 0), (1, 1), (1, 1), (0, 0)), constant_values=pv)
@@ -207,6 +213,7 @@ class TestESP32S3(unittest.TestCase):
       i64a, i64b = np.array([10**12, -10**12, 42], dtype=np.int64), np.array([123456789, 10**12, -42], dtype=np.int64)
       np.testing.assert_array_equal((Tensor(i64a) + Tensor(i64b)).numpy(), i64a + i64b)
       np.testing.assert_allclose((Tensor([1.0, 2.0, 3.0, 4.0]).realize() * Variable("s", 1, 10).bind(3)).numpy(), [3.0, 6.0, 9.0, 12.0])
+      np.testing.assert_equal(Tensor.ones(4, 10).contiguous().realize()[:, :Variable("n", 1, 10).bind(3)].sum(axis=1).numpy(), [3, 3, 3, 3])
 
   def test_aot_export_compile_and_run(self):
     from extra.esp32s3.export_esp32s3 import export_esp32s3_component

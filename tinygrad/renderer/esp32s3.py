@@ -3,7 +3,7 @@ from string import Template
 from collections import defaultdict
 from typing import Callable
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.helpers import Target
+from tinygrad.helpers import Target, round_up
 from tinygrad.renderer import Renderer, tc
 from tinygrad.renderer.cstyle import CStyleLanguage, ClangRenderer, TCCRenderer, _wmma_name, pm_narrow_uint
 from tinygrad.uop.ops import GroupOp, Ops, PatternMatcher, UOp, UPat
@@ -47,6 +47,10 @@ static inline signed char __esp32s3_rint_s8(float x, int c) {
   int r = (v.i > 0 ? v.i : 0) + c - 0x4B400000;
   return (signed char)(r < -128 ? -128 : r > 127 ? 127 : r);
 #endif
+}
+/* m rows of n bytes, each padded with zeros to nb: volatile, freestanding code has no memcpy or memset for GCC to call */
+static inline void __esp32s3_pack(volatile signed char *d, const signed char *s, int m, int n, int nb) {
+  for (int i = 0; i < m; i++) for (int j = 0; j < nb; j++) *d++ = j < n ? *s++ : 0;
 }
 static inline int __esp32s3_dot_s8(const void *a, const void *b, int n) {
   const signed char *pa = (const signed char *)a, *pb = (const signed char *)b;
@@ -211,11 +215,12 @@ def _pie_rewrite(uops:list[UOp], render_type:Callable[[UOp], str]) -> list[UOp]:
 
   # n WMMAs over n consecutive vector pairs are one asm chain (a MAC with .ld.ip also loads the next vector)
   acc_chains: list[int] = []
-  def vec(op:UOp) -> tuple[tuple, int]|None:  # an int8 operand's (buffer, symbolic index terms, gate) and constant index offset
-    if op.dtype != dtypes.int8 or not (op in gated or op in direct): return None
-    terms = [c if (c:=_const(t)) is not None else t for t in op.src[0].src[1].split_uop(Ops.ADD)]
-    return ((op.src[0].src[0], tuple(sorted((t for t in terms if t.op is not Ops.CONST), key=id)),
-             frozenset(op.src[2].split_uop(Ops.AND)) if op in gated else None), sum(t.arg for t in terms if t.op is Ops.CONST))
+  def address(ld:UOp) -> tuple[tuple, int]:  # a load's (buffer, symbolic index terms, gate) and constant index offset
+    terms = [c if (c:=_const(t)) is not None else t for t in ld.src[0].src[1].split_uop(Ops.ADD)]
+    return ((ld.src[0].src[0], tuple(sorted((t for t in terms if t.op is not Ops.CONST), key=id)),
+             frozenset(ld.src[2].split_uop(Ops.AND)) if len(ld.src) == 3 else None), sum(t.arg for t in terms if t.op is Ops.CONST))
+  def vec(op:UOp) -> tuple[tuple, int]|None:  # an int8 WMMA operand that is a pointer
+    return address(op) if op.dtype == dtypes.int8 and (op in gated or op in direct) else None
   def runs(ws:list[UOp]) -> list[list[UOp]]:  # ws split into runs of consecutive vector pairs, each one chain
     vs = sorted([(b, a, w) for w in ws if (a:=vec(w.src[0])) is not None and (b:=vec(w.src[1])) is not None], key=lambda v: (v[0][1], v[1][1]))
     out: list[list[UOp]] = [[w] for w in ws if w not in {v[2] for v in vs}]
@@ -260,21 +265,26 @@ def _pie_rewrite(uops:list[UOp], render_type:Callable[[UOp], str]) -> list[UOp]:
     for r in rows: by[(block[pos[r[0]]], frozenset(w.src[side] for w in r[1]))].append(r)
     gs = [group(g, side) for g in by.values()]
     return None if None in gs else gs
-  def render_group(g:tuple, at:UOp, slot:str, zero:bool) -> list[tuple[UOp, UOp|None]]:
+  def render_group(g:tuple, at:UOp, slot:str, zero:bool) -> list[UOp]:
     rows, stride, chunks = g
     claimed.append((pos[at], pos[at]))
-    ret: list[tuple[UOp, UOp|None]] = []
+    ret: list[UOp] = []
     for c in chunks:
       qs = [(h, vec(h)) for h,_ in c]
       starts = [i for i,(_,v) in enumerate(qs) if i == 0 or v is None or (p:=qs[i-1][1]) is None or v != (p[0], p[1]+16)]
       for i, end in zip(starts, [*starts[1:], len(qs)]):
-        ret.append((call(f"__esp32s3_qld_{i}_{end-i}({{0}});", ptr[qs[i][0]]), None))
+        ret.append(call(f"__esp32s3_qld_{i}_{end-i}({{0}});", ptr[qs[i][0]]))
         acc_chains.append(end-i)
-      ret.append((call(f"__esp32s3_qdot{'z' if zero else ''}_{len(c)}_{len(rows)}({slot}, {{0}}, {stride-16*(len(c)-1)});", ptr[c[0][1]]), None))
+      ret.append(call(f"__esp32s3_qdot{'z' if zero else ''}_{len(c)}_{len(rows)}({slot}, {{0}}, {stride-16*(len(c)-1)});", ptr[c[0][1]]))
       zero = False
     for _,ws,inner in rows: drop(*ws, *inner)
     return ret
   n_slots = 0
+  def slots_at(at:UOp, roots:list[UOp], calls:list[UOp]):  # render calls at a uop, into new slots that stand for the sums at roots
+    nonlocal n_slots
+    place[at] = [(call(f"int _s{n_slots}[{2*len(roots)}] __attribute__((aligned(16)));"), None), *((c, None) for c in calls),
+                 *((call(f"_s{n_slots}[{2*k}]", dt=dtypes.int32, inline=True), r) for k,r in enumerate(roots))]
+    n_slots += 1
   bufs: defaultdict[UOp, list[UOp]] = defaultdict(list)
   for u in uops:
     if (e:=elem(u)) is not None and (b:=e[0]).op is Ops.BUFFER and b.addrspace is AddrSpace.REG and b.max_numel() > 1 and b.dtype == dtypes.int32:
@@ -292,7 +302,9 @@ def _pie_rewrite(uops:list[UOp], render_type:Callable[[UOp], str]) -> list[UOp]:
     drop(*(u for u in uops if (u.op is Ops.AFTER and u.without_after is b) or (u.op is Ops.INDEX and u.src[0].without_after is b)), *inits, *mine)
     place[inits[0]] = [(call(f"__esp32s3_zero(_s{n_slots}, {(b.max_numel()+1)//2});"), None)]
     place.update({u:[(call(f"_s{n_slots}[{2*idx[u]}]", dt=dtypes.int32, inline=True), u)] for u in us if u not in mine and u not in inits})
-    for g in gs: place[at] = render_group(g, at:=max((r[0] for r in g[0]), key=pos.__getitem__), f"_s{n_slots}+{2*idx[g[0][0][0]]}", False)
+    for g in gs:
+      at = max((r[0] for r in g[0]), key=pos.__getitem__)
+      place[at] = [(c, None) for c in render_group(g, at, f"_s{n_slots}+{2*idx[g[0][0][0]]}", False)]
     n_slots += 1
   sums = rows_of([u for u in uops if u.op is Ops.ADD and u.dtype == dtypes.int32 and u not in place
                   and not any(c.op is Ops.ADD and wmma_tree(c) for c in users[u])])
@@ -303,10 +315,55 @@ def _pie_rewrite(uops:list[UOp], render_type:Callable[[UOp], str]) -> list[UOp]:
       # at the last sum, or at the first one if a result is used before that (the pointers have to exist by then)
       first, at = (f((r[0] for r in g[0]), key=pos.__getitem__) for f in (min, max))
       if any(pos[c] < pos[at] for r in g[0] for c in users[r[0]]) and any(pos[x] > pos[at:=first] for c in g[2] for hv in c for x in hv): continue
-      calls = render_group(g, at, f"_s{n_slots}", True)
-      place[at] = [(call(f"int _s{n_slots}[{2*len(g[0])}] __attribute__((aligned(16)));"), None), *calls,
-                   *((call(f"_s{n_slots}[{2*k}]", dt=dtypes.int32, inline=True), r[0]) for k,r in enumerate(g[0]))]
-      n_slots += 1
+      slots_at(at, [r[0] for r in g[0]], render_group(g, at, f"_s{n_slots}", True))
+
+  # a window of few values (a first layer's 3x3 over 3 channels) has no WMMA, its sums are scalar. Rows of n <= 96 products of the same int8 values
+  # with n consecutive bytes each are a group too, of zero-padded vectors: the values are stored in a block, and the buffer the rows are in is
+  # copied once, before the first loop
+  def products(root:UOp) -> tuple[list[UOp], set[UOp]]|None:  # an ADD tree of int8 products: (the MULs, the ADDs, CASTs and MULs)
+    muls, inner, stack = [], set(), [root]
+    while stack:
+      inner.add(u:=stack.pop())
+      if u.op is Ops.ADD: stack += u.src
+      elif u.op is Ops.CAST and (m:=u.src[0]).op is Ops.MUL and m.dtype == dtypes.int8: muls.append(m)
+      else: return None
+    return (muls, inner|set(muls)) if len(muls) >= 8 else None
+  def byte(u:UOp) -> tuple[UOp, int]|None:  # an int8 value that is an ungated load or a lane of one: (the load, the lane)
+    ld, lane = (u.src[0], int(c.arg)) if u.op is Ops.INDEX and (c:=_const(u.src[1])) is not None else (u, 0)
+    return (ld, lane) if ld.op is Ops.LOAD and len(ld.src) == 1 and ld.src[0].src[0].addrspace is AddrSpace.GLOBAL else None
+  def coeff(t:UOp) -> int:  # an index term's constant factor
+    if t.op not in (Ops.MUL, Ops.SHL) or (c:=_const(t.src[1])) is None: return 1
+    return int(c.arg) if t.op is Ops.MUL else 1 << int(c.arg)
+  written = {u.src[0].src[0].without_after for u in uops if u.op is Ops.STORE}
+  prologue: list[tuple[UOp, UOp|None]] = []
+  copies: dict[tuple[UOp, int], str] = {}
+  by_products: defaultdict[tuple[int, int], list[tuple[UOp, list[UOp], set[UOp]]]] = defaultdict(list)
+  for u in uops:
+    if u.op is Ops.ADD and u.dtype == dtypes.int32 and u not in place and (t:=products(u)) is not None and \
+       not any(c.op is Ops.ADD and products(c) for c in users[u]) and all(len(users[x]) == 1 for x in t[1]-{u}):
+      by_products[(block[pos[u]], len(t[0]))].append((u, *t))
+  for (_, n), sums in by_products.items():
+    shared = set.intersection(*({x for m in ms for x in m.src} for _,ms,_ in sums))
+    ops = [[(byte(m.src[1]), m.src[0]) if m.src[0] in shared else (byte(m.src[0]), m.src[1]) for m in ms] for _,ms,_ in sums]
+    if len(sums) < 2 or any(b is None for r in ops for b,_ in r): continue
+    # each row as (buffer and terms, offset, value, load, lane) in memory order
+    rows = sorted([sorted([((ad:=address(ld))[0], ad[1]+lane, x, ld, lane) for (ld,lane),x in r], key=lambda v: v[1]) + [u]
+                   for r,(u,_,_) in zip(ops, sums)], key=lambda r: r[0][1])
+    (key, o0, _, ld0, lane0), xs = rows[0][0], [v[2] for v in rows[0][:-1]]
+    if any(v[:2] != (key, o0+i*n+j) or v[2] is not xs[j] for i,r in enumerate(rows) for j,v in enumerate(r[:-1])): continue
+    total, nb = (buf:=key[0]).max_numel(), round_up(n, 16)
+    if n > 96 or buf in written or total % n or total//n*nb > 2048 or any(c % n for c in (o0, *map(coeff, key[1]))): continue
+    first, at = (f((r[-1] for r in rows), key=pos.__getitem__) for f in (min, max))
+    if any(pos[c] < pos[at] for r in rows for c in users[r[-1]]) and any(pos[x] > pos[at:=first] for x in xs): continue
+    if (buf, n) not in copies:
+      copies[(buf, n)] = f"_r{len(copies)}"
+      prologue.append((call(f"signed char _r{len(copies)-1}[{total//n*nb}] __attribute__((aligned(16))); "
+                            f"__esp32s3_pack(_r{len(copies)-1}, {{0}}, {total//n}, {n}, {nb});", buf), None))
+    prologue.append((call(f"signed char _x{n_slots}[{nb}] __attribute__((aligned(16))); __esp32s3_pack(_x{n_slots}, 0, 1, 0, {nb});"), None))
+    for _,_,inner in sums: drop(*inner)
+    slots_at(at, [r[-1] for r in rows], [
+      *(call(f"_x{n_slots}[{j}] = {{0}};", x) for j,x in enumerate(xs)), call(f"__esp32s3_qld_0_{nb//16}(_x{n_slots});"),
+      call(f"__esp32s3_qdotz_{nb//16}_{len(rows)}(_s{n_slots}, {copies[(buf, n)]}+({{0}}+{lane0})/{n}*{nb}, 16);", ld0.src[0].src[1])])
 
   # an int32 register accumulator (acc = 0 ... acc = acc + WMMA + ... ... read acc) lives in ACCX from its first zeroing to its last read
   regs: defaultdict[UOp, list[UOp]] = defaultdict(list)
@@ -347,11 +404,13 @@ def _pie_rewrite(uops:list[UOp], render_type:Callable[[UOp], str]) -> list[UOp]:
   for w in uops:
     if w.op is Ops.WMMA and w not in place:
       place[w] = [(call(f"__{_wmma_name(w)}({{0}}, {{1}}, {{2}})", ptr[w.src[0]], ptr[w.src[1]], w.src[2], dt=w.dtype), w)]
-  if gated:  # the constant blocks are declared before the first loop: a chain's pointer walks n vectors of one
-    first, words = next(u for u in uops if u.op is Ops.RANGE or u in gated), 4*max([1, *acc_chains, *(n for n,_ in chains.values())])
-    place[first] = [(call(f"unsigned int __esp32s3_pad_{pv:02x}[{words}] __attribute__((aligned(16))); for (int _i = 0; _i < {words}; _i++) "
-                          f"((volatile unsigned int *)__esp32s3_pad_{pv:02x})[_i] = 0x{pv*0x01010101:08x}u;"), None)
-                    for pv in sorted(set(gated.values()))] + place.get(first, [(first, first)])
+  if gated:
+    words = 4*max([1, *acc_chains, *(n for n,_ in chains.values())])  # a chain's pointer walks n vectors of the constant
+    prologue += [(call(f"unsigned int __esp32s3_pad_{pv:02x}[{words}] __attribute__((aligned(16))); for (int _i = 0; _i < {words}; _i++) "
+                       f"((volatile unsigned int *)__esp32s3_pad_{pv:02x})[_i] = 0x{pv*0x01010101:08x}u;"), None) for pv in sorted(set(gated.values()))]
+  if prologue:  # before the first loop
+    first = next(u for u in uops if u.op is Ops.RANGE or u in gated or len(place.get(u, [])) > 1)
+    place[first] = prologue + place.get(first, [(first, first)])
 
   out: list[UOp] = []
   subs: dict[UOp, UOp] = {}
@@ -409,7 +468,7 @@ class ESP32S3Renderer(ClangRenderer):
   # Xtensa LX7: 32-bit, single-precision FPU, freestanding. Built by xtensa-esp32s3-elf-gcc, or by a host compiler for the simulator.
   has_local, has_shared, packed_args, supports_float4 = False, False, False, False
   beam_loop_div = 8  # a 240 MHz core runs every BEAM candidate: time an eighth of the outermost loop
-  vec_widths = {dtypes.int8: (16, 8, 4, 2), dtypes.uint8: (16, 8, 4, 2), dtypes.int16: (8, 4, 2), dtypes.uint16: (8, 4, 2)}
+  vec_widths = {dtypes.int8: (16,), dtypes.int16: (8,)}  # a WMMA operand, narrower vectors are no better than scalars
   tensor_cores = tc.esp32s3
   code_for_op = {k:v for k,v in ClangRenderer.code_for_op.items() if k is not Ops.SQRT} | {Ops.TRUNC: lambda x,dtype: f"__esp32s3_truncf({x})"}
   extra_matcher = pm_narrow_uint + PatternMatcher([
@@ -429,7 +488,7 @@ class ESP32S3Renderer(ClangRenderer):
     vec = self._render_dtype(dt, count, AddrSpace.REG)
     return f"typedef {self.render_dtype(dt)} {vec} __attribute__((aligned({dt.itemsize}), vector_size({dt.itemsize*count})));"
 
-  def _render(self, uops:list[UOp]): return super()._render(_pie_rewrite(uops, self.render_type) if any(u.op is Ops.WMMA for u in uops) else uops)
+  def _render(self, uops:list[UOp]): return super()._render(_pie_rewrite(uops, self.render_type))
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
     src = "\n".join(kernel)
