@@ -70,6 +70,43 @@ def expand_wmma(ctx:dict[tuple, int], u:UOp):
   wmma = u.replace(src=(contract_axis(u.src[0], in0), contract_axis(u.src[1], in1), u.src[2]), arg=(*u.arg[:3], None))
   return unroll_axis(wmma, out0, [sz for _,sz in u.arg[3][2]])
 
+def merge_wmma_k(r:UOp, w:UOp) -> UOp|None:
+  # a sum over unrolled ranges is a longer K
+  ks, rest = partition(r.src[1:], lambda u: u.op is Ops.RANGE and u.axis_type is AxisType.UPCAST)
+  if not ks or r.arg[0] is not Ops.ADD or w.arg[3] is None: return None
+  (n, m, k), dt, threads, (a, b, c) = w.arg
+  ks = sorted(ks, key=lambda x: x.arg)
+  sz, one, at = tuple((x.arg, x.vmax+1) for x in ks), tuple((x.arg, 1) for x in ks), sum(s > 1 for _,s in c)  # after the axes of N
+  ret = w.replace(arg=((n, m, k*prod(s for _,s in sz)), dt, threads, (a[:at]+sz+a[at:], b[:at]+sz+b[at:], c[:at]+one+c[at:])))
+  return ret.reduce(*rest, arg=r.arg) if rest else ret
+
+def merge_wmma_n(w:UOp) -> UOp|None:
+  # the unrolled ranges of one operand only are more outputs. it goes second
+  (n, m, k), dt, threads, axes = w.arg
+  if axes is None or n*m != 1: return None
+  used = {rn for ax in axes for rn,_ in ax}
+  own = [sorted([r for r in x.ranges if r.axis_type is AxisType.UPCAST and r not in y.ranges and r.arg not in used], key=lambda r: r.arg)
+         for x,y in ((w.src[0], w.src[1]), (w.src[1], w.src[0]))]
+  if not (ns:=own[1] or own[0]): return None
+  (x, y), (a, b, c) = w.src[:2] if own[1] else w.src[1::-1], axes
+  sz, one = tuple((r.arg, r.vmax+1) for r in ns), tuple((r.arg, 1) for r in ns)
+  n = prod(s for _,s in sz)
+  return w.replace(src=(x, y, UOp.const((0,)*n, w.dtype)), arg=((n, 1, k), dt, threads, (one+a, sz+b, sz+c)))
+
+def wmma_from_mul(r:UOp, x:UOp, y:UOp) -> UOp|None:
+  # a fully unrolled sum of int8 products whose K is no multiple of the tensor core's
+  if r.arg != (Ops.ADD, 0) or r.dtype != dtypes.int32 or x.dtype != dtypes.int8 or prod(u.vmax+1 for u in r.src[1:]) < 8 or \
+     not all(u.op is Ops.RANGE and u.axis_type is AxisType.UPCAST for u in r.src[1:]) or \
+     not any(u.axis_type is AxisType.UPCAST and u not in x.ranges for u in y.ranges) and \
+     not any(u.axis_type is AxisType.UPCAST and u not in y.ranges for u in x.ranges): return None
+  return merge_wmma_k(r, UOp.wmma(x, y, UOp.const((0,), r.dtype), (1, 1, 1), 1, tc_upcast_axes=((), (), ())))
+
+pm_merge_wmma = PatternMatcher([
+  (UPat(Ops.REDUCE, src=(UPat(Ops.WMMA, name="w"),), allow_any_len=True, name="r"), merge_wmma_k),
+  (UPat(Ops.WMMA, name="w"), merge_wmma_n),
+  (UPat(Ops.REDUCE, src=((UPat.var("x")*UPat.var("y")).or_casted(),), allow_any_len=True, name="r"), wmma_from_mul),
+])
+
 expander = PatternMatcher([
   (UPat(Ops.REDUCE, name="r"), expand_reduce),
   (UPat(Ops.RANGE, name="r"),
@@ -96,6 +133,8 @@ pm_wmma_add = PatternMatcher([
   (UPat(Ops.WMMA, name="wmma") + UPat.var("add"),
    lambda add, wmma: UOp(wmma.op, src=(wmma.src[0], wmma.src[1], wmma.src[2]+add), arg=wmma.arg)),
   # push permute/reshape to the other side of the add
+  (UPat(Ops.RESHAPE, src=(UPat(Ops.WMMA, name="wmma"), UPat()), name="reshape") + UPat.var("add"),
+    lambda wmma,reshape,add: (wmma + add.reshape(wmma.shape)).reshape(reshape.shape) if add.shape == reshape.shape else None),
   (UPat(Ops.PERMUTE, src=(UPat(Ops.WMMA, name="wmma"), UPat()), name="permute") + UPat.var("add"),
     lambda wmma,permute,add: (wmma + add.permute(argsort(permute.marg))).permute(permute.marg) if add.shape == permute.shape else None),
   (UPat(Ops.PERMUTE, src=(UPat(Ops.RESHAPE, src=(UPat(Ops.WMMA, name="wmma"), UPat()), name="reshape"), UPat()), name="permute") + UPat.var("add"),
@@ -311,6 +350,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, sym+pm_move_where_on_load+pm_flatten_range+pm_reduce_unparented, name="postopt symbolic")
 
   # expand
+  if ren.tc_tile is not None: sink = graph_rewrite(sink, pm_merge_wmma, name="merge wmma")
   sink = graph_rewrite(sink, expander, ctx=build_range_map(sink), name="expander")
 
   slots = itertools.count(max([u.arg.slot+1 for u in sink.toposort() if u.op in {Ops.ALLOC, Ops.BUFFER}], default=0))

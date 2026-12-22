@@ -27,6 +27,11 @@ esp-nn 1.6.0 (`CONFIG_NN_OPTIMIZED`, bit-exact requant). Times are the sum over 
 | 15 | heuristic: 1x1 and 3x3 convs alike unroll K, then the kx and ky taps, to at most 24 vectors, with 16 output channels, so all of them run as step 14's groups (an accumulator is loaded and stored once per 6 MACs, not every operand streamed). Faster than esp-nn from here on | 1323 | 1435 | 0.92x | 262 (0.99x) | 1061 (0.91x) | 1 |
 | 16 | the first layer (3x3 over 3 channels, 27 values: no 16-byte vector in it, so it was scalar code) is unrolled and packed: the window's values into 2 zero-padded vectors per pixel, the filters into aligned rows once per call, then one group of 16 rows. 413 -> 50 ms (esp-nn 44) | 959 | 1435 | 0.67x | 262 (0.99x) | 697 (0.60x) | 1 |
 | 17 | fix: only int8 operands that are consecutive along K get step 15's 16 outputs and 24 vectors. A plain `A@B` gathers its columns, its code had grown until the board had no memory for it (8x256 @ 256x32: oom). No change for YOLO; 9 int8/int16 matmuls and 3 OIHW convs are 1.05x to 12x faster than at step 11 | 959 | 1435 | 0.67x | 262 (0.99x) | 697 (0.60x) | 1 |
+| 18 | the rows and vectors unrolled around a WMMA are merged into it before expansion, and the renderer lowers it as a whole, instead of finding the groups again in the linearized kernel. No change in speed; the largest kernel has 507 steps instead of 3587, all 40 shapes compile in 67 s instead of 114 s. esp-nn is faster in this row because of its scratch buffer, see below | 958 | 1035 | 0.93x | 262 (1.03x) | 696 (0.89x) | 1 |
+
+The esp-nn time depends on where its scratch buffer is: 1035 ms with the buffer in internal RAM for all 40 shapes (`mem/s` ends in `/I`, step 18),
+1486 ms on the same board and firmware when the internal RAM is taken and it goes to PSRAM (`/P`). The 1435 ms of steps 0 to 17 is most likely the
+second case, so compare with step 18: tinygrad is 7% faster than esp-nn over all layers, 11% faster on 3x3 convs and 3% slower on 1x1 convs.
 
 BEAM=2 checkpoints (same setup with `--beam 2`, `IGNORE_BEAM_CACHE=1`; search time is the whole 40-shape run on the board):
 

@@ -65,6 +65,28 @@ def conv(x:Tensor, w:Tensor, pad=-110, **kw) -> Tensor:  # an NHWC 3x3 conv, pad
 def assert_mm(a:Tensor, b:Tensor):
   np.testing.assert_array_equal(a.matmul(b, dtype=dtypes.int32).numpy(), a.numpy().astype(np.int32) @ b.numpy().astype(np.int32))
 
+def check_wmma_operands():
+  rng = np.random.default_rng(3)
+  def I(*s, hi=128, dt=np.int8): return rng.integers(-hi, hi, s, dtype=dt)
+  # rows that are no multiple of 16 bytes, one at a time and unrolled together, consecutive in memory and strided
+  for k, n in [(20, 7), (24, 16), (27, 12), (80, 24), (400, 5)]:
+    a, b = I(3, k), I(n, k)
+    assert_mm(Tensor(a), Tensor(b).T)
+    assert_mm(Tensor(a[0]), Tensor(b).T)
+    assert_mm(Tensor(a), Tensor(b.T.copy()))
+  for k, n in [(24, 16), (128, 32)]: assert_mm(Tensor(I(k, hi=3000, dt=np.int16)), Tensor(I(n, k, hi=3000, dt=np.int16)).T)
+  # both operands padded with a value
+  a, b = I(64), I(64)
+  pa, pb = [Tensor(x).pad(((p, 32-p),), value=v) for x, p, v in ((a, 16, 3), (b, 0, -5))]
+  na, nb = np.pad(a, (16, 16), constant_values=3).astype(int), np.pad(b, (0, 32), constant_values=-5).astype(int)
+  np.testing.assert_equal((pa.int()*pb.int()).sum().item(), (na*nb).sum())
+  # a window of 27 values, for filters that fill whole vectors together and that do not
+  for co in (16, 12):
+    x, w = I(1, 6, 6, 3), I(co, 3, 3, 3)
+    xp = np.pad(x[0].astype(int), ((1, 1), (1, 1), (0, 0)), constant_values=-110)
+    ref = [[(xp[None, i:i+3, j:j+3]*w).sum((1, 2, 3)) for j in range(6)] for i in range(6)]
+    np.testing.assert_array_equal(conv(Tensor(x), Tensor(w).permute(0, 3, 1, 2)).numpy()[0], ref)
+
 def kernel_body(src:str) -> str: return "\n".join(k.split("\nvoid ", 1)[1] for k in src.split("#ifdef TINYGRAD_ESP32S3_ENTRY") if "\nvoid " in k)
 
 class TestESP32S3(unittest.TestCase):
@@ -128,30 +150,28 @@ class TestESP32S3(unittest.TestCase):
       s_i64 = self._render(E(8, dt=dtypes.int64) + E(8, dt=dtypes.int64))
     # the helpers are in every kernel, the calls show what the kernel uses
     b_i8, b_i16, b_f32, b_round, b_pad, b_chain = map(kernel_body, (s_i8, s_i16, s_f32, s_round, s_pad, s_chain))
-    self.assertIn("__WMMA_1_1_16_i8_i32", b_i8)
-    for src in (s_i8, s_i16): self.assertIn("vector_size(16)", src)
+    self.assertIn("__esp32s3_qdotz_s8_2_1(", b_i8)
     # a GEMV's 16 outputs share the vector: at most 6 of its 16-byte vectors are held in q registers for 16 rows of the matrix, whose sums stay in
-    # 64-bit slots over the K loop, or for PW+GAP over the K and spatial loops. A single dot product keeps its accumulator in ACCX
-    for tok in ("__esp32s3_zero(_s0, 8);", "__esp32s3_qld_0_6(", "__esp32s3_qdot_6_16(_s0+0, "): self.assertIn(tok, kernel_body(s_gemv))
-    self.assertIn("__esp32s3_qdotz_2_12(", kernel_body(s_fc32))
-    self.assertIn("__esp32s3_qdot_2_16(_s0+0, ", kernel_body(s_pw_gap))
-    for tok in ("__esp32s3_accx_zero(", "__esp32s3_dot_acc_s8_16(", "__esp32s3_accx_read("): self.assertIn(tok, kernel_body(s_dot))
-    self.assertIn("__WMMA_1_1_8_i16_i32", b_i16)
+    # 64-bit slots over the K loop, or for PW+GAP over the K and spatial loops. A single dot product is one row
+    for tok in ("__esp32s3_zero(buf0, 8);", "__esp32s3_qld_0_6(", "__esp32s3_qdot_s8_6_16(buf0+0, "): self.assertIn(tok, kernel_body(s_gemv))
+    self.assertIn("__esp32s3_qdotz_s8_2_12(", kernel_body(s_fc32))
+    self.assertIn("__esp32s3_qdot_s8_2_16(buf0+0, ", kernel_body(s_pw_gap))
+    for tok in ("__esp32s3_zero(buf0, 1);", "__esp32s3_qdot_s8_6_1(buf0+0, "): self.assertIn(tok, kernel_body(s_dot))
+    self.assertIn("__esp32s3_qdotz_s16_3_1(", b_i16)
     self.assertIn("__esp32s3_truncf(", b_f32)
     # round() is recognized as a whole and lowered to the FPU (if Tensor.round's decomposition changes, update _rint_pat)
     self.assertIn("__esp32s3_rintf(", b_round)
     self.assertNotIn("__esp32s3_truncf(", b_round)
-    self.assertIn("__WMMA_1_1_16_i8_i32", b_pad)
+    self.assertIn("__esp32s3_qdot_s8_2_1(", b_pad)
     # every padded tap (the edge rows and columns too) is a pointer to the input or to a block of the pad value, never a per-lane select
     self.assertNotIn("((signed char)(-110)):", b_pad)
-    self.assertGreaterEqual(b_pad.count("(const void*)__esp32s3_pad_92"), 2)
+    for b in (b_pad, b_chain): self.assertRegex(b, r"__esp32s3_fill\(buf1, -110, 96\);[^$]* : \(const void\*\)\(buf1\)\)\);")
     self.assertIn("ee.vmulas.s8.accx.ld.ip", s_chain)
-    self.assertEqual((b_chain.count("__esp32s3_qdotz_6_8("), b_chain.count("__esp32s3_qdot_6_8("), b_chain.count("__esp32s3_qld_")), (1, 2, 9))
-    self.assertNotIn("__WMMA_1_1_16_i8_i32", b_chain)
-    self.assertEqual(kernel_body(s_first).count("__esp32s3_pack(_r0, data2_864, 32, 27, 32);"), 1)
-    self.assertIn("__esp32s3_qdotz_2_16(", kernel_body(s_first))
+    self.assertEqual((b_chain.count("__esp32s3_qdotz_s8_6_8("), b_chain.count("__esp32s3_qdot_s8_6_8("), b_chain.count("__esp32s3_qld_")), (1, 2, 9))
+    self.assertEqual(kernel_body(s_first).count("__esp32s3_pack(buf2, data2_864, 32, 27, 32);"), 1)
+    self.assertIn("__esp32s3_qdotz_s8_2_16(", kernel_body(s_first))
     # a matmul's columns are gathered value by value, and no int16 rows share registers: not unrolled for 16 outputs, the code would not fit
-    for s_strided in (s_i8, s_i16): self.assertNotIn("_accx1", kernel_body(s_strided))
+    for s_strided in (s_i8, s_i16): self.assertEqual(kernel_body(s_strided).count("__esp32s3_qdot"), 1)
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
       self.assertNotIn(bad, s_i8 + s_f32)
     # Compile every rendered kernel with any available real GCC / 32-bit freestanding cross-compiler
@@ -163,6 +183,9 @@ class TestESP32S3(unittest.TestCase):
         for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_first, s_i16, s_f32, s_round, s_pad, s_half, s_i64)):
           p = subprocess.run([cc, "-c", "-x", "c", "-O2", *flags, "-", "-o", f"{td}/k{i}.o"], input=src.encode(), capture_output=True)
           self.assertEqual(p.returncode, 0, f"{cc} failed:\n{p.stderr.decode()}")
+
+  def test_sim_wmma_operands(self):
+    with open_esp32s3("ESP32S3"): check_wmma_operands()
 
   def test_sim_ops_pie_dtypes_trunc_var_and_sram(self):
     rng = np.random.default_rng(7)
@@ -311,9 +334,10 @@ class TestESP32S3(unittest.TestCase):
 
   @unittest.skipUnless(os.environ.get("ESP32S3_PORT") or os.environ.get("ESP32S3_ADDR"), "requires ESP32-S3 board")
   def test_board_pie_asm_smoke(self):
-    # Exercises the real #ifdef __XTENSA__ inline assembly primitives on hardware (dot_acc, qld/qdot/qdotz, pack, round.s/clamps, i16 WMMA, truncf)
+    # Exercises the real #ifdef __XTENSA__ inline assembly primitives on hardware (qld/qdot/qdotz, fill, pack, round.s/clamps, truncf)
     rng = np.random.default_rng(42)
     with open_esp32s3("SERIAL+ESP32S3"):
+      check_wmma_operands()
       assert_mm(Tensor(rng.integers(-64, 64, (1024,), dtype=np.int8)), Tensor(rng.integers(-64, 64, (1024,), dtype=np.int8)))
       assert_mm(Tensor(rng.integers(-64, 64, (128,), dtype=np.int8)), Tensor(rng.integers(-64, 64, (128, 128), dtype=np.int8)).T)
       assert_mm(Tensor(rng.integers(-64, 64, (6, 24), dtype=np.int16)), Tensor(rng.integers(-64, 64, (24, 10), dtype=np.int16)))

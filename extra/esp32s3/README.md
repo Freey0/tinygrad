@@ -9,6 +9,9 @@ Full tinygrad support for Espressif **ESP32-S3** (dual-core 32-bit Xtensa LX7, s
     - `1x1x16` `int8 x int8 -> int32` (`ee.vmulas.s8.accx`)
     - `1x1x8` `int16 x int16 -> int32` (`ee.vmulas.s16.accx`)
     - Automatic 16-byte coalesced vector loads for `int8`/`int16`.
+    - What the heuristics or BEAM unroll around a `WMMA` stays in it as more rows and a longer K (`pm_merge_wmma` in `tinygrad/codegen/__init__.py`):
+      a 3x3 conv over 32 channels is one `16x1x288` `WMMA`. The renderer replaces it with calls to one assembly routine, `qdot`, that multiplies up to
+      6 vectors held in registers with every row (`_PIE` in the renderer).
 
 ## 1. Host Simulation & Kernel Inspection (No Hardware Needed)
 
