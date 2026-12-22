@@ -348,6 +348,22 @@ class TestESP32S3(unittest.TestCase):
       np.testing.assert_allclose((Tensor([1.0, 2.0, 3.0, 4.0]).realize() * Variable("s", 1, 10).bind(3)).numpy(), [3.0, 6.0, 9.0, 12.0])
       np.testing.assert_equal(Tensor.ones(4, 10).contiguous().realize()[:, :Variable("n", 1, 10).bind(3)].sum(axis=1).numpy(), [3, 3, 3, 3])
 
+  def test_aot_export_fuses_tables(self):
+    from extra.esp32s3.export_esp32s3 import export_esp32s3
+    rng = np.random.default_rng(7)
+    with Context(DEV="CPU"):
+      w, table = [Tensor(rng.integers(-32, 32, s, dtype=np.int8)).realize() for s in ((16, 16), (256,))]
+      def conv(x:Tensor) -> Tensor: return (x.matmul(w, dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8)
+      def look(y:Tensor) -> Tensor: return table[y.bitcast(dtypes.uint8)]
+      def with_values(x:Tensor):  # the values before the table are an output of the model
+        y = conv(x).contiguous()
+        return y, look(y)
+      def twice(x:Tensor): return look(y:=conv(x)) + y.flip(0) // 2
+      for fn, kernels in ((lambda x: look(conv(x)), 1), (with_values, 2), (twice, 2)):
+        _, src, stats = export_esp32s3(fn, Tensor(np.zeros((8, 16), dtype=np.int8)))
+        self.assertEqual(stats["num_kernels"], kernels)
+        for i in range(2 if fn is with_values else 1): self.assertIn(f"((void*)output{i},", src)
+
   def test_aot_export_compile_and_run(self):
     from extra.esp32s3.export_esp32s3 import export_esp32s3_component
     rng = np.random.default_rng(123)
@@ -409,13 +425,22 @@ class TestESP32S3(unittest.TestCase):
         b = req(a.int().conv2d(odd[1], obias[1], groups=24, padding=1))
         c = req(b.int().conv2d(odd[2], obias[2], padding=1))
         return req(x.permute(0, 3, 1, 2).cat(b, c, dim=1).int().conv2d(odd[3], obias[3])).permute(0, 2, 3, 1)
-      lanes = {"esp_lanes", "esp_ops", "esp_fuse", "esp_odd"}
+      # 10) the table of an activation is done in the kernel of the conv before it, but not if another read needs the values in between
+      table = Tensor(rng.integers(-64, 64, (256,), dtype=np.int8)).realize()
+      def i8table(x:Tensor):
+        # the width is the number of channels: axes of the same size must not be mixed up
+        y = ((x.int().permute(0, 3, 1, 2).conv2d(wf, bias[:16], groups=16, padding=1) + 32) >> 6).clip(-128, 127).cast(dtypes.int8)
+        y = table[y.permute(0, 2, 3, 1).bitcast(dtypes.uint8)].int().permute(0, 3, 1, 2)
+        z = ((y.conv2d(wg, bias) + 16) >> 5).clip(-128, 127).cast(dtypes.int8).permute(0, 2, 3, 1)
+        return table[z.bitcast(dtypes.uint8)] + z.flip(1) // 2
+      lanes = {"esp_lanes", "esp_ops", "esp_fuse", "esp_odd", "esp_table"}
       cases = [
         ("esp_lanes", i8lanes, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.srcmb.s8.qacc"),
         ("esp_wide", i8wide, np.full((1, 2, 2, 128), 127, dtype=np.int8), np.int8, "__esp32s3_qsum("),
         ("esp_ops", i8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vlut("),
         ("esp_fuse", i8fuse, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qflush("),
         ("esp_odd", i8odd, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vput("),
+        ("esp_table", i8table, rng.integers(-128, 128, (1, 4, 16, 16), dtype=np.int8), np.int8, "__esp32s3_vlut("),
         ("esp_u8", u8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.uint8, "esp_u8_forward("),
         ("esp_wrap", i8wrap, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.vmulas.s8.accx"),
         ("esp_conv", i8conv, rng.integers(-64, 64, (1, 6, 5, 16), dtype=np.int8), np.int32, "__esp32s3_qdotz_s8_4_16("),

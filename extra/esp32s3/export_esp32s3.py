@@ -7,6 +7,8 @@ import numpy as np
 from tinygrad import Context, Tensor, dtypes
 from tinygrad.codegen import create_linear, to_program
 from tinygrad.codegen.rangeify import pm_insert_stages
+from tinygrad.codegen.simplify import pm_load_collapse
+from tinygrad.device import Buffer
 from tinygrad.dtype import DType, _to_np_dtype, can_lossless_cast
 from tinygrad.engine.realize import link_linear
 from tinygrad.helpers import Target, dedup, partition, prod, round_up, unwrap
@@ -32,12 +34,16 @@ def _pack_tier(items:list[tuple[str, int, int, int]], budget:int) -> tuple[dict[
       off = nxt
     return None
   sram_pool: list[tuple[int, int, int, int]] = []
-  psram_pool: list[tuple[int, int, int, int]] = []
   placed: dict[str, tuple[str, int]] = {}
-  for name, sz, lo, hi in sorted(items, key=lambda x: (x[1], x[2])):
+  for name, sz, lo, hi in (small_first:=sorted(items, key=lambda x: (x[1], x[2]))):
     if (off:=place(sram_pool, sz, lo, hi, budget)) is not None: placed[name] = ("sram", off)
-    else: placed[name] = ("psram", unwrap(place(psram_pool, sz, lo, hi, sys.maxsize)))
-  return placed, max((b for _, b, _, _ in sram_pool), default=0), max((b for _, b, _, _ in psram_pool), default=0)
+  # no order is always the best one
+  rest, best = [x for x in small_first if x[0] not in placed], (0, {}) if len(placed) == len(items) else (sys.maxsize, {})
+  for key in (lambda x: (x[1], x[2]), lambda x: (-x[1], x[2]), lambda x: (-x[1], -x[3]), lambda x: (-x[1]*(x[3]-x[2]+1), x[2])):
+    pool: list[tuple[int, int, int, int]] = []
+    offs = {name: ("psram", unwrap(place(pool, sz, lo, hi, sys.maxsize))) for name, sz, lo, hi in sorted(rest, key=key)}
+    if (size:=max((b for _, b, _, _ in pool), default=0)) < best[0]: best = size, offs
+  return placed | best[1], max((b for _, b, _, _ in sram_pool), default=0), best[0]
 
 pm_ungate = PatternMatcher([(invalid_gate, lambda cond,x,i: x)])
 
@@ -87,6 +93,48 @@ def _single_store(body:UOp) -> tuple[UOp, UOp, UOp]|None:
   if len(body.src) != 1 or (end:=body.src[0]).op is not Ops.END or (st:=end.src[0]).op is not Ops.STORE or st.src[0].op is not Ops.INDEX: return None
   if st.src[0].src[0].op is not Ops.PARAM or st.src[0].src[1].get_valid() is not UOp.const(True): return None
   return (end, st, st.src[0].src[1].get_idx()) if all(r.op is Ops.RANGE and r.src[0].op is Ops.CONST for r in end.src[1:]) else None
+
+def fuse_elementwise(linear:UOp, outputs:list[Buffer]) -> UOp:
+  """A kernel that only reads the result of a convolution element by element, like the table of an activation, is done in the kernel of the convolution:
+  the intermediate values are not written to PSRAM and read again. The scheduler keeps them apart, because at first a table is a sum over its entries"""
+  if any(c.op is not Ops.CALL or c.body.op is not Ops.SINK for c in linear.src): return linear
+  calls = [c.replace(src=(graph_rewrite(c.body, pm_load_collapse, name="tables"), *c.src[1:])) for c in linear.src]
+  def key(a:UOp) -> int|None: return id(a.buffer.base) if a.op is Ops.BUFFER else None
+  def used(c:UOp) -> list[int]: return sorted({u.arg.slot for u in c.body.toposort() if u.op is Ops.PARAM and u.arg.slot >= 0})
+  uses: dict[int|None, list[int]] = {}
+  for i, c in enumerate(calls):
+    for slot in used(c): uses.setdefault(key(c.src[1+slot]), []).append(i)
+  removed, kept = set[int](), {id(b.base) for b in outputs}
+  for i, c in enumerate(calls):
+    if (user:=_single_store(c.body)) is None or any(u.op is Ops.REDUCE for u in c.body.toposort()): continue
+    for load in (loads:=[u for u in user[1].src[1].toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM]):
+      b = c.src[1+load.src[0].arg.slot]
+      # it is written by one kernel, and read only here and only once
+      if (k:=key(b)) is None or k in kept or sum(key(c.src[1+u.src[0].arg.slot]) == k for u in loads) != 1: continue
+      if len(at:=uses[k]) != 2 or (j:=at[0]) >= i or j in removed or key(calls[j].src[1]) != k: continue
+      if (made:=_single_store(calls[j].body)) is None or not any(u.op is Ops.REDUCE for u in calls[j].body.toposort()): continue
+      if load.src[1].get_valid() is not UOp.const(True) or load.src[0].max_numel() != made[1].src[0].src[0].max_numel(): continue
+      if b.buffer is not b.buffer.base or made[1].src[0].dtype != load.dtype: continue
+      # every element is read once: the axes of the first kernel are axes of this one
+      idx, steps = load.src[1].get_idx(), {r: abs(_stride(made[2], r)) for r in made[0].src[1:]}
+      if prod(int(r.vmax) + 1 for r in user[0].src[1:]) != load.src[0].max_numel() or 0 in steps.values(): continue
+      axes = {r: (idx // step % (int(r.vmax) + 1)).ssimplify() for r, step in steps.items()}
+      if len(set(axes.values())) != len(axes) or not all(x.op is Ops.RANGE and x.vmax == r.vmax for r, x in axes.items()): continue
+      if any(key(calls[n].src[1]) in {key(a) for a in calls[j].src[2:]} for n in range(j+1, i)): continue  # its inputs are the same until now
+      # the reduced axes get new numbers, the buffers new slots
+      first, args = max(r.arg[1] for r in c.body.toposort() if r.op is Ops.RANGE) + 1, list(c.src[1:])
+      reduced = [r for r in made[1].src[1].toposort() if r.op is Ops.RANGE and r not in axes]
+      new = axes | {r: r.replace(arg=(r.arg[0], first + n)) for n, r in enumerate(reduced)}
+      for p in [u for u in made[1].src[1].toposort() if u.op is Ops.PARAM and u.arg.slot >= 0]:
+        new[p] = p.replace(arg=replace(p.arg, slot=len(args)))
+        args.append(calls[j].src[1+p.arg.slot])
+      # the axes of both kernels have the same numbers, so what is replaced once stays: with walk nothing is replaced again
+      value = graph_rewrite(c.body.substitute({load: made[1].src[1].substitute(new, walk=True)}, walk=True), sym, name="fuse elementwise")
+      calls[i] = c.replace(src=(value, *args))
+      for slot in used(calls[j])[1:]: uses[key(calls[j].src[1+slot])] = sorted([i if n == j else n for n in uses[key(calls[j].src[1+slot])]])
+      removed.add(j)
+      break
+  return linear.replace(src=tuple(c for i, c in enumerate(calls) if i not in removed))
 
 def split_concats(linear:UOp) -> UOp:
   """A concat along the consecutive axis whose parts are no whole vectors, like 48, 24 and 24 channels: a kernel for each part, up to where the
@@ -309,7 +357,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
                                 for u in linear.toposort() if u.op is Ops.EXTERN and u.arg.name is None})
     linked = link_linear(linear, repl)
   ren, out_bufs = ESP32S3Renderer(Target("NULL", "ESP32S3", "xtensa-lx7-pie", props="aot=1")), [o.uop.base.buffer for o in outs]
-  linked = reorder_weights(pad_vectors(state_narrow_sums(split_concats(linked))), ren)
+  linked = reorder_weights(pad_vectors(state_narrow_sums(split_concats(fuse_elementwise(linked, out_bufs)))), ren)
   functions, statements, bufs, weights = compile_net(linked, out_bufs, renderer=ren)
   ins, outs_n, syms = [f"input{i}" for i in range(len(inputs))], [f"output{i}" for i in range(len(out_bufs))], {}
   io_info = {**{f"input{i}": (t.nbytes(), t.dtype) for i, t in enumerate(in_ts)},
