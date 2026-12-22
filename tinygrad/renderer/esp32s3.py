@@ -182,20 +182,31 @@ def _pie_rewrite(uops:list[UOp], render_type:Callable[[UOp], str]) -> list[UOp]:
     return (ws, inner) if (ld is not None and ws if acc is not None else len(ws) >= 2) else None
 
   # n WMMAs over n consecutive vector pairs are one asm chain (a MAC with .ld.ip also loads the next vector)
+  acc_chains: list[int] = []
   def vec(op:UOp) -> tuple[tuple, int]|None:  # an int8 operand's (buffer, symbolic index terms, gate) and constant index offset
     if op.dtype != dtypes.int8 or not (op in gated or op in direct): return None
     terms = [c if (c:=_const(t)) is not None else t for t in op.src[0].src[1].split_uop(Ops.ADD)]
     return ((op.src[0].src[0], tuple(sorted((t for t in terms if t.op is not Ops.CONST), key=id)),
              frozenset(op.src[2].split_uop(Ops.AND)) if op in gated else None), sum(t.arg for t in terms if t.op is Ops.CONST))
+  def runs(ws:list[UOp]) -> list[list[UOp]]:  # ws split into runs of consecutive vector pairs, each one chain
+    vs = sorted([(b, a, w) for w in ws if (a:=vec(w.src[0])) is not None and (b:=vec(w.src[1])) is not None], key=lambda v: (v[0][1], v[1][1]))
+    out: list[list[UOp]] = [[w] for w in ws if w not in {v[2] for v in vs}]
+    for (pb, pa, _), (b, a, w) in zip([(None, None, None), *vs], vs):
+      if pb is not None and b == (pb[0], pb[1]+16) and a == (pa[0], pa[1]+16): out[-1].append(w)
+      else: out.append([w])
+    return out
   def dot_chain(ws:list[UOp]) -> tuple[int, tuple[UOp, UOp]]|None:  # (n, (first a, first b)) if ws multiply n consecutive vector pairs
-    vs = sorted([(a, b, w) for w in ws if (a:=vec(w.src[0])) is not None and (b:=vec(w.src[1])) is not None], key=lambda v: v[0][1])
-    if len(vs) != len(ws): return None
-    (ka, oa), (kb, ob), w0 = vs[0]
-    return (len(ws), (w0.src[0], w0.src[1])) if all((a, b) == ((ka, oa+16*i), (kb, ob+16*i)) for i,(a,b,_) in enumerate(vs)) else None
+    return (len(ws), (r[0][0].src[0], r[0][0].src[1])) if len(r:=runs(ws)) == 1 else None
+  def mac_runs(ws:list[UOp], acc:UOp):  # ws added into ACCX: a chain per run of consecutive vectors
+    for r in runs(ws):
+      if len(r) == 1: place[r[0]] = [(mac(r[0], acc), r[0])]
+      else:
+        drop(*r)
+        place[max(r, key=pos.__getitem__)] = [(call(f"__esp32s3_dot_acc_s8_{len(r)}({{0}}, {{1}}, {{2}});", acc, ptr[r[0].src[0]], ptr[r[0].src[1]]), None)]
+        acc_chains.append(len(r))
 
   # an int32 register accumulator (acc = 0 ... acc = acc + WMMA + ... ... read acc) lives in ACCX from its first zeroing to its last read
   regs: defaultdict[UOp, list[UOp]] = defaultdict(list)
-  acc_chains: list[int] = []
   for u in uops:
     if (e:=elem(u)) is not None and (b:=e[0]).op is Ops.BUFFER and b.addrspace is AddrSpace.REG and b.max_numel() == 1 and b.dtype == dtypes.int32:
       regs[b].append(u)
@@ -207,12 +218,7 @@ def _pie_rewrite(uops:list[UOp], render_type:Callable[[UOp], str]) -> list[UOp]:
     ws, inner = [w for t in trees for w in t[0]], {x for t in trees for x in t[1]}
     if not (reads:=[u for u in regs[b] if u.op is Ops.LOAD and u not in inner]) or not claim(pos[inits[0]], pos[reads[-1]], ws): continue
     place.update({u:[(call("__esp32s3_accx_zero({0});", b), u)] for u in inits})
-    for t in trees:
-      if (ch:=dot_chain(t[0])) is None: place.update({w:[(mac(w, b), w)] for w in t[0]})
-      else:
-        drop(*t[0])
-        place[max(t[0], key=pos.__getitem__)] = [(call(f"__esp32s3_dot_acc_s8_{ch[0]}({{0}}, {{1}}, {{2}});", b, *map(ptr.__getitem__, ch[1])), None)]
-        acc_chains.append(ch[0])
+    for t in trees: mac_runs(t[0], b)
     place.update({u:[(call("__esp32s3_accx_read({0})", b, dt=dtypes.int32), u)] for u in reads})
     drop(*adds, *inner)
 
@@ -229,8 +235,7 @@ def _pie_rewrite(uops:list[UOp], render_type:Callable[[UOp], str]) -> list[UOp]:
       chains[u] = ch
       drop(*t[0])
       continue
-    acc = call(f"&_accx{n_accx}", inline=True)
-    place.update({w:[(mac(w, acc), w)] for w in t[0]})
+    mac_runs(t[0], acc:=call(f"&_accx{n_accx}", inline=True))
     place[uops[lo]] = [(call(f"int _accx{n_accx}; __esp32s3_accx_zero(&_accx{n_accx});"), None), (acc, None), *place[uops[lo]]]
     place[u] = [(call("__esp32s3_accx_read({0})", acc, dt=dtypes.int32), u)]
     n_accx += 1

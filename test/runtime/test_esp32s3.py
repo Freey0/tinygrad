@@ -109,8 +109,8 @@ class TestESP32S3(unittest.TestCase):
       s_round = self._render(x.round())
       # 3x3 int8 conv padded with the input zero point (NHWC): the pad value becomes the gated 16B load's alt value, no per-lane select
       s_pad = self._render(conv(E(1, 10, 10, 32), E(8, 32, 3, 3)).contiguous())
-      # with OHWI weights an output's K chunks are contiguous in both operands: one asm chain per output (each MAC loads the next vector),
-      # and the chains sharing an input pixel load its vectors into q registers once, each adding into its accumulator in ACCX
+      # with OHWI weights each window tap's K chunks are contiguous in both operands: an output's whole window is one asm chain per tap
+      # (each MAC loads the next vector) adding into its accumulator in ACCX
       s_chain = self._render(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous())
       s_half = self._render(E(16, dt=dtypes.half) * 2.0 + 1.0)
       s_i64 = self._render(E(8, dt=dtypes.int64) + E(8, dt=dtypes.int64))
@@ -118,25 +118,22 @@ class TestESP32S3(unittest.TestCase):
     b_i8, b_i16, b_f32, b_round, b_pad, b_chain = map(kernel_body, (s_i8, s_i16, s_f32, s_round, s_pad, s_chain))
     self.assertIn("__WMMA_1_1_16_i8_i32", b_i8)
     for src in (s_i8, s_i16): self.assertIn("vector_size(16)", src)
-    # GEMV keeps its register accumulator in ACCX (each unrolled K step one chain adding into it), the K=32 FC is one asm chain, and PW+GAP's
-    # chains share the held pixel
+    # GEMV and PW+GAP keep their register accumulator in ACCX (each unrolled K step one chain adding into it), the K=32 FC is one asm chain
     for tok in ("__esp32s3_accx_zero(", "__esp32s3_dot_acc_s8_4(", "__esp32s3_accx_read("): self.assertIn(tok, kernel_body(s_gemv))
     self.assertIn("__esp32s3_dot_s8_2(", kernel_body(s_fc32))
-    for tok in ("__esp32s3_qhold_2(", "__esp32s3_dot_held_acc_s8_2("): self.assertIn(tok, kernel_body(s_pw_gap))
+    for tok in ("__esp32s3_accx_zero(", "__esp32s3_dot_acc_s8_2(", "__esp32s3_accx_read("): self.assertIn(tok, kernel_body(s_pw_gap))
     self.assertIn("__WMMA_1_1_8_i16_i32", b_i16)
     self.assertIn("__esp32s3_truncf(", b_f32)
     # round() is recognized as a whole and lowered to the FPU (if Tensor.round's decomposition changes, update _rint_pat)
     self.assertIn("__esp32s3_rintf(", b_round)
     self.assertNotIn("__esp32s3_truncf(", b_round)
     self.assertIn("__WMMA_1_1_16_i8_i32", b_pad)
-    self.assertNotIn("[15]", b_pad)
-    # and gets an output tile (channels x pixels): one ACCX chain per output reuses each loaded input vector
-    self.assertGreaterEqual(b_pad.count("__esp32s3_accx_zero(&"), 16)
+    # every padded tap (the edge rows and columns too) is a pointer to the input or to a block of the pad value, never a per-lane select
+    self.assertNotIn("((signed char)(-110)):", b_pad)
+    self.assertGreaterEqual(b_pad.count("(const void*)__esp32s3_pad_92"), 8)
     self.assertIn("ee.vmulas.s8.accx.ld.ip", s_chain)
-    self.assertGreaterEqual(b_chain.count("__esp32s3_dot_held_acc_s8_2((buf"), 16)
-    self.assertIn("wur.accx_0", s_chain)
-    self.assertGreaterEqual(b_chain.count("__esp32s3_qhold_2("), 2)
-    self.assertNotIn("__esp32s3_accx_zero(&_accx", b_chain)
+    self.assertEqual(b_chain.count("__esp32s3_dot_acc_s8_2(&_accx0, "), 9)
+    self.assertNotIn("__WMMA_1_1_16_i8_i32_acc(", b_chain)
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
       self.assertNotIn(bad, s_i8 + s_f32)
     # Compile every rendered kernel with any available real GCC / 32-bit freestanding cross-compiler

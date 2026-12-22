@@ -51,12 +51,17 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
         if ((size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None and
             resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= size*TC_MIN_GLOBALS.value, False)): split(0, size, AxisType.UPCAST)
       elif not tk.ren.has_local and len(tk.axes_of(reduce=True)) > 1:
-        # single-core SIMD reducing over a conv window as well as K: unroll K (up to 8) so a chain of MACs amortizes zeroing and reading the
-        # one accumulator, and upcast an output tile of 16 channels x 2x2 pixels so every loaded vector feeds several chains
-        other = [tk.rngs[a] for a in tk.upcastable_dims() if tk.rngs[a] not in rngs][:1]
-        for rng, sz in zip([rngs[2], rngs[0], rngs[1], *other], (8, 16, 2, 2)):
-          if rng.op is Ops.RANGE and (n:=int(rng.vmax)+1) > 1 and (d:=next(d for d in range(min(sz, n), 0, -1) if n % d == 0)) > 1:
+        # single-core SIMD reducing over a conv window as well as K: an output's whole sum stays in the one accumulator. Unroll K, then the
+        # window taps innermost first while an output is at most 72 MACs: the MACs over consecutive vectors of a tap are one chain
+        window = [r for r in tk.rngs if r in tk.reduce_ranges and r.axis_type is AxisType.WEAK and r is not rngs[2]
+                  and sum(r in b.src[1].ranges for b in tk.bufs) >= 2][::-1]
+        unrolled = 1
+        for rng in [rngs[2], *window]:
+          if rng.op is not Ops.RANGE or not isinstance(n:=rng.vmax+1, int) or n == 1: continue
+          if (d:=max(d for d in range(1, min(16, n)+1) if n % d == 0 and unrolled*d <= 72)) > 1:
             tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rng), (0 if d == n else d, AxisType.UPCAST)))
+          unrolled *= d
+          if d < n: break
       elif not tk.ren.has_local and rngs[2].vmax > 0: # single-core SIMD: keep 1 accumulator across K-reduce loop, unroll K
         if (size:=next(filter(lambda sz: rngs[2].src[0].divides(sz) is not None, [4,2]), None)) is not None: split(2, size, AxisType.UPCAST)
       if not tk.ren.has_local: tile_for_cache(tk)
