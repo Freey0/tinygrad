@@ -3,14 +3,16 @@ from __future__ import annotations
 import pathlib, sys
 from dataclasses import replace
 from typing import Any
+import numpy as np
 from tinygrad import Context, Tensor, dtypes
-from tinygrad.codegen import create_linear
-from tinygrad.dtype import DType
+from tinygrad.codegen import create_linear, to_program
+from tinygrad.dtype import DType, _to_np_dtype
 from tinygrad.engine.realize import link_linear
-from tinygrad.helpers import Target, round_up, unwrap
+from tinygrad.helpers import Target, dedup, round_up, unwrap
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
-from tinygrad.uop.ops import Ops, UOp
-from extra.export_model import compile_net
+from tinygrad.uop.ops import Ops, PatternMatcher, UOp, graph_rewrite
+from tinygrad.uop.symbolic import invalid_gate
+from extra.export_model import compile_net, iter_kernel_calls
 
 def ctype(dt:DType) -> str: return "float" if dt == dtypes.float32 else f"{'' if dt in dtypes.sints else 'u'}int{8*dt.itemsize}_t"
 
@@ -36,6 +38,53 @@ def _pack_tier(items:list[tuple[str, int, int, int]], budget:int) -> tuple[dict[
     else: placed[name] = ("psram", unwrap(place(psram_pool, sz, lo, hi, sys.maxsize)))
   return placed, max((b for _, b, _, _ in sram_pool), default=0), max((b for _, b, _, _ in psram_pool), default=0)
 
+pm_ungate = PatternMatcher([(invalid_gate, lambda cond,x,i: x)])
+
+def _stride(idx:UOp, r:UOp) -> int:
+  at = {x: x.const_like(0) for x in idx.ranges}
+  return int(idx.substitute(at | {r: r.const_like(1)}).ssimplify()) - int(idx.substitute(at).ssimplify())
+
+def _reading_order(body:UOp, slot:int) -> tuple[UOp, list[UOp], list[UOp]]|None:
+  """If PARAM slot is one factor of a sum: its INDEX, the axes that it has in memory, outermost first, and the order in which it should have them.
+  That is the order of the other factor, so both are read consecutively. Axes that the other one does not have (the output channels) are outermost."""
+  if len(loads:=[u for u in body.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM and u.src[0].arg.slot == slot]) != 1: return None
+  load, idx = loads[0], loads[0].src[1].get_idx()
+  def is_load(u:UOp) -> bool: return u is load or (u.op is Ops.CAST and is_load(u.src[0]))
+  sums = [u for u in body.toposort() if u.op is Ops.REDUCE and u.arg[0] is Ops.ADD]
+  muls = dedup(m for r in sums for m in r.src[0].toposort() if m.op is Ops.MUL and any(map(is_load, m.src)))
+  if len(muls) != 1 or not all(r.src[0].op is Ops.CONST for r in idx.ranges): return None
+  # every element is read by exactly one step of the loops
+  axes, size = sorted(idx.ranges, key=lambda r: -_stride(idx, r)), 1
+  if {t.pop_const(Ops.MUL)[0] for t in idx.split_uop(Ops.ADD)} != set(axes): return None
+  for r in reversed(axes):
+    if _stride(idx, r) != size: return None
+    size *= int(r.vmax) + 1
+  if size != load.src[0].max_numel(): return None
+  other = [graph_rewrite(u.src[1], pm_ungate) for f in muls[0].src if not is_load(f) for u in f.toposort() if u.op is Ops.INDEX]
+  step = {r: max((abs(_stride(i, r)) for i in other if r in i.ranges), default=0) for r in axes}
+  return load, axes, sorted(axes, key=lambda r: (step[r] != 0, -step[r]))
+
+def reorder_weights(linear:UOp, ren:ESP32S3Renderer) -> UOp:
+  """Constant factors of a sum, like the weights of a convolution, get the memory layout that their kernel reads consecutively, if that lets it
+  use the vector multiply-add."""
+  calls = list(iter_kernel_calls(linear))
+  written = {id(c.src[1].buffer.base) for c in calls if c.src[1].op is not Ops.PARAM}
+  new: dict[UOp, UOp] = {}
+  for c in calls:
+    body, args = c.body, list(c.src[1:])
+    for slot, a in enumerate(args):
+      if a.op is not Ops.BUFFER or id(a.buffer.base) in written or (found:=_reading_order(body, slot)) is None: continue
+      load, axes, order = found
+      flat = UOp.const(0, dtypes.weakint)
+      for r in order: flat = flat * r.src[0] + r
+      moved = body.substitute({load: load.src[0].index(flat.ssimplify().valid(load.src[1].get_valid()))})
+      if order == axes or "ee.vmulas" not in to_program(moved, ren).src[2].arg: continue
+      data = np.frombuffer(a.buffer.as_memoryview(), _to_np_dtype(a.dtype)).reshape([int(r.vmax) + 1 for r in axes])
+      args[slot] = Tensor(np.ascontiguousarray(data.transpose([axes.index(r) for r in order])).reshape(-1), device=a.device).realize().uop.base
+      body = moved
+    if body is not c.body: new[c] = c.replace(src=(body, *args))
+  return linear.substitute(new)
+
 _SMP_HELPER = (pathlib.Path(__file__).with_name("esp32s3_smp.h")).read_text().strip()
 
 def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budget:int=196608) -> tuple[str, str, dict[str, int]]:
@@ -56,6 +105,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
                                 for u in linear.toposort() if u.op is Ops.EXTERN and u.arg.name is None})
     linked = link_linear(linear, repl)
   ren, out_bufs = ESP32S3Renderer(Target("NULL", "ESP32S3", "xtensa-lx7-pie", props="aot=1")), [o.uop.base.buffer for o in outs]
+  linked = reorder_weights(linked, ren)
   functions, statements, bufs, weights = compile_net(linked, out_bufs, renderer=ren)
   ins, outs_n, syms = [f"input{i}" for i in range(len(inputs))], [f"output{i}" for i in range(len(out_bufs))], {}
   io_info = {**{f"input{i}": (t.nbytes(), t.dtype) for i, t in enumerate(in_ts)},

@@ -364,7 +364,13 @@ class TestESP32S3(unittest.TestCase):
       # 4) Unaligned slice view inside AOT model (NULL:ESP32S3 trace must enforce view_align=16 and copy rather than aliasing)
       wd = Tensor(rng.integers(-32, 32, (16, 32), dtype=np.int8)).realize()
       def i8slice(x:Tensor): return x[1:33].contiguous().matmul(wd.T, dtype=dtypes.int32)
+      # 5) NHWC convs with nn.Conv2d's OIHW filters, one of them depthwise: the export stores the filters in the order in which they are read
+      we, wf = [Tensor(rng.integers(-32, 32, s, dtype=np.int8)).realize() for s in ((16, 16, 2, 2), (16, 1, 3, 3))]
+      def i8conv(x:Tensor):
+        y = (x.int().permute(0, 3, 1, 2).conv2d(we, padding=1) // 512).clip(-128, 127).cast(dtypes.int8)
+        return y.int().conv2d(wf, groups=16, padding=1).permute(0, 2, 3, 1)
       cases = [
+        ("esp_conv", i8conv, rng.integers(-64, 64, (1, 6, 5, 16), dtype=np.int8), np.int32, "__esp32s3_qdotz_s8_4_16("),
         ("esp_mlp", mlp, rng.standard_normal((2, 16)).astype(np.float32), np.float32, "esp_mlp_arena"),
         ("esp_i8", i8net, rng.integers(-64, 64, (4, 32), dtype=np.int8), np.int32, "ee.vmulas.s8.accx"),
         ("esp_smp", i8smp, rng.integers(-64, 64, (64, 64), dtype=np.int8), np.int32, "xTaskCreateStaticPinnedToCore"),
