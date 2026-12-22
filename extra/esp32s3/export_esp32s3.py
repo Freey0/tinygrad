@@ -28,9 +28,13 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model") -> tuple[s
 
   fwd = f"void {model_name}_forward({', '.join([*(f'const {ctype(bufs[n][1])}* {n}' for n in ins), *(f'{ctype(dt)} {n}' for n, dt in syms.items()),
                                                 *(f'{ctype(bufs[n][1])}* {n}' for n in outs)])})"
+  # the SIMD unit ignores an address's low 4 bits: it would read an unaligned int8/int16 buffer from the 16-byte boundary below it, without a fault
+  simd = [n for n in ins + outs if bufs[n][1].itemsize < 4]
+  note = f"/* {', '.join(simd)}: must be 16-byte aligned (e.g. __attribute__((aligned(16)))), {model_name}_forward traps if not */\n" if simd else ""
+  check = f"  if (({' | '.join(f'(uintptr_t){n}' for n in simd)}) & 15u) __builtin_trap();\n" if simd else ""
   io = "".join(f"#define {pfx}_{k.upper()}_BYTES {bufs[k][0]}u\n#define {pfx}_{k.upper()}_NUMEL {bufs[k][0] // bufs[k][1].itemsize}u\n" for k in ins + outs)
   header = (f"#ifndef {pfx}_ESP32S3_H\n#define {pfx}_ESP32S3_H\n#include <stdint.h>\n#include <stddef.h>\n#define {pfx}_FLASH_WEIGHT_BYTES {flash_bytes}u\n"
-            f'#define {pfx}_SRAM_ARENA_BYTES {arena_bytes}u\n{io}#ifdef __cplusplus\nextern "C" {{\n#endif\n{fwd};\n#ifdef __cplusplus\n}}\n#endif\n#endif\n')
+            f'#define {pfx}_SRAM_ARENA_BYTES {arena_bytes}u\n{io}#ifdef __cplusplus\nextern "C" {{\n#endif\n{note}{fwd};\n#ifdef __cplusplus\n}}\n#endif\n#endif\n')
   def arg(a:str) -> str:
     if a in weights: return f"(void*)(uintptr_t){a}_flash"
     if a in offsets: return f"(void*)({model_name}_arena + {offsets[a]}u)"
@@ -41,7 +45,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model") -> tuple[s
     *(f"static const unsigned char {k}_flash[{b.nbytes}] __attribute__((aligned(16))) = {{\n{hexdump(bytes(b.as_memoryview()))}\n}};"
       for k, b in weights.items()),
     *([f"static unsigned char {model_name}_arena[{arena_bytes}] {pfx}_ARENA_ATTR __attribute__((aligned(16)));"] if arena_bytes else []),
-    f"{fwd} {{\n" + "".join(f"  {fn}({', '.join(map(arg, args))});\n" for fn, args, _, _ in statements) + "}\n"])
+    f"{fwd} {{\n{check}" + "".join(f"  {fn}({', '.join(map(arg, args))});\n" for fn, args, _, _ in statements) + "}\n"])
   return header, source, {"flash_weight_bytes": flash_bytes, "sram_arena_bytes": arena_bytes, "num_kernels": len(statements)}
 
 def export_esp32s3_component(model:Any, *inputs:Tensor, out_dir:str|pathlib.Path, model_name:str="model") -> dict[str, Any]:

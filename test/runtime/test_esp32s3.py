@@ -1,4 +1,4 @@
-import ctypes, itertools, os, pathlib, shutil, socket, struct, subprocess, tempfile, threading, time, unittest
+import ctypes, itertools, os, pathlib, shutil, socket, struct, subprocess, sys, tempfile, threading, time, unittest
 from contextlib import suppress
 from unittest.mock import patch
 import numpy as np
@@ -254,6 +254,12 @@ class TestESP32S3(unittest.TestCase):
           y_out = np.zeros(y_ref.shape, dtype=out_dt)
           fwd(x_test.ctypes.data, y_out.ctypes.data)
           np.testing.assert_allclose(y_out, y_ref, rtol=1e-4, atol=1e-4)
+          # the SIMD unit would read an unaligned int8 vector from the 16-byte boundary below it, so the forward function traps
+          call = f"import ctypes; b = ctypes.create_string_buffer(4096); a = (ctypes.addressof(b) + 15) // 16 * 16; " \
+                 f"ctypes.CDLL({str(so)!r}).{name}_forward(ctypes.c_void_p(a + %d), ctypes.c_void_p(a + 2048))"
+          aligned, unaligned = (subprocess.run([sys.executable, "-c", call % off], capture_output=True).returncode for off in (0, 4))
+          self.assertEqual((aligned, unaligned < 0), (0, x_test.dtype == np.int8))
+          self.assertEqual("must be 16-byte aligned" in info["header"].read_text(), x_test.dtype == np.int8)
 
   def test_rpc_codec_wire_protocol_and_xtensa_wrapper(self):
     # Frame sync past UART noise + CRC error check

@@ -31,6 +31,10 @@ PYTHONPATH=. python3 extra/esp32s3/export_esp32s3.py --out build_esp32s3_int8 --
 
 Drop the generated folder into your ESP-IDF project's `components/` directory and call `tiny_mlp_forward(in_ptr, out_ptr)`. To move large activation arenas into PSRAM, compile with `-DTINY_MLP_ARENA_ATTR=EXT_RAM_BSS_ATTR`.
 
+`int8`/`int16` inputs and outputs must be 16-byte aligned: declare them with `__attribute__((aligned(16)))` or allocate them with
+`heap_caps_aligned_alloc(16, ...)`. The SIMD unit reads an unaligned vector from the 16-byte boundary below it without any fault, so the forward
+function checks these pointers and traps instead of computing a wrong result. `float`/`int32` buffers only need their natural alignment.
+
 ## 3. Online Hardware Execution via Serial / USB-CDC RPC
 
 1. Build and flash the RPC firmware onto your ESP32-S3 board:
