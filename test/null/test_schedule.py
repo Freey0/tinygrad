@@ -1381,6 +1381,12 @@ class TestSchedule(unittest.TestCase):
     idx = next(u for u in linear.src[0].body.toposort() if u.op is Ops.STORE).src[0].src[1]
     self.assertEqual(sorted(t.pop_const(Ops.MUL)[1] for t in idx.split_uop(Ops.ADD) if t.pop_const(Ops.MUL)[0].op is Ops.RANGE)[:2], [1, 8])
 
+  def test_stage_dilated(self):
+    # the input of a transposed conv is stored as it is, not with the zeros between its values
+    x = Tensor.empty(3, 4, 8, 8, dtype=dtypes.int8).sum(0, dtype=dtypes.int8, keepdim=True)
+    linear, _ = check_schedule(x.int().conv_transpose2d(Tensor.empty(4, 4, 2, 2, dtype=dtypes.int8), stride=2), 2)
+    self.assertEqual(linear.src[0].src[1].max_numel(), 4*8*8)
+
   def test_softmax_backward(self):
     Tensor.manual_seed(0)
     x = Tensor.randn(4, 12, 64, 64).realize()

@@ -72,13 +72,19 @@ def call_arg(x:UOp) -> bool:
   if x.op is Ops.RANGE: return x.axis_type is AxisType.DEVICE
   return kernel_boundary(x) or ((p:=x.without_after).op in {Ops.PARAM,Ops.EXTERN} and p.arg.addrspace is AddrSpace.ALU)
 
+def is_dilated(x:UOp) -> bool:
+  # a dilation pads and then shrinks, so the value that this is a view of is smaller
+  s = x
+  while s.op in GroupOp.Movement: s = s.src[0]
+  return s.max_numel() < x.max_numel()
+
 def count_uses(tsink:UOp) -> dict[UOp, UOp]:
   uses: dict[UOp, UOp] = {tsink:tsink}
   stages: dict[UOp, UOp] = {}
   for x in reversed(tsink.toposort()):
     # a cast that keeps every value is not staged, its source is: that has the smaller dtype, and it is cast again where it is read
     if (use:=uses[x]) is SENTINEL and x.op in GroupOp.Elementwise|{Ops.REDUCE,Ops.SHRINK} and not x.is_virtual and \
-       not (x.op is Ops.CAST and can_lossless_cast(x.src[0].dtype, x.dtype)):
+       not (x.op is Ops.CAST and can_lossless_cast(x.src[0].dtype, x.dtype)) and not (x.op is Ops.SHRINK and is_dilated(x)):
       stages.setdefault(x, x.stage(arg=StageOpts(device=x.device or tsink.device, removable=True)))
     # A kernel, a movement op, or a REDUCE are all distinct uses. If a uop receives >1 distinct use, it gets staged.
     if x in stages or kernel_boundary(x) or x.op is Ops.CALL or x.op in GroupOp.Movement|{Ops.REDUCE} and use is not SENTINEL: use = x
