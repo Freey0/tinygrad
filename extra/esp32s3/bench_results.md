@@ -22,6 +22,7 @@ esp-nn 1.6.0 (`CONFIG_NN_OPTIMIZED`, bit-exact requant). Times are the sum over 
 | 10 | heuristic: when the weights (the operand only the innermost output loop indexes) exceed 32 KB, that loop is tiled (a LOOP split) and the tile loop hoisted outermost, so each weight tile is read from PSRAM once | 2581 | 1435 | 1.80x | 502 (1.90x) | 2079 (1.78x) | 1 |
 | 11 | 3x3 convs: an output's whole window (K, then the kx and ky taps, up to 72 MACs) is unrolled into ACCX, one asm chain per tap; an edge tap whose pad select negates the load's gate (`x<1` vs `0<x`) is a gated pointer too, not a per-lane select. (Step 10's 20x20x128 -> 10x10x256 k3s2 went 143 -> 75 ms, not 42 as its commit says.) | 1980 | 1435 | 1.38x | 502 (1.90x) | 1478 (1.26x) | 1 |
 | 12 | heuristic, 1x1 convs: at most 6 K vectors are unrolled with 16 output channels, so the input vectors are held in q registers for 16 one-instruction-per-MAC chains; more K is unrolled up to 16 vectors | 1849 | 1435 | 1.29x | 371 (1.40x) | 1478 (1.26x) | 1 |
+| 13 | int8 requantization rounds with `round.s` (half to even, saturating) and `clamps`, not an FPU add, `rfr` and `max` | 1767 | 1435 | 1.23x | 336 (1.27x) | 1431 (1.22x) | 1 |
 
 BEAM=2 checkpoints (same setup with `--beam 2`, `IGNORE_BEAM_CACHE=1`; search time is the whole 40-shape run on the board):
 

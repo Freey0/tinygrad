@@ -31,14 +31,15 @@ static inline float __esp32s3_rintf(float x) {
   float y = x + t;
   return __builtin_copysignf(y - t, x);
 }
-/* clamp(rint(x) + c, -128, 127), an int8 requantization: x + 1.5*2^23 rounds x half to even into the low mantissa bits, exact for
-   |x| < 2^22 and monotonic beyond, so the clamp still lands right. A negative sum (x <= -1.5*2^23) is clamped to 0 first */
+/* clamp(rint(x) + c, -128, 127) for |c| < 2^21, an int8 requantization. round.s rounds half to even and saturates, clamps r to 23 bits so + c
+   cannot wrap. Separate asms: GCC schedules other work into their latencies. Off the board, x + 1.5*2^23 rounds x into the low mantissa bits,
+   exact for |x| < 2^22 and monotonic beyond; a negative sum (x <= -1.5*2^23) is clamped to 0 first */
 static inline signed char __esp32s3_rint_s8(float x, int c) {
 #ifdef __XTENSA__
   int r;
-  float y;
-  __asm__("add.s %0, %2, %3\n\trfr %1, %0" : "=&f"(y), "=r"(r) : "f"(x), "f"(12582912.0f));
-  r = (r > 0 ? r : 0) + c - 0x4B400000;
+  __asm__("round.s %0, %1, 0" : "=r"(r) : "f"(x));
+  __asm__("clamps %0, %0, 22" : "+r"(r));
+  r += c;
   __asm__("clamps %0, %0, 7" : "+r"(r));
   return (signed char)r;
 #else
@@ -306,8 +307,8 @@ def _lower_rint(w:UOp) -> UOp|None:
   return next((UOp.native("__esp32s3_rintf({0})", dtype=dtypes.float32, fmt=True).call(m["x"]) for m in _RINT.match(w, {})), None)
 
 def _lower_rint_s8(r:UOp, c:UOp, **_) -> UOp|None:
-  # (signed char)clip(rint(x) + c, -128, 127) with rint already lowered: one FPU add and integer ops (__esp32s3_rint_s8)
-  if r.op is not Ops.CALL or r.src[0].arg.code != "__esp32s3_rintf({0})" or c.arg != int(c.arg): return None
+  # (signed char)clip(rint(x) + c, -128, 127) with rint already lowered: one FPU rounding and integer ops (__esp32s3_rint_s8)
+  if r.op is not Ops.CALL or r.src[0].arg.code != "__esp32s3_rintf({0})" or c.arg != int(c.arg) or abs(c.arg) >= 1<<21: return None
   return UOp.native(f"__esp32s3_rint_s8({{0}}, {int(c.arg)})", dtype=dtypes.int8, fmt=True).call(r.src[1])
 _ADD = UPat(Ops.ADD, dtypes.float32, src=(UPat.var("r"), UPat.cvar("c")), name="a")
 _LO = (_ADD < UPat.cvar(arg=-128.0)).where(UPat.cvar(arg=-128.0), _ADD).named("b")
