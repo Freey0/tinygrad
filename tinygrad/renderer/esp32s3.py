@@ -118,6 +118,7 @@ def _pie_lanes(kind:str, args:list[str]) -> str:
     return asm(kind, "void *o, int s", ["ee.srcmb.s8.qacc q0,%1,0", "ee.vst.128.ip q0,%0,0"], '"+r"(o)', '"r"(s)')
   # n bytes at any address: the vector from the two aligned ones that they are in, of which the second is the one with the last byte
   unaligned = ["add %{e},%0,%{e}", "ee.ld.128.usar.ip q0,%0,0", "ee.vld.128.ip q1,%{e},0", "ee.src.q q0,q0,q1"]
+  if kind == "vdup": return asm(kind, "void *o, const void *a", ["ee.vldbc.8.ip q0,%1,0", "ee.vst.128.ip q0,%0,0"], '"+r"(o), "+r"(a)')
   if kind == "vget":
     return asm(kind, "void *o, const void *a, int n", [*(x.replace("{e}", "2") for x in unaligned), "ee.vst.128.ip q0,%1,0"],
                '"+r"(a), "+r"(o), "+r"(e)').replace("{\n  ", "{\n  int e = n - 1;\n  ", 1)
@@ -137,6 +138,10 @@ def _pie_lanes(kind:str, args:list[str]) -> str:
       if i + 2 < n: lines += [f"ee.vmulas.s8.qacc.ld.xp q{i%2},%0,%2,q{i%2},q{2+i%2}", f"ee.vld.128.ip q{2+i%2},%1,16"]
       else: lines.append(f"ee.vmulas.s8.qacc q{i%2},q{2+i%2}")
     return asm(f"qtaps_{n}", "const void *a, const void *w, int s", lines, '"+r"(a), "+r"(w)', '"r"(s)')
+  if kind == "qcol":  # n values of a, s bytes apart, each times its own vector of w
+    ld = "ee.vldbc.8.xp q0,%0,%3"
+    return asm(kind, "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,16", "loopgtz %2,1f", ld,
+               "ee.vmulas.s8.qacc.ld.ip q1,%1,16,q0,q1", "1:", ld, "ee.vmulas.s8.qacc q0,q1"], '"+r"(a), "+r"(w)', '"r"(n - 1), "r"(s)')
   # qrow: n groups of g values of a, each value times its own vector of w
   g = int(args[0])
   if g == 1:
@@ -481,7 +486,9 @@ class Lanes:
       self.into(u.src[1], dst, _and(gate, u.src[0]))
       self.into(u.src[2], dst, _and(gate, u.src[0].logical_not()))
     elif _cval(u) is not None: self.call("__esp32s3_vcopy({1}, {2});", dst, self.value(u), gate=gate)
-    elif self.lane not in u.ranges: raise NoLanes("the same value for all lanes")
+    elif self.lane not in u.ranges:
+      if u.op is not Ops.INDEX or u.dtype.itemsize != 1 or u.src[1].get_valid() is not _TRUE: raise NoLanes("the same value for all lanes")
+      self.call("__esp32s3_vdup({1}, {2});", dst, u.src[0].index(u.src[1].get_idx()), gate=gate)
     elif u.op is Ops.INDEX: self.load(u, dst, gate)
     elif u.dtype != dtypes.uint8 and (m:=u.src if u.op is Ops.MAX else _min_args(u)) is not None:
       op, (a, b) = "vmax" if u.op is Ops.MAX else "vmin", m
@@ -608,14 +615,14 @@ class Lanes:
         runs = [Run(x.gate, _at(x.a.src[0], x.a.src[1] + i*x.step), _at(x.w.src[0], x.w.src[1] + i*LANES),
                     min(steps - (x.pos+i) % steps, x.n - i), x.step, x.pos+i)
                 for x in runs for i in range(x.n) if i == 0 or (x.pos + i) % steps == 0]
-      g = 1 if own else next(g for g in (16, 8, 1) if g == 1 or all(x.n % g == 0 and x.a.src[1].divides(g) is not None for x in runs))
+      g = 1 if own else next(g for g in (16, 8, 1) if g == 1 or all(x.n % g == 0 and x.step == 1 and x.a.src[1].divides(g) is not None for x in runs))
       if steps:
         total, load_add = self.temp(LANES, dtypes.int32), self.addend(rest)
         self.call("__esp32s3_zero({1}, 4);", total, gate=gate)
         self.call("__esp32s3_qinit({1});", self.packed([]), gate=gate)
       else: self.call("__esp32s3_qinit({1});", self.packed(rest), gate=gate)
       for i, x in enumerate(runs):
-        if not own: code = f"__esp32s3_qrow_{g}({{1}}, {{2}}, {x.n//g});"
+        if not own: code = f"__esp32s3_qrow_{g}({{1}}, {{2}}, {x.n//g});" if x.step == 1 else f"__esp32s3_qcol({{1}}, {{2}}, {x.n}, {x.step});"
         elif x.step % LANES == 0 and x.a.src[1].divides(LANES) is not None: code = f"__esp32s3_qtaps_{x.n}({{1}}, {{2}}, {x.step});"
         else: code = f"__esp32s3_qtapsu({{1}}, {{2}}, {x.step}, {x.n}, {{3}});"
         self.call(code, x.a, x.w, *([self.used()] if "{3}" in code else []), gate=_and(gate, x.gate), ops=2*LANES*x.n)
@@ -654,20 +661,20 @@ class Lanes:
       nonlocal key, pos, first
       at = at | self.zero
       if (la:=_load_at(a, at)) is None: return False
-      gate, buf, idx = la
+      (gate, buf, idx), by = la, 0 if own else 1
       if gate.op is not Ops.CONST or gate.val:
         if k0 is not None:
-          if k0 in gate.ranges or _stride(idx, k0) != 1: return False
+          if k0 in gate.ranges or not (by:=_stride(idx, k0) or 0) > 0: return False
           at, idx = at | {k0: k0.const_like(0)}, graph_rewrite(idx.substitute({k0: k0.const_like(0)}), sym)
         wi = graph_rewrite(w_idx.substitute(at).substitute(at), sym)
         if wi.divides(LANES) is None: raise NoLanes("w is not aligned")
         (root, off), (w_root, w_off) = [(None, int(x.val)) if x.op is Ops.CONST else (x.pop_const()[0], int(x.pop_const()[1])) for x in (idx, wi)]
         step = int(off) - first
         if ret and key == (gate, buf, root, w_root, w_off - ret[-1].n*LANES) and \
-           (step == ret[-1].n*ret[-1].step or (own and ret[-1].n == 1)):
+           ((step == ret[-1].n*ret[-1].step and (own or by == ret[-1].step)) or (own and ret[-1].n == 1)):
           ret[-1] = ret[-1]._replace(n=ret[-1].n + n, step=step if own and ret[-1].n == 1 else ret[-1].step)
         else:
-          ret.append(Run(gate, buf.index(idx), w.src[0].index(wi), n, 0 if own else 1, pos))
+          ret.append(Run(gate, buf.index(idx), w.src[0].index(wi), n, by, pos))
           key, first = (gate, buf, root, w_root, w_off), int(off)
       pos += n
       return True
@@ -748,7 +755,7 @@ def _helper_def(name:str, mock:bool) -> str:
   kind, *args = name.split("_")
   if kind == "qld": return _pie_qld(int(args[0]), int(args[1]))
   if kind in ("qdot", "qdotz"): return _pie_qdot(kind, args[0], int(args[1]), int(args[2]), mock)
-  if kind in ("qinit", "qout", "qtaps", "qtapsu", "qrow", "vget", *_VECTOR_OPS): return _pie_lanes(kind, args)
+  if kind in ("qinit", "qout", "qtaps", "qtapsu", "qrow", "qcol", "vget", "vdup", *_VECTOR_OPS): return _pie_lanes(kind, args)
   if kind == "rint": return _rint_clamp_def(args[0], *[int(a.replace("m", "-")) for a in args[1:]])
   return _cdef(kind.upper(), *_HELPERS[kind])
 

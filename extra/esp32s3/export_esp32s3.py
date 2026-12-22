@@ -234,6 +234,42 @@ def reorder_weights(linear:UOp, ren:ESP32S3Renderer) -> UOp:
     if body is not c.body: new[c] = c.replace(src=(body, *args))
   return linear.substitute(new)
 
+PACK_READS = 8  # storing a factor is worth it if every value is read more often than this
+
+def pack_factors(linear:UOp, ren:ESP32S3Renderer) -> UOp:
+  """Data times data, like in an attention: a factor that is read again and again is stored in the layout that weights have, 16 consecutive values
+  for the output lanes, by a kernel of its own before. As it is, its values are far apart: they leave the cache before they are read again"""
+  ret: list[UOp] = []
+  written = {id(c.src[1].buffer.base) for c in iter_kernel_calls(linear) if c.src[1].op is Ops.BUFFER}
+  def is_data(a:UOp) -> bool: return a.op is not Ops.BUFFER or id(a.buffer.base) in written
+  for c in linear.src:
+    if c.op is Ops.CALL and c.body.op is Ops.SINK and (found:=_single_store(c.body)) is not None:
+      lanes = [r for r in found[0].src[1:] if abs(_stride(found[2], r)) == 1 and r.vmax >= LANES]
+      for red in [u for u in c.body.toposort() if u.op is Ops.REDUCE and u.arg[0] is Ops.ADD and u.src[0].op is Ops.MUL]:
+        if len(lanes) != 1 or not all(r.op is Ops.RANGE and r.src[0].op is Ops.CONST for r in red.src[1:]): continue
+        for f in [u.src[0] if u.op is Ops.CAST else u for u in red.src[0].src]:
+          uops, axes, o = f.toposort(), list(f.ranges), lanes[0]
+          params, inner = [u for u in uops if u.op is Ops.PARAM], [r for r in axes if r in red.src[1:]]
+          if f.dtype != dtypes.int8 or o not in axes or not inner or not all(r.src[0].op is Ops.CONST for r in axes): continue
+          if any(u.op is Ops.REDUCE for u in uops) or not any(is_data(c.src[1+u.arg.slot]) for u in params): continue
+          reads = prod(int(r.vmax) + 1 for r in [*found[0].src[1:], *red.src[1:]]) // prod(int(r.vmax) + 1 for r in axes)
+          if reads < PACK_READS or (f.op is Ops.INDEX and [_stride(f.src[1].get_idx(), r) for r in (o, inner[-1])] == [1, LANES]): continue
+          flat, size = UOp.const(0, dtypes.weakint), 1
+          for e, n in [*[(r, int(r.vmax) + 1) for r in axes if r not in (o, *inner)], (o // LANES, round_up(int(o.vmax) + 1, LANES) // LANES),
+                       *[(r, int(r.vmax) + 1) for r in inner], (o % LANES, LANES)]: flat, size = flat * n + e, size * n
+          def param(i:int) -> UOp: return params[0].replace(src=(params[0].src[0].const_like(size), *params[0].src[1:]),
+                                                            arg=replace(params[0].arg, slot=i, dtype=dtypes.int8)).index(flat.ssimplify())
+          body = c.body.substitute({f: param(slot:=len(c.src) - 1)}, walk=True)
+          # the vector code never reads single values of it
+          if "s8.qacc" not in (code:=to_program(body, ren).src[2].arg) or f"(*(data{slot}_" in code: continue
+          store = param(0).store(f.substitute({p: p.replace(arg=replace(p.arg, slot=i+1)) for i, p in enumerate(params)}, walk=True))
+          buf = UOp.new_buffer(c.src[1].device, size, dtypes.int8)
+          ret.append(c.replace(src=(c.body.replace(src=(store.end(*axes),)), buf, *[c.src[1+p.arg.slot] for p in params])))
+          c = c.replace(src=(body, *c.src[1:], buf))
+          break
+    ret.append(c)
+  return linear.replace(src=tuple(ret))
+
 def _const_data(a:UOp, written:set[int]) -> np.ndarray|None:
   if a.op is not Ops.BUFFER or id(a.buffer.base) in written: return None
   return np.frombuffer(a.buffer.as_memoryview(), _to_np_dtype(a.dtype)).astype(np.int64)
@@ -357,7 +393,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
                                 for u in linear.toposort() if u.op is Ops.EXTERN and u.arg.name is None})
     linked = link_linear(linear, repl)
   ren, out_bufs = ESP32S3Renderer(Target("NULL", "ESP32S3", "xtensa-lx7-pie", props="aot=1")), [o.uop.base.buffer for o in outs]
-  linked = reorder_weights(pad_vectors(state_narrow_sums(split_concats(fuse_elementwise(linked, out_bufs)))), ren)
+  linked = pack_factors(reorder_weights(pad_vectors(state_narrow_sums(split_concats(fuse_elementwise(linked, out_bufs)))), ren), ren)
   functions, statements, bufs, weights = compile_net(linked, out_bufs, renderer=ren)
   ins, outs_n, syms = [f"input{i}" for i in range(len(inputs))], [f"output{i}" for i in range(len(out_bufs))], {}
   io_info = {**{f"input{i}": (t.nbytes(), t.dtype) for i, t in enumerate(in_ts)},
