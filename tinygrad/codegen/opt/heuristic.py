@@ -62,8 +62,13 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
             tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rng), (0 if d == n else d, AxisType.UPCAST)))
           unrolled *= d
           if d < n: break
-      elif not tk.ren.has_local and rngs[2].vmax > 0: # single-core SIMD: keep 1 accumulator across K-reduce loop, unroll K
-        if (size:=next(filter(lambda sz: rngs[2].src[0].divides(sz) is not None, [4,2]), None)) is not None: split(2, size, AxisType.UPCAST)
+      elif not tk.ren.has_local and rngs[2].vmax > 0 and isinstance(n:=rngs[2].vmax+1, int):
+        # single-core SIMD over K only (a 1x1 conv): at most 6 K vectors are unrolled with 16 output channels, so the input vectors are held
+        # in q registers once for 16 chains of one MAC instruction each; more are unrolled up to 16 (one accumulator across the K loop)
+        if n <= 6 and rngs[0].op is Ops.RANGE and (rngs[0].vmax+1) % 16 == 0:
+          split(2, n, AxisType.UPCAST)
+          split(0, 16, AxisType.UPCAST)
+        elif (size:=max(d for d in range(1, 17) if n % d == 0)) > 1: split(2, size, AxisType.UPCAST)
       if not tk.ren.has_local: tile_for_cache(tk)
       else: # attempt to upcast M, N, local N
         for i in [1,0]:

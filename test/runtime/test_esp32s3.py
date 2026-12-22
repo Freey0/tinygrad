@@ -99,7 +99,7 @@ class TestESP32S3(unittest.TestCase):
   def test_codegen_pie_freestanding_and_gcc(self):
     with Context(DEV="NULL:ESP32S3"):
       s_i8 = self._render(E(8, 32).matmul(E(32, 12), dtype=dtypes.int32))
-      s_gemv = self._render(E(128).matmul(E(128, 128).T, dtype=dtypes.int32))
+      s_gemv = self._render(E(512).matmul(E(128, 512).T, dtype=dtypes.int32))
       s_fc32 = self._render(E(1, 32).matmul(E(12, 32).T, dtype=dtypes.int32))
       # Fused multi-reduce PW2 + GAP: inner reduceop[1] should match PIE TC + hoisted ACCX
       s_pw_gap = self._render(E(64, 32).matmul(E(32, 32).T, dtype=dtypes.int32).sum(axis=0))
@@ -119,7 +119,7 @@ class TestESP32S3(unittest.TestCase):
     self.assertIn("__WMMA_1_1_16_i8_i32", b_i8)
     for src in (s_i8, s_i16): self.assertIn("vector_size(16)", src)
     # GEMV and PW+GAP keep their register accumulator in ACCX (each unrolled K step one chain adding into it), the K=32 FC is one asm chain
-    for tok in ("__esp32s3_accx_zero(", "__esp32s3_dot_acc_s8_4(", "__esp32s3_accx_read("): self.assertIn(tok, kernel_body(s_gemv))
+    for tok in ("__esp32s3_accx_zero(", "__esp32s3_dot_acc_s8_16(", "__esp32s3_accx_read("): self.assertIn(tok, kernel_body(s_gemv))
     self.assertIn("__esp32s3_dot_s8_2(", kernel_body(s_fc32))
     for tok in ("__esp32s3_accx_zero(", "__esp32s3_dot_acc_s8_2(", "__esp32s3_accx_read("): self.assertIn(tok, kernel_body(s_pw_gap))
     self.assertIn("__WMMA_1_1_8_i16_i32", b_i16)
