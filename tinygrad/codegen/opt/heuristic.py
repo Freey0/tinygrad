@@ -2,6 +2,7 @@ import itertools
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.helpers import getenv, DEBUG, prod, TC_OPT, TC_SELECT, TC_MIN_GLOBALS, USE_TC, IMAGE
 from tinygrad.uop.ops import Ops, UOp, resolve, AxisType
+from tinygrad.dtype import dtypes
 from tinygrad.codegen.late.coalesce import image_valid_dims
 from tinygrad.codegen.opt.postrange import Scheduler
 
@@ -17,6 +18,9 @@ def tile_for_cache(k:Scheduler, budget:int=32768) -> None:
   pos = [k.rngs.index(r) for r in outer]
   if tile > 1: k.apply_opt(Opt(OptOps.SPLIT, pos[-1], (tile, AxisType.LOOP)))
   for a, b in reversed(list(zip(pos, pos[1:]))): k.apply_opt(Opt(OptOps.SWAP, a, b))
+
+def consecutive(b:UOp, rngs:list[UOp]) -> bool:  # if one of the ranges steps the INDEX by a single element
+  return any(t in rngs for t in b.src[1].get_idx().split_uop(Ops.ADD))
 
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # first try the tensor cores
@@ -51,19 +55,23 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
         if ((size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None and
             resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= size*TC_MIN_GLOBALS.value, False)): split(0, size, AxisType.UPCAST)
       elif not tk.ren.has_local:
-        # single-core SIMD: up to 16 outputs (a conv's channels) reduce at once, over the same vectors of the other operand, which stay in
+        # single-core SIMD: up to 16 outputs (a conv's channels) reduce at once, over the same int8 vectors of the other operand, which stay in
         # registers. Unroll K, then a conv's window taps innermost first, to at most 24 vectors: the more of them, the fewer times the
-        # accumulators are loaded and stored
+        # accumulators are loaded and stored. Vectors gathered value by value (a matmul's columns) gain nothing from either, only code size
+        lanes = [r for r in tk.rngs if r.axis_type is AxisType.UPCAST]
+        operands = [b for b in tk.bufs if any(r in b.src[1].ranges for r in lanes)]
+        most = 24 if (vectors:=all(consecutive(b, lanes) for b in operands)) else 4
         window = [r for r in tk.rngs if r in tk.reduce_ranges and r.axis_type is AxisType.WEAK and r is not rngs[2]
                   and sum(r in b.src[1].ranges for b in tk.bufs) >= 2][::-1]
         def factor(rng:UOp, most:int) -> int: return max(d for d in range(1, most+1) if n % d == 0) if isinstance(n:=rng.vmax+1, int) else 1
         unrolled = 1
         for rng in [rngs[2], *window]:
           if rng.op is not Ops.RANGE or rng.vmax == 0: continue
-          if (d:=factor(rng, 24//unrolled)) > 1: tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rng), (d, AxisType.UPCAST)))
+          if (d:=factor(rng, most//unrolled)) > 1: tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rng), (d, AxisType.UPCAST)))
           unrolled *= d
           if d <= rng.vmax: break
-        if rngs[0].op is Ops.RANGE and (d:=factor(rngs[0], 16)) > 1: split(0, d, AxisType.UPCAST)
+        if vectors and all(b.dtype == dtypes.int8 for b in operands) and rngs[0].op is Ops.RANGE and (d:=factor(rngs[0], 16)) > 1:
+          split(0, d, AxisType.UPCAST)
       if not tk.ren.has_local: tile_for_cache(tk)
       else: # attempt to upcast M, N, local N
         for i in [1,0]:
@@ -76,16 +84,18 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # make a copy so it does not mutate the input
   k = k.copy()
 
-  # single-core SIMD, a sum of 1 to 2 tensor core vectors of values over more than one axis (a first layer's 3x3 window of 3 channels has 27):
-  # unroll all of it, for up to 16 outputs at once
+  # single-core SIMD, a sum of 1 to 2 tensor core vectors of int8 products, one operand's consecutive in memory for each output (a first layer's
+  # 3x3 filters over 3 channels, 27 values): unroll all of it, for up to 16 outputs at once
   reduce_axes = k.axes_of(AxisType.WEAK, reduce=True)
-  if not k.ren.has_local and k.reduceop is not None and isinstance(n:=prod(k.full_shape[i] for i in reduce_axes), int):
+  outer = [i for i in k.axes_of(AxisType.WEAK) if i not in reduce_axes and isinstance(k.full_shape[i], int)]
+  if not k.ren.has_local and k.reduceop is not None and outer and isinstance(n:=prod(k.full_shape[i] for i in reduce_axes), int):
     mul = k.reduceop.src[0].src[0] if k.reduceop.src[0].op is Ops.CAST else k.reduceop.src[0]
-    if mul.op is Ops.MUL and any(tc.dtype_in == mul.dtype and tc.dims[2] <= n <= 2*tc.dims[2] for tc in k.ren.tensor_cores):
-      outer = [i for i in k.axes_of(AxisType.WEAK) if i not in reduce_axes and isinstance(k.full_shape[i], int)]
+    summed, out = [k.rngs[i] for i in reduce_axes], k.rngs[outer[-1]]
+    rows = [b for b in k.bufs if out in b.src[1].ranges and any(r in b.src[1].ranges for r in summed)]
+    if mul.op is Ops.MUL and mul.dtype == dtypes.int8 and len(rows) == 1 and consecutive(rows[0], summed) and \
+       any(tc.dtype_in == mul.dtype and tc.dims[2] <= n <= 2*tc.dims[2] for tc in k.ren.tensor_cores):
       for i in reduce_axes[::-1]: k.apply_opt(Opt(OptOps.SPLIT, i, (0, AxisType.UPCAST)))
-      if outer and (d:=max(d for d in range(1, 17) if k.full_shape[outer[-1]] % d == 0)) > 1:
-        k.apply_opt(Opt(OptOps.SPLIT, outer[-1], (d, AxisType.UPCAST)))
+      if (d:=max(d for d in range(1, 17) if (out.vmax+1) % d == 0)) > 1: k.apply_opt(Opt(OptOps.SPLIT, outer[-1], (d, AxisType.UPCAST)))
       return k
 
   # upcast float4 images, this must be early so we don't accidentally add locals before the upcast

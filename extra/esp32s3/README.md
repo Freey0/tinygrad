@@ -2,7 +2,7 @@
 
 Full tinygrad support for Espressif **ESP32-S3** (dual-core 32-bit Xtensa LX7, single-precision FPU, 128-bit PIE SIMD):
 
-- **Dedicated `ESP32S3Renderer`** (`tinygrad/renderer/cstyle.py`):
+- **Dedicated `ESP32S3Renderer`** (`tinygrad/renderer/esp32s3.py`):
   - Compatible with `xtensa-esp32s3-elf-gcc` (GCC `vector_size`, union bitcast, ILP32-safe literals, zero `libm` / freestanding `__esp32s3_truncf`).
   - Automatic tinygrad dtype/op decomposition for unsupported hardware types (`fp8`, `bf16`, `fp16`, `int64`/`uint64`, `exp2`, `log2`, `sin`, `sqrt`).
   - Native **PIE 128-bit SIMD** mapped directly onto tinygrad `TensorCore` / `WMMA`:

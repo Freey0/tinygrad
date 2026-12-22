@@ -235,7 +235,8 @@ def _pie_rewrite(uops:list[UOp], render_type:Callable[[UOp], str]) -> list[UOp]:
       if len(r) == 1: place[r[0]] = [(mac(r[0], acc), r[0])]
       else:
         drop(*r)
-        place[max(r, key=pos.__getitem__)] = [(call(f"__esp32s3_dot_acc_s8_{len(r)}({{0}}, {{1}}, {{2}});", acc, ptr[r[0].src[0]], ptr[r[0].src[1]]), None)]
+        place[max(r, key=pos.__getitem__)] = [
+          (call(f"__esp32s3_dot_acc_s8_{len(r)}({{0}}, {{1}}, {{2}});", acc, ptr[r[0].src[0]], ptr[r[0].src[1]]), None)]
         acc_chains.append(len(r))
 
   # sums over the same vectors of one operand (output channels over one window of the input) are one group of rows, rendered at once at its last
@@ -407,7 +408,8 @@ def _pie_rewrite(uops:list[UOp], render_type:Callable[[UOp], str]) -> list[UOp]:
   if gated:
     words = 4*max([1, *acc_chains, *(n for n,_ in chains.values())])  # a chain's pointer walks n vectors of the constant
     prologue += [(call(f"unsigned int __esp32s3_pad_{pv:02x}[{words}] __attribute__((aligned(16))); for (int _i = 0; _i < {words}; _i++) "
-                       f"((volatile unsigned int *)__esp32s3_pad_{pv:02x})[_i] = 0x{pv*0x01010101:08x}u;"), None) for pv in sorted(set(gated.values()))]
+                       f"((volatile unsigned int *)__esp32s3_pad_{pv:02x})[_i] = 0x{pv*0x01010101:08x}u;"), None)
+                 for pv in sorted(set(gated.values()))]
   if prologue:  # before the first loop
     first = next(u for u in uops if u.op is Ops.RANGE or u in gated or len(place.get(u, [])) > 1)
     place[first] = prologue + place.get(first, [(first, first)])

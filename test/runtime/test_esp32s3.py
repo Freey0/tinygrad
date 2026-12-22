@@ -135,12 +135,14 @@ class TestESP32S3(unittest.TestCase):
     self.assertIn("__WMMA_1_1_16_i8_i32", b_pad)
     # every padded tap (the edge rows and columns too) is a pointer to the input or to a block of the pad value, never a per-lane select
     self.assertNotIn("((signed char)(-110)):", b_pad)
-    self.assertGreaterEqual(b_pad.count("(const void*)__esp32s3_pad_92"), 8)
+    self.assertGreaterEqual(b_pad.count("(const void*)__esp32s3_pad_92"), 2)
     self.assertIn("ee.vmulas.s8.accx.ld.ip", s_chain)
     self.assertEqual((b_chain.count("__esp32s3_qdotz_6_8("), b_chain.count("__esp32s3_qdot_6_8("), b_chain.count("__esp32s3_qld_")), (1, 2, 9))
     self.assertNotIn("__WMMA_1_1_16_i8_i32", b_chain)
     self.assertEqual(kernel_body(s_first).count("__esp32s3_pack(_r0, data2_864, 32, 27, 32);"), 1)
     self.assertIn("__esp32s3_qdotz_2_16(", kernel_body(s_first))
+    # a matmul's columns are gathered value by value, and no int16 rows share registers: not unrolled for 16 outputs, the code would not fit
+    for s_strided in (s_i8, s_i16): self.assertNotIn("_accx1", kernel_body(s_strided))
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
       self.assertNotIn(bad, s_i8 + s_f32)
     # Compile every rendered kernel with any available real GCC / 32-bit freestanding cross-compiler
