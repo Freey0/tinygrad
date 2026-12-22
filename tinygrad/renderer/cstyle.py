@@ -635,15 +635,14 @@ class QCOMCLRenderer(OpenCLRenderer):
 
 # ***** Espressif ESP32-S3: Xtensa LX7 with the PIE 128-bit SIMD unit, whose MACs sum into its one 40-bit accumulator ACCX *****
 
-# every kernel has these, an unused static inline function compiles to nothing. -nostdlib: no libm, so trunc and round are bit and FPU tricks
+# every kernel has these, an unused static inline function compiles to nothing. -nostdlib: no libm, so trunc and round are bit and FPU tricks.
+# Built for the board (__XTENSA__) the helpers are PIE asm, anywhere else (the simulator) portable C
 ESP32S3_PRELUDE = r"""#ifndef TINYGRAD_ESP32S3
 #define TINYGRAD_ESP32S3
-#if defined(__XTENSA__) && !defined(ESP32S3_NO_PIE)
-#define TINYGRAD_PIE
-#endif
 static inline float __esp32s3_truncf(float x) {
   union { float f; unsigned int u; } v = { x }; int e = (int)((v.u >> 23) & 0xFFu) - 127;
-  if (e >= 23) return x; if (e < 0) { v.u &= 0x80000000u; return v.f; }
+  if (e >= 23) return x;
+  if (e < 0) { v.u &= 0x80000000u; return v.f; }
   v.u &= ~(0x7FFFFFu >> e); return v.f;
 }
 /* round half to even with the FPU's IEEE rounding: adding +-2^23 rounds the fraction away (exact for |x| < 2^23), larger |x|, inf and nan
@@ -663,7 +662,7 @@ static inline int __esp32s3_dot_s8(const void *a, const void *b, int n) {
   for (int i = 0; i < n; i++) r += pa[i] * pb[i];
   return r;
 }
-#ifdef TINYGRAD_PIE
+#ifdef __XTENSA__
 static inline void __esp32s3_accx_zero(int *s) { (void)s; __asm__ volatile("ee.zero.accx"); }
 static inline int __esp32s3_accx_read(int *s) { (void)s; int r; __asm__ volatile("rur.accx_0 %0" : "=r"(r)); return r; }
 #else
@@ -673,7 +672,7 @@ static inline int __esp32s3_accx_read(int *s) { return *s; }
 """
 # a WMMA is one 16-byte MAC into ACCX: _acc adds to an ACCX sum held across calls, the plain one is a whole dot product
 ESP32S3_PRELUDE += "".join(Template(r"""static inline void __${name}_acc(int *s, const void *a, const void *b) {
-#ifdef TINYGRAD_PIE
+#ifdef __XTENSA__
   (void)s;
   __asm__ volatile("ee.vld.128.ip q0,%0,0\nee.vld.128.ip q1,%1,0\nee.vmulas.s${bits}.accx q0,q1\n"
                    :: "r"(a), "r"(b), "m"(*(const char (*)[16])a), "m"(*(const char (*)[16])b));
@@ -694,7 +693,7 @@ static inline int __${name}(const void *a, const void *b, int c) {
 # dot_held_acc_s8_n adds into *acc: ACCX starts from it (zeroed first: wur.accx_0 sets only the low 32 bits) and is stored back.
 _PIE_DOTS = Template(r"""#ifndef TINYGRAD_ESP32S3_DOT_$n
 #define TINYGRAD_ESP32S3_DOT_$n
-#ifdef TINYGRAD_PIE
+#ifdef __XTENSA__
 static inline int __esp32s3_dot_s8_$n(const void *a, const void *b) {
   int r;
   __asm__ volatile("$dot" : [r]"=r"(r), [a]"+r"(a), [b]"+r"(b) : "m"(*(const char (*)[$nb])a), "m"(*(const char (*)[$nb])b));
@@ -903,7 +902,6 @@ class ESP32S3Renderer(ClangRenderer):
   beam_loop_div = 8  # a 240 MHz core runs every BEAM candidate: time an eighth of the outermost loop
   vec_widths = {dtypes.int8: (16, 8, 4, 2), dtypes.uint8: (16, 8, 4, 2), dtypes.int16: (8, 4, 2), dtypes.uint16: (8, 4, 2)}
   tensor_cores = tc.esp32s3
-  barrier = {**CStyleLanguage.barrier, None: "__sync_synchronize();", "system": "__sync_synchronize();"}
   code_for_op = {k:v for k,v in ClangRenderer.code_for_op.items() if k is not Ops.SQRT} | {Ops.TRUNC: lambda x,dtype: f"__esp32s3_truncf({x})"}
   extra_matcher = pm_narrow_uint + PatternMatcher([
     (UPat(Ops.WHERE, dtypes.float32, src=(UPat(Ops.CMPEQ), UPat(Ops.WHERE), UPat(Ops.WHERE)), name="w"), _lower_rint)])
@@ -917,10 +915,9 @@ class ESP32S3Renderer(ClangRenderer):
   def supported_dtypes(self):
     return Renderer.supported_dtypes(self) - {*dtypes.fp8s, dtypes.bfloat16, dtypes.half, dtypes.double, dtypes.long, dtypes.ulong}
 
-  def render_vector_prefix(self, dt:DType, count:int) -> str:
+  def render_vector_prefix(self, dt:DType, count:int) -> str:  # gcc has no ext_vector_type
     vec = self._render_dtype(dt, count, AddrSpace.REG)
-    return (f"#ifndef TINYGRAD_VEC_{vec}\n#define TINYGRAD_VEC_{vec}\n"
-            f"typedef {self.render_dtype(dt)} {vec} __attribute__((aligned({dt.itemsize}), vector_size({dt.itemsize * count})));\n#endif")
+    return f"typedef {self.render_dtype(dt)} {vec} __attribute__((aligned({dt.itemsize}), vector_size({dt.itemsize*count})));"
 
   def render_index(self, x:UOp, buf:UOp, idx:UOp):
     return self[buf] if (buf.addrspace == AddrSpace.ALU or buf.op is Ops.CALL) and buf.max_numel() == 1 else super().render_index(x, buf, idx)
