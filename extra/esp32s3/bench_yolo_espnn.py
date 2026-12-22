@@ -86,7 +86,7 @@ def bench_layer(L:tuple[int, ...], count:int, rng:np.random.Generator, iters:int
     rpc.write(yb.ref, 0, b"\x5a" * oh * ow * co)
     resp = rpc.call(CMD_NN_CONV, NN_CONV_REQ.pack(xb.ref, wb.ref, *ids, yb.ref, h, w, ci, oh, ow, co, k, k, st, st, pd, pd,
                                                   -in_zp, out_zp, -128, 127, iters, int(dual)))
-    scratch, _, _, n = NN_CONV_RESP.unpack(resp[:NN_CONV_RESP.size])
+    scratch, scratch_int, _, n = NN_CONV_RESP.unpack(resp[:NN_CONV_RESP.size])
     nn_times = struct.unpack(f"<{n}I", resp[NN_CONV_RESP.size:])
     nn_out = np.frombuffer(rpc.read(yb.ref, 0, oh * ow * co), dtype=np.int8)
   finally:
@@ -97,18 +97,21 @@ def bench_layer(L:tuple[int, ...], count:int, rng:np.random.Generator, iters:int
     "tinygrad_us": float(min(tg_times[1:] or tg_times)), "espnn_us": float(min(nn_times[1:] or nn_times)),
     "tinygrad_maxdiff": int(np.abs(tg_out.astype(np.int32) - ref).max()),
     "espnn_maxdiff": int(np.abs(nn_out.reshape(ref.shape).astype(np.int32) - ref).max()),
-    "mem": "".join("I" if 0x3FC00000 <= b.addr < 0x3FD00000 else "P" for b in (xb, wb, yb)), "espnn_scratch": scratch,
+    "mem": "".join("I" if 0x3FC00000 <= b.addr < 0x3FD00000 else "P" for b in (xb, wb, yb)),
+    "espnn_scratch": scratch, "espnn_scratch_internal": bool(scratch_int),
   }
 
 def main():
   ap = argparse.ArgumentParser(description=__doc__)
   for k, d in dict(variant="n", imgsz=320, iters=5, beam=0, mem="psram", dual_core=False, only="", seed=0, json="").items():
-    kw: dict = {"action": "store_true"} if d is False else {"default": d, "type": type(d)} | ({"choices": ("psram", "auto")} if k == "mem" else {})
+    choices = {"choices": ("psram", "auto", "hybrid")} if k == "mem" else {}
+    kw: dict = {"action": "store_true"} if d is False else {"default": d, "type": type(d)} | choices
     ap.add_argument(f"--{k.replace('_', '-')}", **kw)
   args, dev = ap.parse_args(), Device.DEFAULT
   if not dev.startswith("ESP32S3") or getattr(Device[dev], "rpc", None) is None: sys.exit("run: DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodemXXXX")
   rpc = Device[dev].rpc
   Device[dev].data_caps = CAP_PSRAM if args.mem == "psram" else CAP_DATA
+  Device[dev].sram_max = 131072 if args.mem == "hybrid" else 0
   try: info = rpc.call(CMD_NN_INFO).decode()
   except RuntimeError as e: sys.exit(f"esp-nn unavailable ({e}): flash extra/esp32s3/espnn_bench first")
 
@@ -118,7 +121,8 @@ def main():
   layers = yolov8_conv_layers(args.variant, args.imgsz)
   uniq = Counter(layers)
   todo = [(L, n) for L, n in uniq.items() if re.search(args.only, layer_info(L)[3])]
-  hdr = f"{'layer':42s} {'n':>2s} {'MMAC':>6s} | {'tinygrad ms':>11s} {'GMAC/s':>6s} | {'esp-nn ms':>9s} {'GMAC/s':>6s} | {'nn/tg':>6s} | mem diff k"
+  hdr = (f"{'layer':42s} {'n':>2s} {'MMAC':>6s} | {'tinygrad ms':>11s} {'GMAC/s':>6s} | "
+         f"{'esp-nn ms':>9s} {'GMAC/s':>6s} | {'nn/tg':>6s} | mem/s diff k")
   print(f"board: {mhz} MHz, free SRAM {sram//1024} KB, PSRAM {psram//1024} KB, IRAM pool {iram//1024} KB | {info} version={ver}\n"
         f"YOLOv8{args.variant} @ {args.imgsz}: {len(layers)} conv layers, {len(uniq)} shapes, {sum(layer_info(L)[2] for L in layers)/1e9:.3f} GMAC; "
         f"running {len(todo)} shapes, BEAM={args.beam}, esp-nn {'2' if args.dual_core else '1'} core, tensors in {args.mem}\n\n{hdr}\n{'-'*len(hdr)}")
@@ -134,8 +138,9 @@ def main():
     runtime_cache.clear()
     gc.collect()
     Device[dev].allocator.free_cache()
+    scr = "I" if r["espnn_scratch_internal"] else "P"
     print(fmt(r["layer"], n, r["macs"], r["tinygrad_us"], r["espnn_us"],
-              f" | {r['mem']:3s} {r['tinygrad_maxdiff']:>3d},{r['espnn_maxdiff']:<3d} {r['kernels']}"), flush=True)
+              f" | {r['mem']:3s}/{scr} {r['tinygrad_maxdiff']:>3d},{r['espnn_maxdiff']:<3d} {r['kernels']}"), flush=True)
 
   tg, nn, macs = (sum(r[k]*r["count"] for r in results) for k in ("tinygrad_us", "espnn_us", "macs"))
   tot = fmt("total (all layers, weighted by count)", sum(r["count"] for r in results), macs, tg, nn, dp=1)

@@ -92,14 +92,15 @@ def _run(cmd:list[str], src:str|None=None) -> bytes:
   return pathlib.Path(cmd[-1]).read_bytes()
 
 @functools.lru_cache(maxsize=64)
-def _xtensa_flat(obj:bytes, addr:int) -> bytes:
+def _xtensa_flat(obj:bytes, addr:int) -> tuple[bytes, int]:
   gcc = unwrap(_xtensa_gcc())
   with tempfile.TemporaryDirectory() as td:
     pathlib.Path(f"{td}/k.o").write_bytes(obj)
-    pathlib.Path(f"{td}/k.ld").write_text(f"ENTRY(__tiny_entry)\nSECTIONS {{ . = 0x{addr:08x}; .text : {{ *(.text.entry) *(.literal*) *(.text*) "
+    pathlib.Path(f"{td}/k.ld").write_text(f"ENTRY(__tiny_entry)\nSECTIONS {{ . = 0x{addr:08x}; .text : {{ *(.literal*) *(.text.entry) *(.text*) "
                                           "*(.rodata*) } /DISCARD/ : { *(.comment) *(.xtensa.info) *(.xt.*) } }\n")
-    _run([gcc, "-nostdlib", f"-T{td}/k.ld", "-Wl,--gc-sections", f"{td}/k.o", "-lgcc", "-o", f"{td}/k.elf"])
-    return _run([gcc.rsplit("gcc", 1)[0] + "objcopy", "-O", "binary", f"{td}/k.elf", f"{td}/k.bin"])
+    elf = _run([gcc, "-nostdlib", f"-T{td}/k.ld", "-Wl,--gc-sections", f"{td}/k.o", "-lgcc", "-o", f"{td}/k.elf"])
+    entry_off = struct.unpack_from("<I", elf, 24)[0] - addr
+    return _run([gcc.rsplit("gcc", 1)[0] + "objcopy", "-O", "binary", f"{td}/k.elf", f"{td}/k.bin"]), entry_off
 
 class ESP32S3Compiler(Compiler):
   def __init__(self, board:bool):
@@ -130,7 +131,8 @@ class ESP32S3SimProgram(Program['ESP32S3Device']):
 
 class ESP32S3RPCAllocator(Allocator['ESP32S3Device']):
   def _alloc(self, sz:int, options:BufferSpec):
-    return BufferStorage(ESP32S3Buf(*unwrap(self.dev.rpc).alloc(max(round_up(sz, 16), 16), self.dev.data_caps), 0))
+    caps = CAP_PSRAM if self.dev.data_caps == CAP_PSRAM or (self.dev.sram_max and sz > self.dev.sram_max) else self.dev.data_caps
+    return BufferStorage(ESP32S3Buf(*unwrap(self.dev.rpc).alloc(max(round_up(sz, 16), 16), caps), 0))
   def _free(self, s:BufferStorage, options:BufferSpec):
     if self.dev.rpc is not None: self.dev.rpc.free(s.buf.ref)
   def _copyin(self, dest:ESP32S3Buf, src:memoryview): unwrap(self.dev.rpc).write(dest.ref, dest.offset, src)
@@ -143,9 +145,10 @@ class ESP32S3RPCProgram(Program['ESP32S3Device']):
     rpc = unwrap(dev.rpc)
     try:
       probe = dev.exec_addr
-      blob = _xtensa_flat(obj.lib, probe)
+      blob, self.entry_off = _xtensa_flat(obj.lib, probe)
       self.code_id, dev.exec_addr = rpc.alloc(round_up(len(blob) + 256, 16), CAP_EXEC)
-      rpc.write(self.code_id, 0, blob if dev.exec_addr == probe else _xtensa_flat(obj.lib, dev.exec_addr))
+      if dev.exec_addr != probe: blob, self.entry_off = _xtensa_flat(obj.lib, dev.exec_addr)
+      rpc.write(self.code_id, 0, blob)
     except CompileError as e: raise RuntimeError(str(e)) from e
 
   def __del__(self):
@@ -154,7 +157,7 @@ class ESP32S3RPCProgram(Program['ESP32S3Device']):
   def __call__(self, *args, wait:bool=False, **kw) -> float|None:
     kargs = [struct.unpack("<I", struct.pack(f"<{unwrap(dt.fmt)}", x).ljust(4, b"\0")[:4])[0] if a is AddrSpace.ALU else x.addr
              for x, (_, a, dt, _) in zip(args, self.signature)]
-    resp = unwrap(self.dev.rpc).call(CMD_EXEC, struct.pack(f"<4I{len(kargs)}I", self.code_id, 0, len(kargs), 0, *kargs))
+    resp = unwrap(self.dev.rpc).call(CMD_EXEC, struct.pack(f"<4I{len(kargs)}I", self.code_id, self.entry_off, len(kargs), 0, *kargs))
     st, us = struct.unpack("<iQ", resp)
     if st != 0: raise RuntimeError(f"ESP32S3 kernel exec failed: {st}")
     return (us / 1e6) if wait else None
@@ -171,6 +174,7 @@ class ESP32S3Device(Compiled):
       self.rpc.reset()
       self.exec_addr = 0x40380000
       self.data_caps = CAP_PSRAM if getenv("ESP32S3_PSRAM", 0) else CAP_DATA
+      self.sram_max = getenv("ESP32S3_SRAM_MAX", 0)
     super().__init__(device, ESP32S3RPCAllocator(self) if self.rpc else HostAllocator(self),
                      ESP32S3RPCProgram if self.rpc else ESP32S3SimProgram, arch="xtensa-lx7-pie")
 

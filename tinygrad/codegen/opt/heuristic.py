@@ -29,18 +29,20 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   TC_MIN_GLOBALS -- do not upcast N when it would drop the specified global count
   """
   # NOTE: unless TC_OPT is > 0, we only trigger tensor cores if there's only one reduce axis
-  if USE_TC > 0 and (len(k.axes_of(reduce=True)) == 1 or TC_OPT.value >= 1 or (not k.ren.has_local and len(k.axes_of(reduce=True)) >= 1)):
+  if USE_TC > 0 and (len(k.axes_of(reduce=True)) == 1 or TC_OPT.value >= 1 or (k.ren.tc_tile is not None and len(k.axes_of(reduce=True)) >= 1)):
     for axis in range(3):
       tk = k.copy()
       # check TC first and apply hand-coded opts if successful
-      try: rngs = tk.apply_opt(Opt(OptOps.TC, axis, (TC_SELECT.value, max(TC_OPT.value, 1) if not k.ren.has_local else TC_OPT.value, USE_TC.value)))
+      tc_opt = max(TC_OPT.value, 1) if k.ren.tc_tile is not None else TC_OPT.value
+      try: rngs = tk.apply_opt(Opt(OptOps.TC, axis, (TC_SELECT.value, tc_opt, USE_TC.value)))
       except KernelOptError: continue
       def split(idx, size, atype): rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
-      if not tk.ren.has_local:
+      if tk.ren.tc_tile is not None:
+        out_max, k_max = tk.ren.tc_tile
         lanes = [r for r in tk.rngs if r.axis_type is AxisType.UPCAST]
         ops = [b for b in tk.bufs if any(r in b.src[1].ranges for r in lanes)]
         vec_ok = all(consecutive(b, lanes) for b in ops)
-        most, unrolled = 24 if vec_ok else 4, 1
+        most, unrolled = k_max if vec_ok else 4, 1
         win = [r for r in tk.rngs if r in tk.reduce_ranges and r.axis_type is AxisType.WEAK and r is not rngs[2]
                and sum(r in b.src[1].ranges for b in tk.bufs) >= 2][::-1]
         for rng in [rngs[2], *win]:
@@ -48,13 +50,14 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
           if (d:=_factor(rng.vmax+1, most//unrolled)) > 1: tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rng), (d, AxisType.UPCAST)))
           unrolled *= d
           if d <= rng.vmax: break
-        if vec_ok and all(b.dtype == dtypes.int8 for b in ops) and rngs[0].op is Ops.RANGE and (d:=_factor(rngs[0].vmax+1, 16)) > 1:
+        if vec_ok and all(b.dtype == dtypes.int8 for b in ops) and rngs[0].op is Ops.RANGE and (d:=_factor(rngs[0].vmax+1, out_max)) > 1:
           split(0, d, AxisType.UPCAST)
-        if len(outer:=[r for r in tk.rngs if r.axis_type is AxisType.WEAK and r not in tk.reduce_ranges and isinstance(r.vmax, int)]) >= 2:
+        if tk.ren.cache_tile_bytes > 0 and len(outer:=[r for r in tk.rngs if r.axis_type is AxisType.WEAK and r not in tk.reduce_ranges
+                                                       and isinstance(r.vmax, int)]) >= 2:
           inner, n, pos = outer[-1], outer[-1].vmax+1, [tk.rngs.index(r) for r in outer]
           own = sum(b.src[0].max_numel()*b.src[0].dtype.itemsize for b in tk.bufs
                     if inner in b.src[1].ranges and not any(r in b.src[1].ranges for r in outer[:-1]))
-          if (tile:=max(d for d in range(1, n+1) if n % d == 0 and (d == 1 or own*d <= 32768*n))) < n:
+          if (tile:=max(d for d in range(1, n+1) if n % d == 0 and (d == 1 or own*d <= tk.ren.cache_tile_bytes*n))) < n:
             if tile > 1: tk.apply_opt(Opt(OptOps.SPLIT, pos[-1], (tile, AxisType.LOOP)))
             for a, b in reversed(list(zip(pos, pos[1:]))): tk.apply_opt(Opt(OptOps.SWAP, a, b))
       elif TC_MIN_GLOBALS: # attempt to upcast M, local N, upcast N, skipping upcast N if we'd end up with too few globals
@@ -71,7 +74,7 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # make a copy so it does not mutate the input
   k = k.copy()
 
-  if not k.ren.has_local and k.reduceop is not None and (red:=k.axes_of(AxisType.WEAK, reduce=True)) and \
+  if k.ren.tc_tile is not None and k.reduceop is not None and (red:=k.axes_of(AxisType.WEAK, reduce=True)) and \
      (outer:=[i for i in k.axes_of(AxisType.WEAK) if i not in red and isinstance(k.full_shape[i], int)]) and \
      isinstance(n:=prod(k.full_shape[i] for i in red), int):
     r0 = k.reduceop.src[0]
@@ -81,7 +84,7 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
     if mul.op is Ops.MUL and mul.dtype == dtypes.int8 and len(rows) == 1 and consecutive(rows[0], summed) and \
        any(t.dtype_in == mul.dtype and t.dims[2] <= n <= 2*t.dims[2] for t in k.ren.tensor_cores):
       for i in red[::-1]: k.apply_opt(Opt(OptOps.SPLIT, i, (0, AxisType.UPCAST)))
-      if (d:=_factor(out.vmax+1, 16)) > 1: k.apply_opt(Opt(OptOps.SPLIT, outer[-1], (d, AxisType.UPCAST)))
+      if (d:=_factor(out.vmax+1, k.ren.tc_tile[0])) > 1: k.apply_opt(Opt(OptOps.SPLIT, outer[-1], (d, AxisType.UPCAST)))
       return k
 
   # upcast float4 images, this must be early so we don't accidentally add locals before the upcast

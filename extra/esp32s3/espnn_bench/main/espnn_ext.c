@@ -29,6 +29,12 @@ typedef struct __attribute__((packed)) { uint32_t scratch_size, scratch_internal
 static void *g_scratch = NULL;
 static uint32_t g_scratch_size = 0;
 
+void tinygrad_rpc_ext_reset(void) {
+  heap_caps_free(g_scratch);
+  g_scratch = NULL;
+  g_scratch_size = 0;
+}
+
 static int fail(uint8_t *resp, uint32_t cap, uint32_t *rlen, int code, const char *msg) {
   int n = snprintf((char *)resp, cap, "%s", msg);
   *rlen = n < 0 ? 0 : ((uint32_t)n < cap ? (uint32_t)n : cap - 1);

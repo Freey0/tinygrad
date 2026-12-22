@@ -2,6 +2,7 @@
  * Frame: 'T','G' | cmd(u8) | flags(u8) | seq(u16 LE) | len(u32 LE) | payload | crc32(u32 LE) */
 #include <stdint.h>
 #include <string.h>
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
@@ -101,6 +102,8 @@ void *tinygrad_rpc_buf(uint32_t id, uint32_t *size) {
   return b->ptr;
 }
 
+__attribute__((weak)) void tinygrad_rpc_ext_reset(void) {}
+
 __attribute__((weak)) int tinygrad_rpc_ext(uint8_t cmd, const uint8_t *p, uint32_t len,
                                            uint8_t *resp, uint32_t cap, uint32_t *resp_len) {
   (void)cmd; (void)p; (void)len; (void)resp; (void)cap; (void)resp_len;
@@ -133,7 +136,8 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
     case CMD_PING: {
       uint32_t info[6] = {
         1, (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-        (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), IRAM_POOL_SIZE - g_iram_used, 1, 240,
+        (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), IRAM_POOL_SIZE - g_iram_used,
+        1, CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
       };
       send_frame(cmd, 0, seq, info, sizeof(info));
       return;
@@ -141,6 +145,7 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
     case CMD_RESET:
       for (int i = 0; i < MAX_BUFS; i++) free_buf(&g_bufs[i]);
       g_iram_used = 0;
+      tinygrad_rpc_ext_reset();
       send_frame(cmd, 0, seq, NULL, 0);
       return;
     case CMD_FREE:

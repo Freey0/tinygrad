@@ -199,8 +199,10 @@ class TestESP32S3(unittest.TestCase):
                                     np.clip((px.astype(np.int32) @ pw.T.astype(np.int32)) >> 6, 0, 127).sum(axis=0))
       # int8 NHWC 3x3 convs padded with a nonzero zero point (stride 1 and 2): vectors in runs of 6 and less, an odd number of them in one group and
       # an odd number of rows, several groups and window loops, and 3 input channels (27 values packed into 2 vectors) for 1 or more loops of rows
-      for (h, w, ci, co, st, pv) in [(7, 5, 32, 4, 1, -110), (6, 6, 16, 3, 2, -128), (4, 5, 80, 32, 1, -110), (4, 4, 128, 16, 1, 5), (3, 3, 16, 7, 1, 0),
-                                     (8, 7, 3, 16, 2, -128), (5, 6, 3, 32, 1, -128), (5, 4, 3, 5, 1, 7), (6, 5, 2, 16, 1, -1)]:
+      for (h, w, ci, co, st, pv) in [
+        (7, 5, 32, 4, 1, -110), (6, 6, 16, 3, 2, -128), (4, 5, 80, 32, 1, -110), (4, 4, 128, 16, 1, 5), (3, 3, 16, 7, 1, 0),
+        (8, 7, 3, 16, 2, -128), (5, 6, 3, 32, 1, -128), (5, 4, 3, 5, 1, 7), (6, 5, 2, 16, 1, -1),
+      ]:
         cx, cw = rng.integers(-128, 128, (1, h, w, ci), dtype=np.int8), rng.integers(-128, 128, (co, 3, 3, ci), dtype=np.int8)
         got = conv(Tensor(cx), Tensor(cw).permute(0, 3, 1, 2), pad=pv, stride=st).numpy()
         xp = np.pad(cx.astype(np.int32), ((0, 0), (1, 1), (1, 1), (0, 0)), constant_values=pv)
@@ -241,6 +243,10 @@ class TestESP32S3(unittest.TestCase):
           p = subprocess.run([cc, "-O2", "-fPIC", "-shared", "-Wall", "-Wno-unused-variable",
                               "-I", td, str(info["source"]), "-o", str(so)], capture_output=True)
           self.assertEqual(p.returncode, 0, p.stderr.decode())
+          if (xt:=_xtensa_gcc()) is not None:
+            px = subprocess.run([xt, "-c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-Wall", "-Wno-unused-variable",
+                                 "-I", td, str(info["source"]), "-o", str(pathlib.Path(td) / f"{name}.o")], capture_output=True)
+            self.assertEqual(px.returncode, 0, px.stderr.decode())
           dll = ctypes.CDLL(str(so))
           fwd = getattr(dll, f"{name}_forward")
           fwd.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
@@ -290,6 +296,31 @@ class TestESP32S3(unittest.TestCase):
     finally:
       reopen_esp32s3()
       board.stop()
+
+  @unittest.skipUnless(os.environ.get("ESP32S3_PORT") or os.environ.get("ESP32S3_ADDR"), "requires ESP32-S3 board")
+  def test_board_pie_asm_smoke(self):
+    # Exercises the real #ifdef __XTENSA__ inline assembly primitives on hardware (dot_acc, qld/qdot/qdotz, pack, round.s/clamps, i16 WMMA, truncf)
+    rng = np.random.default_rng(42)
+    reopen_esp32s3()
+    try:
+      with Context(DEV="SERIAL+ESP32S3"):
+        assert_mm(Tensor(rng.integers(-64, 64, (1024,), dtype=np.int8)), Tensor(rng.integers(-64, 64, (1024,), dtype=np.int8)))
+        assert_mm(Tensor(rng.integers(-64, 64, (128,), dtype=np.int8)), Tensor(rng.integers(-64, 64, (128, 128), dtype=np.int8)).T)
+        assert_mm(Tensor(rng.integers(-64, 64, (6, 24), dtype=np.int16)), Tensor(rng.integers(-64, 64, (24, 10), dtype=np.int16)))
+        for h, w, ci, co, st, pv in [(8, 8, 32, 32, 1, -110), (10, 10, 3, 16, 2, -128)]:
+          cx, cw = rng.integers(-64, 64, (1, h, w, ci), dtype=np.int8), rng.integers(-64, 64, (co, 3, 3, ci), dtype=np.int8)
+          got = conv(Tensor(cx), Tensor(cw).permute(0, 3, 1, 2), pad=pv, stride=st).numpy()
+          xp = np.pad(cx.astype(np.int32), ((0, 0), (1, 1), (1, 1), (0, 0)), constant_values=pv)
+          ref = np.array([[[np.einsum("abc,oabc->o", xp[0, i:i+3, j:j+3], cw.astype(np.int32)) for j in range(0, w, st)] for i in range(0, h, st)]])
+          np.testing.assert_array_equal(got, ref)
+        fv = np.array([-3.5, -2.5, -0.5, -0.0, 0.0, 0.5, 1.5, 2.5, 4194303.5], dtype=np.float32)
+        np.testing.assert_array_equal(Tensor(fv).round().numpy(), np.round(fv))
+        np.testing.assert_array_equal(Tensor(fv).trunc().numpy(), np.trunc(fv))
+        rq = np.array([-500.0, -128.6, -127.5, -0.5, 0.5, 126.5, 127.4, 500.0], dtype=np.float32)
+        np.testing.assert_array_equal(Tensor(rq).round().add(-10).clip(-128, 127).cast(dtypes.int8).numpy(),
+                                      np.clip(np.round(rq) - 10, -128, 127).astype(np.int8))
+    finally:
+      reopen_esp32s3()
 
 if __name__ == "__main__":
   unittest.main()

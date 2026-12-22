@@ -119,6 +119,9 @@ class Renderer:
   # BEAM times candidates on the first 1/beam_loop_div of their outermost output loop (for global axes that are loops in the kernel)
   beam_loop_div: int = 1
   shared_max: int = 32768
+  cache_tile_bytes: int = 0
+  tc_tile: tuple[int, int]|None = None
+  hoist_loads: bool = True
   tensor_cores: list[TensorCore] = []
   extra_matcher: PatternMatcher = PatternMatcher([])
   packed_args: bool = False

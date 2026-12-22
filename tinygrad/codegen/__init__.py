@@ -459,7 +459,7 @@ def pack_args(sink:UOp, params:tuple[UOp, ...]) -> UOp:
 
 def do_linearize(ctx:Renderer, prg:UOp, sink:UOp) -> UOp:
   if DEBUG >= 3 and sink.arg.applied_opts: print(f"{sink.arg.function_name:<25} opts: {sink.arg.applied_opts}")
-  lst = linearize_cleanups(linearize(sink))
+  lst = linearize_cleanups(linearize(sink, hoist_loads=ctx.hoist_loads))
   prg = prg.replace(src=(lst[-1],))
   # isa renderers need to allocate registers
   if isinstance(ctx, ISARenderer):
