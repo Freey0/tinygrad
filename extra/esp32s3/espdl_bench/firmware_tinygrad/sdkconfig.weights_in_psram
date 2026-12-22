@@ -1,0 +1,2 @@
+# const data, so the weights, is copied to PSRAM at the start
+CONFIG_SPIRAM_RODATA=y

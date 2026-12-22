@@ -1,0 +1,103 @@
+# Results on the board
+
+ESP32-S3 N8R8 (revision v0.2) at 240 MHz, ESP-IDF 5.5.7. How it is measured: [README.md](README.md). A time is one whole run of the model, the fastest
+of 5 after the first. `published` is what Espressif gives for the model.
+
+## ESP-DL 3.3.17, one core (2026-12-23)
+
+`outputs`: against `espdl_to_tinygrad.py` on a PC, with the same input.
+
+| model | published ms | ESP-DL ms | / published | PSRAM MB | outputs |
+|---|---|---|---|---|---|
+| human_face_detect_msr_s8_v1 | 32.5 | 30.9 | 0.95x | 0.24 | same |
+| human_face_detect_mnp_s8_v1 | 5.9 | 5.2 | 0.87x | 0.17 | same |
+| person_reid_feat_osn_s8_v1 | 102.5 | 94.7 | 0.92x | 0.45 | same |
+| pedestrian_detect_pico_s8_v1 | 113.3 | 107.6 | 0.95x | 0.93 | same |
+| espdet_pico_224_224_face | 129.4 | 123.8 | 0.96x | 0.74 | same |
+| espdet_pico_416_416_face | 422.1 | 415.5 | 0.98x | 1.62 | same |
+| espdet_pico_224_224_cat | 120.3 | 115.0 | 0.96x | 0.76 | same |
+| espdet_pico_416_416_cat | 418.4 | 411.7 | 0.98x | 1.62 | same |
+| espdet_pico_224_224_dog | 121.0 | 115.7 | 0.96x | 0.76 | same |
+| espdet_pico_416_416_dog | 422.7 | 415.9 | 0.98x | 1.62 | same |
+| espdet_pico_224_224_hand | 120.1 | 114.7 | 0.95x | 0.76 | same |
+| mobilenetv2_0_5_128_128_gesture | 69.2 | 65.2 | 0.94x | 1.02 | same |
+| human_face_feat_mfn_s8_v1 | 252.1 | 246.1 | 0.98x | 2.10 | same |
+| human_face_feat_mbf_s8_v1 | 464.7 | 457.8 | 0.99x | 4.31 | same |
+| imagenet_cls_mobilenetv2_s8_v1 | 437.9 | 426.0 | 0.97x | 5.27 | same |
+| coco_detect_yolo11n_320_s8_v1 | 961.5 | 951.2 | 0.99x | 1.10 | same |
+| coco_detect_yolo11n_s8_v1 | 3906.3 | 3890.4 | 1.00x | 4.37 | same |
+| coco_pose_yolo11n_pose_s8_v1 | 4422.9 | 4361.2 | 0.99x | 4.18 | same |
+| coco_pose_yolo11n_pose_s8_v2 | 4371.2 | 4420.3 | 1.01x | 4.18 | same |
+| coco_seg_yolo11n_seg_s8_v1 | 4993.4 | 4980.2 | 1.00x | 6.02 | same |
+| yolo26n_512_s8_s3 | 2348.2 | 2336.6 | 1.00x | 5.58 | same |
+| yolo26n_640_s8_s3 | 3792.9 | 3777.2 | 1.00x | 7.06 | same |
+| doanet_int16_no_stft_streaming_mf1536 | 343.5 | 358.6 | 1.04x | 4.28 | 230 of 3240 differ, by at most 2 (float) |
+
+The weights of YOLO26n have to be in PSRAM, as in Espressif's example. Read from flash, the two models take 2760.6 and 4432.2 ms.
+
+## ESP-DL on two cores: not used for the comparison
+
+With the same input, `human_face_feat_mfn` gave a different output in every run on two cores, and always the same one on one core. The large models are
+slower on two cores. Three times a two-core test stopped, at least once because the chip had restarted. The cause is not known.
+`outputs`: one run on two cores against one core.
+
+| model | 1 core ms | 2 cores ms | outputs |
+|---|---|---|---|
+| human_face_detect_msr_s8_v1 | 30.9 | 23.3 | same |
+| human_face_detect_mnp_s8_v1 | 5.2 | 4.7 | same |
+| person_reid_feat_osn_s8_v1 | 94.7 | 76.7 | same |
+| pedestrian_detect_pico_s8_v1 | 107.6 | 88.0 | same |
+| espdet_pico_224_224_face | 123.8 | 106.1 | same |
+| espdet_pico_416_416_face | 415.5 | 352.1 | same |
+| espdet_pico_224_224_cat | 115.0 | 97.8 | same |
+| espdet_pico_416_416_cat | 411.7 | 348.4 | same |
+| espdet_pico_224_224_dog | 115.7 | 98.6 | same |
+| espdet_pico_416_416_dog | 415.9 | 352.6 | same |
+| espdet_pico_224_224_hand | 114.7 | 97.6 | same |
+| mobilenetv2_0_5_128_128_gesture | 65.2 | 53.9 | same |
+| human_face_feat_mfn_s8_v1 | 246.1 | 220.4 | 254 of 512 differ, by at most 2 |
+| human_face_feat_mbf_s8_v1 | 457.8 | 371.6 | 412 of 512 differ, by at most 7 |
+| imagenet_cls_mobilenetv2_s8_v1 | 426.0 | 375.0 | same |
+| coco_detect_yolo11n_320_s8_v1 | 951.2 | 888.4 | same |
+| coco_detect_yolo11n_s8_v1 | 3890.4 | 5300.0 | 38 of 1209600 differ, by at most 1 |
+| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 5346.9 | 1 of 974400 differ, by at most 1 |
+| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 5342.1 | 15 of 974400 differ, by at most 2 |
+| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 6184.8 | 115 of 2297600 differ, by at most 2 |
+| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 382.9 | same |
+
+YOLO26n is not in this table: on two cores it was only measured with the weights in flash (640: 5405.5 ms, 66908 of 705600 output values differ).
+
+## tinygrad at 932de049a, one core, BEAM=0 (2026-12-23)
+
+`outputs`: against ESP-DL on the board. PSRAM: ESP-DL / tinygrad, the board has 8.39 MB. `vector`: how many of the kernels with a sum use the vector
+multiply-add. Six models were measured at e9a6b45f5, both commits give the same C for them: espdet_pico_*_face, espdet_pico_*_cat, pedestrian_detect
+and person_reid.
+
+| model | ESP-DL ms | tinygrad ms | tinygrad / ESP-DL | PSRAM MB | vector | outputs |
+|---|---|---|---|---|---|---|
+| human_face_detect_msr_s8_v1 | 30.9 | 243.2 | 7.9x | 0.24 / 0.71 | 1 of 31 | same |
+| human_face_detect_mnp_s8_v1 | 5.2 | 61.5 | 11.9x | 0.17 / 0.33 | 1 of 15 | same |
+| person_reid_feat_osn_s8_v1 | 94.7 | 1599.3 | 16.9x | 0.45 / 1.19 | 0 of 53 | same |
+| pedestrian_detect_pico_s8_v1 | 107.6 | 2576.0 | 23.9x | 0.93 / 2.98 | 0 of 75 | same |
+| espdet_pico_224_224_face | 123.8 | 2637.3 | 21.3x | 0.74 / 2.15 | 9 of 92 | same |
+| espdet_pico_416_416_face | 415.5 | 8497.5 | 20.5x | 1.62 / 6.48 | 9 of 91 | same |
+| espdet_pico_224_224_cat | 115.0 | 2467.6 | 21.5x | 0.76 / 2.17 | 9 of 92 | same |
+| espdet_pico_416_416_cat | 411.7 | 8698.2 | 21.1x | 1.62 / 6.48 | 8 of 90 | same |
+| espdet_pico_224_224_dog | 115.7 | 2579.7 | 22.3x | 0.76 / 2.17 | 8 of 91 | same |
+| espdet_pico_416_416_dog | 415.9 | 8670.6 | 20.8x | 1.62 / 6.48 | 8 of 92 | same |
+| espdet_pico_224_224_hand | 114.7 | 2525.9 | 22.0x | 0.76 / 2.17 | 8 of 90 | same |
+| mobilenetv2_0_5_128_128_gesture | 65.2 | 1174.7 | 18.0x | 1.02 / 1.86 | 0 of 44 | same |
+| human_face_feat_mfn_s8_v1 | 246.1 | 7917.1 | 32.2x | 2.10 / 4.51 | 0 of 34 | same |
+| human_face_feat_mbf_s8_v1 | 457.8 | 15840.0 | 34.6x | 4.31 / 8.32 | 0 of 35 | same |
+| imagenet_cls_mobilenetv2_s8_v1 | 426.0 | does not fit | - | 5.27 / 10.02 | 0 of 43 | - |
+| coco_detect_yolo11n_320_s8_v1 | 951.2 | 28748.8 | 30.2x | 1.10 / 2.66 | 9 of 77 | same |
+| coco_detect_yolo11n_s8_v1 | 3890.4 | does not fit | - | 4.37 / 10.63 | 9 of 73 | - |
+| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | does not fit | - | 4.18 / 10.40 | 8 of 85 | - |
+| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | does not fit | - | 4.18 / 10.40 | 9 of 88 | - |
+| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | does not fit | - | 6.02 / 23.72 | 8 of 87 | - |
+| yolo26n_512_s8_s3 | 2336.6 | does not fit | - | 5.58 / 9.89 | 11 of 86 | - |
+| yolo26n_640_s8_s3 | 3777.2 | does not fit | - | 7.06 / 13.86 | 11 of 86 | - |
+| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 3489.6 | 9.7x | 4.28 / 4.25 | 0 of 52 | 91 of 3240 differ, by at most 3 (float) |
+
+Most convolutions do not use the vector instructions. The backend finds int8 products after a cast to int32, but not when the padding is between the cast
+and the product, and not when the result of the layer before was stored as int32. That also takes 4 times the memory.

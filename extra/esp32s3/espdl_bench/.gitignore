@@ -1,0 +1,7 @@
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+# the repo ignores all .txt and .csv
+!CMakeLists.txt
+!partitions.csv

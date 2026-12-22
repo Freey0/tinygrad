@@ -91,3 +91,7 @@ PYTHONPATH=. DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodem101 python3 extra/e
 #   --only "k3 s2"      regex over the layer names, to run a subset
 #   --json out.json     per-layer results
 ```
+
+## 5. Benchmark: whole models vs ESP-DL (real hardware)
+
+See [`espdl_bench`](espdl_bench/README.md).
