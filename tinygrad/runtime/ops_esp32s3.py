@@ -5,7 +5,7 @@ from tinygrad.device import Allocator, BufferSpec, BufferStorage, Compiled, Host
 from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import DEBUG, DEV, Target, getenv, round_up, unwrap
 from tinygrad.renderer import CompileError, Compiler, TinyELF
-from tinygrad.renderer.cstyle import ESP32S3Renderer
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 
 # RPC frame (extra/esp32s3/rpc_firmware): 'TG' | cmd(u8) | flags(u8, nonzero is an error) | seq(u16) | len(u32) | payload | crc32(u32), LE
 RPC_HDR, RPC_CHUNK = struct.Struct("<2sBBHI"), 4096

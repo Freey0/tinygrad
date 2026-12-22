@@ -5,7 +5,7 @@ import numpy as np
 from tinygrad import Context, Device, Tensor, Variable, dtypes
 from tinygrad.codegen import to_program
 from tinygrad.helpers import round_up
-from tinygrad.renderer.cstyle import ESP32S3Renderer
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.ops_esp32s3 import (CAP_DATA, CMD_ALLOC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE, ESP32S3RPCClient, _xtensa_gcc,
                                           rpc_pack, rpc_read)
 
