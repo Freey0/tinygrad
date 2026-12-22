@@ -31,6 +31,22 @@ static inline float __esp32s3_rintf(float x) {
   float y = x + t;
   return __builtin_copysignf(y - t, x);
 }
+/* clamp(rint(x) + c, -128, 127), an int8 requantization: x + 1.5*2^23 rounds x half to even into the low mantissa bits, exact for
+   |x| < 2^22 and monotonic beyond, so the clamp still lands right. A negative sum (x <= -1.5*2^23) is clamped to 0 first */
+static inline signed char __esp32s3_rint_s8(float x, int c) {
+#ifdef __XTENSA__
+  int r;
+  float y;
+  __asm__("add.s %0, %2, %3\n\trfr %1, %0" : "=&f"(y), "=r"(r) : "f"(x), "f"(12582912.0f));
+  r = (r > 0 ? r : 0) + c - 0x4B400000;
+  __asm__("clamps %0, %0, 7" : "+r"(r));
+  return (signed char)r;
+#else
+  union { float f; int i; } v = { x + 12582912.0f };
+  int r = (v.i > 0 ? v.i : 0) + c - 0x4B400000;
+  return (signed char)(r < -128 ? -128 : r > 127 ? 127 : r);
+#endif
+}
 static inline int __esp32s3_dot_s8(const void *a, const void *b, int n) {
   const signed char *pa = (const signed char *)a, *pb = (const signed char *)b;
   int r = 0;
@@ -271,6 +287,13 @@ def _lower_rint(w:UOp) -> UOp|None:
   # its root is a compiled pattern and the interpreter, which prunes as it goes, matches the rest
   return next((UOp.native("__esp32s3_rintf({0})", dtype=dtypes.float32, fmt=True).call(m["x"]) for m in _RINT.match(w, {})), None)
 
+def _lower_rint_s8(r:UOp, c:UOp, **_) -> UOp|None:
+  # (signed char)clip(rint(x) + c, -128, 127) with rint already lowered: one FPU add and integer ops (__esp32s3_rint_s8)
+  if r.op is not Ops.CALL or r.src[0].arg.code != "__esp32s3_rintf({0})" or c.arg != int(c.arg): return None
+  return UOp.native(f"__esp32s3_rint_s8({{0}}, {int(c.arg)})", dtype=dtypes.int8, fmt=True).call(r.src[1])
+_ADD = UPat(Ops.ADD, dtypes.float32, src=(UPat.var("r"), UPat.cvar("c")), name="a")
+_LO = (_ADD < UPat.cvar(arg=-128.0)).where(UPat.cvar(arg=-128.0), _ADD).named("b")
+
 class ESP32S3Renderer(ClangRenderer):
   # Xtensa LX7: 32-bit, single-precision FPU, freestanding. Built by xtensa-esp32s3-elf-gcc, or by a host compiler for the simulator.
   has_local, has_shared, packed_args = False, False, False
@@ -279,7 +302,8 @@ class ESP32S3Renderer(ClangRenderer):
   tensor_cores = tc.esp32s3
   code_for_op = {k:v for k,v in ClangRenderer.code_for_op.items() if k is not Ops.SQRT} | {Ops.TRUNC: lambda x,dtype: f"__esp32s3_truncf({x})"}
   extra_matcher = pm_narrow_uint + PatternMatcher([
-    (UPat(Ops.WHERE, dtypes.float32, src=(UPat(Ops.CMPEQ), UPat(Ops.WHERE), UPat(Ops.WHERE)), name="w"), _lower_rint)])
+    (UPat(Ops.WHERE, dtypes.float32, src=(UPat(Ops.CMPEQ), UPat(Ops.WHERE), UPat(Ops.WHERE)), name="w"), _lower_rint),
+    ((UPat.cvar(arg=127.0) < _LO).where(UPat.cvar(arg=127.0), _LO).cast(dtypes.int8), _lower_rint_s8)])
   string_rewrite = TCCRenderer.string_rewrite  # gcc has no __builtin_bit_cast
 
   def __init__(self, target:Target):
