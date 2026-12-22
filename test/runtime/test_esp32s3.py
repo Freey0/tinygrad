@@ -451,6 +451,17 @@ class TestESP32S3(unittest.TestCase):
         a = ((y.int().matmul(k[:, :32].cat(k[:, 32:], dim=1).int()) + 64) >> 7).clip(-128, 127)  # 40, 40
         a = ((a * scale.int() + 32) >> 6).clip(-128, 127).cast(dtypes.int8).contiguous()
         return ((a.permute(1, 0).int().matmul(y.int()) + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
+      # 12) int16: 8 lanes of 40 bits, with int64 sums and biases, a table between two convs, int8 weights and an int8 output, 20 channels
+      sw = [Tensor(rng.integers(-2000, 2000, n, dtype=np.int16)).realize() for n in ((20, 16, 1, 1), (20, 1, 3, 3))]
+      sb = [Tensor(rng.integers(-10**8, 10**8, (n,), dtype=np.int64)).realize() for n in (20, 20, 16)]
+      sw.append(Tensor(rng.integers(-128, 128, (16, 20, 3, 3), dtype=np.int8)).realize())
+      stable = Tensor(rng.integers(-32768, 32768, (2049,), dtype=np.int16)).realize()
+      def i16conv(x:Tensor):
+        def conv(x:Tensor, i:int, n:int, lo=-32768, hi=32767, **kwargs) -> Tensor:
+          y = x.int().permute(0, 3, 1, 2).conv2d(sw[i].int(), dtype=dtypes.int64, **kwargs) + sb[i].reshape(1, -1, 1, 1)
+          return ((y + (1 << (n-1))) >> n).clip(lo, hi).permute(0, 2, 3, 1)
+        y = conv(conv(x, 0, 10).cast(dtypes.int16), 1, 13, groups=20, padding=1).cast(dtypes.int16)
+        return conv(stable[(y.int() + 32784) // 32], 2, 17, -128, 127, padding=1).cast(dtypes.int8)
       lanes = {"esp_lanes", "esp_ops", "esp_fuse", "esp_odd", "esp_table", "esp_attn"}
       cases = [
         ("esp_lanes", i8lanes, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.srcmb.s8.qacc"),
@@ -460,6 +471,7 @@ class TestESP32S3(unittest.TestCase):
         ("esp_odd", i8odd, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vput("),
         ("esp_table", i8table, rng.integers(-128, 128, (1, 4, 16, 16), dtype=np.int8), np.int8, "__esp32s3_vlut("),
         ("esp_attn", i8attn, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qcol("),
+        ("esp_int16", i16conv, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vlut16("),
         ("esp_u8", u8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.uint8, "esp_u8_forward("),
         ("esp_wrap", i8wrap, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.vmulas.s8.accx"),
         ("esp_conv", i8conv, rng.integers(-64, 64, (1, 6, 5, 16), dtype=np.int8), np.int32, "__esp32s3_qdotz_s8_4_16("),
@@ -474,7 +486,8 @@ class TestESP32S3(unittest.TestCase):
           info = export_esp32s3_component(fn, Tensor(np.zeros_like(x_test)), out_dir=td, model_name=name)
           src_txt = info["source"].read_text()
           self.assertIn(check_tok, src_txt)
-          self.assertEqual("ee.srcmb" in src_txt, name in lanes)
+          self.assertEqual("ee.srcmb.s8" in src_txt, name in lanes)
+          self.assertEqual("ee.srcmb.s16" in src_txt, name == "esp_int16")
           if name == "esp_attn": self.assertIn("__esp32s3_vdup(", src_txt)
           self.assertIn("static __attribute__((noinline)) void ", src_txt)
           self.assertNotIn("xTaskCreatePinnedToCore(", src_txt)

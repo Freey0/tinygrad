@@ -27,6 +27,13 @@ _HELPERS: dict[str, tuple[str, str]] = {
     "    for (int i = 0; i < 8; i++) v[i] = (unsigned)(a[i] + add) & 0xfffffu;\n"
     "    o[4*h] = v[0] | v[1] << 20; o[4*h+1] = v[1] >> 12 | v[2] << 8 | v[3] << 28;\n"
     "    o[4*h+2] = v[3] >> 4 | v[4] << 16; o[4*h+3] = v[4] >> 16 | v[5] << 4 | v[6] << 24; o[8+h] = v[6] >> 8 | v[7] << 12;\n  }"),
+  # the same for 8 sums: 4 lanes of 40 bits
+  "qbias16": ("void __esp32s3_qbias16(unsigned *o, const int *a, int add)",
+    "for (int h = 0; h < 2; h++, a += 4) {\n"
+    "    unsigned l[4], u[4];\n"
+    "    for (int i = 0; i < 4; i++) { long long x = (long long)a[i] + add; l[i] = (unsigned)x; u[i] = (unsigned)(x >> 32) & 0xffu; }\n"
+    "    o[4*h] = l[0]; o[4*h+1] = u[0] | l[1] << 8; o[4*h+2] = l[1] >> 24 | u[1] << 8 | l[2] << 16;\n"
+    "    o[4*h+3] = l[2] >> 16 | u[2] << 16 | l[3] << 24; o[8+h] = l[3] >> 8 | u[3] << 24;\n  }"),
   # adds the 16 lanes to 32-bit sums and starts again with 0
   "qflush": ("void __esp32s3_qflush(int *s)",
     "unsigned v[10] __attribute__((aligned(16))), *o = v;\n"
@@ -42,6 +49,16 @@ _HELPERS: dict[str, tuple[str, str]] = {
     "  for (int i = 0; i < 16; i++) { int x = (s[i] + b[i] + add) >> shift; o[i] = x < -128 ? -128 : x > 127 ? 127 : x; }"),
   "vlut": ("void __esp32s3_vlut(void *o, const void *t, const void *a)",
     "for (int i = 0; i < 16; i++) ((char*)o)[i] = ((const char*)t)[((const unsigned char*)a)[i]];"),
+  # int16 values from a table that has one for every (a + add) >> shift, 8 int8 values as int16, and n int16 values as bytes
+  "vlut16": ("void __esp32s3_vlut16(void *o, const void *t, const void *a, int add, int shift)",
+    "for (int i = 0; i < 8; i++) ((short*)o)[i] = ((const short*)t)[(((const short*)a)[i] + add) >> shift];"),
+  "vext": ("void __esp32s3_vext(void *o, const void *a)",
+    'if (((unsigned)a & 7) == 0)\n'
+    '    __asm__ volatile("ee.vld.l.64.ip q0,%1,0\\nee.zero.q q2\\nee.vcmp.lt.s8 q1,q0,q2\\nee.vzip.8 q0,q1\\nee.vst.128.ip q0,%0,0"\n'
+    '                     : "+r"(o), "+r"(a) : : "memory");\n'
+    '  else for (int i = 0; i < 8; i++) ((short*)o)[i] = ((const signed char*)a)[i];'),
+  "vnarrow": ("void __esp32s3_vnarrow(void *o, const void *v, int n)",
+    "for (int i = 0; i < n; i++) ((signed char*)o)[i] = (signed char)((const short*)v)[i];"),
   # the first n bytes of a vector to any address
   "vput": ("void __esp32s3_vput(void *o, const void *v, int n)",
     'if ((((unsigned)o | (unsigned)n) & 7) == 0) {\n'
@@ -107,29 +124,31 @@ _VECTOR_OPS: dict[str, tuple[int, list[str]]] = {
   "vsel": (4, ["ee.vcmp.lt.s8 q0,q0,q1", "ee.andq q2,q2,q0", "ee.notq q0,q0", "ee.andq q0,q0,q3", "ee.orq q0,q0,q2"])}  # a < b ? c : d
 
 def _pie_lanes(kind:str, args:list[str]) -> str:
-  """QACC has 16 sums of 20 bits, one for each lane of a vector"""
+  """QACC has 16 sums of 20 bits, one for each lane of an int8 vector, or 8 of 40 bits for int16: these helpers end with 16"""
+  s16 = "16" if (wide:=kind.endswith("16")) else ""
+  kind, size = kind.removesuffix("16"), 2 if wide else 1
   def asm(name:str, sig:str, lines:list[str], outs:str, ins:str="") -> str:
-    code = "\\n".join(lines)
+    code = "\\n".join(lines).replace(".s8", ".s16" if wide else ".s8")
     return _cdef(name, f"void __esp32s3_{name}({sig})", f'__asm__ volatile("{code}" : {outs} : {ins} : "memory");')
   if kind == "qinit":  # the 20-bit lanes that qbias has packed
-    return asm(kind, "const void *b", ["ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,16", "ee.ld.qacc_l.h.32.ip %0,4",
+    return asm(kind+s16, "const void *b", ["ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,16", "ee.ld.qacc_l.h.32.ip %0,4",
                                        "ee.ld.qacc_h.h.32.ip %0,0"], '"+r"(b)')
   if kind == "qout":  # shift right, saturate to int8
-    return asm(kind, "void *o, int s", ["ee.srcmb.s8.qacc q0,%1,0", "ee.vst.128.ip q0,%0,0"], '"+r"(o)', '"r"(s)')
+    return asm(kind+s16, "void *o, int s", ["ee.srcmb.s8.qacc q0,%1,0", "ee.vst.128.ip q0,%0,0"], '"+r"(o)', '"r"(s)')
   # n bytes at any address: the vector from the two aligned ones that they are in, of which the second is the one with the last byte
   unaligned = ["add %{e},%0,%{e}", "ee.ld.128.usar.ip q0,%0,0", "ee.vld.128.ip q1,%{e},0", "ee.src.q q0,q0,q1"]
-  if kind == "vdup": return asm(kind, "void *o, const void *a", ["ee.vldbc.8.ip q0,%1,0", "ee.vst.128.ip q0,%0,0"], '"+r"(o), "+r"(a)')
+  if kind == "vdup": return asm(kind+s16, "void *o, const void *a", [f"ee.vldbc.{8*size}.ip q0,%1,0", "ee.vst.128.ip q0,%0,0"], '"+r"(o), "+r"(a)')
   if kind == "vget":
-    return asm(kind, "void *o, const void *a, int n", [*(x.replace("{e}", "2") for x in unaligned), "ee.vst.128.ip q0,%1,0"],
+    return asm(kind+s16, "void *o, const void *a, int n", [*(x.replace("{e}", "2") for x in unaligned), "ee.vst.128.ip q0,%1,0"],
                '"+r"(a), "+r"(o), "+r"(e)').replace("{\n  ", "{\n  int e = n - 1;\n  ", 1)
   if (ops:=_VECTOR_OPS.get(kind)) is not None:  # o = op(a, ..), vectors in memory
     names = "abcd"[:ops[0]]
-    return asm(kind, "void *o" + "".join(f", const void *{x}" for x in names), [*(f"ee.vld.128.ip q{i},%{i+1},0" for i in range(ops[0])), *ops[1],
+    return asm(kind+s16, "void *o" + "".join(f", const void *{x}" for x in names), [*(f"ee.vld.128.ip q{i},%{i+1},0" for i in range(ops[0])), *ops[1],
                "ee.vst.128.ip q0,%0,0"], ", ".join(f'"+r"({x})' for x in "o" + names))
   if kind == "qtapsu":  # like qtaps for any address of a, of whose vectors e bytes are used
     lines = ["loopgtz %2,1f", "add %3,%0,%5", "ee.ld.128.usar.xp q0,%0,%4", "ee.vld.128.ip q1,%3,0", "ee.src.q q0,q0,q1", "ee.vld.128.ip q2,%1,16",
              "ee.vmulas.s8.qacc q0,q2", "1:"]
-    return asm(kind, "const void *a, const void *w, int s, int n, int e", lines, '"+r"(a), "+r"(w), "+r"(n), "=&r"(t)', '"r"(s), "r"(e - 1)')\
+    return asm(kind+s16, "const void *a, const void *w, int s, int n, int e", lines, '"+r"(a), "+r"(w), "+r"(n), "=&r"(t)', '"r"(s), "r"(e - 1)')\
       .replace("{\n  ", "{\n  int t;\n  ", 1)
   if kind == "qtaps":  # n vectors of a, s bytes apart, each times its own vector of w
     n = int(args[0])
@@ -137,22 +156,22 @@ def _pie_lanes(kind:str, args:list[str]) -> str:
     for i in range(n):
       if i + 2 < n: lines += [f"ee.vmulas.s8.qacc.ld.xp q{i%2},%0,%2,q{i%2},q{2+i%2}", f"ee.vld.128.ip q{2+i%2},%1,16"]
       else: lines.append(f"ee.vmulas.s8.qacc q{i%2},q{2+i%2}")
-    return asm(f"qtaps_{n}", "const void *a, const void *w, int s", lines, '"+r"(a), "+r"(w)', '"r"(s)')
+    return asm(f"qtaps{s16}_{n}", "const void *a, const void *w, int s", lines, '"+r"(a), "+r"(w)', '"r"(s)')
   if kind == "qcol":  # n values of a, s bytes apart, each times its own vector of w
-    ld = "ee.vldbc.8.xp q0,%0,%3"
-    return asm(kind, "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,16", "loopgtz %2,1f", ld,
+    ld = f"ee.vldbc.{8*size}.xp q0,%0,%3"
+    return asm(kind+s16, "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,16", "loopgtz %2,1f", ld,
                "ee.vmulas.s8.qacc.ld.ip q1,%1,16,q0,q1", "1:", ld, "ee.vmulas.s8.qacc q0,q1"], '"+r"(a), "+r"(w)', '"r"(n - 1), "r"(s)')
   # qrow: n groups of g values of a, each value times its own vector of w
   g = int(args[0])
   if g == 1:
-    ld = "ee.vldbc.8.ip q0,%0,1"
+    ld = f"ee.vldbc.{8*size}.ip q0,%0,{size}"
     lines = ["ee.vld.128.ip q1,%1,16", "loopgtz %2,1f", ld, "ee.vmulas.s8.qacc.ld.ip q1,%1,16,q0,q1", "1:", ld, "ee.vmulas.s8.qacc q0,q1"]
   else:
-    ld = f"ee.vld.{'128' if g == 16 else 'l.64'}.ip q0,%0,{g}"
+    ld = f"ee.vld.{'128' if g*size == 16 else 'l.64'}.ip q0,%0,{g*size}"
     mac = [f"ee.vsmulas.s8.qacc.ld.incp q{1+i%2},%1,q{1+i%2},q0,{i}" for i in range(g)]
     lines = ["ee.vld.128.ip q1,%1,16", "ee.vld.128.ip q2,%1,16", "loopgtz %2,1f", ld, *mac, "1:", ld, *mac[:-2],
              *[f"ee.vsmulas.s8.qacc q{1+i%2},q0,{i}" for i in (g-2, g-1)]]
-  return asm(f"qrow_{g}", "const void *a, const void *w, int n", lines, '"+r"(a), "+r"(w)', '"r"(n - 1)')
+  return asm(f"qrow{s16}_{g}", "const void *a, const void *w, int n", lines, '"+r"(a), "+r"(w)', '"r"(n - 1)')
 
 def _is_const_rng(u:UOp) -> bool: return u.op is Ops.RANGE and u.src[0].op is Ops.CONST
 def _rlen(u:UOp) -> int: return int(u.vmax) + 1
@@ -376,7 +395,7 @@ def fits_lanes(acc:UOp, steps:int=0) -> UOp:
   """The identity, with a statement from who knows the constants, like the exporter: no partial sum of acc leaves LANE_BITS. With steps: this is so
   for every piece of that many steps, counted in the order in which the constant factor has them in memory, and without what is added to the sum"""
   return _ncall(f"/* {steps or 'all'} steps fit {LANE_BITS} bits */ ({{0}})", acc, dtype=acc.dtype, inline=True)
-_FITS = UPat(Ops.CALL, dtypes.int32, src=(UPat(Ops.NATIVE, name="how"), UPat.var("acc")))
+_FITS = UPat(Ops.CALL, (dtypes.int32, dtypes.int64), src=(UPat(Ops.NATIVE, name="how"), UPat.var("acc")))
 def _fits_steps(how:UOp) -> int|None:
   return None if (m:=re.match(r"/\* (\w+) steps fit", str(how.arg.code))) is None else 0 if m[1] == "all" else int(m[1])
 pm_forget_fits = PatternMatcher([(_FITS, lambda how,acc: acc if _fits_steps(how) is not None else None)])
@@ -433,35 +452,36 @@ def _and(a:UOp, b:UOp) -> UOp: return graph_rewrite(a & b, sym)
 def _simplify(x:UOp, at:dict[UOp, UOp]) -> UOp: return graph_rewrite(graph_rewrite(x.substitute(at), sym), pm_gate)
 
 class Lanes:
-  """Lowers int8 expressions to PIE calls for LANES consecutive steps of an axis. The calls are done in the order in which they were added, every
-  value is a vector in memory. Raises NoLanes if an expression has no lowering"""
+  """Lowers integer expressions to PIE calls for consecutive steps of an axis: 16 of them have int8 vectors, 8 have int16 vectors. The calls are done
+  in the order in which they were added, every value is a vector in memory. Raises NoLanes if an expression has no lowering"""
   def __init__(self, ctx:LayoutCtx, lane:UOp, loops:Iterable[UOp], count:UOp|None=None):
     self.ctx, self.lane, self.zero, self.loops = ctx, lane, {lane: lane.const_like(0)}, tuple(loops)
+    self.n, self.dt, self.kind, self.most = (8, dtypes.int16, "16", (1<<39)-1) if _rlen(lane) == 8 else (LANES, dtypes.int8, "", LANE_MAX)
+    self.lo, self.hi = int(self.dt.min), int(self.dt.max)
     self.count = count  # so many lanes are used, None if it is always all of them. The others can have any value
-    self.state, self.last = UOp.alloc((LANES,), dtypes.int8, addrspace=AddrSpace.REG), ()  # type: tuple[UOp, tuple[UOp, ...]]
+    self.state, self.last = UOp.alloc((self.n,), self.dt, addrspace=AddrSpace.REG), ()  # type: tuple[UOp, tuple[UOp, ...]]
     self.done: dict[tuple[UOp, UOp], UOp] = {}
 
   def call(self, code:str, *args:UOp, gate:UOp=_TRUE, ops:int=0) -> None:
     if gate is not _TRUE: code, args = f"if ({{{len(args)+1}}}) {code}", (*args, gate)
     self.last = (_ncall(code, self.state.after(*self.loops, *self.last), *args, ops=ops),)
-  def temp(self, n:int=LANES, dtype:DType=dtypes.int8) -> UOp:
-    return _at(UOp.alloc((n,), dtype, addrspace=AddrSpace.REG), UOp.const(0, dtypes.weakint))
+  def temp(self, n:int|None=None, dtype:DType|None=None) -> UOp:
+    return _at(UOp.alloc((n or self.n,), dtype or self.dt, addrspace=AddrSpace.REG), UOp.const(0, dtypes.weakint))
   def splat(self, val:int) -> UOp:
-    return _at(_once(self.ctx, ("splat", val), (LANES,), dtypes.int8, lambda i: UOp.const(val, dtypes.int8)), UOp.const(0, dtypes.weakint))
+    return _at(_once(self.ctx, ("splat", self.dt, val), (self.n,), self.dt, lambda i: UOp.const(val, self.dt)), UOp.const(0, dtypes.weakint))
 
   def strip(self, u:UOp) -> UOp:
-    """without casts that change nothing: what is left is int8, or int32 and saturated"""
+    """without casts that change nothing: what is left is int8 or int16, or wider and saturated"""
     while True:
       if u.op is Ops.BITCAST and u.dtype.itemsize == u.src[0].dtype.itemsize == 1: u = u.src[0]
-      elif u.op is Ops.CAST and u.src[0].dtype == dtypes.int8 and u.dtype in dtypes.sints: u = u.src[0]
-      elif u.op is Ops.CAST and u.dtype == dtypes.int8 and u.src[0].dtype in dtypes.sints:
-        if (b:=value_bounds(u.src[0], {}))[0] < -128 or b[1] > 127: raise NoLanes("the cast wraps around")
+      elif u.op is Ops.CAST and u.dtype in dtypes.sints and u.src[0].dtype in dtypes.sints:
+        if (b:=value_bounds(u.src[0], {}))[0] < u.dtype.min or b[1] > u.dtype.max: raise NoLanes("the cast wraps around")
         u = u.src[0]
       else: return u
 
   def value(self, u:UOp, gate:UOp=_TRUE) -> UOp:
     """a pointer to the vector sat8(u)"""
-    if (c:=_cval(u:=self.strip(u))) is not None: return self.splat(c - 256 if u.dtype == dtypes.uint8 and c > 127 else max(-128, min(127, c)))
+    if (c:=_cval(u:=self.strip(u))) is not None: return self.splat(c - 256 if u.dtype == dtypes.uint8 and c > 127 else max(self.lo, min(self.hi, c)))
     if u.op is Ops.INDEX and u.src[1].get_valid() is _TRUE and self.lane in u.ranges and (p:=self.aligned(u)) is not None: return p
     for g in (_TRUE, gate):
       if (u, g) in self.done: return self.done[(u, g)]
@@ -470,14 +490,15 @@ class Lanes:
     return t
 
   def aligned(self, load:UOp) -> UOp|None:
-    if load.dtype.itemsize != 1 or _stride(idx:=load.src[1].get_idx(), self.lane) != 1: return None
-    return None if (at:=graph_rewrite(idx.substitute(self.zero), sym)).divides(LANES) is None else load.src[0].index(at)
+    if load.dtype.itemsize != self.dt.itemsize or _stride(idx:=load.src[1].get_idx(), self.lane) != 1: return None
+    return None if (at:=graph_rewrite(idx.substitute(self.zero), sym)).divides(self.n) is None else load.src[0].index(at)
 
   def into(self, u:UOp, dst:UOp, gate:UOp=_TRUE) -> None:
-    """dst = sat8(u) where gate"""
+    """dst = u where gate, saturated"""
     if gate.op is Ops.CONST and not gate.val: return
     u = self.strip(u)
-    if _cval(u) is None and u.dtype not in (dtypes.int8, dtypes.uint8, dtypes.int32): raise NoLanes(f"dtype {u.dtype}")
+    wide = (dtypes.int32, dtypes.int64) if self.n == 8 else (dtypes.int32,)
+    if _cval(u) is None and u.dtype not in (dtypes.int8, dtypes.int16 if self.n == 8 else dtypes.uint8, *wide): raise NoLanes(f"dtype {u.dtype}")
     if u.dtype == dtypes.uint8 and _cval(u) is None:
       # the vectors are signed: uint8 values are only copied and selected
       if u.op not in (Ops.INDEX, Ops.WHERE): raise NoLanes("an operation on uint8")
@@ -487,17 +508,17 @@ class Lanes:
       self.into(u.src[2], dst, _and(gate, u.src[0].logical_not()))
     elif _cval(u) is not None: self.call("__esp32s3_vcopy({1}, {2});", dst, self.value(u), gate=gate)
     elif self.lane not in u.ranges:
-      if u.op is not Ops.INDEX or u.dtype.itemsize != 1 or u.src[1].get_valid() is not _TRUE: raise NoLanes("the same value for all lanes")
-      self.call("__esp32s3_vdup({1}, {2});", dst, u.src[0].index(u.src[1].get_idx()), gate=gate)
+      if u.op is not Ops.INDEX or u.dtype != self.dt or u.src[1].get_valid() is not _TRUE: raise NoLanes("the same value for all lanes")
+      self.call(f"__esp32s3_vdup{self.kind}({{1}}, {{2}});", dst, u.src[0].index(u.src[1].get_idx()), gate=gate)
     elif u.op is Ops.INDEX: self.load(u, dst, gate)
     elif u.dtype != dtypes.uint8 and (m:=u.src if u.op is Ops.MAX else _min_args(u)) is not None:
       op, (a, b) = "vmax" if u.op is Ops.MAX else "vmin", m
       if (c:=_cval(a)) is not None: a, b = b, a
-      if (c:=_cval(b)) is not None and (c <= -128 if op == "vmax" else c >= 127): return self.into(a, dst, gate)  # saturated anyway
-      self.call(f"__esp32s3_{op}({{1}}, {{2}}, {{3}});", dst, self.value(a, gate), self.value(b, gate), gate=gate)
+      if (c:=_cval(b)) is not None and (c <= self.lo if op == "vmax" else c >= self.hi): return self.into(a, dst, gate)  # saturated anyway
+      self.call(f"__esp32s3_{op}{self.kind}({{1}}, {{2}}, {{3}});", dst, self.value(a, gate), self.value(b, gate), gate=gate)
     elif u.op is Ops.WHERE: self.select(u.src[0], u.src[1], u.src[2], dst, gate)
     elif u.op is Ops.REDUCE and u.arg[0] is Ops.MAX: self.pool(u, dst, gate)
-    elif u.op in (Ops.SHR, Ops.ADD, Ops.MUL, Ops.SHL, Ops.CALL) and u.dtype == dtypes.int32: self.arithmetic(u, dst, gate)
+    elif u.op in (Ops.SHR, Ops.ADD, Ops.MUL, Ops.SHL, Ops.CALL) and u.dtype in wide: self.arithmetic(u, dst, gate)
     else: raise NoLanes(f"no lowering for {u.op}")
 
   def load(self, u:UOp, dst:UOp, gate:UOp) -> None:
@@ -507,11 +528,26 @@ class Lanes:
     gate = _and(gate, valid)
     if gate.op is Ops.CONST and not gate.val: return
     if (p:=self.aligned(u)) is not None: self.call("__esp32s3_vcopy({1}, {2});", dst, p, gate=gate)
-    elif buf.dtype.itemsize == 1 and _stride(idx, self.lane) == 1:
-      self.call("__esp32s3_vget({1}, {2}, {3});", dst, _at(buf, graph_rewrite(idx.substitute(self.zero), sym)), self.used(), gate=gate)
-    elif idx.op is Ops.CAST and idx.src[0].dtype == dtypes.uint8 and u.src[0].max_numel() == 256:
+    elif _stride(idx, self.lane) == 1:
+      p = _at(buf, graph_rewrite(idx.substitute(self.zero), sym))
+      if buf.dtype.itemsize == self.dt.itemsize: self.call("__esp32s3_vget({1}, {2}, {3});", dst, p, self.used(self.dt.itemsize), gate=gate)
+      elif buf.dtype == dtypes.int8: self.call("__esp32s3_vext({1}, {2});", dst, p, gate=gate)
+      else: raise NoLanes(f"a load of {buf.dtype}")
+    elif self.n == 8 and buf.dtype == dtypes.int16: self.table(buf, idx, dst, gate)
+    elif self.n == LANES and idx.op is Ops.CAST and idx.src[0].dtype == dtypes.uint8 and u.src[0].max_numel() == 256:
       self.call("__esp32s3_vlut({1}, {2}, {3});", dst, _at(buf, UOp.const(0, dtypes.weakint)), self.value(idx.src[0], gate), gate=gate)
     else: raise NoLanes("the values are not consecutive in memory")
+
+  def table(self, buf:UOp, idx:UOp, dst:UOp, gate:UOp) -> None:
+    """dst = buf[(v + add) >> shift]"""
+    x, shift, add = idx, 0, 0
+    while x.op is Ops.CAST: x = x.src[0]
+    if x.op in (Ops.SHR, Ops.DIV, Ops.TRUNCDIV) and (c:=_cval(x.src[1])) is not None and c > 0:
+      if x.op is not Ops.SHR and (c & (c-1) or value_bounds(x.src[0], {})[0] < 0): raise NoLanes("the index of a table")
+      x, shift = x.src[0], c if x.op is Ops.SHR else c.bit_length() - 1
+    if x.op is Ops.ADD and (c:=_cval(x.src[1])) is not None: x, add = x.src[0], c
+    if (b:=value_bounds(x, {}))[0] < self.lo or b[1] > self.hi: raise NoLanes("the index of a table")
+    self.call(f"__esp32s3_vlut16({{1}}, {{2}}, {{3}}, {add}, {shift});", dst, _at(buf, UOp.const(0, dtypes.weakint)), self.value(x, gate), gate=gate)
 
   def select(self, cond:UOp, a:UOp, b:UOp, dst:UOp, gate:UOp) -> None:
     while cond.op in (Ops.CMPEQ, Ops.CMPNE) and cond.src[0].dtype == dtypes.bool and (c:=_cval(cond.src[1])) is not None:
@@ -520,24 +556,24 @@ class Lanes:
     if cond.op is not Ops.CMPLT: raise NoLanes(f"condition {cond.op}")
     x, y = cond.src
     for v in (x, y):
-      if _cval(v) is None and v.dtype not in dtypes.ints or not (-128 <= (l:=value_bounds(v, {}))[0] and l[1] <= 127): raise NoLanes("wide compare")
-    self.call("__esp32s3_vsel({1}, {2}, {3}, {4}, {5});", dst, *[self.value(v, gate) for v in (x, y, a, b)], gate=gate)
+      if _cval(v) is None and v.dtype not in dtypes.ints or not self.fits(v): raise NoLanes("wide compare")
+    self.call(f"__esp32s3_vsel{self.kind}({{1}}, {{2}}, {{3}}, {{4}}, {{5}});", dst, *[self.value(v, gate) for v in (x, y, a, b)], gate=gate)
 
   def pool(self, u:UOp, dst:UOp, gate:UOp) -> None:
     if not all(map(_is_const_rng, u.src[1:])): raise NoLanes("a window of variable size")
-    self.call("__esp32s3_vcopy({1}, {2});", dst, self.splat(-128), gate=gate)
+    self.call("__esp32s3_vcopy({1}, {2});", dst, self.splat(self.lo), gate=gate)
     for vals in itertools.product(*(range(_rlen(r)) for r in u.src[1:])):
       x, g = _simplify(u.src[0], {r: r.const_like(v) for r, v in zip(u.src[1:], vals)}), gate
-      while x.op is Ops.WHERE and self.lane not in x.src[0].ranges and (c:=_cval(x.src[2])) is not None and c <= -128:
+      while x.op is Ops.WHERE and self.lane not in x.src[0].ranges and (c:=_cval(x.src[2])) is not None and c <= self.lo:
         x, g = x.src[1], _and(g, x.src[0])
-      if _cval(x) is not None and unwrap(_cval(x)) <= -128 or (g.op is Ops.CONST and not g.val): continue
-      self.call("__esp32s3_vmax({1}, {1}, {2});", dst, self.value(x, g), gate=g)
+      if _cval(x) is not None and unwrap(_cval(x)) <= self.lo or (g.op is Ops.CONST and not g.val): continue
+      self.call(f"__esp32s3_vmax{self.kind}({{1}}, {{1}}, {{2}});", dst, self.value(x, g), gate=g)
 
   def arithmetic(self, u:UOp, dst:UOp, gate:UOp) -> None:
     acc, shift = (u.src[0], _cval(u.src[1])) if u.op is Ops.SHR else (u, 0)
     steps = None
     if acc.op is Ops.CALL: acc, steps = acc.src[1], _fits_steps(acc.src[0])
-    if shift is None or not 0 <= shift < LANE_BITS: raise NoLanes("shift")
+    if shift is None or not 0 <= shift < (LANE_BITS if self.n == LANES else 32): raise NoLanes("shift")
     sums, rest = partition(graph_rewrite(acc, sym).split_uop(Ops.ADD), lambda x: x.op is Ops.REDUCE)
     if len(sums) == 1: return self.dot(sums[0], rest, shift, steps, dst, gate)
     if sums: raise NoLanes("more than one sum")
@@ -547,25 +583,29 @@ class Lanes:
       elif t.op is Ops.SHL and (c:=_cval(t.src[1])) is not None: terms.append((t.src[0], UOp.const(1 << c, dtypes.int32)))
       else: terms.append((t.src[0], t.src[1]) if t.op is Ops.MUL else (t, UOp.const(1, dtypes.int32)))
     bounds = [(value_bounds(a, {}), value_bounds(b, {})) for a, b in terms]
-    if sum(max(abs(i*j) for i in x for j in y) for x, y in bounds) + abs(add) > LANE_MAX: raise NoLanes("a sum of products leaves the lanes")
+    if sum(max(abs(i*j) for i in x for j in y) for x, y in bounds) + abs(add) > self.limit(u): raise NoLanes("a sum of products leaves the lanes")
     muls = []
     for a, b in terms:
       if _cval(a) is not None: a, b = b, a
       n, c = 1, _cval(b)
-      while c is not None and c > 127: n, c = n * 2, c // 2 if c % 2 == 0 else -1
+      while c is not None and c > self.hi: n, c = n * 2, c // 2 if c % 2 == 0 else -1
       if n > 4 or c == -1 and n > 1: raise NoLanes("a large factor")
-      if any(not (-128 <= (l:=value_bounds(x, {}))[0] and l[1] <= 127) for x in (a, b if c is None else a)): raise NoLanes("a wide factor")
+      if not self.fits(a) or (c is None and not self.fits(b)): raise NoLanes("a wide factor")
       muls += [(self.value(a, gate), self.value(b, gate) if c is None else self.splat(c))] * n
     self.call("__esp32s3_qinit({1});", self.packed([UOp.const(add, dtypes.int32)]), gate=gate)
-    for a, b in muls: self.call("__esp32s3_qtaps_1({1}, {2}, 0);", a, b, gate=gate, ops=2*LANES)
-    self.call(f"__esp32s3_qout({{1}}, {shift});", dst, gate=gate)
+    for a, b in muls: self.call(f"__esp32s3_qtaps{self.kind}_1({{1}}, {{2}}, 0);", a, b, gate=gate, ops=2*self.n)
+    self.call(f"__esp32s3_qout{self.kind}({{1}}, {shift});", dst, gate=gate)
+
+  def fits(self, u:UOp) -> bool: return self.lo <= (l:=value_bounds(u, {}))[0] and l[1] <= self.hi
+  def limit(self, u:UOp) -> int: return min(self.most, int(u.dtype.max))  # what an exact sum with the dtype of u can be
 
   def addend(self, rest:list[UOp]) -> tuple[UOp|None, int]:
     """what is added to a sum: an int32 INDEX, or nothing, and a constant"""
     loads, consts = partition(rest, lambda u: _cval(u) is None)
+    loads = [u.src[0] if u.op is Ops.CAST and u.dtype == dtypes.int64 else u for u in loads]
     if len(loads) > 1 or any(u.op is not Ops.INDEX or u.dtype != dtypes.int32 or _stride(u.src[1].get_idx(), self.lane) != 1 for u in loads):
       raise NoLanes("addend")
-    if self.count is not None and any(u.src[0].max_numel() % LANES != 0 for u in loads): raise NoLanes("the addend has no padding")
+    if self.count is not None and any(u.src[0].max_numel() % self.n != 0 for u in loads): raise NoLanes("the addend has no padding")
     return loads[0] if loads else None, sum(unwrap(_cval(c)) for c in consts)
 
   def packed(self, rest:list[UOp]) -> UOp:
@@ -580,27 +620,31 @@ class Lanes:
       if load is not None:
         idx, valid = [graph_rewrite(u.substitute(self.zero | new), sym) for u in (load.src[1].get_idx(), load.src[1].get_valid())]
         args = [args[0], load.src[0].index(idx)] + ([] if valid is _TRUE else [valid])
-      fill = _ncall(("if ({2}) " if len(args) == 3 else "") + f"__esp32s3_qbias({{0}}, {{1}}, {add});", *args)
+      fill = _ncall(("if ({2}) " if len(args) == 3 else "") + f"__esp32s3_qbias{self.kind}({{0}}, {{1}}, {add});", *args)
       self.ctx.cache[key] = table.after(fill.end(*new.values()))
     return _at(self.ctx.cache[key], _flat_index(groups)*12)
 
-  def used(self) -> UOp: return UOp.const(LANES, dtypes.int32) if self.count is None else self.count
+  def used(self, size:int=1) -> UOp: return UOp.const(self.n*size, dtypes.int32) if self.count is None else self.count*size
   def zeros(self) -> UOp:
     return _at(_once(self.ctx, ("zeros",), (LANES,), dtypes.int32, lambda i: UOp.const(0, dtypes.int32)), UOp.const(0, dtypes.weakint))
 
   def dot(self, r:UOp, rest:list[UOp], shift:int, steps:int|None, dst:UOp, gate:UOp) -> None:
-    """sat8((sum(a*w) + rest) >> shift): w has the values for consecutive lanes in one vector"""
-    if (m:=next(iter(_INT_DOT.match(r, {})), None)) is None:
+    """(sum(a*w) + rest) >> shift, saturated: w has the values for consecutive lanes in one vector"""
+    if self.n == 8:
+      if (mul:=self.strip(r.src[0])).op is not Ops.MUL or not all(map(self.fits, mul.src)): raise NoLanes("not a dot product of int16")
+      m = {k: u if (u:=self.strip(f)).dtype == dtypes.int16 else u.cast(dtypes.int16) for k, f in zip("ab", mul.src)}
+    elif not (m:=next(iter(_INT_DOT.match(r, {})), {})):
       # a factor is a value in the range of int8, for example a sum that is clamped, but its cast to int8 is gone
       if r.src[0].op is not Ops.MUL or r.dtype != dtypes.int32: raise NoLanes("not a dot product")
       m = {k: u.src[0] if u.op is Ops.CAST and u.src[0].dtype == dtypes.int8 else u.cast(dtypes.int8) for k, u in zip("ab", r.src[0].src)}
-      if any(not (-128 <= (l:=value_bounds(u, {}))[0] and l[1] <= 127) for u in r.src[0].src): raise NoLanes("not a dot product of int8")
-    if m["a"].dtype != dtypes.int8 or m["b"].dtype != dtypes.int8: raise NoLanes("not a dot product of int8")
+      if not all(map(self.fits, r.src[0].src)): raise NoLanes("not a dot product of int8")
+    if m["a"].dtype != self.dt or m["b"].dtype != self.dt: raise NoLanes("not a dot product of int8")
     if not all(map(_is_const_rng, ks:=list(r.src[1:]))): raise NoLanes("a sum of variable size")
     prods = [i*j for i in value_bounds(m["a"], {}) for j in value_bounds(m["b"], {})]
     lo, hi = [sum(int(x) for x in v) + _size(ks)*f(0, *prods) for f, v in ((min, [u.vmin for u in rest]), (max, [u.vmax for u in rest]))]
     # so many steps fit with any values, that is at least 31
-    if steps is None: steps = 0 if -LANE_MAX <= lo and hi <= LANE_MAX else LANE_MAX // max(map(abs, prods)) // LANES * LANES
+    if steps is None: steps = 0 if -(most:=self.limit(r)) <= lo and hi <= most else self.most // max(map(abs, prods)) // LANES * LANES
+    if steps and self.n == 8: raise NoLanes("the sum can leave the lanes")
     def ungated(u:UOp) -> UOp:
       while u.op is Ops.WHERE and _implies(gate, u.src[0]): u = u.src[1]
       return u
@@ -612,22 +656,26 @@ class Lanes:
       try: runs = self.runs(a, w, ks, own)
       except NoLanes: runs = self.runs(self.computed(a, w, ks, own, gate), w, ks, own)
       if steps:  # cut into pieces
-        runs = [Run(x.gate, _at(x.a.src[0], x.a.src[1] + i*x.step), _at(x.w.src[0], x.w.src[1] + i*LANES),
+        runs = [Run(x.gate, _at(x.a.src[0], x.a.src[1] + i*x.step), _at(x.w.src[0], x.w.src[1] + i*self.n),
                     min(steps - (x.pos+i) % steps, x.n - i), x.step, x.pos+i)
                 for x in runs for i in range(x.n) if i == 0 or (x.pos + i) % steps == 0]
-      g = 1 if own else next(g for g in (16, 8, 1) if g == 1 or all(x.n % g == 0 and x.step == 1 and x.a.src[1].divides(g) is not None for x in runs))
+      def grouped(g:int) -> bool: return all(x.n % g == 0 and x.step == 1 and x.a.src[1].divides(g) is not None for x in runs)
+      g = 1 if own else next(g for g in (self.n, self.n//2, 1) if g == 1 or grouped(g))
       if steps:
         total, load_add = self.temp(LANES, dtypes.int32), self.addend(rest)
         self.call("__esp32s3_zero({1}, 4);", total, gate=gate)
         self.call("__esp32s3_qinit({1});", self.packed([]), gate=gate)
       else: self.call("__esp32s3_qinit({1});", self.packed(rest), gate=gate)
       for i, x in enumerate(runs):
-        if not own: code = f"__esp32s3_qrow_{g}({{1}}, {{2}}, {x.n//g});" if x.step == 1 else f"__esp32s3_qcol({{1}}, {{2}}, {x.n}, {x.step});"
-        elif x.step % LANES == 0 and x.a.src[1].divides(LANES) is not None: code = f"__esp32s3_qtaps_{x.n}({{1}}, {{2}}, {x.step});"
-        else: code = f"__esp32s3_qtapsu({{1}}, {{2}}, {x.step}, {x.n}, {{3}});"
-        self.call(code, x.a, x.w, *([self.used()] if "{3}" in code else []), gate=_and(gate, x.gate), ops=2*LANES*x.n)
+        by = x.step * self.dt.itemsize
+        if not own and x.step == 1: code = f"__esp32s3_qrow{self.kind}_{g}({{1}}, {{2}}, {x.n//g});"
+        elif not own: code = f"__esp32s3_qcol{self.kind}({{1}}, {{2}}, {x.n}, {by});"
+        elif x.step % self.n == 0 and x.a.src[1].divides(self.n) is not None: code = f"__esp32s3_qtaps{self.kind}_{x.n}({{1}}, {{2}}, {by});"
+        else: code = f"__esp32s3_qtapsu{self.kind}({{1}}, {{2}}, {by}, {x.n}, {{3}});"
+        used = [self.used(self.dt.itemsize)] if "{3}" in code else []
+        self.call(code, x.a, x.w, *used, gate=_and(gate, x.gate), ops=2*self.n*x.n)
         if steps and (i == len(runs)-1 or runs[i+1].pos // steps != x.pos // steps): self.call("__esp32s3_qflush({1});", total, gate=gate)
-      if not steps: return self.call(f"__esp32s3_qout({{1}}, {shift});", dst, gate=gate)
+      if not steps: return self.call(f"__esp32s3_qout{self.kind}({{1}}, {shift});", dst, gate=gate)
       at = self.zeros() if (load:=load_add[0]) is None else _at(load.src[0], load.src[1].get_idx().substitute(self.zero))
       return self.call(f"__esp32s3_qsum({{1}}, {{2}}, {{3}}, {load_add[1]}, {shift});", dst, total, at, gate=gate)
     raise NoLanes("no factor has consecutive values for the lanes")
@@ -636,15 +684,16 @@ class Lanes:
     """a is not in memory as it is: the values that one output needs are stored first, in the order of w. All output channels share them, so without
     own the loop over these is not around it"""
     ks = sorted(ks, key=lambda r: -abs(_stride(w.src[1].get_idx(), r) or 0))
-    lanes, k, outer = (self, self.lane, ks) if own else (Lanes(self.ctx, r0:=UOp.range(LANES, next(self.ctx.axis), AxisType.UPCAST),
+    lanes, k, outer = (self, self.lane, ks) if own else (Lanes(self.ctx, r0:=UOp.range(self.n, next(self.ctx.axis), AxisType.UPCAST),
                                                                [r for r in self.loops if r in a.ranges]), r0, ks[:-1])
-    if not own and _rlen(ks[-1]) % LANES != 0: raise NoLanes("a is not in memory, its rows are no vectors")
-    n = 1 if own else _rlen(ks[-1]) // LANES
-    row = UOp.alloc((_size(outer)*n*LANES,), dtypes.int8, addrspace=AddrSpace.REG)
+    if not own and _rlen(ks[-1]) % self.n != 0: raise NoLanes("a is not in memory, its rows are no vectors")
+    n = 1 if own else _rlen(ks[-1]) // self.n
+    row = UOp.alloc((_size(outer)*n*self.n,), self.dt, addrspace=AddrSpace.REG)
     for i, vals in enumerate(itertools.product(*(range(_rlen(r)) for r in outer), range(n))):
-      at = {r: r.const_like(v) for r, v in zip(outer, vals)} | ({} if own else {ks[-1]: k + vals[-1]*LANES})
-      lanes.into(_simplify(a, at), _at(row, UOp.const(i*LANES, dtypes.weakint)), gate if own else _TRUE)
-    if not own: row = row.after(*lanes.last)
+      at = {r: r.const_like(v) for r, v in zip(outer, vals)} | ({} if own else {ks[-1]: k + vals[-1]*self.n})
+      lanes.into(_simplify(a, at), _at(row, UOp.const(i*self.n, dtypes.weakint)), gate if own else _TRUE)
+    # both use the accumulator, so the next sum starts after the row is ready
+    if not own: self.last = (*self.last, *lanes.last)
     return row.index(_flat_index(ks + [k] if own else ks))
 
   def runs(self, a:UOp, w:UOp, ks:list[UOp], own:bool) -> list[Run]:
@@ -653,7 +702,7 @@ class Lanes:
     if any(_stride(w_idx, r) is None for r in ks): raise NoLanes("w")
     ks = sorted(ks, key=lambda r: -abs(unwrap(_stride(w_idx, r))))
     # the innermost axis of a row is not split into single steps if a is consecutive there
-    inner = ks[-1] if not own and _stride(w_idx, ks[-1]) == LANES else None
+    inner = ks[-1] if not own and _stride(w_idx, ks[-1]) == self.n else None
     ret: list[Run] = []
     key: tuple = ()
     pos = first = 0
@@ -667,10 +716,10 @@ class Lanes:
           if k0 in gate.ranges or not (by:=_stride(idx, k0) or 0) > 0: return False
           at, idx = at | {k0: k0.const_like(0)}, graph_rewrite(idx.substitute({k0: k0.const_like(0)}), sym)
         wi = graph_rewrite(w_idx.substitute(at).substitute(at), sym)
-        if wi.divides(LANES) is None: raise NoLanes("w is not aligned")
+        if wi.divides(self.n) is None: raise NoLanes("w is not aligned")
         (root, off), (w_root, w_off) = [(None, int(x.val)) if x.op is Ops.CONST else (x.pop_const()[0], int(x.pop_const()[1])) for x in (idx, wi)]
         step = int(off) - first
-        if ret and key == (gate, buf, root, w_root, w_off - ret[-1].n*LANES) and \
+        if ret and key == (gate, buf, root, w_root, w_off - ret[-1].n*self.n) and \
            ((step == ret[-1].n*ret[-1].step and (own or by == ret[-1].step)) or (own and ret[-1].n == 1)):
           ret[-1] = ret[-1]._replace(n=ret[-1].n + n, step=step if own and ret[-1].n == 1 else ret[-1].step)
         else:
@@ -695,11 +744,15 @@ def _load_at(x:UOp, at:dict[UOp, UOp]) -> tuple[UOp, UOp, UOp]|None:
   m = next(iter(UPat.any(_LOAD, UPat.var("gate").where(_LOAD, UPat.const(0).or_casted())).match(x, {})), None)
   return None if m is None else (m.get("gate", _TRUE), m["buf"], graph_rewrite(m["idx"], sym))
 
+def lane_count(x:UOp) -> int:
+  """int8 values are calculated 16 at a time. With an int16 value anywhere, also as the output, all are int16"""
+  return 8 if any(u.op is Ops.INDEX and u.dtype == dtypes.int16 for u in x.toposort()) else LANES
+
 def _lane_store(ctx:LayoutCtx, end:UOp, o:UOp, x:UOp) -> UOp|None:
-  """a whole kernel: 16 steps of the axis that is consecutive in the output"""
+  """a whole kernel: 16 steps of the axis that is consecutive in the output, or 8 if it calculates with int16"""
   x, idx, valid = graph_rewrite(x, sym), o.src[1].get_idx(), graph_rewrite(o.src[1].get_valid(), sym)
   for lane in _const_rngs(AxisType.UPCAST, end.src[1:]):
-    if _rlen(lane) != LANES or _stride(idx, lane) != 1: continue
+    if _rlen(lane) != lane_count(end) or _stride(idx, lane) != 1: continue
     # the calls are not expanded: the other axes have to be loops
     if _const_rngs(AxisType.UPCAST, loops:=[r for r in end.src[1:] if r is not lane]): continue
     # an axis that is no multiple of 16 was padded, its last vector is only valid in part
@@ -707,15 +760,16 @@ def _lane_store(ctx:LayoutCtx, end:UOp, o:UOp, x:UOp) -> UOp|None:
     count, value, at = None, x, {lane: lane.const_like(0)}
     if part:
       if len(part) != 1 or part[0].op is not Ops.CMPLT or _stride(part[0].src[0], lane) != 1 or lane in part[0].src[1].ranges: continue
-      count = graph_rewrite((part[0].src[1] - part[0].src[0].substitute(at)).cast(dtypes.int32).minimum(LANES), sym)
+      count = graph_rewrite((part[0].src[1] - part[0].src[0].substitute(at)).cast(dtypes.int32).minimum(_rlen(lane)), sym)
       value = graph_rewrite(x.substitute({part[0]: _TRUE}), sym)
     lanes, gate = Lanes(ctx, lane, loops, count), graph_rewrite(_TRUE.uand(*rest), sym)
     dst = _at(o.src[0], graph_rewrite(idx.substitute(at), sym))
     try:
-      if count is None and dst.src[1].divides(LANES) is not None: lanes.into(value, dst, gate)
+      if count is None and dst.src[1].divides(lanes.n) is not None and o.dtype.itemsize == lanes.dt.itemsize: lanes.into(value, dst, gate)
       else:
         lanes.into(value, t:=lanes.temp(), gate)
-        lanes.call("__esp32s3_vput({1}, {2}, {3});", dst, t, lanes.used(), gate=gate)
+        if o.dtype.itemsize == lanes.dt.itemsize: lanes.call("__esp32s3_vput({1}, {2}, {3});", dst, t, lanes.used(o.dtype.itemsize), gate=gate)
+        else: lanes.call("__esp32s3_vnarrow({1}, {2}, {3});", dst, t, lanes.used(), gate=gate)
     except NoLanes: continue
     if len(lanes.last): return lanes.last[0].end(*loops)
   return None
@@ -734,8 +788,8 @@ def _lane_requant(ctx:LayoutCtx, y:UOp) -> UOp|None:
 
 _SAT = UPat.var("y", dtypes.int32).maximum(-128)
 pm_lane_store = PatternMatcher([
-  (UPat(Ops.END, src=(UPat(Ops.STORE, src=(UPat(Ops.INDEX, (dtypes.int8, dtypes.uint8), name="o"), UPat.var("x"))),), allow_any_len=True, name="end"),
-   _lane_store)])
+  (UPat(Ops.END, src=(UPat(Ops.STORE, src=(UPat(Ops.INDEX, (dtypes.int8, dtypes.uint8, dtypes.int16), name="o"), UPat.var("x"))),),
+        allow_any_len=True, name="end"), _lane_store)])
 pm_lane_requant = PatternMatcher([((UPat.const(127) < _SAT).where(127, _SAT), _lane_requant)])
 
 def _layout_ctx(sink:UOp) -> LayoutCtx:
@@ -755,7 +809,7 @@ def _helper_def(name:str, mock:bool) -> str:
   kind, *args = name.split("_")
   if kind == "qld": return _pie_qld(int(args[0]), int(args[1]))
   if kind in ("qdot", "qdotz"): return _pie_qdot(kind, args[0], int(args[1]), int(args[2]), mock)
-  if kind in ("qinit", "qout", "qtaps", "qtapsu", "qrow", "qcol", "vget", "vdup", *_VECTOR_OPS): return _pie_lanes(kind, args)
+  if kind.removesuffix("16") in ("qinit", "qout", "qtaps", "qtapsu", "qrow", "qcol", "vget", "vdup", *_VECTOR_OPS): return _pie_lanes(kind, args)
   if kind == "rint": return _rint_clamp_def(args[0], *[int(a.replace("m", "-")) for a in args[1:]])
   return _cdef(kind.upper(), *_HELPERS[kind])
 
@@ -844,16 +898,17 @@ def _opt_short_rows(ctx, r:UOp, a:UOp, b:UOp):
   return tk if pm_plan.rewrite(tk.reduceops[r_idx]) is not None else None
 
 def _opt_lanes(k):
-  """LANES steps of an output axis at a time"""
+  """16 steps of an output axis at a time, or 8 with int16 values"""
+  n = lane_count(k.ast)
   def split(lane:UOp):
     tk, i = k.copy(), k.rngs.index(lane)
-    if _rlen(lane) % LANES != 0: tk.apply_opt(Opt(OptOps.PADTO, i, LANES))
-    tk.apply_opt(Opt(OptOps.SPLIT, i, (LANES, AxisType.UPCAST)))
+    if _rlen(lane) % n != 0: tk.apply_opt(Opt(OptOps.PADTO, i, n))
+    tk.apply_opt(Opt(OptOps.SPLIT, i, (n, AxisType.UPCAST)))
     return tk
   if len(k.ast.src) == 1 and (end:=k.ast.src[0]).op is Ops.END and end.src[0].op is Ops.STORE and end.src[0].src[0].op is Ops.INDEX:
     def stride(st:UOp, r:UOp) -> int: return abs(_stride(st.src[0].src[1].get_idx(), r) or 0)
     for lane in _const_rngs(AxisType.WEAK, end.src[1:]):
-      if stride(end.src[0], lane) != 1 or _rlen(lane) <= LANES // 4: continue
+      if stride(end.src[0], lane) != 1 or _rlen(lane) <= n // 4: continue
       if pm_lane_store.rewrite((tk:=split(lane)).ast.src[0], ctx=_layout_ctx(tk.ast)) is None: continue
       # the output is written consecutively
       order = sorted(axes:=tk.upcastable_dims(), key=lambda i: -stride(tk.ast.src[0].src[0], tk.rngs[i]))
@@ -862,7 +917,7 @@ def _opt_lanes(k):
           tk.apply_opt(Opt(OptOps.SWAP, x, y))
           order = [x if z == y else y if z == x else z for z in order]
       return _tile_dcache(tk)
-  for u in k.ast.toposort():
+  for u in k.ast.toposort() if n == LANES else ():
     if u.op is not Ops.WHERE or u.dtype != dtypes.int32: continue
     for lane in reversed(_const_rngs(AxisType.WEAK, u.ranges)):
       if _rlen(lane) % LANES != 0: continue
@@ -934,7 +989,9 @@ class ESP32S3Renderer(ClangRenderer):
   def render_buffer(self, x:UOp): return super().render_buffer(x)[:-1] + " __attribute__((aligned(16)));"
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
-    names = {n for u in uops if u.op is Ops.CALL and u.body.op is Ops.NATIVE for n in re.findall(r"__esp32s3_(\w+)\(", str(u.body.arg.code))}
+    called = [n for u in uops if u.op is Ops.CALL and u.body.op is Ops.NATIVE for n in re.findall(r"__esp32s3_(\w+)\(", str(u.body.arg.code))]
+    names, sums = set(called), "".join(n[1] for n in called if re.match("qinit|qout|qflush", n))
+    if "ii" in sums: raise RuntimeError(f"{function_name}: two sums use the accumulator at the same time")
     hdr = [*(prefix or []), *(_helper_def(n, self.target.interface == "MOCK") for n in sorted(names))]
     self.extra_args = ["int __gidx0"] if any(u.op is Ops.SPECIAL for u in uops) else []
     return super().render_kernel(function_name, kernel, bufs, uops, hdr or None)

@@ -1,6 +1,6 @@
 """Export a tinygrad model as a standalone ESP32-S3 C/H component (ESP-IDF / Arduino / PlatformIO)."""
 from __future__ import annotations
-import itertools, pathlib, sys
+import hashlib, itertools, pathlib, sys
 from dataclasses import replace
 from typing import Any
 import numpy as np
@@ -12,7 +12,7 @@ from tinygrad.device import Buffer
 from tinygrad.dtype import DType, _to_np_dtype, can_lossless_cast
 from tinygrad.engine.realize import link_linear
 from tinygrad.helpers import Target, dedup, partition, prod, round_up, unwrap
-from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_MAX, LANES, fits_lanes, value_bounds
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_MAX, LANES, fits_lanes, lane_count, value_bounds
 from tinygrad.uop.ops import GroupOp, Ops, PatternMatcher, UOp, graph_rewrite
 from tinygrad.uop.symbolic import invalid_gate, sym
 from extra.export_model import compile_net, iter_kernel_calls
@@ -37,12 +37,17 @@ def _pack_tier(items:list[tuple[str, int, int, int]], budget:int) -> tuple[dict[
   placed: dict[str, tuple[str, int]] = {}
   for name, sz, lo, hi in (small_first:=sorted(items, key=lambda x: (x[1], x[2]))):
     if (off:=place(sram_pool, sz, lo, hi, budget)) is not None: placed[name] = ("sram", off)
-  # no order is always the best one
+  # no order is always the best one. What ends highest is placed first in the next try
   rest, best = [x for x in small_first if x[0] not in placed], (0, {}) if len(placed) == len(items) else (sys.maxsize, {})
+  least = max((sum(sz for _, sz, lo, hi in rest if lo <= step <= hi) for _, _, step, _ in rest), default=0)
   for key in (lambda x: (x[1], x[2]), lambda x: (-x[1], x[2]), lambda x: (-x[1], -x[3]), lambda x: (-x[1]*(x[3]-x[2]+1), x[2])):
-    pool: list[tuple[int, int, int, int]] = []
-    offs = {name: ("psram", unwrap(place(pool, sz, lo, hi, sys.maxsize))) for name, sz, lo, hi in sorted(rest, key=key)}
-    if (size:=max((b for _, b, _, _ in pool), default=0)) < best[0]: best = size, offs
+    order = sorted(rest, key=key)
+    for _ in range(32):
+      if best[0] <= least: break
+      pool: list[tuple[int, int, int, int]] = []
+      offs = {name: ("psram", unwrap(place(pool, sz, lo, hi, sys.maxsize))) for name, sz, lo, hi in order}
+      if (size:=max(b for _, b, _, _ in pool)) < best[0]: best = size, offs
+      order.insert(0, order.pop(max(range(len(order)), key=lambda i: offs[order[i][0]][1] + order[i][1])))
   return placed | best[1], max((b for _, b, _, _ in sram_pool), default=0), best[0]
 
 pm_ungate = PatternMatcher([(invalid_gate, lambda cond,x,i: x)])
@@ -141,14 +146,14 @@ def split_concats(linear:UOp) -> UOp:
   next one starts at a multiple of 16 from its own start"""
   parts: dict[UOp, list[UOp]] = {}
   for c in iter_kernel_calls(linear):
-    if (found:=_single_store(c.body)) is None or found[1].src[0].dtype not in (dtypes.int8, dtypes.uint8): continue
-    end, st, idx = found
+    if (found:=_single_store(c.body)) is None or found[1].src[0].dtype not in (dtypes.int8, dtypes.uint8, dtypes.int16): continue
+    (end, st, idx), n = found, lane_count(c.body)
     for o in end.src[1:]:
       if abs(_stride(idx, o)) != 1: continue
       conds = [u for u in st.src[1].toposort() if u.op is Ops.CMPLT and u.src[0] is o and u.src[1].op is Ops.CONST]
       cuts = [0]
       for at in sorted({int(u.src[1].val) for u in conds if 0 < u.src[1].val <= o.vmax}):
-        if (at - cuts[-1]) % LANES != 0: cuts.append(at)
+        if (at - cuts[-1]) % n != 0: cuts.append(at)
       if len(cuts) == 1: continue
       bodies = []
       for lo, hi in itertools.pairwise([*cuts, int(o.vmax) + 1]):
@@ -159,9 +164,9 @@ def split_concats(linear:UOp) -> UOp:
       break
   return linear.replace(src=tuple(y for x in linear.src for y in parts.get(x, [x])))
 
-def _resized(load:UOp, idx:UOp, size:int) -> UOp:
+def _resized(load:UOp, idx:UOp, size:int, dtype:DType|None=None) -> UOp:
   p = load.src[0]
-  return p.replace(src=(p.src[0].const_like(size), *p.src[1:])).index(idx)
+  return p.replace(src=(p.src[0].const_like(size), *p.src[1:]), arg=replace(p.arg, dtype=dtype or p.dtype)).index(idx)
 
 def pad_vectors(linear:UOp) -> UOp:
   """Constants with one value per output channel, like a bias, get zeros behind them: they are read as whole vectors"""
@@ -191,20 +196,22 @@ def _layouts(body:UOp, slot:int, a:UOp) -> list[tuple[UOp, UOp|None, str, np.nda
   data = np.frombuffer(a.buffer.as_memoryview(), _to_np_dtype(a.dtype)).reshape([int(r.vmax) + 1 for r in axes])
   # an axis of the window in the axes of the kernel
   def axis(r:UOp) -> UOp: return old[r] - window[old[r]][0] if r in old else r
-  def moved(exprs:list[tuple[UOp, int]]) -> UOp:
+  def moved(exprs:list[tuple[UOp, int]], dtype:DType|None=None) -> UOp:
     flat = UOp.const(0, dtypes.weakint)
     for e, size in exprs: flat = flat * size + e
-    return _resized(load, flat.ssimplify().valid(load.src[1].get_valid()), prod(size for _, size in exprs))
+    return _resized(load, flat.ssimplify().valid(load.src[1].get_valid()), prod(size for _, size in exprs), dtype)
   ret: list[tuple[UOp, UOp|None, str, np.ndarray]] = []
   # the output channels: the axis that only the weights have, or the innermost one of a depthwise convolution
   channels = own[-1:] or [r for r in order[-1:] if any(old.get(r, r) in u.src[0].ranges for u in stores)]
-  if channels and (lo:=window[old[channels[0]]][0] if channels[0] in old else 0) % LANES == 0:
+  if channels and (lo:=window[old[channels[0]]][0] if channels[0] in old else 0) % (n:=lane_count(body)) == 0:
     o, rest = channels[0], [r for r in order if r is not channels[0]]
     lanes = data.transpose([axes.index(r) for r in [o, *rest]])
-    lanes = np.pad(lanes, [(0, -lanes.shape[0] % LANES), *[(0, 0)]*len(rest)]).reshape(-1, LANES, data.size // int(o.vmax + 1))
+    lanes = np.pad(lanes, [(0, -lanes.shape[0] % n), *[(0, 0)]*len(rest)]).reshape(-1, n, data.size // int(o.vmax + 1))
     ko = old.get(o, o)
-    exprs = [(ko // LANES - lo // LANES, len(lanes)), *[(axis(r), int(r.vmax) + 1) for r in rest], (ko % LANES, LANES)]
-    ret.append((load, moved(exprs), "s8.qacc", lanes.transpose(0, 2, 1)))
+    exprs = [(ko // n - lo // n, len(lanes)), *[(axis(r), int(r.vmax) + 1) for r in rest], (ko % n, n)]
+    # int8 weights of int16 data are stored as int16
+    lanes, dtype, instr = (lanes.astype(np.int16), dtypes.int16, "s16.qacc") if n == 8 and data.dtype == np.int8 else (lanes, None, f"s{128//n}.qacc")
+    ret.append((load, moved(exprs, dtype), instr, lanes.transpose(0, 2, 1)))
   rows = None if order == axes else moved([(axis(r), int(r.vmax) + 1) for r in order])
   return [*ret, (load, rows, "ee.vmulas", data.transpose([axes.index(r) for r in order]))]
 
@@ -220,9 +227,9 @@ def reorder_weights(linear:UOp, ren:ESP32S3Renderer) -> UOp:
     layouts = {slot: ls for slot, a in enumerate(args) if a.op is Ops.BUFFER and id(a.buffer.base) not in written and (ls:=_layouts(body, slot, a))}
     chosen: dict[int, np.ndarray] = {}
     # a kernel with more than one sum: all of them have to be ready for the vectors
-    if len(lanes:={slot: ls[0] for slot, ls in layouts.items() if ls[0][2] == "s8.qacc"}) > 1:
+    if len(lanes:={slot: ls[0] for slot, ls in layouts.items() if ls[0][2].endswith(".qacc")}) > 1:
       together = body.substitute({load: moved for load, moved, _, _ in lanes.values()})
-      if "s8.qacc" in (src:=code(together)) and "qdot" not in src: body, chosen = together, {slot: x[3] for slot, x in lanes.items()}
+      if f"s{128//lane_count(body)}.qacc" in (src:=code(together)) and "qdot" not in src: body, chosen = together, {slot: x[3] for slot, x in lanes.items()}
     for slot, ls in layouts.items():
       if slot in chosen: continue
       for load, moved, instr, value in ls:
@@ -291,12 +298,15 @@ def _sum_steps(shr:UOp, args:list[UOp], written:set[int], known:dict[UOp, tuple[
   """(sum(a*w) + b) >> s with constants w and b: the least and the largest value of every step, for any a that is possible, and of b as the last one:
   arrays (outputs, steps). The steps have the order that reorder_weights gives them"""
   sums, rest = partition(shr.src[0].split_uop(Ops.ADD), lambda u: u.op is Ops.REDUCE)
-  if len(sums) != 1 or sums[0].arg[0] is not Ops.ADD or sums[0].src[0].op is not Ops.MUL: return None
+  if len(sums) != 1 or sums[0].arg[0] is not Ops.ADD: return None
+  mul = sums[0].src[0]
+  while mul.op is Ops.CAST and mul.dtype == dtypes.int64: mul = mul.src[0]
+  if mul.op is not Ops.MUL: return None
   def const_load(u:UOp) -> tuple[UOp, np.ndarray]|None:
     while u.op is Ops.CAST: u = u.src[0]
     if u.op is not Ops.INDEX or u.src[0].op is not Ops.PARAM or not _linear(u): return None
     return None if (d:=_const_data(args[u.src[0].arg.slot], written)) is None else (u, d)
-  a, b = sums[0].src[0].src
+  a, b = mul.src
   if (w:=const_load(b)) is None: a, w = b, const_load(a)
   if w is None or a.dtype not in dtypes.ints: return None
   ks, own = list(sums[0].src[1:]), [r for r in w[0].ranges if r not in sums[0].src[1:]]
@@ -311,7 +321,7 @@ def _sum_steps(shr:UOp, args:list[UOp], written:set[int], known:dict[UOp, tuple[
   prods = np.stack([v * lo, v * hi, v * 0])  # a is 0 where it is padding
   return tuple(np.concatenate([p, b_all.reshape(-1, 1)], axis=1) for p in (prods.min(axis=0), prods.max(axis=0)))  # type: ignore[return-value]
 
-def _fitting_steps(shr:UOp, args:list[UOp], written:set[int], known:dict[UOp, tuple[int, int]]) -> int|None:
+def _fitting_steps(shr:UOp, args:list[UOp], written:set[int], known:dict[UOp, tuple[int, int]], lanes:int) -> int|None:
   """See fits_lanes: 0 if all steps fit, or how many do"""
   # outside of the window the weights are 0, and so is the bias if it has the same one
   consts = [u for u in shr.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM and _const_data(args[u.src[0].arg.slot], written) is not None]
@@ -321,7 +331,8 @@ def _fitting_steps(shr:UOp, args:list[UOp], written:set[int], known:dict[UOp, tu
     shr, known = _in_window(shr, window)[0], known
   if (found:=_sum_steps(shr, args, written, known)) is None: return None
   neg, pos = [np.cumsum(np.concatenate([x[:, -1:].clip(*c), x[:, :-1]], axis=1), axis=1) for x, c in zip(found, ((None, 0), (0, None)))]
-  # b is added first, so what it is alone has to fit too
+  # b is added first, so what it is alone has to fit too. For int16 the lanes have 40 bits, but an int32 sum wraps around before
+  if lanes == 8: return 0 if max(-neg.min(), pos.max()) <= min((1 << 39) - 1, int(shr.dtype.max)) else None
   if -neg.min() <= LANE_MAX and pos.max() <= LANE_MAX: return 0
   total = neg.shape[1] - 1
   for parts in range(2, 17):
@@ -329,6 +340,20 @@ def _fitting_steps(shr:UOp, args:list[UOp], written:set[int], known:dict[UOp, tu
     at = [*range(0, total, n), total]
     if all(max(-(neg[:, j] - neg[:, i]).min(), (pos[:, j] - pos[:, i]).max()) <= LANE_MAX for i, j in zip(at, at[1:])): return n
   return None
+
+def narrow_constants(linear:UOp) -> UOp:
+  """int64 constants, like the biases of int16 convolutions, are stored as int32 if all their values fit"""
+  calls = list(iter_kernel_calls(linear))
+  written, new = {id(c.src[1].buffer.base) for c in calls if c.src[1].op is not Ops.PARAM}, {}
+  for c in calls:
+    args, subs = list(c.src[1:]), {}
+    for u in c.body.toposort():
+      if u.op is not Ops.INDEX or u.src[0].op is not Ops.PARAM or u.dtype != dtypes.int64: continue
+      if (d:=_const_data(c.src[1+(slot:=u.src[0].arg.slot)], written)) is None or d.min() < dtypes.int32.min or d.max() > dtypes.int32.max: continue
+      subs[u] = _resized(u, u.src[1], d.size, dtypes.int32).cast(dtypes.int64)
+      args[slot] = Tensor(d.astype(np.int32), device=args[slot].device).realize().uop.base
+    if subs: new[c] = c.replace(src=(c.body.substitute(subs, walk=True), *args))
+  return linear.substitute(new)
 
 def state_narrow_sums(linear:UOp) -> UOp:
   """The weights and biases are known here, and from them the values that every buffer can have: tell the renderer which sums fit in the narrow lanes
@@ -340,38 +365,51 @@ def state_narrow_sums(linear:UOp) -> UOp:
   for c in calls:
     args, known = list(c.src[1:]), {}
     for p in c.body.toposort():
-      if p.op is not Ops.PARAM or p.dtype not in (dtypes.int8, dtypes.uint8): continue
+      if p.op is not Ops.PARAM or p.dtype not in (dtypes.int8, dtypes.uint8, dtypes.int16): continue
       if (d:=_const_data(args[p.arg.slot], written)) is not None: known[p] = int(d.min()), int(d.max())
       elif buf(args[p.arg.slot]) in bounds: known[p] = bounds[buf(args[p.arg.slot])]
     for st in [u for u in c.body.toposort() if u.op is Ops.STORE and u.src[0].op is Ops.INDEX]:
-      if (p:=st.src[0].src[0]).op is not Ops.PARAM or p.dtype not in (dtypes.int8, dtypes.uint8): continue
+      if (p:=st.src[0].src[0]).op is not Ops.PARAM or p.dtype not in (dtypes.int8, dtypes.uint8, dtypes.int16): continue
       b, old = value_bounds(st.src[1], known), bounds.get(buf(args[p.arg.slot]))
       bounds[buf(args[p.arg.slot])] = b if old is None else (min(b[0], old[0]), max(b[1], old[1]))
-    shrs = [u for u in c.body.toposort() if u.op is Ops.SHR and u.dtype == dtypes.int32]
-    fits = {u: n for u in shrs if (n:=_fitting_steps(u, args, written, known)) is not None}
+    shrs = [u for u in c.body.toposort() if u.op is Ops.SHR and u.dtype in (dtypes.int32, dtypes.int64)]
+    fits = {u: n for u in shrs if (n:=_fitting_steps(u, args, written, known, lane_count(c.body))) is not None}
     body = c.body.substitute({u: u.replace(src=(fits_lanes(u.src[0], n), u.src[1])) for u, n in fits.items()})
     # a clamp that is not needed with these values, for example because they come from a ReLU, is stated again: without it the cast could wrap around
     clamps = {}
     for u in body.toposort():
-      if u.op is not Ops.CAST or u.dtype != dtypes.int8 or u.src[0].dtype != dtypes.int32: continue
+      if u.op is not Ops.CAST or u.dtype not in (dtypes.int8, dtypes.int16) or u.src[0].dtype not in (dtypes.int32, dtypes.int64): continue
+      least, most = int(u.dtype.min), int(u.dtype.max)
       (lo, hi), (klo, khi) = value_bounds(x:=u.src[0], {}), value_bounds(x, known)
-      if (lo < -128 or hi > 127) and -128 <= klo and khi <= 127: clamps[u] = u.replace(src=(x.maximum(-128).minimum(127),))
+      if (lo < least or hi > most) and least <= klo and khi <= most: clamps[u] = u.replace(src=(x.maximum(least).minimum(most),))
     body = body.substitute(clamps)
     if body is not c.body: new[c] = c.replace(src=(body, *args))
   return linear.substitute(new)
 
-def store_repeated_floats(fn:UOp) -> UOp:
+def share_constants(linear:UOp) -> UOp:
+  """Constants with the same content are stored once: kernels that share their weights each got a copy of them when these were changed"""
+  calls = list(iter_kernel_calls(linear))
+  written = {id(c.src[1].buffer.base) for c in calls if c.src[1].op is not Ops.PARAM}
+  first: dict[tuple, UOp] = {}
+  def shared(a:UOp) -> UOp:
+    if a.op is not Ops.BUFFER or id(a.buffer.base) in written or not a.buffer.is_allocated(): return a
+    return first.setdefault((a.dtype, a.max_numel(), hashlib.sha256(a.buffer.as_memoryview()).digest()), a)
+  return linear.substitute({c: c.replace(src=(c.body, *map(shared, c.src[1:]))) for c in calls})
+
+def store_repeated_values(fn:UOp) -> UOp:
   """A value that is calculated with floats and read more than once by the same kernel, like a quantized softmax that is a factor of a matmul, is
-  stored. The scheduler would calculate it again for every read, which is right for a GPU, but here that takes much longer than a load"""
+  stored. The scheduler would calculate it again for every read, which is right for a GPU, but here that takes much longer than a load. The same for
+  int8 values that are calculated from int16: a kernel that only reads the result has vectors with twice as many lanes"""
   repeated: set[UOp] = set()
   stages: dict[UOp, UOp] = {}
   for x in reversed(fn.toposort()):
     if x in repeated and x.op in GroupOp.Elementwise and not x.is_virtual and not (x.op is Ops.CAST and can_lossless_cast(x.src[0].dtype, x.dtype)):
       value = x.toposort(gate=lambda u: u is x or u.op in GroupOp.Elementwise|GroupOp.Movement)
-      if any(u.op in GroupOp.ALU and u.dtype in dtypes.floats and not u.is_virtual for u in value): stages[x] = x.contiguous()
+      narrowed = x.dtype == dtypes.int8 and any(s.dtype == dtypes.int16 for u in value for s in u.src)
+      if narrowed or any(u.op in GroupOp.ALU and u.dtype in dtypes.floats and not u.is_virtual for u in value): stages[x] = x.contiguous()
     passes = x in repeated and x not in stages and x.op not in {Ops.REDUCE, Ops.STAGE}
     repeated |= {s for s in x.src if passes or x.op in GroupOp.Broadcastable|{Ops.EXPAND} and x.max_numel() >= 2*s.max_numel()}
-  return graph_rewrite(fn, pm_insert_stages, ctx=stages, bottom_up=True, name="store repeated floats")
+  return graph_rewrite(fn, pm_insert_stages, ctx=stages, bottom_up=True, name="store repeated values")
 
 _SMP_HELPER = (pathlib.Path(__file__).with_name("esp32s3_smp.h")).read_text().strip()
 
@@ -388,12 +426,13 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
   fn_esp = fn.substitute({u: u.replace(arg=replace(u.arg, device="NULL")) for u in fn.toposort()
                           if hasattr(u.arg, "device") and u.arg.device is not None})
   with Context(DEV="NULL:ESP32S3", NO_MEMORY_PLANNER=1):
-    linear = create_linear(store_repeated_floats(fn_esp))
+    linear = create_linear(store_repeated_values(fn_esp))
     linear = linear.substitute({u: u.replace(arg=replace(u.arg, device=repl[u.arg.slot].device))
                                 for u in linear.toposort() if u.op is Ops.EXTERN and u.arg.name is None})
     linked = link_linear(linear, repl)
   ren, out_bufs = ESP32S3Renderer(Target("NULL", "ESP32S3", "xtensa-lx7-pie", props="aot=1")), [o.uop.base.buffer for o in outs]
-  linked = pack_factors(reorder_weights(pad_vectors(state_narrow_sums(split_concats(fuse_elementwise(linked, out_bufs)))), ren), ren)
+  linked = pad_vectors(state_narrow_sums(split_concats(fuse_elementwise(narrow_constants(linked), out_bufs))))
+  linked = share_constants(pack_factors(reorder_weights(linked, ren), ren))
   functions, statements, bufs, weights = compile_net(linked, out_bufs, renderer=ren)
   ins, outs_n, syms = [f"input{i}" for i in range(len(inputs))], [f"output{i}" for i in range(len(out_bufs))], {}
   io_info = {**{f"input{i}": (t.nbytes(), t.dtype) for i, t in enumerate(in_ts)},
