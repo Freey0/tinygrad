@@ -369,7 +369,21 @@ class TestESP32S3(unittest.TestCase):
       def i8conv(x:Tensor):
         y = (x.int().permute(0, 3, 1, 2).conv2d(we, padding=1) // 512).clip(-128, 127).cast(dtypes.int8)
         return y.int().conv2d(wf, groups=16, padding=1).permute(0, 2, 3, 1)
+      # 6) a requantized 1x1 and a padded depthwise conv with a PReLU, that uses the clamped sum twice: 16 output channels at a time in QACC
+      wg, wh, sl = [Tensor(rng.integers(-32, 32, s, dtype=np.int8)).realize() for s in ((32, 16, 1, 1), (32, 1, 3, 3), (1, 32, 1, 1))]
+      bias = Tensor(rng.integers(-500, 500, (32,), dtype=np.int32)).realize()
+      def i8lanes(x:Tensor):
+        y = ((x.int().permute(0, 3, 1, 2).conv2d(wg, bias) + 16) >> 5).clip(-128, 127).cast(dtypes.int8)
+        z = ((y.int().conv2d(wh, bias, groups=32, padding=1) + 32) >> 6).clip(-128, 127)
+        return (z < 0).where(((z * sl.int() + 8) >> 4).clip(-128, 127), z).cast(dtypes.int8).permute(0, 2, 3, 1)
+      # the same without the lanes: the sums of the first one can leave their 20 bits, the second one wraps around
+      wi = Tensor(rng.integers(64, 128, (16, 128, 1, 1), dtype=np.int8)).realize()
+      def i8wide(x:Tensor): return ((x.int().permute(0, 3, 1, 2).conv2d(wi) + 64) >> 7).clip(-128, 127).cast(dtypes.int8).permute(0, 2, 3, 1)
+      def i8wrap(x:Tensor): return (x.int().permute(0, 3, 1, 2).conv2d(wg) >> 3).cast(dtypes.int8).permute(0, 2, 3, 1)
       cases = [
+        ("esp_lanes", i8lanes, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.srcmb.s8.qacc"),
+        ("esp_wide", i8wide, np.full((1, 2, 2, 128), 127, dtype=np.int8), np.int8, "ee.vmulas.s8.accx"),
+        ("esp_wrap", i8wrap, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.vmulas.s8.accx"),
         ("esp_conv", i8conv, rng.integers(-64, 64, (1, 6, 5, 16), dtype=np.int8), np.int32, "__esp32s3_qdotz_s8_4_16("),
         ("esp_mlp", mlp, rng.standard_normal((2, 16)).astype(np.float32), np.float32, "esp_mlp_arena"),
         ("esp_i8", i8net, rng.integers(-64, 64, (4, 32), dtype=np.int8), np.int32, "ee.vmulas.s8.accx"),
@@ -382,6 +396,7 @@ class TestESP32S3(unittest.TestCase):
           info = export_esp32s3_component(fn, Tensor(np.zeros_like(x_test)), out_dir=td, model_name=name)
           src_txt = info["source"].read_text()
           self.assertIn(check_tok, src_txt)
+          self.assertEqual("ee.srcmb" in src_txt, name == "esp_lanes")
           self.assertIn("static __attribute__((noinline)) void ", src_txt)
           self.assertNotIn("xTaskCreatePinnedToCore(", src_txt)
           self.assertNotIn("_tg_c0_t", src_txt)

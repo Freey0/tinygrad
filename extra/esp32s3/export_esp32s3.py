@@ -8,8 +8,8 @@ from tinygrad import Context, Tensor, dtypes
 from tinygrad.codegen import create_linear, to_program
 from tinygrad.dtype import DType, _to_np_dtype
 from tinygrad.engine.realize import link_linear
-from tinygrad.helpers import Target, dedup, round_up, unwrap
-from tinygrad.renderer.esp32s3 import ESP32S3Renderer
+from tinygrad.helpers import Target, dedup, partition, prod, round_up, unwrap
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_BITS, LANES, fits_lanes
 from tinygrad.uop.ops import Ops, PatternMatcher, UOp, graph_rewrite
 from tinygrad.uop.symbolic import invalid_gate
 from extra.export_model import compile_net, iter_kernel_calls
@@ -44,9 +44,10 @@ def _stride(idx:UOp, r:UOp) -> int:
   at = {x: x.const_like(0) for x in idx.ranges}
   return int(idx.substitute(at | {r: r.const_like(1)}).ssimplify()) - int(idx.substitute(at).ssimplify())
 
-def _reading_order(body:UOp, slot:int) -> tuple[UOp, list[UOp], list[UOp]]|None:
+def _reading_order(body:UOp, slot:int) -> tuple[UOp, list[UOp], list[UOp], list[UOp]]|None:
   """If PARAM slot is one factor of a sum: its INDEX, the axes that it has in memory, outermost first, and the order in which it should have them.
-  That is the order of the other factor, so both are read consecutively. Axes that the other one does not have (the output channels) are outermost."""
+  That is the order of the other factor, so both are read consecutively. Axes that the other one does not have (the output channels) are outermost,
+  they are the last value."""
   if len(loads:=[u for u in body.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM and u.src[0].arg.slot == slot]) != 1: return None
   load, idx = loads[0], loads[0].src[1].get_idx()
   def is_load(u:UOp) -> bool: return u is load or (u.op is Ops.CAST and is_load(u.src[0]))
@@ -62,11 +63,11 @@ def _reading_order(body:UOp, slot:int) -> tuple[UOp, list[UOp], list[UOp]]|None:
   if size != load.src[0].max_numel(): return None
   other = [graph_rewrite(u.src[1], pm_ungate) for f in muls[0].src if not is_load(f) for u in f.toposort() if u.op is Ops.INDEX]
   step = {r: max((abs(_stride(i, r)) for i in other if r in i.ranges), default=0) for r in axes}
-  return load, axes, sorted(axes, key=lambda r: (step[r] != 0, -step[r]))
+  return load, axes, sorted(axes, key=lambda r: (step[r] != 0, -step[r])), [r for r in axes if step[r] == 0]
 
 def reorder_weights(linear:UOp, ren:ESP32S3Renderer) -> UOp:
   """Constant factors of a sum, like the weights of a convolution, get the memory layout that their kernel reads consecutively, if that lets it
-  use the vector multiply-add."""
+  use the vector multiply-add: the values for 16 output channels next to each other, or whole rows of the sum."""
   calls = list(iter_kernel_calls(linear))
   written = {id(c.src[1].buffer.base) for c in calls if c.src[1].op is not Ops.PARAM}
   new: dict[UOp, UOp] = {}
@@ -74,15 +75,76 @@ def reorder_weights(linear:UOp, ren:ESP32S3Renderer) -> UOp:
     body, args = c.body, list(c.src[1:])
     for slot, a in enumerate(args):
       if a.op is not Ops.BUFFER or id(a.buffer.base) in written or (found:=_reading_order(body, slot)) is None: continue
-      load, axes, order = found
-      flat = UOp.const(0, dtypes.weakint)
-      for r in order: flat = flat * r.src[0] + r
-      moved = body.substitute({load: load.src[0].index(flat.ssimplify().valid(load.src[1].get_valid()))})
-      if order == axes or "ee.vmulas" not in to_program(moved, ren).src[2].arg: continue
+      load, axes, order, own = found
       data = np.frombuffer(a.buffer.as_memoryview(), _to_np_dtype(a.dtype)).reshape([int(r.vmax) + 1 for r in axes])
-      args[slot] = Tensor(np.ascontiguousarray(data.transpose([axes.index(r) for r in order])).reshape(-1), device=a.device).realize().uop.base
-      body = moved
+      layouts = [(order, "ee.vmulas", data.transpose([axes.index(r) for r in order]))]
+      if own and int(own[-1].vmax) % LANES == LANES - 1:
+        o, rest = own[-1], [r for r in order if r is not own[-1]]
+        lanes = data.transpose([axes.index(r) for r in [o, *rest]]).reshape(-1, LANES, data.size // int(o.vmax + 1))
+        layouts.insert(0, ([o // LANES, *rest, o % LANES], "ee.srcmb", lanes.transpose(0, 2, 1)))
+      for exprs, instr, value in layouts:
+        flat = UOp.const(0, dtypes.weakint)
+        for r in exprs: flat = flat * (int(r.vmax) + 1) + r
+        moved = body.substitute({load: load.src[0].index(flat.ssimplify().valid(load.src[1].get_valid()))})
+        if exprs == axes or instr not in to_program(moved, ren).src[2].arg: continue
+        args[slot] = Tensor(np.ascontiguousarray(value).reshape(-1), device=a.device).realize().uop.base
+        body = moved
+        break
     if body is not c.body: new[c] = c.replace(src=(body, *args))
+  return linear.substitute(new)
+
+def _const_data(a:UOp, written:set[int]) -> np.ndarray|None:
+  if a.op is not Ops.BUFFER or id(a.buffer.base) in written: return None
+  return np.frombuffer(a.buffer.as_memoryview(), _to_np_dtype(a.dtype)).astype(np.int64)
+
+def _values(load:UOp, data:np.ndarray, axes:list[UOp]) -> np.ndarray:
+  """what an INDEX reads, as an array with these axes"""
+  idx = load.src[1].get_idx()
+  at = int(idx.substitute({r: r.const_like(0) for r in idx.ranges}).ssimplify())
+  for i, r in enumerate(axes): at = at + (_stride(idx, r) * np.arange(int(r.vmax) + 1)).reshape([-1 if i == j else 1 for j in range(len(axes))])
+  return data[at]
+
+def _linear(u:UOp) -> bool:
+  if u.src[1].get_valid() is not UOp.const(True): return False
+  idx = u.src[1].get_idx()
+  terms = [t.pop_const(Ops.MUL)[0] for t in idx.split_uop(Ops.ADD)]
+  return all(r.src[0].op is Ops.CONST for r in idx.ranges) and all(t in idx.ranges or t.op is Ops.CONST for t in terms)
+
+def _sum_bounds(shr:UOp, args:list[UOp], written:set[int]) -> tuple[int, int]|None:
+  """(sum(a*w) + b) >> s with constants w and b: the least and the largest value that a partial sum can have, for any a"""
+  sums, rest = partition(shr.src[0].split_uop(Ops.ADD), lambda u: u.op is Ops.REDUCE)
+  if len(sums) != 1 or sums[0].arg[0] is not Ops.ADD or sums[0].src[0].op is not Ops.MUL: return None
+  def const_load(u:UOp) -> tuple[UOp, np.ndarray]|None:
+    while u.op is Ops.CAST: u = u.src[0]
+    if u.op is not Ops.INDEX or u.src[0].op is not Ops.PARAM or not _linear(u): return None
+    return None if (d:=_const_data(args[u.src[0].arg.slot], written)) is None else (u, d)
+  a, b = sums[0].src[0].src
+  if (w:=const_load(b)) is None: a, w = b, const_load(a)
+  if w is None or a.dtype not in dtypes.ints: return None
+  ks = list(sums[0].src[1:])
+  own = [r for r in w[0].ranges if r not in ks]
+  taps = [r for r in ks if r in w[0].ranges]
+  v = _values(*w, own + taps)
+  n, dims = prod(int(r.vmax) + 1 for r in ks if r not in taps), tuple(range(len(own), len(own) + len(taps)))
+  # a is 0 where it is padding
+  prods = np.stack([v * int(a.vmin), v * int(a.vmax), v * 0])
+  lo, hi = n * prods.min(axis=0).sum(axis=dims), n * prods.max(axis=0).sum(axis=dims)
+  for u in rest:
+    if u.op is Ops.CONST: lo, hi = lo + int(u.val), hi + int(u.val)
+    elif (c:=const_load(u)) is not None and set(c[0].ranges) <= set(own): lo, hi = lo + (x:=_values(*c, own)), hi + x
+    else: return None
+  return int(lo.min()), int(hi.max())
+
+def state_narrow_sums(linear:UOp) -> UOp:
+  """The weights and biases are known here: tell the renderer which sums fit in the narrow lanes of the vector accumulator."""
+  calls = list(iter_kernel_calls(linear))
+  written = {id(c.src[1].buffer.base) for c in calls if c.src[1].op is not Ops.PARAM}
+  new: dict[UOp, UOp] = {}
+  for c in calls:
+    bounds = {u: _sum_bounds(u, list(c.src[1:]), written) for u in c.body.toposort() if u.op is Ops.SHR and u.dtype == dtypes.int32}
+    found = {u: u.replace(src=(fits_lanes(u.src[0]), u.src[1])) for u, b in bounds.items()
+             if b is not None and -(1 << LANE_BITS-1) <= b[0] and b[1] < 1 << LANE_BITS-1}
+    if found: new[c] = c.replace(src=(c.body.substitute(found), *c.src[1:]))
   return linear.substitute(new)
 
 _SMP_HELPER = (pathlib.Path(__file__).with_name("esp32s3_smp.h")).read_text().strip()
@@ -105,7 +167,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
                                 for u in linear.toposort() if u.op is Ops.EXTERN and u.arg.name is None})
     linked = link_linear(linear, repl)
   ren, out_bufs = ESP32S3Renderer(Target("NULL", "ESP32S3", "xtensa-lx7-pie", props="aot=1")), [o.uop.base.buffer for o in outs]
-  linked = reorder_weights(linked, ren)
+  linked = reorder_weights(state_narrow_sums(linked), ren)
   functions, statements, bufs, weights = compile_net(linked, out_bufs, renderer=ren)
   ins, outs_n, syms = [f"input{i}" for i in range(len(inputs))], [f"output{i}" for i in range(len(out_bufs))], {}
   io_info = {**{f"input{i}": (t.nbytes(), t.dtype) for i, t in enumerate(in_ts)},
