@@ -778,23 +778,23 @@ def _lane_store(ctx:LayoutCtx, end:UOp, o:UOp, x:UOp) -> UOp|None:
     if len(lanes.last): return lanes.last[0].end(*loops)
   return None
 
-def _lane_requant(ctx:LayoutCtx, y:UOp) -> UOp|None:
+def _lane_requant(ctx:LayoutCtx, x:UOp, y:UOp, lo:UOp, hi:UOp) -> UOp|None:
   """a clamped sum in any other kernel"""
-  if y.op is not Ops.SHR: return None
+  if y.op is not Ops.SHR or (lo.val, hi.val) not in ((-128, 127), (-32768, 32767)): return None
   for lane in _const_rngs(AxisType.UPCAST, y.ranges):
-    if _rlen(lane) != LANES: continue
+    if _rlen(lane) not in (LANES // 2, LANES): continue
     if _const_rngs(AxisType.UPCAST, loops:=[r for r in y.ranges if r is not lane]): continue
     lanes = Lanes(ctx, lane, loops)
-    try: lanes.into(y, t:=lanes.temp())
+    try: lanes.into(x, t:=lanes.temp())
     except NoLanes: continue
-    return t.src[0].after(*lanes.last).index(lane).cast(dtypes.int32)
+    return t.src[0].after(*lanes.last).index(lane).cast(x.dtype)
   return None
 
-_SAT = UPat.var("y", dtypes.int32).maximum(-128)
 pm_lane_store = PatternMatcher([
   (UPat(Ops.END, src=(UPat(Ops.STORE, src=(UPat(Ops.INDEX, (dtypes.int8, dtypes.uint8, dtypes.int16), name="o"), UPat.var("x"))),),
         allow_any_len=True, name="end"), _lane_store)])
-pm_lane_requant = PatternMatcher([((UPat.const(127) < _SAT).where(127, _SAT), _lane_requant)])
+_SAT = UPat.var("y", (dtypes.int32, dtypes.int64)).maximum(UPat.cvar("lo"))
+pm_lane_requant = PatternMatcher([((UPat.cvar("hi") < _SAT).where(UPat.cvar("hi"), _SAT).named("x"), _lane_requant)])
 
 def _layout_ctx(sink:UOp) -> LayoutCtx:
   uops = sink.toposort()
@@ -921,10 +921,10 @@ def _opt_lanes(k):
           tk.apply_opt(Opt(OptOps.SWAP, x, y))
           order = [x if z == y else y if z == x else z for z in order]
       return _tile_dcache(tk)
-  for u in k.ast.toposort() if n == LANES else ():
-    if u.op is not Ops.WHERE or u.dtype != dtypes.int32: continue
+  for u in k.ast.toposort():
+    if u.op is not Ops.WHERE or u.dtype not in (dtypes.int32, dtypes.int64): continue
     for lane in reversed(_const_rngs(AxisType.WEAK, u.ranges)):
-      if _rlen(lane) % LANES != 0: continue
+      if _rlen(lane) % n != 0: continue
       tk = split(lane)
       if any(pm_lane_requant.rewrite(x, ctx=_layout_ctx(tk.ast)) is not None for x in tk.ast.toposort()): return _tile_dcache(tk)
   return None

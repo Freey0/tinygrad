@@ -1,4 +1,4 @@
-import ctypes, itertools, os, pathlib, socket, struct, subprocess, tempfile, threading, time, unittest
+import ctypes, itertools, os, pathlib, re, socket, struct, subprocess, tempfile, threading, time, unittest
 from contextlib import contextmanager, suppress
 from unittest.mock import patch
 import numpy as np
@@ -218,14 +218,14 @@ class TestESP32S3(unittest.TestCase):
     self.assertIn("__esp32s3_floor_s8_m128_127(", kernel_body(s_floor))
     self.assertIn("__esp32s3_qdot_s8_2_1(", b_pad)
     for b, n in ((kernel_body(s_pad_int), 1), (kernel_body(s_two), 2)):
-      self.assertEqual((len(__import__("re").findall(r"\w+\(signed char\* restrict data0_", b)), b.count("__esp32s3_qdotz_s8_")), (n, n))
+      self.assertEqual((len(re.findall(r"\w+\(signed char\* restrict data0_", b)), b.count("__esp32s3_qdotz_s8_")), (n, n))
     # every padded tap (the edge rows and columns too) is a pointer to the input or to a block of the pad value, never a per-lane select
     self.assertNotIn("((signed char)(-110)):", b_pad)
     for b in (b_pad, b_chain):
       self.assertRegex(b, r"< 96; (\w+)\+\+\) \{\n *\*\((buf\d+)\+\1\) = \(\(signed char\)\(-110\)\);[^$]* : \(const void\*\)\(\2\)\);")
     self.assertIn("ee.vmulas.s8.accx.ld.ip", s_chain)
     self.assertEqual((b_chain.count("__esp32s3_qdotz_s8_6_8("), b_chain.count("__esp32s3_qdot_s8_6_8("), b_chain.count("__esp32s3_qld_")), (1, 2, 9))
-    self.assertEqual(len(__import__("re").findall(r"\(\w+<27\)\?\*\(data2_864\+", kernel_body(s_first))), 1)
+    self.assertEqual(len(re.findall(r"\(\w+<27\)\?\*\(data2_864\+", kernel_body(s_first))), 1)
     self.assertIn("__esp32s3_qdotz_s8_2_16(", kernel_body(s_first))
     # a matmul's columns are gathered value by value, and no int16 rows share registers: not unrolled for 16 outputs, the code would not fit
     for s_strided in (s_i8, s_i16): self.assertEqual(kernel_body(s_strided).count("__esp32s3_qdot"), 1)
@@ -471,6 +471,17 @@ class TestESP32S3(unittest.TestCase):
           return ((y + (1 << (n-1))) >> n).clip(lo, hi).permute(0, 2, 3, 1)
         y = conv(conv(x, 0, 10).cast(dtypes.int16), 1, 13, groups=20, padding=1).cast(dtypes.int16)
         return conv(stable[(y.int() + 32784) // 32], 2, 17, -128, 127, padding=1).cast(dtypes.int8)
+      # 13) channel first, like in DOANet: a matmul whose output is not consecutive for its channels, a table and floats behind it in the same kernel,
+      # and the channels as two axes of the output
+      cw, cv = [Tensor(rng.integers(-3000, 3001, n, dtype=np.int16)).realize() for n in ((40, 16), (32, 40))]
+      cs, cb = Tensor(rng.normal(0, 9, (40, 1)).astype(np.float32)).realize(), Tensor(rng.integers(-10**8, 10**8, (40, 1), dtype=np.int64)).realize()
+      def i16first(x:Tensor):
+        def req(y:Tensor) -> Tensor: return ((y + (1 << 9)) >> 10).clip(-32768, 32767)
+        y = (x.int() * 77).cast(dtypes.int16).permute(1, 0).contiguous()  # 16 channels, 9 steps
+        z = stable[(req(cw.int().matmul(y.int(), dtype=dtypes.int64) + cb) + 32784) // 32]
+        z = ((z.float() * 0.1 + cs) + 0.5).floor().clip(-32768, 32767).cast(dtypes.int16).contiguous()
+        u = req(cv.int().matmul(z.int(), dtype=dtypes.int64)) + 1  # not int16 anymore
+        return u.reshape(8, 4, 9).permute(1, 0, 2).contiguous()
       lanes = {"esp_lanes", "esp_ops", "esp_fuse", "esp_odd", "esp_table", "esp_attn"}
       cases = [
         ("esp_lanes", i8lanes, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.srcmb.s8.qacc"),
@@ -481,6 +492,7 @@ class TestESP32S3(unittest.TestCase):
         ("esp_table", i8table, rng.integers(-128, 128, (1, 4, 16, 16), dtype=np.int8), np.int8, "__esp32s3_vlut("),
         ("esp_attn", i8attn, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qcol("),
         ("esp_int16", i16conv, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vlut16("),
+        ("esp_first", i16first, rng.integers(-128, 128, (9, 16), dtype=np.int8), np.int32, "__esp32s3_qcol16("),
         ("esp_u8", u8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.uint8, "esp_u8_forward("),
         ("esp_wrap", i8wrap, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.vmulas.s8.accx"),
         ("esp_conv", i8conv, rng.integers(-64, 64, (1, 6, 5, 16), dtype=np.int8), np.int32, "__esp32s3_qdotz_s8_4_16("),
@@ -496,7 +508,8 @@ class TestESP32S3(unittest.TestCase):
           src_txt = info["source"].read_text()
           self.assertIn(check_tok, src_txt)
           self.assertEqual("ee.srcmb.s8" in src_txt, name in lanes)
-          self.assertEqual("ee.srcmb.s16" in src_txt, name == "esp_int16")
+          self.assertEqual("ee.srcmb.s16" in src_txt, name in ("esp_int16", "esp_first"))
+          if name == "esp_first": self.assertEqual(len(re.findall(r"^ +__esp32s3_qout16", src_txt, re.M)), 2)
           if name == "esp_attn": self.assertIn("__esp32s3_vdup(", src_txt)
           self.assertIn("static __attribute__((noinline)) void ", src_txt)
           self.assertNotIn("xTaskCreatePinnedToCore(", src_txt)

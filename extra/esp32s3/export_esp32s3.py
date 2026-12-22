@@ -7,7 +7,7 @@ import numpy as np
 from tinygrad import Context, Tensor, dtypes
 from tinygrad.codegen import create_linear, to_program
 from tinygrad.codegen.rangeify import pm_insert_stages
-from tinygrad.codegen.simplify import pm_load_collapse
+from tinygrad.codegen.simplify import pm_flatten_range, pm_load_collapse, pm_split_ranges
 from tinygrad.device import Buffer
 from tinygrad.dtype import DType, _to_np_dtype, can_lossless_cast
 from tinygrad.engine.realize import link_linear
@@ -56,6 +56,11 @@ def _stride(idx:UOp, r:UOp) -> int:
   at = {x: x.const_like(0) for x in idx.ranges}
   return int(idx.substitute(at | {r: r.const_like(1)}).ssimplify()) - int(idx.substitute(at).ssimplify())
 
+def _linear_index(idx:UOp) -> bool:
+  """a sum of axes with constant sizes, each one times a constant"""
+  return all(r.src[0].op is Ops.CONST for r in idx.ranges) and all(
+    u.op in (Ops.ADD, Ops.CONST, Ops.RANGE) or (u.op is Ops.MUL and any(x.op is Ops.CONST for x in u.src)) for u in idx.toposort())
+
 def _window(load:UOp) -> dict[UOp, tuple[int, int]]|None:
   """The steps of an axis in which an INDEX is valid, like the output channels of a conv that is one part of a concat. None for other conditions"""
   ret: dict[UOp, tuple[int, int]] = {}
@@ -81,10 +86,9 @@ def _reading_order(body:UOp, slot:int) -> tuple[UOp, list[UOp], list[UOp], list[
   def is_load(u:UOp) -> bool: return u is load or (u.op is Ops.CAST and is_load(u.src[0]))
   sums = [u for u in body.toposort() if u.op is Ops.REDUCE and u.arg[0] is Ops.ADD]
   muls = dedup(m for r in sums for m in r.src[0].toposort() if m.op is Ops.MUL and any(map(is_load, m.src)))
-  if len(muls) != 1 or not all(r.src[0].op is Ops.CONST for r in idx.ranges): return None
+  if len(muls) != 1 or not _linear_index(idx): return None
   # every element is read by exactly one step of the loops
   axes, size = sorted(idx.ranges, key=lambda r: -_stride(idx, r)), 1
-  if {t.pop_const(Ops.MUL)[0] for t in idx.split_uop(Ops.ADD)} != set(axes): return None
   for r in reversed(axes):
     if _stride(idx, r) != size: return None
     size *= int(r.vmax) + 1
@@ -201,10 +205,11 @@ def _layouts(body:UOp, slot:int, a:UOp) -> list[tuple[UOp, UOp|None, str, np.nda
     for e, size in exprs: flat = flat * size + e
     return _resized(load, flat.ssimplify().valid(load.src[1].get_valid()), prod(size for _, size in exprs), dtype)
   ret: list[tuple[UOp, UOp|None, str, np.ndarray]] = []
-  # the output channels: the axis that only the weights have, or the innermost one of a depthwise convolution
-  channels = own[-1:] or [r for r in order[-1:] if any(old.get(r, r) in u.src[0].ranges for u in stores)]
-  if channels and (lo:=window[old[channels[0]]][0] if channels[0] in old else 0) % (n:=lane_count(body)) == 0:
-    o, rest = channels[0], [r for r in order if r is not channels[0]]
+  # the output channels: an axis that only the weights have, or the innermost one of a depthwise convolution
+  n, channels = lane_count(body), own[-1:] or [r for r in order[-1:] if any(old.get(r, r) in u.src[0].ranges for u in stores)]
+  for o in [*channels, *[r for r in reversed(own[:-1]) if (int(r.vmax) + 1) % n == 0]]:
+    if (lo:=window[old[o]][0] if o in old else 0) % n != 0: continue
+    rest = [r for r in order if r is not o]
     lanes = data.transpose([axes.index(r) for r in [o, *rest]])
     lanes = np.pad(lanes, [(0, -lanes.shape[0] % n), *[(0, 0)]*len(rest)]).reshape(-1, n, data.size // int(o.vmax + 1))
     ko = old.get(o, o)
@@ -289,10 +294,7 @@ def _values(load:UOp, data:np.ndarray, axes:list[UOp]) -> np.ndarray:
   return data[at]
 
 def _linear(u:UOp) -> bool:
-  if u.src[1].get_valid() is not UOp.const(True): return False
-  idx = u.src[1].get_idx()
-  terms = [t.pop_const(Ops.MUL)[0] for t in idx.split_uop(Ops.ADD)]
-  return all(r.src[0].op is Ops.CONST for r in idx.ranges) and all(t in idx.ranges or t.op is Ops.CONST for t in terms)
+  return u.src[1].get_valid() is UOp.const(True) and _linear_index(u.src[1].get_idx())
 
 def _sum_steps(shr:UOp, args:list[UOp], written:set[int], known:dict[UOp, tuple[int, int]]) -> tuple[np.ndarray, np.ndarray]|None:
   """(sum(a*w) + b) >> s with constants w and b: the least and the largest value of every step, for any a that is possible, and of b as the last one:
@@ -340,6 +342,22 @@ def _fitting_steps(shr:UOp, args:list[UOp], written:set[int], known:dict[UOp, tu
     at = [*range(0, total, n), total]
     if all(max(-(neg[:, j] - neg[:, i]).min(), (pos[:, j] - pos[:, i]).max()) <= LANE_MAX for i, j in zip(at, at[1:])): return n
   return None
+
+def split_axes(linear:UOp) -> UOp:
+  """If weights are read with r//n or r%n, r is two axes. to_program splits it too, but the passes here look at the axes before that"""
+  calls = list(iter_kernel_calls(linear))
+  written, new = {id(c.src[1].buffer.base) for c in calls if c.src[1].op is not Ops.PARAM}, {}
+  for c in calls:
+    def split_weights(body:UOp) -> bool:
+      return any(u.op is Ops.REDUCE for u in body.toposort()) and any(
+        u.op is Ops.INDEX and u.src[0].op is Ops.PARAM and _const_data(c.src[1+u.src[0].arg.slot], written) is not None and
+        any(x.op in (Ops.MOD, Ops.TRUNCMOD, Ops.DIV, Ops.TRUNCDIV) and x.src[0].op is Ops.RANGE for x in u.src[1].get_idx().toposort()) for u in body.toposort())
+    body = c.body
+    while split_weights(body):
+      if (split:=graph_rewrite(body, pm_split_ranges+pm_flatten_range, init_ctx=dict, name="split axes")) is body: break
+      body = graph_rewrite(split, sym+pm_flatten_range, name="simplify split axes")
+    if body is not c.body: new[c] = c.replace(src=(body, *c.src[1:]))
+  return linear.substitute(new)
 
 def narrow_constants(linear:UOp) -> UOp:
   """int64 constants, like the biases of int16 convolutions, are stored as int32 if all their values fit"""
@@ -431,7 +449,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
                                 for u in linear.toposort() if u.op is Ops.EXTERN and u.arg.name is None})
     linked = link_linear(linear, repl)
   ren, out_bufs = ESP32S3Renderer(Target("NULL", "ESP32S3", "xtensa-lx7-pie", props="aot=1")), [o.uop.base.buffer for o in outs]
-  linked = pad_vectors(state_narrow_sums(split_concats(fuse_elementwise(narrow_constants(linked), out_bufs))))
+  linked = pad_vectors(state_narrow_sums(split_axes(split_concats(fuse_elementwise(narrow_constants(linked), out_bufs)))))
   linked = share_constants(pack_factors(reorder_weights(linked, ren), ren))
   functions, statements, bufs, weights = compile_net(linked, out_bufs, renderer=ren)
   ins, outs_n, syms = [f"input{i}" for i in range(len(inputs))], [f"output{i}" for i in range(len(out_bufs))], {}
