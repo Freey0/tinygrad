@@ -1,9 +1,9 @@
 import itertools, math
-from typing import Callable, NamedTuple, Sequence
+from typing import Callable, Iterable, NamedTuple, Sequence
 from tinygrad.codegen.decomp.op import pm_trunc_decomp
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
-from tinygrad.dtype import AddrSpace, DType, dtypes
+from tinygrad.dtype import AddrSpace, DType, Invalid, dtypes
 from tinygrad.helpers import Target, getenv, prod, round_up, unwrap
 from tinygrad.renderer import Compiler, Renderer
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, pm_narrow_uint
@@ -33,9 +33,8 @@ def _cdef(name:str, sig:str, body:str) -> str:
 
 def _rint_clamp_def(dt_s:str, lo:int, hi:int) -> str:
   ctype = "signed char" if dt_s == "s8" else "short"
-  if (lo, hi) == (-128, 127): clamp = '__asm__("clamps %0, %0, 7" : "+r"(r));'
-  elif (lo, hi) == (-32768, 32767): clamp = '__asm__("clamps %0, %0, 15" : "+r"(r));'
-  else: clamp = f"if (r < {lo}) r = {lo}; if (r > {hi}) r = {hi};"
+  bits = {(-128, 127): 7, (-32768, 32767): 15}.get((lo, hi))
+  clamp = f'__asm__("clamps %0, %0, {bits}" : "+r"(r));' if bits else f"if (r < {lo}) r = {lo}; if (r > {hi}) r = {hi};"
   tag = f"RINT_{dt_s.upper()}_{lo}_{hi}".replace("-", "M")
   fn = f"__esp32s3_rint_{dt_s}_{lo}_{hi}".replace("-", "m")
   return _cdef(tag, f"{ctype} {fn}(float x, int c)",
@@ -82,293 +81,234 @@ def _pie_qdot(op:str, dt:str, n:int, m:int, mock:bool=False) -> str:
 def _const(u:UOp) -> int|None: return int(c.val) if (c:=u.src[0] if u.op is Ops.CAST else u).op is Ops.CONST else None
 def _is_const_rng(u:UOp) -> bool: return u.op is Ops.RANGE and u.src[0].op is Ops.CONST
 def _rlen(u:UOp) -> int: return int(u.vmax) + 1
+def _const_rngs(ax:AxisType, rngs:Iterable[UOp], *excl:Iterable[UOp]) -> list[UOp]:
+  return sorted([u for u in rngs if _is_const_rng(u) and u.axis_type is ax and not any(u in e for e in excl)], key=lambda u: u.arg)
 def _factor(n, most:int) -> int: return max(d for d in range(1, min(most, n)+1) if n % d == 0) if isinstance(n, int) and n > 0 else 1
 def _consecutive(b:UOp, rngs:Sequence[UOp]) -> bool: return any(t in rngs for t in b.src[1].get_idx().split_uop(Ops.ADD))
 def _ncall(code:tuple, *args:UOp, dtype:DType=dtypes.void, ops:int=0, read_only:bool=True) -> UOp:
   return UOp.native(code, dtype=dtype, fmt=True, ops=ops, read_only=read_only).call(*args)
 
-def _unwrap_dot(r:UOp) -> tuple[UOp, UOp, DType]|None:
-  """Match REDUCE(ADD, int8/int16 * int8/int16 -> int32) whether cast is inside or outside MUL."""
-  if r.arg != (Ops.ADD, 0) or r.dtype != dtypes.int32: return None
-  u = r.src[0].src[0] if r.src[0].op is Ops.CAST else r.src[0]
-  if u.op is not Ops.MUL: return None
-  a, b = (s.src[0] if s.op is Ops.CAST and u.dtype == dtypes.int32 else s for s in u.src)
-  return (a, b, a.dtype) if a.dtype == b.dtype and a.dtype in (dtypes.int8, dtypes.int16) else None
+# ***** Declarative pre-expand PIE lowering (no 2D TensorCore / WMMA) *****
 
-# ***** Pre-expand symbolic PIE lowering (no 2D TensorCore / WMMA) *****
+_I_OP = (dtypes.int8, dtypes.int16)
+_INT_DOT = UPat(Ops.REDUCE, dtypes.int32, arg=(Ops.ADD, 0), src=(UPat.any(*[
+  dot for dt in _I_OP for a, b in [(UPat.var("a", dt), UPat.var("b", dt))]
+  for dot in (a.cast(dtypes.int32) * b.cast(dtypes.int32), (a * b).cast(dtypes.int32))]),), allow_any_len=True, name="r")
 
 class PIEPlan(NamedTuple):
-  """Pure read-only PIE lowering plan shared by the scheduler (_optimize_esp32s3) and pre-expand lowering (_PIELower)."""
-  a_expr: UOp
-  b_expr: UOp
-  dt: DType
-  vlen: int
-  k_rngs: list[UOp]
+  a: UOp
+  b: UOp
+  red_up: list[UOp]
   own_b: list[UOp]
   outer_up: list[UOp]
   red_weak: list[UOp]
 
-def plan_pie(r:UOp) -> PIEPlan|None:
-  """Single source of truth: return a PIEPlan iff REDUCE r can be lowered to 128-bit PIE SIMD."""
-  if (dot:=_unwrap_dot(r)) is None: return None
-  a_expr, b_expr, dt = dot
-  vlen = SIMD_BYTES // dt.itemsize
-  red_up = sorted([u for u in r.src[1:] if _is_const_rng(u) and u.axis_type is AxisType.UPCAST], key=lambda u: u.arg)
+def plan_pie(r:UOp, a:UOp, b:UOp) -> PIEPlan|None:
+  """Single source of truth: return a PIEPlan iff the dot product r of a and b can be lowered to 128-bit PIE SIMD."""
+  red_up = _const_rngs(AxisType.UPCAST, r.src[1:])
   red_weak = [u for u in r.src[1:] if u not in red_up and not (_is_const_rng(u) and _rlen(u) == 1)]
-  if not red_up: return None
-  k_total = prod(_rlen(u) for u in red_up)
+  own_a, own_b = [_const_rngs(AxisType.UPCAST, x.ranges, red_up, y.ranges) for x, y in ((a, b), (b, a))]
+  if own_a and not own_b: a, b, own_b = b, a, own_a  # the rows are in b
+  k_len, short_rows = prod(_rlen(u) for u in red_up), a.dtype == dtypes.int8 and bool(own_b) and not red_weak
+  if not red_up or (k_len % (SIMD_BYTES // a.dtype.itemsize) != 0 and not (short_rows and k_len >= 8)): return None
+  return PIEPlan(a, b, red_up, own_b, _const_rngs(AxisType.UPCAST, a.ranges | b.ranges, red_up, own_b), red_weak)
 
-  only_a = sorted([u for u in a_expr.ranges if _is_const_rng(u) and u.axis_type is AxisType.UPCAST and u not in red_up and u not in b_expr.ranges],
-                  key=lambda u: u.arg)
-  only_b = sorted([u for u in b_expr.ranges if _is_const_rng(u) and u.axis_type is AxisType.UPCAST and u not in red_up and u not in a_expr.ranges],
-                  key=lambda u: u.arg)
-  if only_b: own_b = only_b
-  elif only_a: a_expr, b_expr, own_b = b_expr, a_expr, only_a
-  else: own_b = []
+pm_plan = PatternMatcher([(_INT_DOT, plan_pie)])
 
-  if k_total % vlen != 0 and not (dt == dtypes.int8 and k_total >= 8 and not red_weak and bool(own_b)): return None
-  outer_up = sorted([u for u in (set(a_expr.ranges) | set(b_expr.ranges))
-                     if _is_const_rng(u) and u.axis_type is AxisType.UPCAST and u not in red_up and u not in own_b], key=lambda u: u.arg)
-  if not own_b:
-    pa, pb = _parse_access(a_expr), _parse_access(b_expr)
-    if pb is not None and pb[2] is not UOp.const(True) and (pa is None or pa[2] is UOp.const(True)): a_expr, b_expr = b_expr, a_expr
-  # Order k_rngs by b's descending memory stride so b's vectors are contiguous
-  if (pb:=_parse_access(b_expr)) is not None:
-    strides = {u: s if (s:=_linear_stride(pb[1], u)) is not None else 10**9 for u in red_up}
-    k_rngs = sorted(red_up, key=lambda u: (-abs(strides[u]), u.arg))
-  else:
-    k_rngs = red_up
-  return PIEPlan(a_expr, b_expr, dt, vlen, k_rngs, own_b, outer_up, red_weak)
+# *** operands in memory: buf[idx] reads 0 where idx is invalid, gate.where(buf[idx], pad) reads the pad value where the gate is false ***
+
+class Access(NamedTuple):
+  buf: UOp
+  idx: UOp
+  gate: UOp
+  pad: int = 0
+
+_TRUE, _PAD = UOp.const(True), UPat.cvar().or_casted("pad")
+
+def _implies(a:UOp, b:UOp) -> bool: return graph_rewrite(uop_given_valid(graph_rewrite(a, sym), b), sym) is _TRUE
+
+# sym moved what it can: these bring the gates that are left to one of the two forms
+pm_access = PatternMatcher([
+  # the pad value is on the false side
+  (UPat.var("a").where(_PAD, UPat((Ops.INDEX, Ops.WHERE), _I_OP, name="x")), lambda a,x,pad: a.logical_not().where(x, pad)),
+  # where the outer gate decides the inner one, the inner one is not needed
+  (UPat.var("a").where(UPat.var("b").where(UPat.var("x", _I_OP), UPat.var("y")), _PAD), lambda a,b,x,y,pad:
+   a.where(x, pad) if _implies(a, b) else a.where(y, pad) if _implies(a, b.logical_not()) else None),
+  (UPat.var("a").where(UPat.var("buf").index(UPat.var("b").where(UPat.var("idx"), UPat(Ops.CONST, arg=Invalid)), dtype=_I_OP), _PAD),
+   lambda a,b,buf,idx,pad: a.where(buf.index(idx), pad) if _implies(a, b) else None),
+  # two gates with the same pad value are one gate
+  (UPat.var("a").where(UPat.var("b").where(UPat.var("x", _I_OP), _PAD), _PAD), lambda a,b,x,pad: (a & b).where(x, pad)),
+  # a pad value of 0 is an invalid index
+  (UPat.var("a").where(UPat.var("buf").index(UPat.var("idx"), dtype=_I_OP), UPat.const(0).or_casted()),
+   lambda a,buf,idx: buf.index(idx.get_idx().valid(a & idx.get_valid()))),
+])
+
+# the pad value fills a block byte by byte: int8 only
+pm_parse_access = PatternMatcher([
+  (UPat.var("buf").index(UPat.var("idx")), lambda buf,idx: Access(buf, idx.get_idx(), idx.get_valid())),
+  (UPat.var("gate").where(UPat.var("buf").index(UPat.var("idx"), dtype=dtypes.int8), _PAD),
+   lambda gate,buf,idx,pad: Access(buf, idx, gate, unwrap(_const(pad))) if idx.get_idx() is idx else None),
+])
+
+def _parse_access(u:UOp) -> Access|None:
+  acc = pm_parse_access.rewrite(graph_rewrite(u, pm_access, name="pie access"))
+  return acc if acc is not None and acc.buf.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL) else None
+
+def _stride(idx:UOp, r:UOp) -> int|None:
+  """sym has distributed idx into a sum of terms: the factor of r, None if idx is not linear in r"""
+  terms = [t.pop_const(Ops.MUL) for t in idx.split_uop(Ops.ADD) if r in t.ranges]
+  return sum(int(c) for _, c in terms) if all(x is r for x, _ in terms) else None
+
+def _dense_tail(idx:UOp, rngs:Sequence[UOp], blocked:Iterable[UOp]=()) -> tuple[int, int]:
+  """rngs[n:] walk size consecutive elements of idx: return (n, size)"""
+  n, size = len(rngs), 1
+  while n and rngs[n-1] not in blocked and _stride(idx, rngs[n-1]) == size: n, size = n - 1, size * _rlen(rngs[n-1])
+  return n, size
+
+# *** operands as 16-byte aligned vectors ***
 
 class Vec(NamedTuple):
   """16-byte aligned slice in memory; key includes pad so different pad constants never merge into one qld run."""
   key: tuple
   off: int
   ptr: UOp
-  gate: UOp|None = None
-  pad: int = 0
+  gate: UOp
+  pad: int
 
-def _parse_access(u:UOp) -> tuple[UOp, UOp, UOp, int]|None:
-  """Extract (buf, raw_idx, gate, pad) from a memory INDEX optionally wrapped in constant-pad WHEREs."""
-  cond, pad = UOp.const(True), 0
-  while u.op is Ops.WHERE:
-    c, t, f = u.src
-    if cond is not UOp.const(True):
-      if graph_rewrite(uop_given_valid(cond, c), sym) is UOp.const(True):
-        u = t
-        continue
-      if graph_rewrite(uop_given_valid(cond, c.logical_not()), sym) is UOp.const(True):
-        u = f
-        continue
-    if (p:=_const(f)) is not None:
-      if cond is not UOp.const(True) and p != pad: return None
-      cond, pad, u = graph_rewrite(cond & c, sym), p, t
-    elif (p:=_const(t)) is not None:
-      if cond is not UOp.const(True) and p != pad: return None
-      cond, pad, u = graph_rewrite(cond & c.logical_not(), sym), p, f
-    else: return None
-  if u.op is not Ops.INDEX or len(u.src) != 2: return None
-  buf, idx_u = u.src
-  if buf.addrspace not in (AddrSpace.GLOBAL, AddrSpace.LOCAL) or (pad != 0 and u.dtype != dtypes.int8): return None
-  raw_idx, valid = graph_rewrite(idx_u.get_idx(), sym), graph_rewrite(idx_u.get_valid(), sym)
-  if pad == 0: gate = graph_rewrite(cond & valid, sym)
-  else:
-    if graph_rewrite(uop_given_valid(cond, valid), sym) is not UOp.const(True): return None
-    gate = cond
-  return buf, raw_idx, gate, pad
+class PIECtx(NamedTuple):
+  written: set[UOp]        # buffers the kernel stores to
+  cache: dict[tuple, UOp]  # buffers that are filled once per kernel
 
-def _linear_stride(idx:UOp, r:UOp) -> int|None:
-  if r not in idx.ranges: return 0
-  if idx is r: return 1
-  if idx.op is Ops.ADD:
-    s = 0
-    for t in idx.split_uop(Ops.ADD):
-      if (st:=_linear_stride(t, r)) is None: return None
-      s += st
-    return s
-  if idx.op is Ops.MUL:
-    if (c:=_const(idx.src[1])) is not None: return None if (st:=_linear_stride(idx.src[0], r)) is None else st * c
-    if (c:=_const(idx.src[0])) is not None: return None if (st:=_linear_stride(idx.src[1], r)) is None else st * c
-  return None
+def _vecs(buf:UOp, base:UOp, offs:Iterable[int], gate:UOp=_TRUE, pad:int=0) -> list[Vec]:
+  terms = list(base.split_uop(Ops.ADD))
+  key, coff = (buf, frozenset(t for t in terms if _const(t) is None), gate, pad), sum(_const(t) or 0 for t in terms)
+  return [Vec(key, (coff + o) * buf.dtype.itemsize, buf.index(graph_rewrite(base + o, sym)), gate, pad) for o in offs]
+
+def _flat_index(rngs:Sequence[UOp]) -> UOp:
+  acc = UOp.const(0, dtypes.weakint)
+  for r in rngs: acc = acc * _rlen(r) + r
+  return acc
+
+def _once(ctx:PIECtx, key:tuple, n:int, code:tuple, *args:UOp) -> UOp:
+  if key not in ctx.cache:
+    buf = UOp.alloc((n,), dtypes.int8, addrspace=AddrSpace.REG)
+    ctx.cache[key] = buf.after(_ncall(code, buf, *args))
+  return ctx.cache[key]
+
+def _slices(acc:Access, k_rngs:list[UOp], n_rngs:list[UOp], allow_gate:bool) -> list[Vec]|None:
+  """zero copy: the vectors are consecutive in memory and aligned"""
+  vlen = SIMD_BYTES // acc.buf.dtype.itemsize
+  n, size = _dense_tail(acc.idx, k_rngs, acc.gate.ranges)
+  if size % vlen != 0: return None
+  outer, zeros = n_rngs + k_rngs[:n], {r: r.const_like(0) for r in k_rngs[n:]}
+  tiles = [zeros | {r: r.const_like(v) for r, v in zip(outer, vals)} for vals in itertools.product(*(range(_rlen(r)) for r in outer))]
+  at = [tuple(graph_rewrite(u.substitute(t), sym) for u in (acc.idx, acc.gate)) for t in tiles]
+  if any(base.divides(vlen) is None or not (allow_gate or gate is _TRUE) for base, gate in at): return None
+  return [v for base, gate in at for v in _vecs(acc.buf, base, range(0, size, vlen), gate, acc.pad)]
+
+def _packed_rows(ctx:PIECtx, acc:Access, k_rngs:list[UOp], n_rngs:list[UOp]) -> list[Vec]|None:
+  """a small constant matrix with short rows (e.g. 3x3x3) is padded to whole vectors (32 bytes) once per kernel"""
+  n_rows, k_len, total = prod(_rlen(r) for r in n_rngs), prod(_rlen(r) for r in k_rngs), acc.buf.max_numel()
+  nk = round_up(k_len, SIMD_BYTES)
+  if n_rows == 1 or acc.buf.dtype != dtypes.int8 or acc.gate is not _TRUE or acc.buf.op is not Ops.PARAM or acc.buf in ctx.written: return None
+  if _dense_tail(acc.idx, n_rngs + k_rngs)[0] != 0 or total % k_len != 0 or (total // k_len) * nk > PACK_MAX_BYTES: return None
+  row = graph_rewrite(acc.idx.substitute({r: r.const_like(0) for r in k_rngs + n_rngs}), sym).divides(k_len)
+  if row is None: return None
+  packed = _once(ctx, ("pack", acc.buf, k_len), (total // k_len) * nk, ("pack", total // k_len, k_len, nk), acc.buf)
+  return _vecs(packed, graph_rewrite(row * nk, sym), range(0, n_rows * nk, SIMD_BYTES))
+
+def _stack_pack(expr:UOp, k_rngs:list[UOp], n_rngs:list[UOp]) -> list[Vec]:
+  """any other value (unaligned slices, strided matmul columns, 3x3x3 input windows, fused expressions) is stored to the stack first"""
+  vlen, n_rows, k_len = SIMD_BYTES // expr.dtype.itemsize, prod(_rlen(r) for r in n_rngs), prod(_rlen(r) for r in k_rngs)
+  nk = round_up(k_len, vlen)
+  tmp = UOp.alloc((n_rows * nk,), expr.dtype, addrspace=AddrSpace.REG)
+  if k_len != nk: tmp = tmp.after(_ncall(("zero", n_rows * nk // vlen), tmp))
+  tmp = tmp.after(tmp.index(_flat_index(n_rngs) * nk + _flat_index(k_rngs)).store(expr))
+  return _vecs(tmp, UOp.const(0, dtypes.weakint), range(0, n_rows * nk, vlen))
+
+def _materialize(ctx:PIECtx, expr:UOp, k_rngs:list[UOp], n_rngs:list[UOp], allow_gate:bool) -> list[Vec]:
+  acc = _parse_access(expr)
+  return (acc and (_slices(acc, k_rngs, n_rngs, allow_gate) or _packed_rows(ctx, acc, k_rngs, n_rngs))) or _stack_pack(expr, k_rngs, n_rngs)
 
 def _runs(vs:list[int], key:Callable[[int], Vec]) -> list[list[int]]:
   cuts = [i for i in range(len(vs)) if i == 0 or key(vs[i])[:2] != (key(vs[i-1]).key, key(vs[i-1]).off + SIMD_BYTES)]
-  return [vs[i:j] for i,j in zip(cuts, [*cuts[1:], len(vs)])]
+  return [vs[i:j] for i, j in zip(cuts, [*cuts[1:], len(vs)])]
 
-def _flat_index(rngs:Sequence[UOp]) -> UOp:
-  if not rngs: return UOp.const(0, dtypes.weakint)
-  acc = rngs[-1]
-  stride = rngs[-1].vmax + 1
-  for r in reversed(rngs[:-1]):
-    acc = r * stride + acc
-    stride *= r.vmax + 1
-  return acc
+def _lower_pie_reduce(ctx:PIECtx, r:UOp, a:UOp, b:UOp) -> UOp|None:
+  if (p:=plan_pie(r, a, b)) is None: return None
+  a, b, k_rngs, own_b, outer_up, red_weak = p
+  acc_a, acc_b = _parse_access(a), _parse_access(b)
+  # only a can have gates
+  if not own_b and acc_b is not None and acc_b.gate is not _TRUE and (acc_a is None or acc_a.gate is _TRUE): a, b, acc_b = b, a, acc_a
+  # the K axes are in the order b has them in memory
+  if acc_b is not None:
+    strides = {u: math.inf if (s:=_stride(acc_b.idx, u)) is None else abs(s) for u in k_rngs}
+    k_rngs = sorted(k_rngs, key=lambda u: (-strides[u], u.arg))
 
-class _PIELower:
-  def __init__(self, sink:UOp):
-    uops = list(sink.toposort())
-    self.written = {u.src[0].buf_uop for u in uops if u.op is Ops.STORE}
-    self.cache: dict[tuple, UOp] = {}
-    self.subs: dict[UOp, UOp] = {}
-    for u in uops:
-      if u.op is Ops.REDUCE: self.lower(u)
+  dt_s, vlen = "s8" if a.dtype == dtypes.int8 else "s16", SIMD_BYTES // a.dtype.itemsize
+  n_rows, m_tiles = prod(_rlen(u) for u in own_b), prod(_rlen(u) for u in outer_up)
+  n_slots = round_up(2 * m_tiles * n_rows, 4)
+  slots = UOp.alloc((n_slots,), dtypes.int32, addrspace=AddrSpace.REG)
+  cur_slots = slots.after(*[u for u in a.ranges | b.ranges if u not in red_weak and u.axis_type is not AxisType.UPCAST])
+  if red_weak: cur_slots = slots.after(_ncall(("zero", n_slots // 4), cur_slots), *red_weak)
 
-  def once(self, key:tuple, n:int, code:tuple, *args:UOp) -> UOp:
-    if key not in self.cache:
-      buf = UOp.alloc((n,), dtypes.int8, addrspace=AddrSpace.REG)
-      self.cache[key] = buf.after(_ncall(code, buf, *args))
-    return self.cache[key]
+  b_shared = None if any(u in b.ranges for u in outer_up) else _materialize(ctx, b, k_rngs, own_b, False)
+  last_call: UOp|None = None
+  for m_idx, m_vals in enumerate(itertools.product(*(range(_rlen(u)) for u in outer_up))):
+    ms = {u: u.const_like(v) for u, v in zip(outer_up, m_vals)}
+    va = _materialize(ctx, graph_rewrite(a.substitute(ms), sym) if ms else a, k_rngs, [], True)
+    vb = b_shared or _materialize(ctx, graph_rewrite(b.substitute(ms), sym), k_rngs, own_b, False)
+    per = len(vb) // n_rows
+    order = sorted(range(per), key=lambda v: ([x.key for x in vb[:per]].index(vb[v].key), vb[v].off))
+    stride = vb[per].off - vb[0].off if n_rows > 1 else 0
+    regular = all(vb[row*per+v].key == vb[v].key and vb[row*per+v].off == vb[v].off + row*stride for row in range(n_rows) for v in range(per))
+    for row, cnt_m in [(0, n_rows)] if regular else [(row, 1) for row in range(n_rows)]:
+      runs = [(run, (len(run) + Q_HOLD_MAX - 1) // Q_HOLD_MAX) for run in _runs(order, lambda v: vb[row*per+v])]
+      for ci, chunk in enumerate([run[len(run)*i//cnt:len(run)*(i+1)//cnt] for run, cnt in runs for i in range(cnt)]):
+        qld_specs: list[tuple[int, int, bool]] = []
+        a_args: list[UOp] = []
+        at = 0
+        for q in _runs(chunk, va.__getitem__):
+          v0 = va[q[0]]
+          qld_specs.append((at, len(q), gated:=v0.gate is not _TRUE))
+          if gated:
+            pad_buf = _once(ctx, ("pad", v0.pad), Q_HOLD_MAX * SIMD_BYTES, ("fill", v0.pad, Q_HOLD_MAX * SIMD_BYTES))
+            # an INDEX is a pointer in a call's args
+            a_args.extend((v0.gate.load() if v0.gate.op is Ops.INDEX else v0.gate, v0.ptr, pad_buf))
+          else: a_args.append(v0.ptr)
+          at += len(q)
+        op, skip = ("qdot" if red_weak or ci > 0 else "qdotz"), ((stride - SIMD_BYTES * (at - 1)) if cnt_m > 1 else 0)
+        s_base = cur_slots if last_call is None else cur_slots.after(last_call)
+        last_call = _ncall(("pie_chunk", op, dt_s, at, cnt_m, skip, tuple(qld_specs)),
+                           s_base.index(UOp.const(2 * (m_idx * n_rows + row), dtypes.weakint)), vb[row*per+chunk[0]].ptr, *a_args,
+                           ops=2 * at * vlen * cnt_m, read_only=True)
+  return slots.after(unwrap(last_call).end(*red_weak)).index(2 * (_flat_index(outer_up) * n_rows + _flat_index(own_b)))
 
-  def materialize(self, expr:UOp, k_rngs:list[UOp], n_rngs:list[UOp], dt:DType, allow_gate:bool) -> list[Vec]:
-    """Turn an operand over (n_rngs, k_rngs) into 16-byte aligned Vecs: direct slice, once-packed weights, or stack pack."""
-    vlen = SIMD_BYTES // dt.itemsize
-    n_rows, k_len = prod(_rlen(r) for r in n_rngs), prod(_rlen(r) for r in k_rngs)
-    nk = round_up(k_len, vlen)
-    if (acc:=_parse_access(expr)) is not None:
-      buf, raw_idx, gate, pad = acc
-      # Path A: direct 16-byte aligned contiguous vector slices (zero copy)
-      if k_len % vlen == 0:
-        contig: list[UOp] = []
-        expected = 1
-        for r in reversed(k_rngs):
-          if r in gate.ranges or _linear_stride(raw_idx, r) != expected: break
-          contig.append(r)
-          expected *= _rlen(r)
-        contig.reverse()
-        if expected > 1 and expected % vlen == 0:
-          outer_k = k_rngs[:len(k_rngs) - len(contig)]
-          zero_c = {r: r.const_like(0) for r in contig}
-          vecs: list[Vec] = []
-          ok = True
-          for n_vals in itertools.product(*(range(_rlen(r)) for r in n_rngs)):
-            ns = dict(zip(n_rngs, (r.const_like(v) for r, v in zip(n_rngs, n_vals))))
-            for ok_vals in itertools.product(*(range(_rlen(r)) for r in outer_k)):
-              subs = zero_c | ns | dict(zip(outer_k, (r.const_like(v) for r, v in zip(outer_k, ok_vals))))
-              base = graph_rewrite(raw_idx.substitute(subs), sym)
-              g = graph_rewrite(gate.substitute(subs), sym)
-              if (not allow_gate and g is not UOp.const(True)) or base.divides(vlen) is None:
-                ok = False
-                break
-              v_gate = None if g is UOp.const(True) else g
-              terms = list(base.split_uop(Ops.ADD))
-              nc = frozenset(t for t in terms if _const(t) is None)
-              coff = sum(_const(t) or 0 for t in terms)
-              for v in range(expected // vlen):
-                v_idx = graph_rewrite(base + v * vlen, sym)
-                vecs.append(Vec((buf, nc, v_gate, pad), (coff + v * vlen) * dt.itemsize, buf.index(v_idx), v_gate, pad))
-            if not ok: break
-          if ok: return vecs
+pm_pie = PatternMatcher([(_INT_DOT, _lower_pie_reduce)])
 
-      # Path B: small read-only short-row weight matrix packed once per kernel (e.g. 3x3x3 -> 32B rows)
-      if n_rows > 1 and dt == dtypes.int8 and gate is UOp.const(True) and buf.op is Ops.PARAM and buf not in self.written:
-        exp, dense = 1, True
-        for r in reversed(n_rngs + k_rngs):
-          if _linear_stride(raw_idx, r) != exp:
-            dense = False
-            break
-          exp *= _rlen(r)
-        if dense:
-          base0 = graph_rewrite(raw_idx.substitute({r: r.const_like(0) for r in k_rngs + n_rngs}), sym)
-          total = buf.max_numel()
-          if total % k_len == 0 and (total // k_len) * nk <= PACK_MAX_BYTES and (row_idx:=base0.divides(k_len)) is not None:
-            pbuf = self.once(("pack", buf, k_len), (total // k_len) * nk, ("pack", total // k_len, k_len, nk), buf)
-            pbase = graph_rewrite(row_idx * nk, sym)
-            terms = list(pbase.split_uop(Ops.ADD))
-            nc, coff = frozenset(t for t in terms if _const(t) is None), sum(_const(t) or 0 for t in terms)
-            return [Vec((pbuf, nc, None, 0), coff + r * nk + v * SIMD_BYTES,
-                        pbuf.index(graph_rewrite(pbase + r * nk + v * SIMD_BYTES, sym)))
-                    for r in range(n_rows) for v in range(nk // vlen)]
-
-    # Path C: general stack pack (unaligned slices, strided matmul columns, 3x3x3 input window, fused expressions)
-    tmp = UOp.alloc((n_rows * nk,), dt, addrspace=AddrSpace.REG)
-    if k_len != nk: tmp = tmp.after(_ncall(("zero", n_rows * nk // vlen), tmp))
-    tmp = tmp.after(tmp.index(_flat_index(n_rngs) * nk + _flat_index(k_rngs)).store(expr))
-    return [Vec((tmp,), i * SIMD_BYTES, tmp.index(UOp.const(i * vlen, dtypes.weakint))) for i in range(n_rows * nk // vlen)]
-
-  def lower(self, r:UOp):
-    if (p:=plan_pie(r)) is None: return
-    a_expr, b_expr, dt, vlen, k_rngs, own_b, outer_up, red_weak = p
-
-    n_rows, m_tiles = prod(_rlen(u) for u in own_b), prod(_rlen(u) for u in outer_up)
-    n_slots = round_up(2 * m_tiles * n_rows, 4)
-    slots = UOp.alloc((n_slots,), dtypes.int32, addrspace=AddrSpace.REG)
-    outer_ranges = tuple(u for u in (set(a_expr.ranges) | set(b_expr.ranges)) if u not in red_weak and u.axis_type is not AxisType.UPCAST)
-
-    if red_weak:
-      init = _ncall(("zero", n_slots // 4), slots.after(*outer_ranges))
-      cur_slots = slots.after(init, *red_weak)
-    else:
-      cur_slots = slots.after(*outer_ranges)
-
-    dt_s = "s8" if dt == dtypes.int8 else "s16"
-    b_shared = self.materialize(b_expr, k_rngs, own_b, dt, allow_gate=False) if not (set(outer_up) & set(b_expr.ranges)) else None
-    last_call: UOp|None = None
-    for m_idx, m_vals in enumerate(itertools.product(*(range(_rlen(u)) for u in outer_up))):
-      ms = dict(zip(outer_up, (u.const_like(v) for u, v in zip(outer_up, m_vals))))
-      am = graph_rewrite(a_expr.substitute(ms), sym) if ms else a_expr
-      a = self.materialize(am, k_rngs, [], dt, allow_gate=True)
-      b = b_shared if b_shared is not None else self.materialize(graph_rewrite(b_expr.substitute(ms), sym), k_rngs, own_b, dt, allow_gate=False)
-      per = len(b) // n_rows
-      order = sorted(range(per), key=lambda v: ([x.key for x in b[:per]].index(b[v].key), b[v].off))
-      stride = b[per].off - b[0].off if n_rows > 1 else 0
-      regular = all(b[row*per+v].key == b[v].key and b[row*per+v].off == b[v].off + row*stride for row in range(n_rows) for v in range(per))
-      for row, cnt_m in [(0, n_rows)] if regular else [(row, 1) for row in range(n_rows)]:
-        runs = [(run, (len(run) + Q_HOLD_MAX - 1) // Q_HOLD_MAX) for run in _runs(order, lambda v: b[row*per+v])]
-        for ci, chunk in enumerate([run[len(run)*i//cnt:len(run)*(i+1)//cnt] for run, cnt in runs for i in range(cnt)]):
-          qld_specs: list[tuple[int, int, bool]] = []
-          a_args: list[UOp] = []
-          at = 0
-          for q in _runs(chunk, a.__getitem__):
-            v0 = a[q[0]]
-            if v0.gate is None:
-              qld_specs.append((at, len(q), False))
-              a_args.append(v0.ptr)
-            else:
-              pad_buf = self.once(("pad", v0.pad), Q_HOLD_MAX * SIMD_BYTES, ("fill", v0.pad, Q_HOLD_MAX * SIMD_BYTES))
-              qld_specs.append((at, len(q), True))
-              g = v0.gate.load() if v0.gate.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL, AddrSpace.REG) else v0.gate
-              a_args.extend((g, v0.ptr, pad_buf))
-            at += len(q)
-          op = "qdot" if (bool(red_weak) or ci > 0) else "qdotz"
-          skip = (stride - SIMD_BYTES * (at - 1)) if cnt_m > 1 else 0
-          s_base = cur_slots if last_call is None else cur_slots.after(last_call)
-          last_call = _ncall(("pie_chunk", op, dt_s, at, cnt_m, skip, tuple(qld_specs)),
-                             s_base.index(UOp.const(2 * (m_idx * n_rows + row), dtypes.weakint)), b[row*per+chunk[0]].ptr, *a_args,
-                             ops=2 * at * vlen * cnt_m, read_only=True)
-    assert last_call is not None
-    done = last_call.end(*red_weak) if red_weak else last_call
-    out_idx = 2 * (_flat_index(outer_up) * n_rows + _flat_index(own_b))
-    self.subs[r] = slots.after(done).index(out_idx)
-
-def _lower_pie(sink:UOp) -> UOp|None:
-  return sink.substitute(subs) if (subs:=_PIELower(sink).subs) else None
+def _lower_pie(sink:UOp) -> UOp:
+  return graph_rewrite(sink, pm_pie, ctx=PIECtx({u.src[0].buf_uop for u in sink.toposort() if u.op is Ops.STORE}, {}), name="lower pie")
 
 # ***** Structured C rendering for ESP32-S3 NativeInfo calls *****
 
+def _fmt_pie_chunk(c:tuple, a:list[str]) -> str:
+  _, op, dt_s, at, cnt_m, skip, qld_specs = c
+  arg = iter(a[2:])
+  qlds = [f"__esp32s3_qld_{q_at}_{q_len}(" + (f"{next(arg)} ? (const void*)({next(arg)}) : (const void*)({next(arg)})" if gated else next(arg)) + ");"
+          for q_at, q_len, gated in qld_specs]
+  return "\n".join([*qlds, f"__esp32s3_{op}_{dt_s}_{at}_{cnt_m}({a[0]}, {a[1]}, {skip});"])
+
+_NATIVE_FMT: dict[str, Callable[[tuple, list[str]], str]] = {
+  "rintf": lambda c, a: f"__esp32s3_rintf({a[0]})",
+  "rint_clamp": lambda c, a: f"{f'__esp32s3_rint_{c[1]}_{c[2]}_{c[3]}'.replace('-', 'm')}({a[0]}, {c[4]})",
+  "zero": lambda c, a: f"__esp32s3_zero({a[0]}, {c[1]});",
+  "fill": lambda c, a: f"__esp32s3_fill({a[0]}, {c[1]}, {c[2]});",
+  "pack": lambda c, a: f"__esp32s3_pack({a[0]}, {a[1]}, {c[1]}, {c[2]}, {c[3]});",
+  "pie_chunk": _fmt_pie_chunk,
+}
+
 def _render_native(ctx, f:UOp, x:UOp) -> str|None:
-  if not isinstance(code:=f.arg.code, tuple): return None
-  tag, args = code[0], x.src[1:]
-  if tag == "rintf": return f"__esp32s3_rintf({ctx[args[0]]})"
-  if tag == "rint_clamp":
-    _, dt_s, lo, hi, c = code
-    return f"{f'__esp32s3_rint_{dt_s}_{lo}_{hi}'.replace('-', 'm')}({ctx[args[0]]}, {c})"
-  if tag == "zero": return f"__esp32s3_zero({ctx[args[0]]}, {code[1]});"
-  if tag == "fill": return f"__esp32s3_fill({ctx[args[0]]}, {code[1]}, {code[2]});"
-  if tag == "pack": return f"__esp32s3_pack({ctx[args[0]]}, {ctx[args[1]]}, {code[1]}, {code[2]}, {code[3]});"
-  if tag == "pie_chunk":
-    _, op, dt_s, at, cnt_m, skip, qld_specs = code
-    lines: list[str] = []
-    pos = 2
-    for q_at, q_len, gated in qld_specs:
-      if gated:
-        lines.append(f"__esp32s3_qld_{q_at}_{q_len}({ctx[args[pos]]} ? (const void*)({ctx[args[pos+1]]}) : (const void*)({ctx[args[pos+2]]}));")
-        pos += 3
-      else:
-        lines.append(f"__esp32s3_qld_{q_at}_{q_len}({ctx[args[pos]]});")
-        pos += 1
-    lines.append(f"__esp32s3_{op}_{dt_s}_{at}_{cnt_m}({ctx[args[0]]}, {ctx[args[1]]}, {skip});")
-    return "\n".join(lines)
-  return None
+  return fn(code, [ctx[u] for u in x.src[1:]]) if isinstance(code:=f.arg.code, tuple) and (fn:=_NATIVE_FMT.get(code[0])) else None
 
 # ***** Scheduler policy (owned by ESP32S3Renderer, zero leakage into core heuristic.py) *****
 
@@ -386,75 +326,74 @@ def _apply_multicore(k):
   elif (odd:=[i for i in shared if k.full_shape[i] >= 3]):
     # Pad the largest shared odd outer axis up to a multiple of nc so odd shapes still split across both cores
     axis = max(odd, key=lambda i: (k.full_shape[i], -i))
-    had_pie = [r_i for r_i, r in enumerate(k.reduceops) if plan_pie(r) is not None]
+    had_pie = [r_i for r_i, r in enumerate(k.reduceops) if pm_plan.rewrite(r) is not None]
     tk = k.copy()
     try:
       tk.apply_opt(Opt(OptOps.PADTO, axis, nc))
       tk.apply_opt(Opt(OptOps.SPLIT, axis, (nc, AxisType.GLOBAL, True)))
-      if all(plan_pie(tk.reduceops[r_i]) is not None for r_i in had_pie): return tk
+      if all(pm_plan.rewrite(tk.reduceops[r_i]) is not None for r_i in had_pie): return tk
     except KernelOptError: pass
   return k
 
+def _tile_dcache(k) -> None:
+  """32KB D-Cache tiling: tile & hoist innermost exclusive weight loop when all outputs share the outer loops"""
+  outer = _const_rngs(AxisType.WEAK, k.rngs, k.reduce_ranges)
+  ends = [s.src[1:] for s in k.ast.src if s.op is Ops.END]
+  if not (len(outer) >= 2 and bool(ends) and len(ends) == len(k.ast.src) and all(r in e for r in outer for e in ends)
+          and not any(u.op is Ops.STAGE for u in k.ast.backward_slice) and not any(r.src[0].ranges for r in k.rngs)): return
+  inner, n, pos = outer[-1], _rlen(outer[-1]), [k.rngs.index(r) for r in outer]
+  own = sum(x.src[0].max_numel() * x.src[0].dtype.itemsize for x in k.bufs
+            if inner in x.src[1].ranges and not any(r in x.src[1].ranges for r in outer[:-1]))
+  if (tile:=max(d for d in range(1, n + 1) if n % d == 0 and (d == 1 or own * d <= DCACHE_BYTES * n))) == n: return
+  if tile > 1: k.apply_opt(Opt(OptOps.SPLIT, pos[-1], (tile, AxisType.LOOP)))
+  for aa, bb in reversed(list(zip(pos, pos[1:]))): k.apply_opt(Opt(OptOps.SWAP, aa, bb))
+
+def _opt_simd_axis(ctx, r:UOp, a:UOp, b:UOp):
+  """a reduce axis divisible by the 16B SIMD width (int8: 16, int16: 8)"""
+  k, r_idx = ctx
+  vlen = SIMD_BYTES // a.dtype.itemsize
+  cands = [u for u in _const_rngs(AxisType.WEAK, r.src[1:])[::-1] if _rlen(u) % vlen == 0]
+  if not cands: return None
+  k_cand = next((u for u in cands if all(_consecutive(x, [u]) for x in k.bufs if u in x.src[1].ranges)), cands[0])
+  tk = k.copy()
+  kr_rem, kr_vec = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(k_cand), (vlen, AxisType.UPCAST)))
+  ops = [x for x in tk.bufs if kr_vec in x.src[1].ranges]
+  vec_ok = len(ops) >= 2 and all(_consecutive(x, [kr_vec]) for x in ops)
+  most, unrolled, reds = VEC_TILE if vec_ok else 4, 1, tk.reduceops[r_idx].src[1:]
+  win = [u for u in _const_rngs(AxisType.WEAK, reds, [kr_rem])[::-1] if sum(u in x.src[1].ranges for x in tk.bufs) >= 2]
+  for rng in [kr_rem, *win]:
+    if not _is_const_rng(rng) or rng.vmax == 0: continue
+    if (d:=_factor(_rlen(rng), most // unrolled)) > 1: tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rng), (d, AxisType.UPCAST)))
+    unrolled *= d
+    if d <= rng.vmax: break
+  # Upcast output rows when both int8 operands are contiguous along K
+  if vec_ok and a.dtype == dtypes.int8:
+    m = _INT_DOT.match(tk.reduceops[r_idx], {})[0]
+    own_a, own_b = [_const_rngs(AxisType.WEAK, m[x].ranges, m[y].ranges, tk.reduce_ranges) for x, y in ("ab", "ba")]
+    if (own:=own_b or own_a) and (d:=_factor(_rlen(own[-1]), OUT_TILE)) > 1:
+      tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(own[-1]), (d, AxisType.UPCAST)))
+  _tile_dcache(tk)
+  return tk if pm_plan.rewrite(tk.reduceops[r_idx]) is not None else None
+
+def _opt_short_rows(ctx, r:UOp, a:UOp, b:UOp):
+  """a short int8 reduction that is no multiple of 16B (e.g. 3x3x3 = 27) with contiguous weight rows"""
+  k, r_idx = ctx
+  reds, outer_i = _const_rngs(AxisType.WEAK, r.src[1:])[::-1], [i for i in k.axes_of(AxisType.WEAK, reduce=False) if _is_const_rng(k.rngs[i])]
+  if not reds or not outer_i or a.dtype != dtypes.int8 or not SIMD_BYTES <= prod(_rlen(u) for u in reds) <= 2 * SIMD_BYTES: return None
+  out = k.rngs[outer_i[-1]]
+  rows = [x for x in k.bufs if out in x.src[1].ranges and any(u in x.src[1].ranges for u in reds)]
+  if len(rows) != 1 or not _consecutive(rows[0], reds): return None
+  tk = k.copy()
+  for u in reds: tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(u), (0, AxisType.UPCAST)))
+  if (d:=_factor(_rlen(out), OUT_TILE)) > 1: tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(out), (d, AxisType.UPCAST)))
+  return tk if pm_plan.rewrite(tk.reduceops[r_idx]) is not None else None
+
+# the first rule that finds a PIE plan for a dot product schedules the kernel
+pm_opt = PatternMatcher([(_INT_DOT, _opt_simd_axis), (_INT_DOT, _opt_short_rows)])
+
 def _optimize_esp32s3(k):
-  for r_idx, rop in enumerate(k.reduceops):
-    if (dot:=_unwrap_dot(rop)) is None: continue
-    a, b, dt = dot
-    vlen = SIMD_BYTES // dt.itemsize
-    reds = sorted([r for r in rop.src[1:] if _is_const_rng(r) and r.axis_type is AxisType.WEAK], key=lambda r: r.arg, reverse=True)
-    if not reds: continue
-    # Path 1: a reduce axis divisible by 16B SIMD width (int8: 16, int16: 8)
-    k_cand = next((r for r in reds if _rlen(r) % vlen == 0 and all(_consecutive(x, [r]) for x in k.bufs if r in x.src[1].ranges)), None)
-    if k_cand is None: k_cand = next((r for r in reds if _rlen(r) % vlen == 0), None)
-    if k_cand is not None:
-      tk = k.copy()
-      kr_rem, kr_vec = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(k_cand), (vlen, AxisType.UPCAST)))
-      ops = [x for x in tk.bufs if kr_vec in x.src[1].ranges]
-      vec_ok = len(ops) >= 2 and all(_consecutive(x, [kr_vec]) for x in ops)
-      most, unrolled = VEC_TILE if vec_ok else 4, 1
-      rop_now = tk.reduceops[r_idx]
-      win = [r for r in tk.rngs if r in rop_now.src[1:] and _is_const_rng(r) and r.axis_type is AxisType.WEAK and r is not kr_rem
-             and sum(r in x.src[1].ranges for x in tk.bufs) >= 2][::-1]
-      for rng in [kr_rem, *win]:
-        if not _is_const_rng(rng) or rng.vmax == 0: continue
-        if (d:=_factor(_rlen(rng), most // unrolled)) > 1: tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rng), (d, AxisType.UPCAST)))
-        unrolled *= d
-        if d <= rng.vmax: break
-      # Upcast output rows when both int8 operands are contiguous along K
-      if vec_ok and dt == dtypes.int8:
-        a2, b2, _ = _unwrap_dot(tk.reduceops[r_idx]) or (a, b, dt)
-        in1_own = sorted([u for u in b2.ranges if u not in a2.ranges and u not in tk.reduce_ranges and _is_const_rng(u)
-                          and u.axis_type is AxisType.WEAK], key=lambda u: u.arg, reverse=True)
-        in0_own = sorted([u for u in a2.ranges if u not in b2.ranges and u not in tk.reduce_ranges and _is_const_rng(u)
-                          and u.axis_type is AxisType.WEAK], key=lambda u: u.arg, reverse=True)
-        if (out_own:=in1_own or in0_own) and (d:=_factor(_rlen(out_own[0]), OUT_TILE)) > 1:
-          tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(out_own[0]), (d, AxisType.UPCAST)))
-      # 32KB D-Cache tiling: tile & hoist innermost exclusive weight loop when all outputs share the outer loops
-      outer = [r for r in tk.rngs if _is_const_rng(r) and r.axis_type is AxisType.WEAK and r not in tk.reduce_ranges]
-      ends = [s.src[1:] for s in tk.ast.src if s.op is Ops.END]
-      can_swap = (len(outer) >= 2 and bool(ends) and len(ends) == len(tk.ast.src) and all(r in e for r in outer for e in ends)
-                  and not any(u.op is Ops.STAGE for u in tk.ast.backward_slice) and not any(r.src[0].ranges for r in tk.rngs))
-      if can_swap:
-        inner, n, pos = outer[-1], _rlen(outer[-1]), [tk.rngs.index(r) for r in outer]
-        own = sum(x.src[0].max_numel() * x.src[0].dtype.itemsize for x in tk.bufs
-                  if inner in x.src[1].ranges and not any(r in x.src[1].ranges for r in outer[:-1]))
-        if (tile:=max(d for d in range(1, n + 1) if n % d == 0 and (d == 1 or own * d <= DCACHE_BYTES * n))) < n:
-          if tile > 1: tk.apply_opt(Opt(OptOps.SPLIT, pos[-1], (tile, AxisType.LOOP)))
-          for aa, bb in reversed(list(zip(pos, pos[1:]))): tk.apply_opt(Opt(OptOps.SWAP, aa, bb))
-      if plan_pie(tk.reduceops[r_idx]) is not None: return _apply_multicore(tk)
-
-    # Path 2: short non-16B-aligned int8 reduction (e.g. 3x3x3 = 27) with contiguous weight rows
-    outer_i = [i for i in k.axes_of(AxisType.WEAK, reduce=False) if _is_const_rng(k.rngs[i])]
-    n_tot = prod(_rlen(r) for r in reds)
-    if dt == dtypes.int8 and outer_i and vlen <= n_tot <= 2 * vlen:
-      out = k.rngs[outer_i[-1]]
-      rows = [x for x in k.bufs if out in x.src[1].ranges and any(r in x.src[1].ranges for r in reds)]
-      if len(rows) == 1 and _consecutive(rows[0], reds):
-        tk = k.copy()
-        for r in reds: tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(r), (0, AxisType.UPCAST)))
-        if (d:=_factor(_rlen(out), OUT_TILE)) > 1: tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(out), (d, AxisType.UPCAST)))
-        if plan_pie(tk.reduceops[r_idx]) is not None: return _apply_multicore(tk)
-
-  return _apply_multicore(hand_coded_optimizations(k))
+  tks = (pm_opt.rewrite(r, ctx=(k, r_idx)) for r_idx, r in enumerate(k.reduceops))
+  return _apply_multicore(next((tk for tk in tks if tk is not None), None) or hand_coded_optimizations(k))
 
 # Programmatically derive _RINT from UOp.round() (single source of truth; zero new core IR ops, tracks elementwise.py automatically)
 def _uop_to_upat(u:UOp, vmap:dict[UOp, UPat]) -> UPat:
@@ -465,16 +404,14 @@ def _uop_to_upat(u:UOp, vmap:dict[UOp, UPat]) -> UPat:
 _VX = UOp.variable("_esp_rx", -1e9, 1e9, dtypes.float32)
 _RINT = _uop_to_upat(graph_rewrite(_VX.round(), sym), {_VX: UPat.var("x", dtypes.float32)})
 _RINT_GATE = UPat(_RINT.op, dtypes.float32, src=tuple(UPat(s.op) for s in unwrap(_RINT.src)[0]), name="w")
-_LO = (UPat.var("v", dtypes.float32) < UPat.cvar("lo")).where(UPat.cvar("lo"), UPat.var("v", dtypes.float32))
+_RINTF = UPat(Ops.CALL, src=(UPat(Ops.NATIVE, arg=_ncall(("rintf",), _VX, dtype=dtypes.float32).body.arg), UPat.var("x")))
+_LO = (UPat.any(_RINTF, _RINTF + UPat.cvar("c")).named("v") < UPat.cvar("lo")).where(UPat.cvar("lo"), UPat.var("v"))
 
-def _match_rint_clamp(v:UOp, lo:UOp, hi:UOp, out:UOp) -> UOp|None:
-  r, cv = (v.src[0], v.src[1].arg) if v.op is Ops.ADD and v.src[1].op is Ops.CONST else \
-          (v.src[1], v.src[0].arg) if v.op is Ops.ADD and v.src[0].op is Ops.CONST else (v, 0.0)
-  if not (r.op is Ops.CALL and r.src[0].arg.code == ("rintf",) and math.isfinite(cv) and cv == int(cv) and abs(cv) < 1<<21): return None
-  if not (math.isfinite(lo.arg) and math.isfinite(hi.arg)) or lo.arg != int(lo.arg) or hi.arg != int(hi.arg) or lo.arg > hi.arg: return None
-  lo_i, hi_i = int(lo.arg), int(hi.arg)
-  if lo_i < out.dtype.min or hi_i > out.dtype.max: return None
-  return _ncall(("rint_clamp", "s8" if out.dtype == dtypes.int8 else "s16", lo_i, hi_i, int(cv)), r.src[1], dtype=out.dtype)
+def _rint_clamp(x:UOp, lo:UOp, hi:UOp, v:UOp, out:UOp, c:UOp|None=None) -> UOp|None:
+  if not all(float(u.arg).is_integer() for u in (lo, hi, c) if u is not None): return None
+  lo_i, hi_i, c_i = int(lo.arg), int(hi.arg), 0 if c is None else int(c.arg)
+  if not out.dtype.min <= lo_i <= hi_i <= out.dtype.max or abs(c_i) >= 1<<21: return None
+  return _ncall(("rint_clamp", "s8" if out.dtype == dtypes.int8 else "s16", lo_i, hi_i, c_i), x, dtype=out.dtype)
 
 class ESP32S3Renderer(ClangRenderer):
   has_shared, packed_args, supports_float4, view_align = False, False, False, SIMD_BYTES
@@ -490,8 +427,9 @@ class ESP32S3Renderer(ClangRenderer):
   ])
   extra_matcher = pm_narrow_uint + PatternMatcher([
     (_RINT_GATE, lambda w: next((_ncall(("rintf",), m["x"], dtype=dtypes.float32) for m in _RINT.match(w, {})), None)),
-    ((UPat.cvar("hi") < _LO).where(UPat.cvar("hi"), _LO).cast((dtypes.int8, dtypes.int16), name="out"), _match_rint_clamp),
-    (UPat(Ops.SINK, name="sink"), lambda sink: graph_rewrite(sink, pm_trunc_decomp) if any(u.op is Ops.TRUNC for u in sink.toposort()) else None),
+    ((UPat.cvar("hi") < _LO).where(UPat.cvar("hi"), _LO).cast(_I_OP, name="out"), _rint_clamp),
+    # after the rules above: round() is made of trunc()
+    (UPat(Ops.SINK, name="sink"), lambda sink: graph_rewrite(sink, pm_trunc_decomp)),
   ])
 
   def __init__(self, target:Target):

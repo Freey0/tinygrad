@@ -102,8 +102,10 @@ class TestESP32S3(unittest.TestCase):
   def test_extra_matcher_compiles_fast(self):
     # every process compiles these on first use, BEAM's worker processes included (each candidate has a 10 s budget there):
     # a pattern with many commutative nodes compiles to every operand order (the full round() pattern alone took 4.7 s)
+    from tinygrad.renderer import esp32s3
     from tinygrad.uop.upat import upat_compile
-    for pat, fxn in ESP32S3Renderer.extra_matcher.patterns:
+    pms = [ESP32S3Renderer.extra_matcher, ESP32S3Renderer.pre_expand_matcher, *(getattr(esp32s3, x) for x in dir(esp32s3) if x.startswith("pm_"))]
+    for pat, fxn in [p for pm in pms for p in pm.patterns]:
       st = time.perf_counter()
       upat_compile(pat, fxn)
       self.assertLess(time.perf_counter() - st, 1.0, f"pattern at {pat.location} compiles slowly")
@@ -303,6 +305,13 @@ class TestESP32S3(unittest.TestCase):
       ma, mw = rng.integers(-64, 64, (4, 32), dtype=np.int8), rng.integers(-64, 64, (8, 32), dtype=np.int8)
       np.testing.assert_array_equal(Tensor(mb).where(Tensor(ma), 0).matmul(Tensor(mw).T, dtype=dtypes.int32).numpy(),
                                     np.where(mb, ma, 0).astype(np.int32) @ mw.T.astype(np.int32))
+      # two bool buffers are one gate, with a pad value on either side; two pad values are not
+      mc = np.array([[True], [True], [False], [False]])
+      for p0, p1 in [(0, 0), (5, 5), (5, 0)]:
+        for got, ref in [(Tensor(mb).where(Tensor(mc).where(Tensor(ma), p1), p0), np.where(mb, np.where(mc, ma, p1), p0)),
+                         (Tensor(mb).where(p0, Tensor(mc).where(Tensor(ma), p1)), np.where(mb, p0, np.where(mc, ma, p1)))]:
+          np.testing.assert_array_equal(got.cast(dtypes.int8).matmul(Tensor(mw).T, dtype=dtypes.int32).numpy(),
+                                        ref.astype(np.int32) @ mw.T.astype(np.int32))
       # Symbolic Variable K on int8 matmul + odd-axis dual-core PIE matmul (PADTO + GLOBAL)
       vk = Variable("vk", 1, 32).bind(16)
       sa, sb = rng.integers(-64, 64, (4, 32), dtype=np.int8), rng.integers(-64, 64, (32, 8), dtype=np.int8)
