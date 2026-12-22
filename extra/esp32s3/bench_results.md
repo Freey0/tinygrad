@@ -18,6 +18,7 @@ esp-nn 1.6.0 (`CONFIG_NN_OPTIMIZED`, bit-exact requant). Times are the sum over 
 | 6 | chains sharing an operand of <= 6 vectors load it into q2..q7 once; each MAC is one ee.vmulas.s8.accx.ld.ip | 4139 | 1435 | 2.88x | 1214 (4.60x) | 2924 (2.50x) | 1 |
 | 7 | a held chain adds into its int32 accumulator in ACCX (ee.zero.accx + wur.accx_0 ... rur.accx_0), no C load/add/store | 4098 | 1435 | 2.86x | 1214 (4.60x) | 2884 (2.46x) | 1 |
 | 8 | int8 requantization (round, + zero point, clip, cast) is one FPU add of 1.5*2^23, `rfr`, `max` and `clamps`: no float clip, no copysign through the stack | 3648 | 1435 | 2.54x | 1044 (3.95x) | 2604 (2.22x) | 1 |
+| 9 | an unrolled K step of a register accumulator held in ACCX is one asm chain adding into ACCX (2 instructions per MAC, no load-use stalls), not a load-load-MAC per vector | 3538 | 1435 | 2.47x | 933 (3.53x) | 2604 (2.23x) | 1 |
 
 BEAM=2 checkpoints (same setup with `--beam 2`, `IGNORE_BEAM_CACHE=1`; search time is the whole 40-shape run on the board):
 

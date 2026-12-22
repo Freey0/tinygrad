@@ -90,6 +90,10 @@ static inline int __esp32s3_dot_s8_$n(const void *a, const void *b) {
   __asm__ volatile("$dot" : [r]"=r"(r), [a]"+r"(a), [b]"+r"(b) : "m"(*(const char (*)[$nb])a), "m"(*(const char (*)[$nb])b));
   return r;
 }
+static inline void __esp32s3_dot_acc_s8_$n(int *s, const void *a, const void *b) {
+  (void)s;
+  __asm__ volatile("$dot_acc" : [a]"+r"(a), [b]"+r"(b) : "m"(*(const char (*)[$nb])a), "m"(*(const char (*)[$nb])b));
+}
 static inline void __esp32s3_qhold_$n(const void *a) { __asm__ volatile("$hold" : [a]"+r"(a) : "m"(*(const char (*)[$nb])a)); }
 static inline int __esp32s3_dot_held_s8_$n(const void *b, const void *held) {
   (void)held;
@@ -105,6 +109,7 @@ static inline void __esp32s3_dot_held_acc_s8_$n(int *acc, const void *b, const v
 }
 #else
 static inline int __esp32s3_dot_s8_$n(const void *a, const void *b) { return __esp32s3_dot_s8(a, b, $nb); }
+static inline void __esp32s3_dot_acc_s8_$n(int *s, const void *a, const void *b) { *s += __esp32s3_dot_s8(a, b, $nb); }
 static inline void __esp32s3_qhold_$n(const void *a) { (void)a; }
 static inline int __esp32s3_dot_held_s8_$n(const void *b, const void *held) { return __esp32s3_dot_s8(held, b, $nb); }
 static inline void __esp32s3_dot_held_acc_s8_$n(int *acc, const void *b, const void *held) { *acc += __esp32s3_dot_s8(held, b, $nb); }
@@ -116,7 +121,7 @@ def _pie_dots(n:int) -> str:
   dot += [f"ee.vmulas.s8.accx q{(n-1)%2*2},q{(n-1)%2*2+1}", "rur.accx_0 %[r]"]
   held = ["ee.vld.128.ip q0,%[b],16", *(f"ee.vmulas.s8.accx.ld.ip q{(i+1)%2},%[b],16,q{2+i},q{i%2}" for i in range(n-1)),
           f"ee.vmulas.s8.accx q{n+1},q{(n-1)%2}"]
-  return _PIE_DOTS.substitute(n=n, nb=16*n, dot="\\n".join(dot), hold="\\n".join(f"ee.vld.128.ip q{2+i},%[a],16" for i in range(n)),
+  return _PIE_DOTS.substitute(n=n, nb=16*n, dot="\\n".join(dot), dot_acc="\\n".join(dot[1:-1]), hold="\\n".join(f"ee.vld.128.ip q{2+i},%[a],16" for i in range(n)),
                               held="\\n".join(held))
 
 def _const(u:UOp) -> UOp|None: return c if (c:=u.src[0] if u.op is Ops.CAST else u).op is Ops.CONST else None
@@ -176,8 +181,21 @@ def _pie_rewrite(uops:list[UOp], render_type:Callable[[UOp], str]) -> list[UOp]:
       else: return None
     return (ws, inner) if (ld is not None and ws if acc is not None else len(ws) >= 2) else None
 
+  # n WMMAs over n consecutive vector pairs are one asm chain (a MAC with .ld.ip also loads the next vector)
+  def vec(op:UOp) -> tuple[tuple, int]|None:  # an int8 operand's (buffer, symbolic index terms, gate) and constant index offset
+    if op.dtype != dtypes.int8 or not (op in gated or op in direct): return None
+    terms = [c if (c:=_const(t)) is not None else t for t in op.src[0].src[1].split_uop(Ops.ADD)]
+    return ((op.src[0].src[0], tuple(sorted((t for t in terms if t.op is not Ops.CONST), key=id)),
+             frozenset(op.src[2].split_uop(Ops.AND)) if op in gated else None), sum(t.arg for t in terms if t.op is Ops.CONST))
+  def dot_chain(ws:list[UOp]) -> tuple[int, tuple[UOp, UOp]]|None:  # (n, (first a, first b)) if ws multiply n consecutive vector pairs
+    vs = sorted([(a, b, w) for w in ws if (a:=vec(w.src[0])) is not None and (b:=vec(w.src[1])) is not None], key=lambda v: v[0][1])
+    if len(vs) != len(ws): return None
+    (ka, oa), (kb, ob), w0 = vs[0]
+    return (len(ws), (w0.src[0], w0.src[1])) if all((a, b) == ((ka, oa+16*i), (kb, ob+16*i)) for i,(a,b,_) in enumerate(vs)) else None
+
   # an int32 register accumulator (acc = 0 ... acc = acc + WMMA + ... ... read acc) lives in ACCX from its first zeroing to its last read
   regs: defaultdict[UOp, list[UOp]] = defaultdict(list)
+  acc_chains: list[int] = []
   for u in uops:
     if (e:=elem(u)) is not None and (b:=e[0]).op is Ops.BUFFER and b.addrspace is AddrSpace.REG and b.max_numel() == 1 and b.dtype == dtypes.int32:
       regs[b].append(u)
@@ -189,21 +207,16 @@ def _pie_rewrite(uops:list[UOp], render_type:Callable[[UOp], str]) -> list[UOp]:
     ws, inner = [w for t in trees for w in t[0]], {x for t in trees for x in t[1]}
     if not (reads:=[u for u in regs[b] if u.op is Ops.LOAD and u not in inner]) or not claim(pos[inits[0]], pos[reads[-1]], ws): continue
     place.update({u:[(call("__esp32s3_accx_zero({0});", b), u)] for u in inits})
-    place.update({w:[(mac(w, b), w)] for w in ws})
+    for t in trees:
+      if (ch:=dot_chain(t[0])) is None: place.update({w:[(mac(w, b), w)] for w in t[0]})
+      else:
+        drop(*t[0])
+        place[max(t[0], key=pos.__getitem__)] = [(call(f"__esp32s3_dot_acc_s8_{ch[0]}({{0}}, {{1}}, {{2}});", b, *map(ptr.__getitem__, ch[1])), None)]
+        acc_chains.append(ch[0])
     place.update({u:[(call("__esp32s3_accx_read({0})", b, dt=dtypes.int32), u)] for u in reads})
     drop(*adds, *inner)
 
   # a straight-line int32 sum of WMMAs: one asm chain if it runs over consecutive vectors, else ACCX zeroed before it and read at its root
-  def vec(op:UOp) -> tuple[tuple, int]|None:  # an int8 operand's (buffer, symbolic index terms, gate) and constant index offset
-    if op.dtype != dtypes.int8 or not (op in gated or op in direct): return None
-    terms = [c if (c:=_const(t)) is not None else t for t in op.src[0].src[1].split_uop(Ops.ADD)]
-    return ((op.src[0].src[0], tuple(sorted((t for t in terms if t.op is not Ops.CONST), key=id)),
-             frozenset(op.src[2].split_uop(Ops.AND)) if op in gated else None), sum(t.arg for t in terms if t.op is Ops.CONST))
-  def dot_chain(ws:list[UOp]) -> tuple[int, tuple[UOp, UOp]]|None:  # (n, (first a, first b)) if ws multiply n consecutive vector pairs
-    vs = sorted([(a, b, w) for w in ws if (a:=vec(w.src[0])) is not None and (b:=vec(w.src[1])) is not None], key=lambda v: v[0][1])
-    if len(vs) != len(ws): return None
-    (ka, oa), (kb, ob), w0 = vs[0]
-    return (len(ws), (w0.src[0], w0.src[1])) if all((a, b) == ((ka, oa+16*i), (kb, ob+16*i)) for i,(a,b,_) in enumerate(vs)) else None
   chains: dict[UOp, tuple[int, tuple[UOp, UOp]]] = {}
   n_accx = 0
   for u in uops:
@@ -261,7 +274,7 @@ def _pie_rewrite(uops:list[UOp], render_type:Callable[[UOp], str]) -> list[UOp]:
     if w.op is Ops.WMMA and w not in place:
       place[w] = [(call(f"__{_wmma_name(w)}({{0}}, {{1}}, {{2}})", ptr[w.src[0]], ptr[w.src[1]], w.src[2], dt=w.dtype), w)]
   if gated:  # the constant blocks are declared before the first loop: a chain's pointer walks n vectors of one
-    first, words = next(u for u in uops if u.op is Ops.RANGE or u in gated), 4*max([1, *(n for n,_ in chains.values())])
+    first, words = next(u for u in uops if u.op is Ops.RANGE or u in gated), 4*max([1, *acc_chains, *(n for n,_ in chains.values())])
     place[first] = [(call(f"unsigned int __esp32s3_pad_{pv:02x}[{words}] __attribute__((aligned(16))); for (int _i = 0; _i < {words}; _i++) "
                           f"((volatile unsigned int *)__esp32s3_pad_{pv:02x})[_i] = 0x{pv*0x01010101:08x}u;"), None)
                     for pv in sorted(set(gated.values()))] + place.get(first, [(first, first)])

@@ -118,8 +118,9 @@ class TestESP32S3(unittest.TestCase):
     b_i8, b_i16, b_f32, b_round, b_pad, b_chain = map(kernel_body, (s_i8, s_i16, s_f32, s_round, s_pad, s_chain))
     self.assertIn("__WMMA_1_1_16_i8_i32", b_i8)
     for src in (s_i8, s_i16): self.assertIn("vector_size(16)", src)
-    # GEMV keeps its register accumulator in ACCX, the K=32 FC is one asm chain, and PW+GAP's chains share the held pixel
-    for tok in ("__esp32s3_accx_zero(", "__WMMA_1_1_16_i8_i32_acc(", "__esp32s3_accx_read("): self.assertIn(tok, kernel_body(s_gemv))
+    # GEMV keeps its register accumulator in ACCX (each unrolled K step one chain adding into it), the K=32 FC is one asm chain, and PW+GAP's
+    # chains share the held pixel
+    for tok in ("__esp32s3_accx_zero(", "__esp32s3_dot_acc_s8_4(", "__esp32s3_accx_read("): self.assertIn(tok, kernel_body(s_gemv))
     self.assertIn("__esp32s3_dot_s8_2(", kernel_body(s_fc32))
     for tok in ("__esp32s3_qhold_2(", "__esp32s3_dot_held_acc_s8_2("): self.assertIn(tok, kernel_body(s_pw_gap))
     self.assertIn("__WMMA_1_1_8_i16_i32", b_i16)
