@@ -5,6 +5,19 @@ from tinygrad.uop.ops import Ops, UOp, resolve, AxisType
 from tinygrad.codegen.late.coalesce import image_valid_dims
 from tinygrad.codegen.opt.postrange import Scheduler
 
+def tile_for_cache(k:Scheduler, budget:int=32768) -> None:
+  # without locals the output loops run in order on one core, and the operand only the innermost one indexes (a conv's weights) is read
+  # again in every iteration of the loops around it. If it does not fit in the budget (half the cache), the innermost loop is split into
+  # tiles that do and the tile loop becomes the outermost: each tile is read once, the other operands once per tile.
+  outer = [r for r in k.rngs if r.axis_type is AxisType.WEAK and r not in k.reduce_ranges and isinstance(r.vmax, int)]
+  if len(outer) < 2: return
+  inner, n = outer[-1], outer[-1].vmax+1
+  own = sum(b.src[0].max_numel()*b.src[0].dtype.itemsize for b in k.bufs if inner in b.src[1].ranges and not any(r in b.src[1].ranges for r in outer[:-1]))
+  if (tile:=max(d for d in range(1, n+1) if n % d == 0 and (d == 1 or own*d <= budget*n))) == n: return
+  pos = [k.rngs.index(r) for r in outer]
+  if tile > 1: k.apply_opt(Opt(OptOps.SPLIT, pos[-1], (tile, AxisType.LOOP)))
+  for a, b in reversed(list(zip(pos, pos[1:]))): k.apply_opt(Opt(OptOps.SWAP, a, b))
+
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # first try the tensor cores
   """ Attempts to apply a tensor core optimization to the kernel. If one exists and applies properly, return true, otherwise return false.
@@ -46,6 +59,7 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
             tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rng), (0 if d == n else d, AxisType.UPCAST)))
       elif not tk.ren.has_local and rngs[2].vmax > 0: # single-core SIMD: keep 1 accumulator across K-reduce loop, unroll K
         if (size:=next(filter(lambda sz: rngs[2].src[0].divides(sz) is not None, [4,2]), None)) is not None: split(2, size, AxisType.UPCAST)
+      if not tk.ren.has_local: tile_for_cache(tk)
       else: # attempt to upcast M, N, local N
         for i in [1,0]:
           if rngs[i].op is Ops.RANGE and (size:=next(filter(lambda sz: rngs[i].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None:
