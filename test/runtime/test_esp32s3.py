@@ -173,7 +173,7 @@ class TestESP32S3(unittest.TestCase):
       s_i16 = self._render(E(6, 24, dt=dtypes.int16).matmul(E(24, 10, dt=dtypes.int16), dtype=dtypes.int32))
       x = E(16, dt=dtypes.float)
       s_f32 = self._render(x.exp2() + x.log2() + x.sin() + x.sqrt() + x.trunc())
-      s_round = self._render(x.round())
+      s_round, s_floor = self._render(x.round()), self._render(x.add(0.5).floor().clip(-128, 127).cast(dtypes.int8))
       # 3x3 int8 conv padded with the input zero point (NHWC): the pad value becomes the gated 16B load's alt value, no per-lane select
       s_pad = self._render(conv(E(1, 10, 10, 32), E(8, 32, 3, 3)).contiguous())
       # the same when the cast to int32 comes before the pad, as in conv(x.int(), padding=1), and between two convs in a row
@@ -215,6 +215,7 @@ class TestESP32S3(unittest.TestCase):
     self.assertNotIn("__esp32s3_truncf", s_f32)
     # round() is recognized as a whole and lowered to the FPU (if Tensor.round's decomposition changes, update _RINT)
     self.assertIn("__esp32s3_rintf(", b_round)
+    self.assertIn("__esp32s3_floor_s8_m128_127(", kernel_body(s_floor))
     self.assertIn("__esp32s3_qdot_s8_2_1(", b_pad)
     for b, n in ((kernel_body(s_pad_int), 1), (kernel_body(s_two), 2)):
       self.assertEqual((len(__import__("re").findall(r"\w+\(signed char\* restrict data0_", b)), b.count("__esp32s3_qdotz_s8_")), (n, n))
@@ -281,6 +282,14 @@ class TestESP32S3(unittest.TestCase):
       np.testing.assert_array_equal(np.isnan(ro), np.isnan(rr))
       np.testing.assert_array_equal(ro[~np.isnan(rv)], rr[~np.isnan(rv)])
       np.testing.assert_array_equal(np.signbit(ro), np.signbit(rr))
+      # __esp32s3_floorf on the same values, and floor.s with clamps
+      fo, fr = Tensor(rv).floor().numpy(), np.floor(rv)
+      np.testing.assert_array_equal(np.isnan(fo), np.isnan(fr))
+      np.testing.assert_array_equal(fo[~np.isnan(rv)], fr[~np.isnan(rv)])
+      np.testing.assert_array_equal(np.signbit(fo), np.signbit(fr))
+      for lo, hi, fdt in ((-128, 127, dtypes.int8), (-32768, 32767, dtypes.int16), (-5, 90, dtypes.int16)):
+        np.testing.assert_array_equal(Tensor(rv[~np.isnan(rv)]).add(0.5).floor().clip(lo, hi).cast(fdt).numpy(),
+                                      np.clip(np.floor(rv[~np.isnan(rv)] + np.float32(0.5)), lo, hi).astype(np.int64))
 
       # PIE int8 & int16 exact matmul (including fused broadcasted bias add)
       for dt, np_dt, shapes in [(dtypes.int8, np.int8, [(4, 16, 4), (8, 32, 12), (5, 48, 7)]),

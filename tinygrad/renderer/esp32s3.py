@@ -20,6 +20,10 @@ _HELPERS: dict[str, tuple[str, str]] = {
     "  float t = __builtin_copysignf(8388608.0f, x);\n"
     "  volatile float y = x + t;\n"
     "  return __builtin_copysignf(y - t, x);"),
+  "floorf": ("float __esp32s3_floorf(float x)",
+    "if (!(__builtin_fabsf(x) < 8388608.0f)) return x;\n"
+    '  int r;\n  __asm__("floor.s %0, %1, 0" : "=r"(r) : "f"(x));\n'
+    "  return __builtin_copysignf((float)r, x);"),
   # 16 sums of a and add in the format that qinit loads: 8 lanes of 20 bits are 16 and 4 bytes
   "qbias": ("void __esp32s3_qbias(unsigned *o, const int *a, int add)",
     "for (int h = 0; h < 2; h++, a += 8) {\n"
@@ -72,14 +76,14 @@ _HELPERS: dict[str, tuple[str, str]] = {
 def _cdef(name:str, sig:str, body:str) -> str:
   return f"#ifndef TINYGRAD_ESP32S3_{name}\n#define TINYGRAD_ESP32S3_{name}\nstatic inline {sig} {{\n  {body}\n}}\n#endif"
 
-def _rint_clamp_def(dt_s:str, lo:int, hi:int) -> str:
+def _rint_clamp_def(kind:str, dt_s:str, lo:int, hi:int) -> str:
   ctype = "signed char" if dt_s == "s8" else "short"
   bits = {(-128, 127): 7, (-32768, 32767): 15}.get((lo, hi))
   clamp = f'__asm__("clamps %0, %0, {bits}" : "+r"(r));' if bits else f"if (r < {lo}) r = {lo}; if (r > {hi}) r = {hi};"
-  tag = f"RINT_{dt_s.upper()}_{lo}_{hi}".replace("-", "M")
-  fn = f"__esp32s3_rint_{dt_s}_{lo}_{hi}".replace("-", "m")
+  tag = f"{kind.upper()}_{dt_s.upper()}_{lo}_{hi}".replace("-", "M")
+  fn, instr = f"__esp32s3_{kind}_{dt_s}_{lo}_{hi}".replace("-", "m"), {"rint": "round", "floor": "floor"}[kind]
   return _cdef(tag, f"{ctype} {fn}(float x, int c)",
-               f'int r;\n  __asm__("round.s %0, %1, 0" : "=r"(r) : "f"(x));\n  __asm__("clamps %0, %0, 22" : "+r"(r));\n'
+               f'int r;\n  __asm__("{instr}.s %0, %1, 0" : "=r"(r) : "f"(x));\n  __asm__("clamps %0, %0, 22" : "+r"(r));\n'
                f'  r += c;\n  {clamp}\n  return ({ctype})r;')
 
 def _pie_qld(i:int, n:int) -> str:
@@ -810,7 +814,7 @@ def _helper_def(name:str, mock:bool) -> str:
   if kind == "qld": return _pie_qld(int(args[0]), int(args[1]))
   if kind in ("qdot", "qdotz"): return _pie_qdot(kind, args[0], int(args[1]), int(args[2]), mock)
   if kind.removesuffix("16") in ("qinit", "qout", "qtaps", "qtapsu", "qrow", "qcol", "vget", "vdup", *_VECTOR_OPS): return _pie_lanes(kind, args)
-  if kind == "rint": return _rint_clamp_def(args[0], *[int(a.replace("m", "-")) for a in args[1:]])
+  if kind in ("rint", "floor"): return _rint_clamp_def(kind, args[0], *[int(a.replace("m", "-")) for a in args[1:]])
   return _cdef(kind.upper(), *_HELPERS[kind])
 
 # ***** Scheduler policy (owned by ESP32S3Renderer, zero leakage into core heuristic.py) *****
@@ -936,24 +940,31 @@ def _optimize_esp32s3(k):
   tks = (pm_opt.rewrite(r, ctx=(k, r_idx)) for r_idx, r in enumerate(k.reduceops))
   return _apply_multicore(next((tk for tk in tks if tk is not None), None) or hand_coded_optimizations(k))
 
-# Programmatically derive _RINT from UOp.round() (single source of truth; zero new core IR ops, tracks elementwise.py automatically)
+# Programmatically derive _RINT and _FLOOR from UOp.round() and floor() (single source of truth, tracks elementwise.py automatically)
 def _uop_to_upat(u:UOp, vmap:dict[UOp, UPat]) -> UPat:
   if u in vmap: return vmap[u]
   if u.op is Ops.CONST: return UPat.const(u.arg, u.dtype)
   return UPat(u.op, u.dtype, src=tuple(_uop_to_upat(s, vmap) for s in u.src), arg=u.arg)
 
 _VX = UOp.variable("_esp_rx", -1e9, 1e9, dtypes.float32)
-_RINT = _uop_to_upat(graph_rewrite(_VX.round(), sym), {_VX: UPat.var("x", dtypes.float32)})
+_RINT, _FLOOR = [_uop_to_upat(graph_rewrite(u, sym), {_VX: UPat.var("x", dtypes.float32)}) for u in (_VX.round(), _VX.floor())]
 _RINT_GATE = UPat(_RINT.op, dtypes.float32, src=tuple(UPat(s.op) for s in unwrap(_RINT.src)[0]), name="w")
-_RINTF = UPat(Ops.CALL, src=(UPat(Ops.NATIVE, arg=_ncall("__esp32s3_rintf({0})", _VX, dtype=dtypes.float32).body.arg), UPat.var("x")))
-_LO = (UPat.any(_RINTF, _RINTF + UPat.cvar("c")).named("v") < UPat.cvar("lo")).where(UPat.cvar("lo"), UPat.var("v"))
+def _rounded(kind:str) -> UOp: return _ncall(f"__esp32s3_{kind}f({{0}})", _VX, dtype=dtypes.float32)
+def _clamped(kind:str) -> UPat:
+  """a value that is rounded to an integer by a helper, clamped, and cast to int8 or int16: there are instructions for this"""
+  call = UPat(Ops.CALL, src=(UPat(Ops.NATIVE, arg=_rounded(kind).body.arg), UPat.var("x")), name="call")
+  least = (UPat.any(call, call + UPat.cvar("c")).named("v") < UPat.cvar("lo")).where(UPat.cvar("lo"), UPat.var("v"))
+  return (UPat.cvar("hi") < least).where(UPat.cvar("hi"), least).cast(_I_OP, name="out")
 
-def _rint_clamp(x:UOp, lo:UOp, hi:UOp, v:UOp, out:UOp, c:UOp|None=None) -> UOp|None:
+def _round_clamp(call:UOp, x:UOp, lo:UOp, hi:UOp, v:UOp, out:UOp, c:UOp|None=None) -> UOp|None:
   if not all(float(u.arg).is_integer() for u in (lo, hi, c) if u is not None): return None
   lo_i, hi_i, c_i = int(lo.arg), int(hi.arg), 0 if c is None else int(c.arg)
   if not out.dtype.min <= lo_i <= hi_i <= out.dtype.max or abs(c_i) >= 1<<21: return None
-  name = f"rint_{'s8' if out.dtype == dtypes.int8 else 's16'}_{lo_i}_{hi_i}".replace("-", "m")
+  kind = "rint" if call.body.arg == _rounded("rint").body.arg else "floor"
+  name = f"{kind}_{'s8' if out.dtype == dtypes.int8 else 's16'}_{lo_i}_{hi_i}".replace("-", "m")
   return _ncall(f"__esp32s3_{name}({{0}}, {c_i})", x, dtype=out.dtype)
+
+pm_floor = PatternMatcher([(_FLOOR, lambda x: _ncall("__esp32s3_floorf({0})", x, dtype=dtypes.float32)), (_clamped("floor"), _round_clamp)])
 
 class ESP32S3Renderer(ClangRenderer):
   has_shared, packed_args, supports_float4, view_align = False, False, False, SIMD_BYTES
@@ -967,9 +978,9 @@ class ESP32S3Renderer(ClangRenderer):
   ])
   extra_matcher = pm_narrow_uint + PatternMatcher([
     (_RINT_GATE, lambda w: next((_ncall("__esp32s3_rintf({0})", m["x"], dtype=dtypes.float32) for m in _RINT.match(w, {})), None)),
-    ((UPat.cvar("hi") < _LO).where(UPat.cvar("hi"), _LO).cast(_I_OP, name="out"), _rint_clamp),
-    # after the rules above: round() is made of trunc()
-    (UPat(Ops.SINK, name="sink"), lambda sink: graph_rewrite(sink, pm_trunc_decomp)),
+    (_clamped("rint"), _round_clamp),
+    # after the rules above: round() is made of floor() and trunc()
+    (UPat(Ops.SINK, name="sink"), lambda sink: graph_rewrite(graph_rewrite(sink, pm_floor), pm_trunc_decomp)),
   ])
 
   def __init__(self, target:Target):
