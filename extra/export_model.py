@@ -11,7 +11,7 @@ from tinygrad.codegen import to_program
 import json, itertools
 from collections import OrderedDict
 
-EXPORT_SUPPORTED_DEVICE = ["WEBGPU", "CPU", "CUDA", "CL", "ESP32S3"]
+EXPORT_SUPPORTED_DEVICE = ["WEBGPU", "CPU", "CUDA", "CL"]
 
 _KERNEL_ASTS = {Ops.SINK, Ops.PROGRAM}
 def iter_kernel_calls(linear:UOp):
@@ -249,52 +249,6 @@ return {{ load, setupNet }};
 export default {model_name};
 """
 
-def esp32s3_ctype(dt:DType) -> str: return "float" if dt == dtypes.float32 else f"{'' if dt in dtypes.sints else 'u'}int{8*dt.itemsize}_t"
-
-def plan_esp32s3_arena(statements: List, inter_sizes: Dict[str, int], align: int = 16) -> Tuple[Dict[str, int], int]:
-  """Greedy 16-byte-aligned interval-liveness static SRAM arena planner."""
-  al = lambda n: (n + align - 1) & ~(align - 1)
-  iv = {k: (min((i for i, (_, a, _, _) in enumerate(statements) if k in a), default=0),
-            max((i for i, (_, a, _, _) in enumerate(statements) if k in a), default=max(len(statements)-1, 0))) for k in inter_sizes}
-  offsets, placed = {}, []
-  for name in sorted(inter_sizes, key=lambda k: (-inter_sizes[k], iv[k][0], k)):
-    sz, (s0, e0), cand = al(max(inter_sizes[name], 1)), iv[name], 0
-    for lo, hi in sorted((o, o + psz) for p, o, psz in placed if s0 <= iv[p][1] and iv[p][0] <= e0):
-      if cand + sz <= lo: break
-      cand = max(cand, al(hi))
-    offsets[name] = cand
-    placed.append((name, cand, sz))
-  return offsets, max((o + sz for _, o, sz in placed), default=0)
-
-def export_model_esp32s3(functions: Dict[str, str], statements: List, bufs: Dict[str, Tuple[int, DType, object]],
-  bufs_to_save: Dict[str, Buffer], input_names: List[str], output_names: List[str],
-  model_name: str = "model", symbolic_vars: Dict = {}) -> Tuple[str, str, Dict[str, int]]:
-  """Export a compiled tinygrad model as standalone ESP32-S3 C/H (Flash const weights + static SRAM arena)."""
-  inter = {k: sz for k, (sz, _, _) in bufs.items() if k not in {*bufs_to_save, *input_names, *output_names, *symbolic_vars.values()}}
-  offsets, arena_bytes = plan_esp32s3_arena(statements, inter)
-  unplanned_bytes, flash_bytes, pfx = sum(inter.values()), sum(cl.nbytes for cl in bufs_to_save.values()), model_name.upper()
-  sig_args = ([f"const {esp32s3_ctype(bufs[n][1])}* {n}" for n in input_names] + [f"{esp32s3_ctype(bufs[n][1])} {n}" for n in symbolic_vars.values()]
-              + [f"{esp32s3_ctype(bufs[n][1])}* {n}" for n in output_names])
-  fwd_sig = f"void {model_name}_forward({', '.join(sig_args)})"
-  io_defs = "\n".join(f"#define {pfx}_{k.upper()}_BYTES {bufs[k][0]}u\n#define {pfx}_{k.upper()}_NUMEL {bufs[k][0] // bufs[k][1].itemsize}u"
-                      for k in input_names + output_names)
-  header = (f"#ifndef {pfx}_ESP32S3_H\n#define {pfx}_ESP32S3_H\n#include <stdint.h>\n#include <stddef.h>\n"
-            f"#define {pfx}_FLASH_WEIGHT_BYTES {flash_bytes}u\n#define {pfx}_SRAM_ARENA_BYTES {arena_bytes}u\n"
-            f"#define {pfx}_UNPLANNED_SRAM_BYTES {unplanned_bytes}u\n{io_defs}\n"
-            f'#ifdef __cplusplus\nextern "C" {{\n#endif\n{fwd_sig};\n#ifdef __cplusplus\n}}\n#endif\n#endif\n')
-  fmt = lambda mv: ",\n".join("  " + ", ".join(f"0x{b:02x}" for b in bytes(mv)[i:i+16]) for i in range(0, mv.nbytes, 16)) or "  0x00"
-  arg = lambda a: (f"(void*)(uintptr_t){a}_flash" if a in bufs_to_save else f"(void*)({model_name}_arena + {offsets[a]}u)" if a in offsets
-                   else f"(void*)(uintptr_t){a}" if a in input_names else f"(void*){a}" if a in output_names else a)
-  kernels = [src.replace(f"void {fn}(", f"static __attribute__((noinline)) void {fn}(", 1) for fn, src in functions.items()]
-  weights = [f"static const unsigned char {k}_flash[{cl.nbytes}] __attribute__((aligned(16))) = {{\n{fmt(cl.as_memoryview())}\n}};"
-             for k, cl in bufs_to_save.items()]
-  arena = [f"static unsigned char {model_name}_arena[{arena_bytes}] {pfx}_ARENA_ATTR __attribute__((aligned(16)));"] if arena_bytes else []
-  calls = "\n".join(f"  {fn}({', '.join(arg(a) for a in args)});" for fn, args, _, _ in statements)
-  source = "\n\n".join([f'#include <stdint.h>\n#include <stddef.h>\n#include "{model_name}.h"\n#ifndef {pfx}_ARENA_ATTR\n#define {pfx}_ARENA_ATTR\n#endif',
-                        *kernels, *weights, *arena, f"{fwd_sig} {{\n{calls}\n}}\n"])
-  return header, source, {"flash_weight_bytes": flash_bytes, "sram_arena_bytes": arena_bytes,
-                          "unplanned_sram_bytes": unplanned_bytes, "num_kernels": len(statements)}
-
 def export_model(model, target:str, *inputs, model_name: Optional[str] = "model", stream_weights=False):
   assert Device.DEFAULT in EXPORT_SUPPORTED_DEVICE, f"only {', '.join(EXPORT_SUPPORTED_DEVICE)} are supported"
 
@@ -319,11 +273,6 @@ def export_model(model, target:str, *inputs, model_name: Optional[str] = "model"
   prg = ""
   if target == "clang":
     prg = export_model_clang(functions, statements, bufs, bufs_to_save, input_names, output_names, symbolic_vars=symbolic_vars)
-  elif target == "esp32s3":
-    hdr, src, _ = export_model_esp32s3(functions, statements, bufs, bufs_to_save, input_names, output_names,
-                                       model_name=model_name or "model", symbolic_vars=symbolic_vars)
-    # standalone single-file C combining header and implementation
-    prg = hdr + "\n" + src.replace(f'#include "{model_name or "model"}.h"\n', "")
   elif target == "wasm":
     return export_model_clang(functions, statements, bufs, bufs_to_save, input_names, output_names, weight_names, model_name, symbolic_vars, wasm=True)
   elif target == "webgpu":

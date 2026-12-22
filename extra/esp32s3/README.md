@@ -22,7 +22,7 @@ DEV=NULL:ESP32S3 DEBUG=4 python3 -c "from tinygrad import Tensor, dtypes; Tensor
 
 ## 2. AOT Firmware Export (ESP-IDF / Arduino / PlatformIO)
 
-Exports standalone `.h` + `.c` + `CMakeLists.txt` with Flash-resident `const` weights (16-byte aligned) and a greedy interval-planned static SRAM activation arena (zero `malloc`, zero `libm`):
+Exports standalone `.h` + `.c` + `CMakeLists.txt` with Flash-resident `const` weights (16-byte aligned) and the activations in one static SRAM arena laid out by tinygrad's memory planner (zero `malloc`, zero `libm`):
 
 ```bash
 PYTHONPATH=. python3 extra/esp32s3/export_esp32s3.py --out build_esp32s3_mlp --name tiny_mlp

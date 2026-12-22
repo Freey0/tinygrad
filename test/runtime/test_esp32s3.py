@@ -226,7 +226,6 @@ class TestESP32S3(unittest.TestCase):
           src_txt = info["source"].read_text()
           self.assertIn(check_tok, src_txt)
           self.assertIn("static __attribute__((noinline)) void ", src_txt)
-          self.assertLessEqual(info["sram_arena_bytes"], info["unplanned_sram_bytes"])
           so = pathlib.Path(td) / f"{name}.so"
           p = subprocess.run([cc, "-O2", "-fPIC", "-shared", "-Wall", "-Wno-unused-variable",
                               "-I", td, str(info["source"]), "-o", str(so)], capture_output=True)
