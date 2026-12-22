@@ -384,6 +384,7 @@ def value_bounds(u:UOp, known:dict[UOp, tuple[int, int]]) -> tuple[int, int]:
     elif x.op is Ops.ADD: b = go(x.src[0])[0] + go(x.src[1])[0], go(x.src[0])[1] + go(x.src[1])[1]
     elif x.op is Ops.MUL: b = min(p:=[i*j for i in go(x.src[0]) for j in go(x.src[1])]), max(p)
     elif x.op is Ops.SHR and (s:=_cval(x.src[1])) is not None: b = go(x.src[0])[0] >> s, go(x.src[0])[1] >> s
+    elif x.op is Ops.SHL and (s:=_cval(x.src[1])) is not None: b = go(x.src[0])[0] << s, go(x.src[0])[1] << s
     elif x.op is Ops.REDUCE and x.arg[0] is Ops.MAX:
       b = go(v:=x.src[0])
       # the padding of a pool is less than its values, but not every step of the window can be padding
@@ -536,7 +537,7 @@ class Lanes:
   def addend(self, rest:list[UOp]) -> tuple[UOp|None, int]:
     """what is added to a sum: an int32 INDEX, or nothing, and a constant"""
     loads, consts = partition(rest, lambda u: _cval(u) is None)
-    if len(loads) > 1 or any(u.op is not Ops.INDEX or u.dtype != dtypes.int32 or _stride(u.src[1], self.lane) != 1 for u in loads):
+    if len(loads) > 1 or any(u.op is not Ops.INDEX or u.dtype != dtypes.int32 or _stride(u.src[1].get_idx(), self.lane) != 1 for u in loads):
       raise NoLanes("addend")
     return loads[0] if loads else None, sum(unwrap(_cval(c)) for c in consts)
 
@@ -548,8 +549,11 @@ class Lanes:
     if (key:=("packed", load, add)) not in self.ctx.cache:
       new = {r: UOp.range(_rlen(r), next(self.ctx.axis)) for r in groups}
       table = UOp.alloc((_size(groups)*12,), dtypes.uint32, addrspace=AddrSpace.REG)
-      src = self.zeros() if load is None else load.src[0].index(graph_rewrite(load.src[1].substitute(self.zero | new), sym))
-      fill = _ncall(f"__esp32s3_qbias({{0}}, {{1}}, {add});", _at(table, _flat_index(list(new.values()))*12), src)
+      args = [_at(table, _flat_index(list(new.values()))*12), self.zeros()]
+      if load is not None:
+        idx, valid = [graph_rewrite(u.substitute(self.zero | new), sym) for u in (load.src[1].get_idx(), load.src[1].get_valid())]
+        args = [args[0], load.src[0].index(idx)] + ([] if valid is _TRUE else [valid])
+      fill = _ncall(("if ({2}) " if len(args) == 3 else "") + f"__esp32s3_qbias({{0}}, {{1}}, {add});", *args)
       self.ctx.cache[key] = table.after(fill.end(*new.values()))
     return _at(self.ctx.cache[key], _flat_index(groups)*12)
 
@@ -558,14 +562,24 @@ class Lanes:
 
   def dot(self, r:UOp, rest:list[UOp], shift:int, steps:int|None, dst:UOp, gate:UOp) -> None:
     """sat8((sum(a*w) + rest) >> shift): w has the values for consecutive lanes in one vector"""
-    if (m:=next(iter(_INT_DOT.match(r, {})), None)) is None or m["a"].dtype != dtypes.int8: raise NoLanes("not a dot product of int8")
+    if (m:=next(iter(_INT_DOT.match(r, {})), None)) is None:
+      # a factor is a value in the range of int8, for example a sum that is clamped, but its cast to int8 is gone
+      if r.src[0].op is not Ops.MUL or r.dtype != dtypes.int32: raise NoLanes("not a dot product")
+      m = {k: u.src[0] if u.op is Ops.CAST and u.src[0].dtype == dtypes.int8 else u.cast(dtypes.int8) for k, u in zip("ab", r.src[0].src)}
+      if any(not (-128 <= (l:=value_bounds(u, {}))[0] and l[1] <= 127) for u in r.src[0].src): raise NoLanes("not a dot product of int8")
+    if m["a"].dtype != dtypes.int8 or m["b"].dtype != dtypes.int8: raise NoLanes("not a dot product of int8")
     if not all(map(_is_const_rng, ks:=list(r.src[1:]))): raise NoLanes("a sum of variable size")
     prods = [i*j for i in value_bounds(m["a"], {}) for j in value_bounds(m["b"], {})]
     lo, hi = [sum(int(x) for x in v) + _size(ks)*f(0, *prods) for f, v in ((min, [u.vmin for u in rest]), (max, [u.vmax for u in rest]))]
-    if steps is None and -LANE_MAX <= lo and hi <= LANE_MAX: steps = 0
-    if steps is None: raise NoLanes("the sum can leave the lanes")
-    for a, w in ((m["a"], m["b"]), (m["b"], m["a"])):
-      if w.op is not Ops.INDEX or w.src[1].get_valid() is not _TRUE or _stride(w.src[1].get_idx(), self.lane) != 1: continue
+    # so many steps fit with any values, that is at least 31
+    if steps is None: steps = 0 if -LANE_MAX <= lo and hi <= LANE_MAX else LANE_MAX // max(map(abs, prods)) // LANES * LANES
+    def ungated(u:UOp) -> UOp:
+      while u.op is Ops.WHERE and _implies(gate, u.src[0]): u = u.src[1]
+      return u
+    rest = [ungated(u) for u in rest]
+    if any(u.op is Ops.INDEX and not _implies(gate, u.src[1].get_valid()) for u in rest): raise NoLanes("the addend is not always valid")
+    for a, w in ((m["a"], ungated(m["b"])), (m["b"], ungated(m["a"]))):
+      if w.op is not Ops.INDEX or not _implies(gate, w.src[1].get_valid()) or _stride(w.src[1].get_idx(), self.lane) != 1: continue
       own = self.lane in a.ranges
       try: runs = self.runs(a, w, ks, own)
       except NoLanes: runs = self.runs(self.computed(a, w, ks, own, gate), w, ks, own)
@@ -584,7 +598,7 @@ class Lanes:
         self.call(code, x.a, x.w, gate=_and(gate, x.gate), ops=2*LANES*x.n)
         if steps and (i == len(runs)-1 or runs[i+1].pos // steps != x.pos // steps): self.call("__esp32s3_qflush({1});", total, gate=gate)
       if not steps: return self.call(f"__esp32s3_qout({{1}}, {shift});", dst, gate=gate)
-      at = self.zeros() if (load:=load_add[0]) is None else _at(load.src[0], load.src[1].substitute(self.zero))
+      at = self.zeros() if (load:=load_add[0]) is None else _at(load.src[0], load.src[1].get_idx().substitute(self.zero))
       return self.call(f"__esp32s3_qsum({{1}}, {{2}}, {{3}}, {load_add[1]}, {shift});", dst, total, at, gate=gate)
     raise NoLanes("no factor has consecutive values for the lanes")
 

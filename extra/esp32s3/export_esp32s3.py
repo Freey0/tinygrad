@@ -6,12 +6,13 @@ from typing import Any
 import numpy as np
 from tinygrad import Context, Tensor, dtypes
 from tinygrad.codegen import create_linear, to_program
-from tinygrad.dtype import DType, _to_np_dtype
+from tinygrad.codegen.rangeify import pm_insert_stages
+from tinygrad.dtype import DType, _to_np_dtype, can_lossless_cast
 from tinygrad.engine.realize import link_linear
 from tinygrad.helpers import Target, dedup, partition, prod, round_up, unwrap
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_MAX, LANES, fits_lanes, value_bounds
-from tinygrad.uop.ops import Ops, PatternMatcher, UOp, graph_rewrite
-from tinygrad.uop.symbolic import invalid_gate
+from tinygrad.uop.ops import GroupOp, Ops, PatternMatcher, UOp, graph_rewrite
+from tinygrad.uop.symbolic import invalid_gate, sym
 from extra.export_model import compile_net, iter_kernel_calls
 
 def ctype(dt:DType) -> str: return "float" if dt == dtypes.float32 else f"{'' if dt in dtypes.sints else 'u'}int{8*dt.itemsize}_t"
@@ -44,6 +45,22 @@ def _stride(idx:UOp, r:UOp) -> int:
   at = {x: x.const_like(0) for x in idx.ranges}
   return int(idx.substitute(at | {r: r.const_like(1)}).ssimplify()) - int(idx.substitute(at).ssimplify())
 
+def _window(load:UOp) -> dict[UOp, tuple[int, int]]|None:
+  """The steps of an axis in which an INDEX is valid, like the output channels of a conv that is one part of a concat. None for other conditions"""
+  ret: dict[UOp, tuple[int, int]] = {}
+  for g in load.src[1].get_valid().split_uop(Ops.AND):
+    if g is UOp.const(True): continue
+    if neg:=(g.op is Ops.CMPEQ and g.src[1].op is Ops.CONST and not g.src[1].val): g = g.src[0]
+    if g.op is not Ops.CMPLT or (r:=g.src[0]).op is not Ops.RANGE or r.src[0].op is not Ops.CONST or g.src[1].op is not Ops.CONST: return None
+    lo, hi = ret.get(r, (0, int(r.vmax) + 1))
+    ret[r] = (max(lo, int(g.src[1].val)), hi) if neg else (lo, min(hi, int(g.src[1].val)))
+  return ret if all(lo < hi for lo, hi in ret.values()) else None
+
+def _in_window(u:UOp, window:dict[UOp, tuple[int, int]]) -> tuple[UOp, dict[UOp, UOp]]:
+  """u with new axes for the steps in the window, and the old axes for the new ones"""
+  new = {r: UOp.range(hi - lo, -1 - i) for i, (r, (lo, hi)) in enumerate(window.items())}
+  return graph_rewrite(u.substitute({r: x + window[r][0] for r, x in new.items()}), sym) if new else u, {x: r for r, x in new.items()}
+
 def _reading_order(body:UOp, slot:int) -> tuple[UOp, list[UOp], list[UOp], list[UOp]]|None:
   """If PARAM slot is one factor of a sum: its INDEX, the axes that it has in memory, outermost first, and the order in which it should have them.
   That is the order of the other factor, so both are read consecutively. Axes that the other one does not have (the output channels) are outermost,
@@ -74,17 +91,27 @@ def reorder_weights(linear:UOp, ren:ESP32S3Renderer) -> UOp:
   for c in calls:
     body, args = c.body, list(c.src[1:])
     for slot, a in enumerate(args):
-      if a.op is not Ops.BUFFER or id(a.buffer.base) in written or (found:=_reading_order(body, slot)) is None: continue
-      load, axes, order, own = found
+      if a.op is not Ops.BUFFER or id(a.buffer.base) in written: continue
+      loads = [u for u in body.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM and u.src[0].arg.slot == slot]
+      if len(loads) != 1 or (window:=_window(load:=loads[0])) is None: continue
+      stored, old = _in_window(UOp.sink(*[u.src[1] for u in body.toposort() if u.op is Ops.STORE]), window)
+      if (found:=_reading_order(stored, slot)) is None: continue
+      _, axes, order, own = found
       data = np.frombuffer(a.buffer.as_memoryview(), _to_np_dtype(a.dtype)).reshape([int(r.vmax) + 1 for r in axes])
       layouts = [(order, "ee.vmulas", data.transpose([axes.index(r) for r in order]))]
       if own and int(own[-1].vmax) % LANES == LANES - 1:
         o, rest = own[-1], [r for r in order if r is not own[-1]]
         lanes = data.transpose([axes.index(r) for r in [o, *rest]]).reshape(-1, LANES, data.size // int(o.vmax + 1))
-        layouts.insert(0, ([o // LANES, *rest, o % LANES], "s8.qacc", lanes.transpose(0, 2, 1)))
+        if o not in old: layouts.insert(0, ([o // LANES, *rest, o % LANES], "s8.qacc", lanes.transpose(0, 2, 1)))
+        elif (lo:=window[old[o]][0]) % LANES == 0:
+          layouts.insert(0, ([o // LANES, *rest, o % LANES], "s8.qacc", lanes.transpose(0, 2, 1)))
       for exprs, instr, value in layouts:
         flat = UOp.const(0, dtypes.weakint)
         for r in exprs: flat = flat * (int(r.vmax) + 1) + r
+        # x // LANES of an axis that starts at a multiple of LANES
+        flat = flat.substitute({e: f for x, r in old.items() if (lo:=window[r][0]) % LANES == 0
+                                for e, f in ((x // LANES, r // LANES - lo // LANES), (x % LANES, r % LANES))})
+        flat = flat.substitute({x: r - window[r][0] for x, r in old.items()})
         moved = body.substitute({load: load.src[0].index(flat.ssimplify().valid(load.src[1].get_valid()))})
         if exprs == axes or instr not in to_program(moved, ren).src[2].arg: continue
         args[slot] = Tensor(np.ascontiguousarray(value).reshape(-1), device=a.device).realize().uop.base
@@ -136,6 +163,12 @@ def _sum_steps(shr:UOp, args:list[UOp], written:set[int], known:dict[UOp, tuple[
 
 def _fitting_steps(shr:UOp, args:list[UOp], written:set[int], known:dict[UOp, tuple[int, int]]) -> int|None:
   """See fits_lanes: 0 if all steps fit, or how many do"""
+  # outside of the window the weights are 0, and so is the bias if it has the same one
+  consts = [u for u in shr.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM and _const_data(args[u.src[0].arg.slot], written) is not None]
+  windows = [_window(u) for u in consts]
+  if (window:=next((w for w in windows if w), {})):
+    if any(w != window and (w is None or w or any(r in u.ranges for r in window)) for u, w in zip(consts, windows)): return None
+    shr, known = _in_window(shr, window)[0], known
   if (found:=_sum_steps(shr, args, written, known)) is None: return None
   neg, pos = [np.cumsum(np.concatenate([x[:, -1:].clip(*c), x[:, :-1]], axis=1), axis=1) for x, c in zip(found, ((None, 0), (0, None)))]
   # b is added first, so what it is alone has to fit too
@@ -166,8 +199,29 @@ def state_narrow_sums(linear:UOp) -> UOp:
       bounds[buf(args[p.arg.slot])] = b if old is None else (min(b[0], old[0]), max(b[1], old[1]))
     shrs = [u for u in c.body.toposort() if u.op is Ops.SHR and u.dtype == dtypes.int32]
     fits = {u: n for u in shrs if (n:=_fitting_steps(u, args, written, known)) is not None}
-    if fits: new[c] = c.replace(src=(c.body.substitute({u: u.replace(src=(fits_lanes(u.src[0], n), u.src[1])) for u, n in fits.items()}), *args))
+    body = c.body.substitute({u: u.replace(src=(fits_lanes(u.src[0], n), u.src[1])) for u, n in fits.items()})
+    # a clamp that is not needed with these values, for example because they come from a ReLU, is stated again: without it the cast could wrap around
+    clamps = {}
+    for u in body.toposort():
+      if u.op is not Ops.CAST or u.dtype != dtypes.int8 or u.src[0].dtype != dtypes.int32: continue
+      (lo, hi), (klo, khi) = value_bounds(x:=u.src[0], {}), value_bounds(x, known)
+      if (lo < -128 or hi > 127) and -128 <= klo and khi <= 127: clamps[u] = u.replace(src=(x.maximum(-128).minimum(127),))
+    body = body.substitute(clamps)
+    if body is not c.body: new[c] = c.replace(src=(body, *args))
   return linear.substitute(new)
+
+def store_repeated_floats(fn:UOp) -> UOp:
+  """A value that is calculated with floats and read more than once by the same kernel, like a quantized softmax that is a factor of a matmul, is
+  stored. The scheduler would calculate it again for every read, which is right for a GPU, but here that takes much longer than a load"""
+  repeated: set[UOp] = set()
+  stages: dict[UOp, UOp] = {}
+  for x in reversed(fn.toposort()):
+    if x in repeated and x.op in GroupOp.Elementwise and not x.is_virtual and not (x.op is Ops.CAST and can_lossless_cast(x.src[0].dtype, x.dtype)):
+      value = x.toposort(gate=lambda u: u is x or u.op in GroupOp.Elementwise|GroupOp.Movement)
+      if any(u.op in GroupOp.ALU and u.dtype in dtypes.floats and not u.is_virtual for u in value): stages[x] = x.contiguous()
+    passes = x in repeated and x not in stages and x.op in GroupOp.Elementwise|GroupOp.Movement
+    repeated |= {s for s in x.src if passes or x.op in GroupOp.Broadcastable|{Ops.EXPAND} and x.max_numel() >= 2*s.max_numel()}
+  return graph_rewrite(fn, pm_insert_stages, ctx=stages, bottom_up=True, name="store repeated floats")
 
 _SMP_HELPER = (pathlib.Path(__file__).with_name("esp32s3_smp.h")).read_text().strip()
 
@@ -184,7 +238,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
   fn_esp = fn.substitute({u: u.replace(arg=replace(u.arg, device="NULL")) for u in fn.toposort()
                           if hasattr(u.arg, "device") and u.arg.device is not None})
   with Context(DEV="NULL:ESP32S3", NO_MEMORY_PLANNER=1):
-    linear = create_linear(fn_esp)
+    linear = create_linear(store_repeated_floats(fn_esp))
     linear = linear.substitute({u: u.replace(arg=replace(u.arg, device=repl[u.arg.slot].device))
                                 for u in linear.toposort() if u.op is Ops.EXTERN and u.arg.name is None})
     linked = link_linear(linear, repl)

@@ -377,6 +377,7 @@ class TestESP32S3(unittest.TestCase):
         z = ((y.int().conv2d(wh, bias, groups=32, padding=1) + 32) >> 6).clip(-128, 127)
         return (z < 0).where(((z * sl.int() + 8) >> 4).clip(-128, 127), z).cast(dtypes.int8).permute(0, 2, 3, 1)
       # the sums can leave the 20 bits of a lane, so they are done in pieces. The second one wraps around, which the lanes do not
+      wk = Tensor(rng.integers(-32, 32, (16, 32, 1, 1), dtype=np.int8)).realize()
       wi = Tensor(rng.integers(64, 128, (16, 128, 1, 1), dtype=np.int8)).realize()
       def i8wide(x:Tensor): return ((x.int().permute(0, 3, 1, 2).conv2d(wi) + 64) >> 7).clip(-128, 127).cast(dtypes.int8).permute(0, 2, 3, 1)
       def i8wrap(x:Tensor): return (x.int().permute(0, 3, 1, 2).conv2d(wg) >> 3).cast(dtypes.int8).permute(0, 2, 3, 1)
@@ -392,11 +393,19 @@ class TestESP32S3(unittest.TestCase):
         y = x.bitcast(dtypes.uint8)
         pool = y.permute(0, 3, 1, 2).max_pool2d((3, 3), 1, 1, 1).permute(0, 2, 3, 1)
         return pool.cat(y.maximum(200), (x < 0).where(y, 200).cast(dtypes.uint8), dim=3)
-      lanes = {"esp_lanes", "esp_ops"}
+      # 8) convs whose input or output is calculated in the same kernel: a scale per channel, one part of a concat, a quantized softmax in a matmul
+      def i8fuse(x:Tensor):
+        y = ((x.int().permute(0, 3, 1, 2).conv2d(wg, bias) + 16) >> 5).clip(-128, 127).cast(dtypes.int8)
+        z = (((y.int() * sl.int() + 8) >> 4).clip(-128, 127).int().conv2d(wk, bias[:16]) + 64) >> 7
+        u = z.clip(-128, 127).cast(dtypes.int8).relu().cat(y, dim=1).permute(0, 2, 3, 1).reshape(40, 48)
+        attn = (y.permute(0, 2, 3, 1).reshape(40, 32).float() * 0.05).softmax(1).mul(127).round().clip(-128, 127).cast(dtypes.int8)
+        return ((attn.int().T.matmul(u.int()) + 32) >> 6).clip(-128, 127).cast(dtypes.int8)
+      lanes = {"esp_lanes", "esp_ops", "esp_fuse"}
       cases = [
         ("esp_lanes", i8lanes, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.srcmb.s8.qacc"),
         ("esp_wide", i8wide, np.full((1, 2, 2, 128), 127, dtype=np.int8), np.int8, "__esp32s3_qsum("),
         ("esp_ops", i8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vlut("),
+        ("esp_fuse", i8fuse, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qflush("),
         ("esp_u8", u8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.uint8, "esp_u8_forward("),
         ("esp_wrap", i8wrap, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.vmulas.s8.accx"),
         ("esp_conv", i8conv, rng.integers(-64, 64, (1, 6, 5, 16), dtype=np.int8), np.int32, "__esp32s3_qdotz_s8_4_16("),

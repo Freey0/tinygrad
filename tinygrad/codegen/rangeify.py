@@ -190,8 +190,8 @@ def stage_narrow(ind:UOp, st:UOp, c:UOp, x:UOp) -> UOp|None:
   if st.arg is None or not st.arg.removable or not can_lossless_cast(x.dtype, c.dtype): return None
   return x.stage(*st.src[1:], arg=st.arg).index(*ind.src[1:]).cast(c.dtype)
 
-def stage_reads(ctx:dict[UOp, tuple], st:UOp) -> tuple[list[UOp], list[dict[UOp, tuple[int, int]]]]:
-  # the reduced axes in the value of a STAGE, and for every buffer it reads the dimension and the stride of the axes.
+def stage_reads(ctx:dict[UOp, tuple], st:UOp) -> tuple[list[UOp], list[dict[UOp, tuple[int, int, int]]]]:
+  # the reduced axes in the value of a STAGE, and for every buffer it reads the dimension, the largest and the smallest stride of the axes.
   # A STAGE without REDUCE is likely to be removed, so this looks through it
   if (ret:=ctx.get(st)) is not None: return ret
   uops = st.src[0].toposort(gate=lambda u: u.op is not Ops.STAGE and not kernel_boundary(u))
@@ -203,17 +203,19 @@ def stage_reads(ctx:dict[UOp, tuple], st:UOp) -> tuple[list[UOp], list[dict[UOp,
     if (src:=ind.src[0]).op is Ops.STAGE and src.arg is not None and src.arg.removable and not (inner:=stage_reads(ctx, src))[0]: through = inner[1]
     terms = [(i, *t.pop_const(Ops.MUL)) for i,s in enumerate(ind.src[1:]) for t in s.get_idx().split_uop(Ops.ADD)]
     for at in through:
-      read: dict[UOp, tuple[int, int]] = {}
+      read: dict[UOp, tuple[int, int, int]] = {}
       for i,t,c in terms:
         if at and src.src[1+i] not in at: continue
-        dim, stride = at[src.src[1+i]] if at else (i, 1)
+        dim, most, least = at[src.src[1+i]] if at else (i, 1, 1)
         for r in rngs:
-          if r in t.ranges and (r not in read or read[r][0] == dim and read[r][1] < abs(int(c))*stride): read[r] = (dim, abs(int(c))*stride)
+          if r not in t.ranges: continue
+          d, x, y = read.get(r, (dim, 0, sys.maxsize))
+          if d == dim: read[r] = (d, max(x, abs(int(c))*most), min(y, abs(int(c))*least))
       if read not in reads: reads.append(read)
   return ctx.setdefault(st, (reduced, reads))
 
 def stage_in_read_order(ctx:dict[UOp, tuple], ind:UOp, st:UOp, x:UOp) -> UOp|None:
-  # the axes get the order they have in what the STAGE reads, if one INDEX has all of them and the others agree
+  # the axes get the order they have in what the STAGE reads
   if st.arg is None or not st.arg.removable: return None
   rngs, reads = [r for r in st.src[1:] if r.op is Ops.RANGE], []
   reduced, positions = stage_reads(ctx, st)
@@ -225,8 +227,14 @@ def stage_in_read_order(ctx:dict[UOp, tuple], ind:UOp, st:UOp, x:UOp) -> UOp|Non
     new, free = [r for r in rngs if r not in pos], [r for r in reduced if r in pos and not any(q in pos and overlap(r, q) for q in rngs)]
     place = {**pos, new[0]: pos[free[0]]} if len(new) == 1 and len(free) == 1 else pos
     reads.append(sorted([r for r in rngs if r in place], key=lambda r: (place[r][0], -place[r][1])))
-  if len(order:=max(reads, key=len, default=[])) != len(rngs) or order == rngs or len(set(order)) != len(rngs): return None
-  if any(read != [r for r in order if r in read] for read in reads): return None
+  if not (orders:=[o for o in reads if len(o) == len(rngs) > 0]): return None
+  order = orders[0]
+  if any(read != [r for r in order if r in read] for read in reads):
+    # the reads do not agree: the axis that most of them read consecutively is innermost
+    inner = {o[-1]: sum(pos[o[-1]][2] == 1 for pos in positions if o[-1] in pos) for o in orders}
+    if list(inner.values()).count(max(inner.values())) != 1: return None
+    order = next(o for o in orders if inner[o[-1]] == max(inner.values()))
+  if order == rngs: return None
   it = iter(order)
   perm = [st.src.index(next(it)) if r.op is Ops.RANGE else i for i,r in enumerate(st.src[1:], 1)]
   return x.stage(*[st.src[i] for i in perm], arg=st.arg).index(*[ind.src[i] for i in perm])
