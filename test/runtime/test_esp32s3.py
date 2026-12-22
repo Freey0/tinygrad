@@ -373,6 +373,21 @@ class TestESP32S3(unittest.TestCase):
         self.assertEqual(stats["num_kernels"], kernels)
         for i in range(2 if fn is with_values else 1): self.assertIn(f"((void*)output{i},", src)
 
+  def test_aot_export_table_after_concat(self):
+    # the index of the table has the axis of the concat as r//16 and r%16. That is not a reason to split this axis of the weights
+    from extra.esp32s3.export_esp32s3 import export_esp32s3
+    rng = np.random.default_rng(3)
+    with Context(DEV="CPU"):
+      w, v, table = [Tensor(rng.integers(-32, 32, n, dtype=np.int8)).realize() for n in ((32, 16, 1, 1), (64, 48, 1, 1), (256,))]
+      def req(y:Tensor, n:int) -> Tensor: return (y >> n).clip(-128, 127).cast(dtypes.int8)
+      def f(x:Tensor):
+        a, b = req(x.int().permute(0, 3, 1, 2).conv2d(w), 6).permute(0, 2, 3, 1).contiguous().split(16, dim=3)
+        y = req(a.int() * 4, 1).cat(req(b.int() * 4, 1), x, dim=3)
+        return table[req(y.int().permute(0, 3, 1, 2).conv2d(v), 7).permute(0, 2, 3, 1).bitcast(dtypes.uint8)]
+      _, src, _ = export_esp32s3(f, Tensor(np.zeros((1, 6, 5, 16), dtype=np.int8)))
+    self.assertEqual(len(re.findall(r"void r_\w+\(", src)), 2)
+    self.assertNotIn("ee.vmulas.s8.accx", src)
+
   def test_aot_export_padded_single_channel(self):
     # every vector of a padded input is read or it is zeros: the windows are not copied value by value, also if there are no output channels to unroll
     from extra.esp32s3.export_esp32s3 import export_esp32s3

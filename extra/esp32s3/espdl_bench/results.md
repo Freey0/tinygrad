@@ -125,3 +125,34 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | int16: 8 output channels at a time in QACC (40 bits each); int64 biases that fit are stored as int32, int8 values that are calculated from int16 are stored, constants with the same content are stored once; yolo26n 512 and 640 25166.8 -> 2092.2 (2336.6) and 39555.4 -> 3482.5 (3777.2). mbf is 424.3 (457.8) since the attention step, it was not measured then | **3.9** | **85.6** | **94.8** | **775.5** | 22 |
 | floor() is one instruction, not twenty bit operations: doanet 2604.8 (358.6) | **3.9** | **82.7** | **94.8** | **769.6** | 22 |
 | int16 sums also in kernels that do other work with the result (tables, floats, an output that is not consecutive for its channels): doanet 299.9 (358.6), yolo26n 2055.8 (2336.6) and 3396.6 (3777.2) | **3.9** | **82.7** | **94.8** | **769.6** | 23 |
+| fix: the step before made yolo11n 640 slower (5086.8), a table was taken for weights. It is 3140.0 (3890.4) now, the C of the other models is the same | **3.9** | **82.7** | **94.8** | **769.6** | 23 |
+
+## tinygrad after these steps, one core, BEAM=0 (2026-12-23)
+
+The fastest of 5 runs after the first. `outputs`: against ESP-DL on the board. PSRAM: ESP-DL / tinygrad.
+
+| model | ESP-DL ms | tinygrad ms | tinygrad / ESP-DL | PSRAM MB | outputs |
+|---|---|---|---|---|---|
+| human_face_detect_msr_s8_v1 | 30.9 | 16.4 | 0.53x | 0.24 / 0.28 | same |
+| human_face_detect_mnp_s8_v1 | 5.2 | 3.9 | 0.75x | 0.17 / 0.20 | same |
+| person_reid_feat_osn_s8_v1 | 94.7 | 82.7 | 0.87x | 0.45 / 0.47 | same |
+| pedestrian_detect_pico_s8_v1 | 107.6 | 105.6 | 0.98x | 0.93 / 0.97 | same |
+| espdet_pico_224_224_face | 123.8 | 102.7 | 0.83x | 0.74 / 0.84 | same |
+| espdet_pico_416_416_face | 415.5 | 333.9 | 0.80x | 1.62 / 1.98 | same |
+| espdet_pico_224_224_cat | 115.0 | 94.8 | 0.82x | 0.76 / 0.87 | same |
+| espdet_pico_416_416_cat | 411.7 | 332.2 | 0.81x | 1.62 / 1.98 | same |
+| espdet_pico_224_224_dog | 115.7 | 95.0 | 0.82x | 0.76 / 0.87 | same |
+| espdet_pico_416_416_dog | 415.9 | 331.7 | 0.80x | 1.62 / 1.98 | same |
+| espdet_pico_224_224_hand | 114.7 | 95.3 | 0.83x | 0.76 / 0.87 | same |
+| mobilenetv2_0_5_128_128_gesture | 65.2 | 53.1 | 0.81x | 1.02 / 1.06 | same |
+| human_face_feat_mfn_s8_v1 | 246.1 | 238.3 | 0.97x | 2.10 / 1.90 | same |
+| human_face_feat_mbf_s8_v1 | 457.8 | 424.2 | 0.93x | 4.31 / 4.31 | same |
+| imagenet_cls_mobilenetv2_s8_v1 | 426.0 | 424.6 | 1.00x | 5.27 / 5.25 | same |
+| coco_detect_yolo11n_320_s8_v1 | 951.2 | 769.6 | 0.81x | 1.10 / 1.33 | same |
+| coco_detect_yolo11n_s8_v1 | 3890.4 | 3140.0 | 0.81x | 4.37 / 5.31 | same |
+| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 3660.2 | 0.84x | 4.18 / 5.07 | same |
+| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 3659.8 | 0.83x | 4.18 / 5.07 | same |
+| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 4636.0 | 0.93x | 6.02 / 7.63 | same |
+| yolo26n_512_s8_s3 | 2336.6 | 2055.8 | 0.88x | 5.58 / 6.35 | same |
+| yolo26n_640_s8_s3 | 3777.2 | 3396.6 | 0.90x | 7.06 / 8.33 | same |
+| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 299.8 | 0.84x | 4.28 / 4.14 | 91 of 3240 differ, by at most 3 (float) |

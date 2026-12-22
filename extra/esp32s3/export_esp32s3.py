@@ -349,9 +349,14 @@ def split_axes(linear:UOp) -> UOp:
   written, new = {id(c.src[1].buffer.base) for c in calls if c.src[1].op is not Ops.PARAM}, {}
   for c in calls:
     def split_weights(body:UOp) -> bool:
-      return any(u.op is Ops.REDUCE for u in body.toposort()) and any(
-        u.op is Ops.INDEX and u.src[0].op is Ops.PARAM and _const_data(c.src[1+u.src[0].arg.slot], written) is not None and
-        any(x.op in (Ops.MOD, Ops.TRUNCMOD, Ops.DIV, Ops.TRUNCDIV) and x.src[0].op is Ops.RANGE for x in u.src[1].get_idx().toposort()) for u in body.toposort())
+      if not any(u.op is Ops.REDUCE for u in body.toposort()): return False
+      for u in body.toposort():
+        if u.op is not Ops.INDEX or u.src[0].op is not Ops.PARAM or _const_data(c.src[1+u.src[0].arg.slot], written) is None: continue
+        idx = u.src[1].get_idx().toposort()
+        # the index of a table is a value, with all that it is calculated from
+        if any(x.op is Ops.INDEX for x in idx): continue
+        if any(x.op in (Ops.MOD, Ops.TRUNCMOD, Ops.DIV, Ops.TRUNCDIV) and x.src[0].op is Ops.RANGE for x in idx): return True
+      return False
     body = c.body
     while split_weights(body):
       if (split:=graph_rewrite(body, pm_split_ranges+pm_flatten_range, init_ctx=dict, name="split axes")) is body: break
