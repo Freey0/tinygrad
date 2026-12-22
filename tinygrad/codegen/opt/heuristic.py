@@ -50,25 +50,20 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
         if (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [4,2]), None)) is not None: split(0, size, AxisType.LOCAL)
         if ((size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None and
             resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= size*TC_MIN_GLOBALS.value, False)): split(0, size, AxisType.UPCAST)
-      elif not tk.ren.has_local and len(tk.axes_of(reduce=True)) > 1:
-        # single-core SIMD reducing over a conv window as well as K: an output's whole sum stays in the one accumulator. Unroll K, then the
-        # window taps innermost first while an output is at most 72 MACs: the MACs over consecutive vectors of a tap are one chain
+      elif not tk.ren.has_local:
+        # single-core SIMD: up to 16 outputs (a conv's channels) reduce at once, over the same vectors of the other operand, which stay in
+        # registers. Unroll K, then a conv's window taps innermost first, to at most 24 vectors: the more of them, the fewer times the
+        # accumulators are loaded and stored
         window = [r for r in tk.rngs if r in tk.reduce_ranges and r.axis_type is AxisType.WEAK and r is not rngs[2]
                   and sum(r in b.src[1].ranges for b in tk.bufs) >= 2][::-1]
+        def factor(rng:UOp, most:int) -> int: return max(d for d in range(1, most+1) if n % d == 0) if isinstance(n:=rng.vmax+1, int) else 1
         unrolled = 1
         for rng in [rngs[2], *window]:
-          if rng.op is not Ops.RANGE or not isinstance(n:=rng.vmax+1, int) or n == 1: continue
-          if (d:=max(d for d in range(1, min(16, n)+1) if n % d == 0 and unrolled*d <= 72)) > 1:
-            tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rng), (0 if d == n else d, AxisType.UPCAST)))
+          if rng.op is not Ops.RANGE or rng.vmax == 0: continue
+          if (d:=factor(rng, 24//unrolled)) > 1: tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rng), (d, AxisType.UPCAST)))
           unrolled *= d
-          if d < n: break
-      elif not tk.ren.has_local and rngs[2].vmax > 0 and isinstance(n:=rngs[2].vmax+1, int):
-        # single-core SIMD over K only (a 1x1 conv): at most 6 K vectors are unrolled with 16 output channels, so the input vectors are held
-        # in q registers once for 16 chains of one MAC instruction each; more are unrolled up to 16 (one accumulator across the K loop)
-        if n <= 6 and rngs[0].op is Ops.RANGE and (rngs[0].vmax+1) % 16 == 0:
-          split(2, n, AxisType.UPCAST)
-          split(0, 16, AxisType.UPCAST)
-        elif (size:=max(d for d in range(1, 17) if n % d == 0)) > 1: split(2, size, AxisType.UPCAST)
+          if d <= rng.vmax: break
+        if rngs[0].op is Ops.RANGE and (d:=factor(rngs[0], 16)) > 1: split(0, d, AxisType.UPCAST)
       if not tk.ren.has_local: tile_for_cache(tk)
       else: # attempt to upcast M, N, local N
         for i in [1,0]:

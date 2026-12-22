@@ -101,7 +101,8 @@ class TestESP32S3(unittest.TestCase):
       s_i8 = self._render(E(8, 32).matmul(E(32, 12), dtype=dtypes.int32))
       s_gemv = self._render(E(512).matmul(E(128, 512).T, dtype=dtypes.int32))
       s_fc32 = self._render(E(1, 32).matmul(E(12, 32).T, dtype=dtypes.int32))
-      # Fused multi-reduce PW2 + GAP: inner reduceop[1] should match PIE TC + hoisted ACCX
+      s_dot = self._render(E(1024).matmul(E(1024), dtype=dtypes.int32))
+      # Fused multi-reduce PW2 + GAP: inner reduceop[1] should match PIE TC
       s_pw_gap = self._render(E(64, 32).matmul(E(32, 32).T, dtype=dtypes.int32).sum(axis=0))
       s_i16 = self._render(E(6, 24, dt=dtypes.int16).matmul(E(24, 10, dt=dtypes.int16), dtype=dtypes.int32))
       x = E(16, dt=dtypes.float)
@@ -118,10 +119,12 @@ class TestESP32S3(unittest.TestCase):
     b_i8, b_i16, b_f32, b_round, b_pad, b_chain = map(kernel_body, (s_i8, s_i16, s_f32, s_round, s_pad, s_chain))
     self.assertIn("__WMMA_1_1_16_i8_i32", b_i8)
     for src in (s_i8, s_i16): self.assertIn("vector_size(16)", src)
-    # GEMV and PW+GAP keep their register accumulator in ACCX (each unrolled K step one chain adding into it), the K=32 FC is one asm chain
-    for tok in ("__esp32s3_accx_zero(", "__esp32s3_dot_acc_s8_16(", "__esp32s3_accx_read("): self.assertIn(tok, kernel_body(s_gemv))
-    self.assertIn("__esp32s3_dot_s8_2(", kernel_body(s_fc32))
-    for tok in ("__esp32s3_accx_zero(", "__esp32s3_dot_acc_s8_2(", "__esp32s3_accx_read("): self.assertIn(tok, kernel_body(s_pw_gap))
+    # a GEMV's 16 outputs share the vector: at most 6 of its 16-byte vectors are held in q registers for 16 rows of the matrix, whose sums stay in
+    # 64-bit slots over the K loop, or for PW+GAP over the K and spatial loops. A single dot product keeps its accumulator in ACCX
+    for tok in ("__esp32s3_zero(_s0, 8);", "__esp32s3_qld_0_6(", "__esp32s3_qdot_6_16(_s0+0, "): self.assertIn(tok, kernel_body(s_gemv))
+    self.assertIn("__esp32s3_qdotz_2_12(", kernel_body(s_fc32))
+    self.assertIn("__esp32s3_qdot_2_16(_s0+0, ", kernel_body(s_pw_gap))
+    for tok in ("__esp32s3_accx_zero(", "__esp32s3_dot_acc_s8_16(", "__esp32s3_accx_read("): self.assertIn(tok, kernel_body(s_dot))
     self.assertIn("__WMMA_1_1_8_i16_i32", b_i16)
     self.assertIn("__esp32s3_truncf(", b_f32)
     # round() is recognized as a whole and lowered to the FPU (if Tensor.round's decomposition changes, update _rint_pat)
@@ -132,8 +135,8 @@ class TestESP32S3(unittest.TestCase):
     self.assertNotIn("((signed char)(-110)):", b_pad)
     self.assertGreaterEqual(b_pad.count("(const void*)__esp32s3_pad_92"), 8)
     self.assertIn("ee.vmulas.s8.accx.ld.ip", s_chain)
-    self.assertEqual(b_chain.count("__esp32s3_dot_acc_s8_2(&_accx0, "), 9)
-    self.assertNotIn("__WMMA_1_1_16_i8_i32_acc(", b_chain)
+    self.assertEqual((b_chain.count("__esp32s3_qdotz_6_8("), b_chain.count("__esp32s3_qdot_6_8("), b_chain.count("__esp32s3_qld_")), (1, 2, 9))
+    self.assertNotIn("__WMMA_1_1_16_i8_i32", b_chain)
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
       self.assertNotIn(bad, s_i8 + s_f32)
     # Compile every rendered kernel with any available real GCC / 32-bit freestanding cross-compiler
@@ -142,7 +145,7 @@ class TestESP32S3(unittest.TestCase):
                       (_xtensa_gcc(), ["-ffreestanding", "-nostdlib", "-mlongcalls"])]:
       if cc is None: continue
       with tempfile.TemporaryDirectory() as td:
-        for i, src in enumerate((s_i8, s_i16, s_f32, s_round, s_pad, s_half, s_i64)):
+        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_i16, s_f32, s_round, s_pad, s_half, s_i64)):
           p = subprocess.run([cc, "-c", "-x", "c", "-O2", *flags, "-", "-o", f"{td}/k{i}.o"], input=src.encode(), capture_output=True)
           self.assertEqual(p.returncode, 0, f"{cc} failed:\n{p.stderr.decode()}")
 
@@ -181,7 +184,8 @@ class TestESP32S3(unittest.TestCase):
           bias = rng.integers(-50, 50, (N,), dtype=np.int32)
           np.testing.assert_array_equal((Tensor(a).matmul(Tensor(b), dtype=dtypes.int32) + Tensor(bias)).numpy(),
                                         a.astype(np.int32) @ b.astype(np.int32) + bias)
-      # Batch=1 GEMV (hoisted ACCX), unrolled K=32 FC, fused PW+GAP multi-reduce, & unaligned-slice safety
+      # one dot product (hoisted ACCX), batch=1 GEMV, unrolled K=32 FC, fused PW+GAP multi-reduce, & unaligned-slice safety
+      assert_mm(Tensor(rng.integers(-128, 128, (1024,), dtype=np.int8)), Tensor(rng.integers(-128, 128, (1024,), dtype=np.int8)))
       assert_mm(Tensor(rng.integers(-64, 64, (128,), dtype=np.int8)), Tensor(rng.integers(-64, 64, (128, 128), dtype=np.int8)).T)
       assert_mm(Tensor(rng.integers(-64, 64, (1, 32), dtype=np.int8)), Tensor(rng.integers(-64, 64, (12, 32), dtype=np.int8)).T)
       px, pw = rng.integers(-32, 32, (64, 32), dtype=np.int8), rng.integers(-32, 32, (32, 32), dtype=np.int8)
