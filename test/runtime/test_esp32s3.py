@@ -312,6 +312,10 @@ class TestESP32S3(unittest.TestCase):
                          (Tensor(mb).where(p0, Tensor(mc).where(Tensor(ma), p1)), np.where(mb, p0, np.where(mc, ma, p1)))]:
           np.testing.assert_array_equal(got.cast(dtypes.int8).matmul(Tensor(mw).T, dtype=dtypes.int32).numpy(),
                                         ref.astype(np.int32) @ mw.T.astype(np.int32))
+      # a choice between two buffers is not a gate with a pad value
+      ca, cb, cw = [rng.integers(-64, 64, sh, dtype=np.int8) for sh in ((40, 64), (40, 64), (12, 64))]
+      cm = np.arange(40).reshape(40, 1) % 3 == 0
+      assert_mm(Tensor(cm).where(Tensor(ca), Tensor(cb)), Tensor(cw).T)
       # Symbolic Variable K on int8 matmul + odd-axis dual-core PIE matmul (PADTO + GLOBAL)
       vk = Variable("vk", 1, 32).bind(16)
       sa, sb = rng.integers(-64, 64, (4, 32), dtype=np.int8), rng.integers(-64, 64, (32, 8), dtype=np.int8)
