@@ -466,8 +466,10 @@ class Lanes:
     self.state, self.last = UOp.alloc((self.n,), self.dt, addrspace=AddrSpace.REG), ()  # type: tuple[UOp, tuple[UOp, ...]]
     self.done: dict[tuple[UOp, UOp], UOp] = {}
 
-  def call(self, code:str, *args:UOp, gate:UOp=_TRUE, ops:int=0) -> None:
+  def call(self, code:str, *args:UOp, gate:UOp=_TRUE, unless:UOp|None=None, ops:int=0) -> None:
     if gate is not _TRUE: code, args = f"if ({{{len(args)+1}}}) {code}", (*args, gate)
+    # a test of its own: the compiler jumps over all calls that have the same one
+    if unless is not None: code, args = f"if (!({{{len(args)+1}}})) {code}", (*args, unless)
     self.last = (_ncall(code, self.state.after(*self.loops, *self.last), *args, ops=ops),)
   def temp(self, n:int|None=None, dtype:DType|None=None) -> UOp:
     return _at(UOp.alloc((n or self.n,), dtype or self.dt, addrspace=AddrSpace.REG), UOp.const(0, dtypes.weakint))
@@ -658,31 +660,40 @@ class Lanes:
       if w.op is not Ops.INDEX or not _implies(gate, w.src[1].get_valid()) or _stride(w.src[1].get_idx(), self.lane) != 1: continue
       own = self.lane in a.ranges
       try: runs = self.runs(a, w, ks, own)
-      except NoLanes: runs = self.runs(self.computed(a, w, ks, own, gate), w, ks, own)
-      if steps:  # cut into pieces
-        runs = [Run(x.gate, _at(x.a.src[0], x.a.src[1] + i*x.step), _at(x.w.src[0], x.w.src[1] + i*self.n),
-                    min(steps - (x.pos+i) % steps, x.n - i), x.step, x.pos+i)
-                for x in runs for i in range(x.n) if i == 0 or (x.pos + i) % steps == 0]
-      def grouped(g:int) -> bool: return all(x.n % g == 0 and x.step == 1 and x.a.src[1].divides(g) is not None for x in runs)
-      g = 1 if own else next(g for g in (self.n, self.n//2, 1) if g == 1 or grouped(g))
+      except NoLanes: runs = self.runs(a:=self.computed(a, w, ks, own, gate), w, ks, own)
+      # where all of a padded window is inside, the gates do not cut its rows into pieces: most outputs are there
+      inside, merged = _TRUE.uand(*dict.fromkeys(x.gate for x in runs)), None
+      if inside is not _TRUE and len(merged:=self.runs(a, w, ks, own, inside=True)) >= len(runs): merged = None
       if steps:
         total, load_add = self.temp(LANES, dtypes.int32), self.addend(rest)
         self.call("__esp32s3_zero({1}, 4);", total, gate=gate)
         self.call("__esp32s3_qinit({1});", self.packed([]), gate=gate)
       else: self.call("__esp32s3_qinit({1});", self.packed(rest), gate=gate)
-      for i, x in enumerate(runs):
-        by = x.step * self.dt.itemsize
-        if not own and x.step == 1: code = f"__esp32s3_qrow{self.kind}_{g}({{1}}, {{2}}, {x.n//g});"
-        elif not own: code = f"__esp32s3_qcol{self.kind}({{1}}, {{2}}, {x.n}, {by});"
-        elif x.step % self.n == 0 and x.a.src[1].divides(self.n) is not None: code = f"__esp32s3_qtaps{self.kind}_{x.n}({{1}}, {{2}}, {by});"
-        else: code = f"__esp32s3_qtapsu{self.kind}({{1}}, {{2}}, {by}, {x.n}, {{3}});"
-        used = [self.used(self.dt.itemsize)] if "{3}" in code else []
-        self.call(code, x.a, x.w, *used, gate=_and(gate, x.gate), ops=2*self.n*x.n)
-        if steps and (i == len(runs)-1 or runs[i+1].pos // steps != x.pos // steps): self.call("__esp32s3_qflush({1});", total, gate=gate)
+      if merged is not None: self.add(merged, own, steps, total if steps else None, _and(gate, inside))
+      self.add(runs, own, steps, total if steps else None, gate, None if merged is None else inside)
       if not steps: return self.call(f"__esp32s3_qout{self.kind}({{1}}, {shift});", dst, gate=gate)
       at = self.zeros() if (load:=load_add[0]) is None else _at(load.src[0], load.src[1].get_idx().substitute(self.zero))
       return self.call(f"__esp32s3_qsum({{1}}, {{2}}, {{3}}, {load_add[1]}, {shift});", dst, total, at, gate=gate)
     raise NoLanes("no factor has consecutive values for the lanes")
+
+  def add(self, runs:list[Run], own:bool, steps:int, total:UOp|None, gate:UOp, unless:UOp|None=None) -> None:
+    """adds the products of the runs to the accumulator, or if they are too many for it, to total after every so many steps"""
+    if total is not None:  # cut into pieces
+      runs = [Run(x.gate, _at(x.a.src[0], x.a.src[1] + i*x.step), _at(x.w.src[0], x.w.src[1] + i*self.n),
+                  min(steps - (x.pos+i) % steps, x.n - i), x.step, x.pos+i)
+              for x in runs for i in range(x.n) if i == 0 or (x.pos + i) % steps == 0]
+    def grouped(g:int) -> bool: return all(x.n % g == 0 and x.step == 1 and x.a.src[1].divides(g) is not None for x in runs)
+    g = 1 if own else next(g for g in (self.n, self.n//2, 1) if g == 1 or grouped(g))
+    for i, x in enumerate(runs):
+      by = x.step * self.dt.itemsize
+      if not own and x.step == 1: code = f"__esp32s3_qrow{self.kind}_{g}({{1}}, {{2}}, {x.n//g});"
+      elif not own: code = f"__esp32s3_qcol{self.kind}({{1}}, {{2}}, {x.n}, {by});"
+      elif x.step % self.n == 0 and x.a.src[1].divides(self.n) is not None: code = f"__esp32s3_qtaps{self.kind}_{x.n}({{1}}, {{2}}, {by});"
+      else: code = f"__esp32s3_qtapsu{self.kind}({{1}}, {{2}}, {by}, {x.n}, {{3}});"
+      used = [self.used(self.dt.itemsize)] if "{3}" in code else []
+      self.call(code, x.a, x.w, *used, gate=_and(gate, x.gate), unless=unless, ops=2*self.n*x.n)
+      if total is not None and (i == len(runs)-1 or runs[i+1].pos // steps != x.pos // steps):
+        self.call("__esp32s3_qflush({1});", total, gate=gate, unless=unless)
 
   def computed(self, a:UOp, w:UOp, ks:list[UOp], own:bool, gate:UOp) -> UOp:
     """a is not in memory as it is: the values that one output needs are stored first, in the order of w. All output channels share them, so without
@@ -700,8 +711,8 @@ class Lanes:
     if not own: self.last = (*self.last, *lanes.last)
     return row.index(_flat_index(ks + [k] if own else ks))
 
-  def runs(self, a:UOp, w:UOp, ks:list[UOp], own:bool) -> list[Run]:
-    """the sum as runs that read a with a constant step and w consecutively"""
+  def runs(self, a:UOp, w:UOp, ks:list[UOp], own:bool, inside:bool=False) -> list[Run]:
+    """the sum as runs that read a with a constant step and w consecutively. inside: all the gates of a are true"""
     w_idx = w.src[1].get_idx()
     if any(_stride(w_idx, r) is None for r in ks): raise NoLanes("w")
     ks = sorted(ks, key=lambda r: -abs(unwrap(_stride(w_idx, r))))
@@ -716,6 +727,7 @@ class Lanes:
       if (la:=_load_at(a, at)) is None: return False
       (gate, buf, idx), by = la, 0 if own else 1
       if gate.op is not Ops.CONST or gate.val:
+        if inside: gate = _TRUE
         if k0 is not None:
           if k0 in gate.ranges or not (by:=_stride(idx, k0) or 0) > 0: return False
           at, idx = at | {k0: k0.const_like(0)}, graph_rewrite(idx.substitute({k0: k0.const_like(0)}), sym)

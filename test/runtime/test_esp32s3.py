@@ -373,6 +373,18 @@ class TestESP32S3(unittest.TestCase):
         self.assertEqual(stats["num_kernels"], kernels)
         for i in range(2 if fn is with_values else 1): self.assertIn(f"((void*)output{i},", src)
 
+  def test_aot_export_window_inside(self):
+    # where all of a padded window is inside, its rows are read with one call each
+    from extra.esp32s3.export_esp32s3 import export_esp32s3
+    with Context(DEV="CPU"):
+      for groups, call in ((1, r"qrow_16\(.*, 3\);"), (16, r"qtaps_3\(")):
+        w = Tensor(np.random.default_rng(7).integers(-32, 32, (16, 16//groups, 3, 3), dtype=np.int8)).realize()
+        def f(x:Tensor):
+          y = x.int().permute(0, 3, 1, 2).conv2d(w, padding=1, groups=groups)
+          return (y >> 7).clip(-128, 127).cast(dtypes.int8).permute(0, 2, 3, 1)
+        _, src, _ = export_esp32s3(f, Tensor(np.zeros((1, 8, 8, 16), dtype=np.int8)))
+        self.assertEqual(len(re.findall(r"if \(\w+\) __esp32s3_" + call, src)), 3)
+
   def test_aot_export_table_after_concat(self):
     # the index of the table has the axis of the concat as r//16 and r%16. That is not a reason to split this axis of the weights
     from extra.esp32s3.export_esp32s3 import export_esp32s3
