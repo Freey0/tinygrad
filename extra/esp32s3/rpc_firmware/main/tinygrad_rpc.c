@@ -4,6 +4,10 @@
 #include <string.h>
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
+#if !defined(TINYGRAD_NO_SMP) && !defined(CONFIG_FREERTOS_UNICORE)
+#include "freertos/task.h"
+#define TINYGRAD_HAS_SMP 1
+#endif
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
@@ -41,10 +45,22 @@ typedef struct { uint8_t used, caps; uint32_t size; void *ptr; } rpc_buf_t;
 
 static rpc_buf_t g_bufs[MAX_BUFS];
 static uint32_t IRAM_ATTR g_iram_pool[IRAM_POOL_SIZE / 4];
-static uint32_t g_iram_used = 0;
 static uint8_t g_rx[sizeof(rpc_hdr_t) + RPC_MAX_PAYLOAD];
 static uint8_t g_tx[sizeof(rpc_hdr_t) + RPC_MAX_PAYLOAD + 4];
-static uint8_t g_resp[RPC_MAX_PAYLOAD];
+#define RPC_TX_BODY (g_tx + sizeof(rpc_hdr_t))
+
+#ifdef TINYGRAD_HAS_SMP
+static volatile struct { void (*fn)(const uint32_t *, int); const uint32_t *args; } g_job;
+static TaskHandle_t g_c0_task, g_c1_task;
+static void core1_worker(void *arg) {
+  (void)arg;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    g_job.fn(g_job.args, 1);
+    xTaskNotifyGive(g_c0_task);
+  }
+}
+#endif
 
 static void io_read(uint8_t *dst, size_t n) {
   for (size_t got = 0; got < n;) {
@@ -56,7 +72,7 @@ static void io_read(uint8_t *dst, size_t n) {
 static void send_frame(uint8_t cmd, uint8_t flags, uint16_t seq, const void *payload, uint32_t len) {
   rpc_hdr_t h = { {'T', 'G'}, cmd, flags, seq, len };
   memcpy(g_tx, &h, sizeof(h));
-  if (len) memcpy(g_tx + sizeof(h), payload, len);
+  if (len && payload != RPC_TX_BODY) memcpy(RPC_TX_BODY, payload, len);
   uint32_t crc = esp_rom_crc32_le(0, g_tx, sizeof(h) + len);
   memcpy(g_tx + sizeof(h) + len, &crc, 4);
   for (size_t sent = 0, total = sizeof(h) + len + 4; sent < total;) {
@@ -120,10 +136,7 @@ static void *iram_pool_alloc(uint32_t sz) {
       uint32_t hi = lo + g_bufs[i].size;
       if (cand < hi && lo < cand + sz && hi > next) next = (hi + 15u) & ~15u;
     }
-    if (next == cand) {
-      if (cand + sz > g_iram_used) g_iram_used = cand + sz;
-      return (void *)(base + cand);
-    }
+    if (next == cand) return (void *)(base + cand);
   }
   return NULL;
 }
@@ -134,17 +147,23 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
   rpc_buf_t *b = (len >= 4) ? get_buf(u[0]) : NULL;
   switch (cmd) {
     case CMD_PING: {
+      uint32_t iram_used = 0;
+      for (int i = 0; i < MAX_BUFS; i++) if (g_bufs[i].used && g_bufs[i].caps == CAP_EXEC) iram_used += g_bufs[i].size;
       uint32_t info[6] = {
         1, (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-        (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), IRAM_POOL_SIZE - g_iram_used,
-        1, CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
+        (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), IRAM_POOL_SIZE - iram_used,
+#ifdef TINYGRAD_HAS_SMP
+        2,
+#else
+        1,
+#endif
+        CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
       };
       send_frame(cmd, 0, seq, info, sizeof(info));
       return;
     }
     case CMD_RESET:
       for (int i = 0; i < MAX_BUFS; i++) free_buf(&g_bufs[i]);
-      g_iram_used = 0;
       tinygrad_rpc_ext_reset();
       send_frame(cmd, 0, seq, NULL, 0);
       return;
@@ -174,8 +193,8 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
       return;
     case CMD_READ:
       if (len < 12 || !b || u[1] + u[2] > b->size || u[2] > RPC_MAX_PAYLOAD) { send_err(cmd, seq, 4, "read oob"); return; }
-      buf_rw(b, u[1], g_resp, u[2], 0);
-      send_frame(cmd, 0, seq, g_resp, u[2]);
+      buf_rw(b, u[1], RPC_TX_BODY, u[2], 0);
+      send_frame(cmd, 0, seq, RPC_TX_BODY, u[2]);
       return;
     case CMD_EXEC: {
       if (len < 16 || !b || b->caps != CAP_EXEC || u[1] >= b->size || u[2] > MAX_ARGS || len < 16 + u[2] * 4) {
@@ -188,8 +207,23 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
 #ifdef TINYGRAD_HAS_ESP_CACHE
       (void)esp_cache_msync(b->ptr, b->size, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
 #endif
+      void (*entry)(const uint32_t *, int) = (void (*)(const uint32_t *, int))((uintptr_t)b->ptr + u[1]);
+      uint32_t ncores = u[3] > 1 ? 2 : 1;
       int64_t t0 = esp_timer_get_time();
-      ((void (*)(const uint32_t *))((uintptr_t)b->ptr + u[1]))(kargs);
+#ifdef TINYGRAD_HAS_SMP
+      if (ncores == 2 && g_c1_task) {
+        g_job.fn = entry;
+        g_job.args = kargs;
+        __asm__ volatile("memw" ::: "memory");
+        xTaskNotifyGive(g_c1_task);
+        entry(kargs, 0);
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+      } else {
+        for (uint32_t g = 0; g < ncores; g++) entry(kargs, (int)g);
+      }
+#else
+      for (uint32_t g = 0; g < ncores; g++) entry(kargs, (int)g);
+#endif
       int64_t dt = esp_timer_get_time() - t0;
       struct __attribute__((packed)) { int32_t st; uint64_t us; } out = { 0, (uint64_t)(dt > 0 ? dt : 0) };
       send_frame(cmd, 0, seq, &out, sizeof(out));
@@ -197,15 +231,19 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
     }
     default: {
       uint32_t rlen = 0;
-      int st = tinygrad_rpc_ext(cmd, p, len, g_resp, sizeof(g_resp), &rlen);
+      int st = tinygrad_rpc_ext(cmd, p, len, RPC_TX_BODY, RPC_MAX_PAYLOAD, &rlen);
       if (st < 0) send_err(cmd, seq, 0xFF, "unknown cmd");
-      else send_frame(cmd, (uint8_t)st, seq, g_resp, rlen);
+      else send_frame(cmd, (uint8_t)st, seq, RPC_TX_BODY, rlen);
     }
   }
 }
 
 void app_main(void) {
   io_init();
+#ifdef TINYGRAD_HAS_SMP
+  g_c0_task = xTaskGetCurrentTaskHandle();
+  xTaskCreatePinnedToCore(core1_worker, "tg1", 8192, NULL, uxTaskPriorityGet(NULL), &g_c1_task, 1);
+#endif
   for (;;) {
     g_rx[0] = g_rx[1] = 0;
     while (g_rx[0] != 'T' || g_rx[1] != 'G') { g_rx[0] = g_rx[1]; io_read(g_rx + 1, 1); }

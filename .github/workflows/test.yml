@@ -501,8 +501,8 @@ jobs:
       run: sudo apt-get -qq update && sudo apt-get install -y --no-install-recommends libgcrypt20 libpixman-1-0 libsdl2-2.0-0 libslirp0
     - name: Add Espressif gcc and qemu to PATH
       run: echo "$HOME/espressif/xtensa-esp-elf/bin:$HOME/espressif/qemu/bin" | tr ':' '\n' >> "$GITHUB_PATH"
-    - name: Run tests on the host simulator
-      run: DEV=ESP32S3 python -m pytest -n=auto test/test_tiny.py test/runtime/test_esp32s3.py --durations=20
+    - name: Run codegen tests (NULL:ESP32S3)
+      run: DEV=NULL:ESP32S3 python -m pytest -n=auto test/runtime/test_esp32s3.py --durations=20
     - name: Run tests on the Xtensa code in qemu
       run: DEV=MOCK+ESP32S3 python -m pytest -n=auto test/test_tiny.py test/runtime/test_ops.py test/runtime/test_esp32s3.py --durations=20
 

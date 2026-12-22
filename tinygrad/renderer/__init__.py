@@ -121,7 +121,6 @@ class Renderer:
   shared_max: int = 32768
   cache_tile_bytes: int = 0
   tc_tile: tuple[int, int]|None = None
-  hoist_loads: bool = True
   tensor_cores: list[TensorCore] = []
   extra_matcher: PatternMatcher = PatternMatcher([])
   packed_args: bool = False

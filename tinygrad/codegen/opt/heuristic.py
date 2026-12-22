@@ -9,6 +9,18 @@ from tinygrad.codegen.opt.postrange import Scheduler
 def _factor(n, most:int) -> int: return max(d for d in range(1, min(most, n)+1) if n % d == 0) if isinstance(n, int) and n > 0 else 1
 def consecutive(b:UOp, rngs:list[UOp]) -> bool: return any(t in rngs for t in b.src[1].get_idx().split_uop(Ops.ADD))
 
+def _apply_multicore(k:Scheduler) -> Scheduler:
+  if k.ren.has_local or k.ren.global_max is None or (nc:=k.ren.global_max[0]) <= 1 or any(u.op is Ops.STAGE for u in k.ast.backward_slice): return k
+  if prod(s for s in k.full_shape if isinstance(s, int)) < 65536 or not (ends:=[s.src[1:] for s in k.ast.src if s.op is Ops.END]): return k
+  cands = [i for i in k.axes_of(AxisType.WEAK, reduce=False)
+           if isinstance(k.full_shape[i], int) and k.full_shape[i] % nc == 0 and all(k.rngs[i] in e for e in ends)]
+  if not cands: return k
+  # Prefer an axis that shares read-only buffers (e.g. spatial oh) over one that exclusively owns weights, so cores share cache tiles
+  axis = min(cands, key=lambda i: (any(k.rngs[i] in b.src[1].ranges and not any(k.rngs[j] in b.src[1].ranges for j in cands if j != i)
+                                       for b in k.bufs[1:]), i))
+  k.apply_opt(Opt(OptOps.SPLIT, axis, (nc, AxisType.GLOBAL, True)))
+  return k
+
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # first try the tensor cores
   """ Attempts to apply a tensor core optimization to the kernel. If one exists and applies properly, return true, otherwise return false.
@@ -69,7 +81,7 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
         for i in [1,0]:
           if (size:=next(filter(lambda sz: rngs[i].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None: split(i, size, AxisType.UPCAST)
         if (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [4,2]), None)) is not None: split(0, size, AxisType.LOCAL)
-      return tk
+      return _apply_multicore(tk)
 
   # make a copy so it does not mutate the input
   k = k.copy()
@@ -85,7 +97,7 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
        any(t.dtype_in == mul.dtype and t.dims[2] <= n <= 2*t.dims[2] for t in k.ren.tensor_cores):
       for i in red[::-1]: k.apply_opt(Opt(OptOps.SPLIT, i, (0, AxisType.UPCAST)))
       if (d:=_factor(out.vmax+1, k.ren.tc_tile[0])) > 1: k.apply_opt(Opt(OptOps.SPLIT, outer[-1], (d, AxisType.UPCAST)))
-      return k
+      return _apply_multicore(k)
 
   # upcast float4 images, this must be early so we don't accidentally add locals before the upcast
   if IMAGE:
@@ -222,4 +234,4 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
       for rng, local_sz in sorted(to_local[:3], key=lambda x: k.rngs.index(x[0])):
         k.apply_opt(Opt(OptOps.SPLIT, k.rngs.index(rng), (local_sz, AxisType.LOCAL)))
 
-  return k
+  return _apply_multicore(k)

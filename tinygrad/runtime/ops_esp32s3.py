@@ -1,6 +1,6 @@
-import contextlib, ctypes, functools, os, pathlib, select, shutil, socket, struct, subprocess, tempfile, threading, time, zlib
+import contextlib, functools, os, pathlib, select, shutil, socket, struct, subprocess, tempfile, threading, zlib
 from typing import Callable, NamedTuple
-from tinygrad.device import Allocator, BufferSpec, BufferStorage, Compiled, HostAllocator, Program
+from tinygrad.device import Allocator, BufferSpec, BufferStorage, Compiled, Program
 from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import DEV, getenv, round_up, unwrap
 from tinygrad.renderer import CompileError, Compiler, TinyELF
@@ -103,31 +103,12 @@ def _xtensa_flat(obj:bytes, addr:int) -> tuple[bytes, int]:
     return _run([gcc.rsplit("gcc", 1)[0] + "objcopy", "-O", "binary", f"{td}/k.elf", f"{td}/k.bin"]), entry_off
 
 class ESP32S3Compiler(Compiler):
-  def __init__(self, board:bool):
-    self.board = board
-    super().__init__(f"compile_esp32s3_{'xtensa' if board else 'host'}")
+  def __init__(self): super().__init__("compile_esp32s3_xtensa")
 
   def compile(self, src:str) -> bytes:
-    cc = _xtensa_gcc() if self.board else next(filter(None, map(shutil.which, ("clang", "cc", "gcc"))), None)
-    if cc is None: raise CompileError("xtensa-esp32s3-elf-gcc not found" if self.board else "no host C compiler")
-    flags = ("-c -ffreestanding -nostdlib -mlongcalls -DTINYGRAD_ESP32S3_ENTRY" if self.board else "-fPIC -shared -Wall -Wno-unused-variable").split()
-    with tempfile.TemporaryDirectory() as td: return _run([cc, "-x", "c", "-O2", *flags, "-", "-o", f"{td}/k.{'o' if self.board else 'so'}"], src)
-
-class ESP32S3SimProgram(Program['ESP32S3Device']):
-  def __init__(self, dev:'ESP32S3Device', obj:TinyELF, links:dict[str, Program['ESP32S3Device']]):
-    with tempfile.NamedTemporaryFile(suffix=".so") as f:
-      pathlib.Path(f.name).write_bytes(obj.lib)
-      self.fxn = getattr(ctypes.CDLL(f.name), obj.name)
-    ct = {t._type_: t for t in getattr(ctypes, "_SimpleCData").__subclasses__()}
-    self.fxn.argtypes = [ct[unwrap(dt.fmt)] if a is AddrSpace.ALU else ctypes.c_void_p for _, a, dt, _ in obj.signature]
-
-  def __call__(self, *args, wait:bool=False, **kw) -> float|None:
-    if not wait:
-      self.fxn(*args)
-      return None
-    st = time.perf_counter()
-    self.fxn(*args)
-    return time.perf_counter() - st
+    if (cc:=_xtensa_gcc()) is None: raise CompileError("xtensa-esp32s3-elf-gcc not found")
+    with tempfile.TemporaryDirectory() as td:
+      return _run([cc, "-x", "c", "-O2", "-c", "-ffreestanding", "-nostdlib", "-mlongcalls", "-DTINYGRAD_ESP32S3_ENTRY", "-", "-o", f"{td}/k.o"], src)
 
 class ESP32S3RPCAllocator(Allocator['ESP32S3Device']):
   def _alloc(self, sz:int, options:BufferSpec):
@@ -158,12 +139,12 @@ class ESP32S3RPCProgram(Program['ESP32S3Device']):
       rpc.write(self.code_id, 0, blob)
     except CompileError as e: raise RuntimeError(str(e)) from e
 
-  def __call__(self, *args, wait:bool=False, **kw) -> float|None:
+  def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), wait:bool=False, **kw) -> float|None:
     if self.dev.loaded.pop(self, None) is None: self._load()
     self.dev.loaded[self] = self.code_id
     kargs = [struct.unpack("<I", struct.pack(f"<{unwrap(dt.fmt)}", x).ljust(4, b"\0")[:4])[0] if a is AddrSpace.ALU else x.addr
              for x, (_, a, dt, _) in zip(args, self.signature)]
-    resp = unwrap(self.dev.rpc).call(CMD_EXEC, struct.pack(f"<4I{len(kargs)}I", self.code_id, self.entry_off, len(kargs), 0, *kargs))
+    resp = unwrap(self.dev.rpc).call(CMD_EXEC, struct.pack(f"<4I{len(kargs)}I", self.code_id, self.entry_off, len(kargs), global_size[0], *kargs))
     st, us = struct.unpack("<iQ", resp)
     if st != 0: raise RuntimeError(f"ESP32S3 kernel exec failed: {st}")
     return (us / 1e6) if wait else None
@@ -171,18 +152,16 @@ class ESP32S3RPCProgram(Program['ESP32S3Device']):
 class ESP32S3Device(Compiled):
   renderers = [ESP32S3Renderer]
   def __init__(self, device:str=""):
-    self.rpc: ESP32S3RPCClient|None = None
-    if DEV.target("ESP32S3").interface:
-      port, addr = os.environ.get("ESP32S3_PORT", ""), os.environ.get("ESP32S3_ADDR", "")
-      if not (port or addr): raise RuntimeError("SERIAL+ESP32S3 requires ESP32S3_PORT=/dev/... or ESP32S3_ADDR=host:port")
-      self.rpc = ESP32S3RPCClient(*(_open_tcp(addr) if addr else _open_serial(port, 921600)))
-      self.rpc.ping()
-      self.rpc.reset()
-      self.exec_addr, self.loaded = 0x40380000, dict[ESP32S3RPCProgram, int]()
-      self.data_caps = CAP_PSRAM if getenv("ESP32S3_PSRAM", 0) else CAP_DATA
-      self.sram_max = getenv("ESP32S3_SRAM_MAX", 0)
-    super().__init__(device, ESP32S3RPCAllocator(self) if self.rpc else HostAllocator(self),
-                     ESP32S3RPCProgram if self.rpc else ESP32S3SimProgram, arch="xtensa-lx7-pie")
+    port, addr = os.environ.get("ESP32S3_PORT", ""), os.environ.get("ESP32S3_ADDR", "")
+    if not (port or addr): raise RuntimeError("ESP32S3 requires DEV=MOCK+ESP32S3 (QEMU) or ESP32S3_PORT=/dev/... / ESP32S3_ADDR=host:port")
+    self.rpc: ESP32S3RPCClient|None = ESP32S3RPCClient(*(_open_tcp(addr) if addr else _open_serial(port, 921600)))
+    self.rpc.ping()
+    self.rpc.reset()
+    self.exec_addr, self.loaded = 0x40380000, dict[ESP32S3RPCProgram, int]()
+    self.data_caps = CAP_PSRAM if getenv("ESP32S3_PSRAM", 0) else CAP_DATA
+    self.sram_max = getenv("ESP32S3_SRAM_MAX", 0)
+    cores = max(1, min(2, getenv("ESP32S3_CORES", 2)))
+    super().__init__(device, ESP32S3RPCAllocator(self), ESP32S3RPCProgram, arch="xtensa-lx7-pie" if cores == 2 else f"xtensa-lx7-pie,{cores}c")
 
   def synchronize(self, timeout:int|None=None): pass
 

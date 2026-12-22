@@ -106,6 +106,7 @@ static int uart_write_bytes(int port, const char *buf, uint32_t n) {
   return sent;
 }
 
+#define TINYGRAD_NO_SMP 1
 #include "tinygrad_rpc.c"
 
 __attribute__((used)) static void shim_main(void) {

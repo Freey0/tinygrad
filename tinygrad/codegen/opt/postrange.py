@@ -10,7 +10,7 @@ from tinygrad.codegen.simplify import pm_flatten_range
 from tinygrad.renderer import Renderer
 
 split_targets = {AxisType.UPCAST: (AxisType.GLOBAL, AxisType.LOCAL, AxisType.WEAK),
-                 AxisType.LOCAL: (AxisType.GLOBAL, AxisType.WEAK), AxisType.LOOP: (AxisType.WEAK,)}
+                 AxisType.LOCAL: (AxisType.GLOBAL, AxisType.WEAK), AxisType.LOOP: (AxisType.WEAK,), AxisType.GLOBAL: (AxisType.WEAK,)}
 
 class Scheduler:
   def __init__(self, ast:UOp, ren:Renderer):
@@ -97,6 +97,9 @@ class Scheduler:
       if new_type is AxisType.LOCAL: check(self.ren.has_local, "locals needed for opt")
       # without locals the output loops run in order: a LOOP split is an inner tile of an output loop, nested inside all the WEAK ones
       if new_type is AxisType.LOOP: check(not self.ren.has_local and rng not in self.reduce_ranges, "loop tiles are output loops without locals")
+      if new_type is AxisType.GLOBAL:
+        check(not self.ren.has_local and rng not in self.reduce_ranges and self.ren.global_max is not None and amt <= self.ren.global_max[0],
+              "global split is for multi-core output loops without locals")
 
       if amt == 0: amt = int(rng.vmax+1)
       is_reduce = rng in self.reduce_ranges

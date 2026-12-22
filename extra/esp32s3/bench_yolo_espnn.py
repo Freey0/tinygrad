@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """YOLOv8 int8 convolutions on ESP32-S3: tinygrad kernels vs esp-nn (esp_nn_conv_s8)."""
-import argparse, gc, json, pathlib, re, struct, sys, time
+import argparse, gc, json, os, pathlib, re, struct, sys, time
 from collections import Counter
 import numpy as np
 from tinygrad import Context, Device, GlobalCounters, Tensor, dtypes
@@ -108,6 +108,7 @@ def main():
     kw: dict = {"action": "store_true"} if d is False else {"default": d, "type": type(d)} | choices
     ap.add_argument(f"--{k.replace('_', '-')}", **kw)
   args, dev = ap.parse_args(), Device.DEFAULT
+  os.environ["ESP32S3_CORES"] = "2" if args.dual_core else "1"
   if not dev.startswith("ESP32S3") or getattr(Device[dev], "rpc", None) is None: sys.exit("run: DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodemXXXX")
   rpc = Device[dev].rpc
   Device[dev].data_caps = CAP_PSRAM if args.mem == "psram" else CAP_DATA
@@ -125,7 +126,7 @@ def main():
          f"{'esp-nn ms':>9s} {'GMAC/s':>6s} | {'nn/tg':>6s} | mem/s diff k")
   print(f"board: {mhz} MHz, free SRAM {sram//1024} KB, PSRAM {psram//1024} KB, IRAM pool {iram//1024} KB | {info} version={ver}\n"
         f"YOLOv8{args.variant} @ {args.imgsz}: {len(layers)} conv layers, {len(uniq)} shapes, {sum(layer_info(L)[2] for L in layers)/1e9:.3f} GMAC; "
-        f"running {len(todo)} shapes, BEAM={args.beam}, esp-nn {'2' if args.dual_core else '1'} core, tensors in {args.mem}\n\n{hdr}\n{'-'*len(hdr)}")
+        f"running {len(todo)} shapes, BEAM={args.beam}, {'2' if args.dual_core else '1'} core (both), tensors in {args.mem}\n\n{hdr}\n{'-'*len(hdr)}")
 
   def fmt(nm, n, mc, tg, nn, tail="", dp=3):
     return (f"{nm:42s} {n:2d} {mc/1e6:6.{2 if dp>1 else 0}f} | {tg/1e3:11.{dp}f} {mc/tg/1e3:6.3f} | "

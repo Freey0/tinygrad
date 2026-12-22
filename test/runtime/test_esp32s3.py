@@ -1,4 +1,4 @@
-import ctypes, itertools, os, pathlib, shutil, socket, struct, subprocess, sys, tempfile, threading, time, unittest
+import ctypes, itertools, os, pathlib, socket, struct, subprocess, tempfile, threading, time, unittest
 from contextlib import contextmanager, suppress
 from unittest.mock import patch
 import numpy as np
@@ -7,8 +7,8 @@ from tinygrad.codegen import to_program
 from tinygrad.engine.realize import runtime_cache
 from tinygrad.helpers import round_up
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
-from tinygrad.runtime.ops_esp32s3 import (CAP_DATA, CMD_ALLOC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE, ESP32S3RPCClient, _xtensa_gcc,
-                                          rpc_pack, rpc_read)
+from tinygrad.runtime.ops_esp32s3 import (CAP_DATA, CAP_EXEC, CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE,
+                                          ESP32S3RPCClient, _xtensa_gcc, rpc_pack, rpc_read)
 
 class MockBoard:
   """the RPC firmware's (extra/esp32s3/rpc_firmware) buffers, served by a thread over a socket pair: everything but running kernels"""
@@ -87,6 +87,9 @@ def check_wmma_operands():
     ref = [[(xp[None, i:i+3, j:j+3]*w).sum((1, 2, 3)) for j in range(6)] for i in range(6)]
     np.testing.assert_array_equal(conv(Tensor(x), Tensor(w).permute(0, 3, 1, 2)).numpy()[0], ref)
 
+def _has_target() -> bool: return bool(os.environ.get("ESP32S3_PORT") or os.environ.get("ESP32S3_ADDR"))
+def _target_dev() -> str: return "MOCK+ESP32S3" if os.environ.get("ESP32S3_ADDR") == "qemu" else "SERIAL+ESP32S3"
+
 def kernel_body(src:str) -> str: return "\n".join(k.split("\nvoid ", 1)[1] for k in src.split("#ifdef TINYGRAD_ESP32S3_ENTRY") if "\nvoid " in k)
 
 class TestESP32S3(unittest.TestCase):
@@ -117,12 +120,13 @@ class TestESP32S3(unittest.TestCase):
       ast = t.conv2d(E(8, 16, 3, 3), dtype=dtypes.int32).schedule_linear().src[0].body
       oast = hand_coded_optimizations(Scheduler(ast, ren)).get_optimized_ast(name_override="test")
       sampled, factor = _sample_outer_loop(oast, 8)
+      from tinygrad.uop.ops import AxisType
       reduced = {r.arg for u in oast.toposort() if u.op is Ops.REDUCE for r in u.src[1:]}
       before, after = ({r.arg: r.src[0].arg for r in a.toposort() if r.op is Ops.RANGE} for a in (oast, sampled))
       changed = [k for k in before if before[k] != after[k]]
       self.assertEqual(len(changed), 1)
       self.assertNotIn(changed[0], reduced)
-      self.assertEqual(changed[0], min(k for k in before if k not in reduced and before[k] > 1))
+      self.assertEqual(changed[0], min(k for k in before if k not in reduced and k[0] in (AxisType.WEAK, AxisType.LOOP) and before[k] > 1))
       self.assertEqual((after[changed[0]], factor), (max(1, before[changed[0]] // 8), before[changed[0]] / after[changed[0]]))
       self.assertIn("ee.vmulas.s8.accx", to_program(sampled, ren).src[2].arg)
       self.assertEqual(_sample_outer_loop(oast, 1), (oast, 1.0))
@@ -148,7 +152,13 @@ class TestESP32S3(unittest.TestCase):
       s_first = self._render(conv(E(1, 10, 10, 3), E(32, 3, 3, 3).permute(0, 3, 1, 2)).contiguous())
       s_half = self._render(E(16, dt=dtypes.half) * 2.0 + 1.0)
       s_i64 = self._render(E(8, dt=dtypes.int64) + E(8, dt=dtypes.int64))
-    # the helpers are in every kernel, the calls show what the kernel uses
+      s_add = self._render(E(16, dt=dtypes.float) + E(16, dt=dtypes.float))
+    # helpers are emitted strictly on demand; simple elementwise kernels have zero prelude and stay single-core
+    self.assertNotIn("__esp32s3_", s_add)
+    self.assertNotIn("__gidx0", s_add)
+    # large convs split across both cores via gidx0
+    self.assertIn("int __gidx0", s_chain)
+    self.assertIn("int gidx0 = __gidx0;", s_chain)
     b_i8, b_i16, b_f32, b_round, b_pad, b_chain = map(kernel_body, (s_i8, s_i16, s_f32, s_round, s_pad, s_chain))
     self.assertIn("__esp32s3_qdotz_s8_2_1(", b_i8)
     # a GEMV's 16 outputs share the vector: at most 6 of its 16-byte vectors are held in q registers for 16 rows of the matrix, whose sums stay in
@@ -158,10 +168,10 @@ class TestESP32S3(unittest.TestCase):
     self.assertIn("__esp32s3_qdot_s8_2_16(buf0+0, ", kernel_body(s_pw_gap))
     for tok in ("__esp32s3_zero(buf0, 1);", "__esp32s3_qdot_s8_6_1(buf0+0, "): self.assertIn(tok, kernel_body(s_dot))
     self.assertIn("__esp32s3_qdotz_s16_3_1(", b_i16)
-    self.assertIn("__esp32s3_truncf(", b_f32)
-    # round() is recognized as a whole and lowered to the FPU (if Tensor.round's decomposition changes, update _rint_pat)
+    # trunc() is decomposed in UOp IR (no C prelude helper, no libm)
+    self.assertNotIn("__esp32s3_truncf", s_f32)
+    # round() is recognized as a whole and lowered to the FPU (if Tensor.round's decomposition changes, update _RINT)
     self.assertIn("__esp32s3_rintf(", b_round)
-    self.assertNotIn("__esp32s3_truncf(", b_round)
     self.assertIn("__esp32s3_qdot_s8_2_1(", b_pad)
     # every padded tap (the edge rows and columns too) is a pointer to the input or to a block of the pad value, never a per-lane select
     self.assertNotIn("((signed char)(-110)):", b_pad)
@@ -174,22 +184,22 @@ class TestESP32S3(unittest.TestCase):
     for s_strided in (s_i8, s_i16): self.assertEqual(kernel_body(s_strided).count("__esp32s3_qdot"), 1)
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
       self.assertNotIn(bad, s_i8 + s_f32)
-    # Compile every rendered kernel with any available real GCC / 32-bit freestanding cross-compiler
-    for cc, flags in [(shutil.which("gcc-16"), ["-Wall", "-Wno-unused-variable"]),
-                      (shutil.which("arm-none-eabi-gcc"), ["-ffreestanding", "-nostdlib", "-Wall", "-Wno-unused-variable"]),
-                      (_xtensa_gcc(), ["-ffreestanding", "-nostdlib", "-mlongcalls"])]:
-      if cc is None: continue
+    # Compile every rendered kernel with xtensa-esp32s3-elf-gcc when available
+    if (cc:=_xtensa_gcc()) is not None:
       with tempfile.TemporaryDirectory() as td:
-        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_first, s_i16, s_f32, s_round, s_pad, s_half, s_i64)):
-          p = subprocess.run([cc, "-c", "-x", "c", "-O2", *flags, "-", "-o", f"{td}/k{i}.o"], input=src.encode(), capture_output=True)
+        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_first, s_i16, s_f32, s_round, s_pad, s_half, s_i64, s_add)):
+          p = subprocess.run([cc, "-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-", "-o", f"{td}/k{i}.o"],
+                             input=src.encode(), capture_output=True)
           self.assertEqual(p.returncode, 0, f"{cc} failed:\n{p.stderr.decode()}")
 
-  def test_sim_wmma_operands(self):
-    with open_esp32s3("ESP32S3"): check_wmma_operands()
+  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  def test_wmma_operands(self):
+    with open_esp32s3(_target_dev()): check_wmma_operands()
 
-  def test_sim_ops_pie_dtypes_trunc_var_and_sram(self):
+  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  def test_ops_pie_dtypes_trunc_var_and_sram(self):
     rng = np.random.default_rng(7)
-    with open_esp32s3("ESP32S3"):
+    with open_esp32s3(_target_dev()):
       # MLP + SiLU + Softmax
       x_np, w1_np, b1_np, w2_np = [rng.standard_normal(s).astype(np.float32) * 0.2 for s in ((2, 16), (16, 24), (24,), (24, 8))]
       out = ((Tensor(x_np) @ Tensor(w1_np) + Tensor(b1_np)).silu() @ Tensor(w2_np)).softmax(axis=-1).numpy()
@@ -253,45 +263,75 @@ class TestESP32S3(unittest.TestCase):
 
   def test_aot_export_compile_and_run(self):
     from extra.esp32s3.export_esp32s3 import export_esp32s3_component
-    rng, cc = np.random.default_rng(123), shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
-    assert cc is not None
-    with open_esp32s3("ESP32S3"):
+    rng = np.random.default_rng(123)
+    with Context(DEV="CPU"):
       # 1) Multi-layer float32 MLP (Flash weights + arena reuse + same-shape ReLU/linear kernel-name collision)
       ws = [Tensor(rng.standard_normal(s).astype(np.float32) * 0.25).realize() for s in ((16, 16), (16,), (16, 16), (16,), (16, 16))]
       def mlp(x:Tensor): return ((x @ ws[0] + ws[1]).relu() @ ws[2] + ws[3]).relu() @ ws[4]
-      # 2) Multi-layer INT8 PIE model (#ifndef deduplication of __WMMA helpers)
+      # 2) Multi-layer INT8 PIE model (#ifndef deduplication of PIE helpers + 16-byte alignment trap)
       wa, wb = Tensor(rng.integers(-32, 32, (32, 16), dtype=np.int8)).realize(), Tensor(rng.integers(-32, 32, (16, 16), dtype=np.int8)).realize()
       def i8net(x:Tensor): return (x.matmul(wa, dtype=dtypes.int32) // 64).clip(-128, 127).cast(dtypes.int8).matmul(wb, dtype=dtypes.int32)
-      for name, fn, x_test, out_dt, check_tok in [
+      cases = [
         ("esp_mlp", mlp, rng.standard_normal((2, 16)).astype(np.float32), np.float32, "esp_mlp_arena"),
         ("esp_i8", i8net, rng.integers(-64, 64, (4, 32), dtype=np.int8), np.int32, "ee.vmulas.s8.accx"),
-      ]:
+      ]
+      for name, fn, x_test, out_dt, check_tok in cases:
+        y_ref = fn(Tensor(x_test)).numpy()
         with tempfile.TemporaryDirectory() as td:
           info = export_esp32s3_component(fn, Tensor(np.zeros_like(x_test)), out_dir=td, model_name=name)
           src_txt = info["source"].read_text()
           self.assertIn(check_tok, src_txt)
           self.assertIn("static __attribute__((noinline)) void ", src_txt)
-          so = pathlib.Path(td) / f"{name}.so"
-          p = subprocess.run([cc, "-O2", "-fPIC", "-shared", "-Wall", "-Wno-unused-variable",
-                              "-I", td, str(info["source"]), "-o", str(so)], capture_output=True)
-          self.assertEqual(p.returncode, 0, p.stderr.decode())
+          self.assertEqual("must be 16-byte aligned" in info["header"].read_text(), x_test.dtype == np.int8)
+          self.assertEqual("__builtin_trap();" in src_txt, x_test.dtype == np.int8)
+          if name == "esp_mlp":
+            sp = export_esp32s3_component(fn, Tensor(np.zeros_like(x_test)), out_dir=td, model_name=name, sram_budget=64)
+            self.assertGreater(sp["psram_arena_bytes"], 0)
+            self.assertLessEqual(sp["sram_arena_bytes"], 64)
+            self.assertIn("esp_mlp_psram_arena", sp["source"].read_text())
+            info = export_esp32s3_component(fn, Tensor(np.zeros_like(x_test)), out_dir=td, model_name=name)
           if (xt:=_xtensa_gcc()) is not None:
             px = subprocess.run([xt, "-c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-Wall", "-Wno-unused-variable",
                                  "-I", td, str(info["source"]), "-o", str(pathlib.Path(td) / f"{name}.o")], capture_output=True)
             self.assertEqual(px.returncode, 0, px.stderr.decode())
-          dll = ctypes.CDLL(str(so))
-          fwd = getattr(dll, f"{name}_forward")
-          fwd.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-          y_ref = fn(Tensor(x_test)).numpy()
-          y_out = np.zeros(y_ref.shape, dtype=out_dt)
-          fwd(x_test.ctypes.data, y_out.ctypes.data)
-          np.testing.assert_allclose(y_out, y_ref, rtol=1e-4, atol=1e-4)
-          # the SIMD unit would read an unaligned int8 vector from the 16-byte boundary below it, so the forward function traps
-          call = f"import ctypes; b = ctypes.create_string_buffer(4096); a = (ctypes.addressof(b) + 15) // 16 * 16; " \
-                 f"ctypes.CDLL({str(so)!r}).{name}_forward(ctypes.c_void_p(a + %d), ctypes.c_void_p(a + 2048))"
-          aligned, unaligned = (subprocess.run([sys.executable, "-c", call % off], capture_output=True).returncode for off in (0, 4))
-          self.assertEqual((aligned, unaligned < 0), (0, x_test.dtype == np.int8))
-          self.assertEqual("must be 16-byte aligned" in info["header"].read_text(), x_test.dtype == np.int8)
+          if _has_target() and (xt:=_xtensa_gcc()) is not None:
+            # Compile & run the real Xtensa AOT component on QEMU or board (.text in IRAM, .rodata/.bss in DRAM)
+            from tinygrad.runtime.ops_esp32s3 import _run
+            inc = f'#include "{name}.h"'
+            src_aot = (f'#undef TINYGRAD_ESP32S3_ENTRY\n{src_txt.replace(inc, info["header"].read_text())}\n'
+                       f'__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) '
+                       f'{{ (void)gidx0; {name}_forward((const void*)(unsigned int)a[0], (void*)(unsigned int)a[1]); }}\n')
+            if os.environ.get("ESP32S3_ADDR") == "qemu":
+              from test.mockgpu.esp32s3.qemu import without_accx_reload
+              src_aot = without_accx_reload(src_aot)
+            with open_esp32s3(_target_dev()):
+              dev = Device["ESP32S3"]
+              rpc = dev.rpc
+              assert rpc is not None
+              _run([xt, "-x", "c", "-O2", "-c", "-ffreestanding", "-nostdlib", "-mlongcalls", "-", "-o", f"{td}/aot.o"], src_aot)
+              cid, caddr = rpc.alloc(16384, CAP_EXEC)
+              did, daddr = rpc.alloc(max(round_up(info["flash_weight_bytes"] + info["sram_arena_bytes"] + 1024, 16), 16), CAP_DATA)
+              pathlib.Path(f"{td}/aot.ld").write_text(
+                f"ENTRY(__tiny_entry)\nSECTIONS {{ . = 0x{caddr:08x}; .text : {{ *(.literal*) *(.text.entry) *(.text*) }} "
+                f". = 0x{daddr:08x}; .data : {{ *(.rodata*) *(.data*) *(.bss*) *(COMMON) }} /DISCARD/ : {{ *(.comment) *(.xt*) }} }}\n")
+              elf = _run([xt, "-nostdlib", f"-T{td}/aot.ld", "-Wl,--gc-sections", f"{td}/aot.o", "-lgcc", "-o", f"{td}/aot.elf"])
+              oc = xt.rsplit("gcc", 1)[0] + "objcopy"
+              tbin = _run([oc, "-O", "binary", "-j", ".text", f"{td}/aot.elf", f"{td}/t.bin"])
+              dbin = _run([oc, "-O", "binary", "-j", ".data", f"{td}/aot.elf", f"{td}/d.bin"])
+              rpc.write(cid, 0, tbin)
+              if dbin: rpc.write(did, 0, dbin)
+              xin_id, xin_addr = rpc.alloc(max(round_up(x_test.nbytes, 16), 16), CAP_DATA)
+              yout_id, yout_addr = rpc.alloc(max(round_up(y_ref.nbytes, 16), 16), CAP_DATA)
+              rpc.write(xin_id, 0, x_test.tobytes())
+              entry_off = struct.unpack_from("<I", elf, 24)[0] - caddr
+              st, _ = struct.unpack("<iQ", rpc.call(CMD_EXEC, struct.pack("<6I", cid, entry_off, 2, 0, xin_addr, yout_addr)))
+              self.assertEqual(st, 0)
+              y_out = np.frombuffer(rpc.read(yout_id, 0, y_ref.nbytes), dtype=out_dt).reshape(y_ref.shape)
+              np.testing.assert_allclose(y_out, y_ref, rtol=1e-4, atol=1e-4)
+              if x_test.dtype == np.int8 and os.environ.get("ESP32S3_ADDR") == "qemu":
+                # Unaligned int8 pointer must trap inside real Xtensa QEMU (exit code 81/82)
+                with self.assertRaisesRegex(RuntimeError, "QEMU ended with code"):
+                  rpc.call(CMD_EXEC, struct.pack("<6I", cid, entry_off, 2, 0, xin_addr + 4, yout_addr))
 
   def test_rpc_codec_wire_protocol_and_xtensa_wrapper(self):
     # Frame sync past UART noise + CRC error check
@@ -306,7 +346,8 @@ class TestESP32S3(unittest.TestCase):
     # Xtensa flat-binary entry, rendered with the kernel and compiled in only for the RPC board
     with Context(DEV="NULL:ESP32S3"):
       w = self._render((E(96, dt=dtypes.int32) * Variable("n", 1, 10).bind(3)).contiguous())
-    self.assertIn('#ifdef TINYGRAD_ESP32S3_ENTRY\n__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a)', w)
+    self.assertIn('#ifdef TINYGRAD_ESP32S3_ENTRY\n__attribute__((section(".text.entry"), used)) '
+                  'void __tiny_entry(const unsigned int *a, int gidx0)', w)
     self.assertIn("(void*)(unsigned int)a[0]", w)
     self.assertIn("(void*)(unsigned int)a[1], *(const int*)(const void*)&a[2]); }", w)
 
@@ -332,11 +373,11 @@ class TestESP32S3(unittest.TestCase):
         np.testing.assert_equal(Tensor(a).numpy(), a)
     finally: board.stop()
 
-  @unittest.skipUnless(os.environ.get("ESP32S3_PORT") or os.environ.get("ESP32S3_ADDR"), "requires ESP32-S3 board")
+  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_board_pie_asm_smoke(self):
-    # Exercises the real #ifdef __XTENSA__ inline assembly primitives on hardware (qld/qdot/qdotz, fill, pack, round.s/clamps, truncf)
+    # Exercises the real Xtensa inline assembly primitives on hardware or QEMU (qld/qdot/qdotz, fill, pack, round.s/clamps, trunc)
     rng = np.random.default_rng(42)
-    with open_esp32s3("SERIAL+ESP32S3"):
+    with open_esp32s3(_target_dev()):
       check_wmma_operands()
       assert_mm(Tensor(rng.integers(-64, 64, (1024,), dtype=np.int8)), Tensor(rng.integers(-64, 64, (1024,), dtype=np.int8)))
       assert_mm(Tensor(rng.integers(-64, 64, (128,), dtype=np.int8)), Tensor(rng.integers(-64, 64, (128, 128), dtype=np.int8)).T)
@@ -354,10 +395,10 @@ class TestESP32S3(unittest.TestCase):
       np.testing.assert_array_equal(Tensor(rq).round().add(-10).clip(-128, 127).cast(dtypes.int8).numpy(),
                                     np.clip(np.round(rq) - 10, -128, 127).astype(np.int8))
 
-  @unittest.skipUnless(os.environ.get("ESP32S3_PORT") or os.environ.get("ESP32S3_ADDR"), "requires ESP32-S3 board")
+  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_board_code_memory(self):
     # more programs than the board's 64 KB of code memory holds: the ones that ran the longest ago make room, and run again afterwards
-    with open_esp32s3("SERIAL+ESP32S3"):
+    with open_esp32s3(_target_dev()):
       xs = [Tensor(np.arange(n, dtype=np.float32)).realize() for n in range(20, 44)]
       for _ in range(2):
         for x in xs: np.testing.assert_allclose(x.sin().numpy(), np.sin(np.arange(x.shape[0])), atol=1e-5)

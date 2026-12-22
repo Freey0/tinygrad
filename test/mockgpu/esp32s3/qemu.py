@@ -72,10 +72,10 @@ def without_accx_reload(src:str) -> str:
   return "\n".join(map(fix, src.split("\n")))
 
 class QEMUCompiler(ops_esp32s3.ESP32S3Compiler):
-  def __init__(self, board:bool):
-    super().__init__(board)
-    if board and self.cachekey is not None: self.cachekey = "compile_esp32s3_qemu"  # never served to the board
-  def compile(self, src:str) -> bytes: return super().compile(without_accx_reload(src) if self.board else src)
+  def __init__(self):
+    super().__init__()
+    if self.cachekey is not None: self.cachekey = "compile_esp32s3_qemu"  # never served to the board
+  def compile(self, src:str) -> bytes: return super().compile(without_accx_reload(src))
 
 os.environ["ESP32S3_ADDR"] = "qemu"
 ops_esp32s3.ESP32S3Compiler, ops_esp32s3._open_tcp = QEMUCompiler, start_qemu  # type: ignore[misc]

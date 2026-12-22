@@ -2,74 +2,41 @@ import re, itertools
 from collections import defaultdict
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from typing import Callable, NamedTuple, Sequence
-from tinygrad.helpers import Target, round_up
+from tinygrad.helpers import Target, getenv, round_up
 from tinygrad.renderer import Compiler, Renderer, tc
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, pm_narrow_uint
 from tinygrad.uop.ops import Ops, PatternMatcher, UOp, UPat
 
-# Freestanding C prelude for ESP32-S3 (no libm/libc: volatile prevents GCC from folding rintf under -ffast-math or emitting memset in pack).
-ESP32S3_PRELUDE = r"""#ifndef TINYGRAD_ESP32S3
-#define TINYGRAD_ESP32S3
-static inline float __esp32s3_truncf(float x) {
-  union { float f; unsigned int u; } v = { x };
-  int e = (int)(v.u >> 23) % 256 - 127;
-  if (e < 23) v.u &= e < 0 ? 0x80000000u : ~(0x7FFFFFu >> e);
-  return v.f;
+# On-demand freestanding C/Xtensa helpers for ESP32-S3 (no libm/libc: volatile prevents GCC from folding rintf or emitting memset in pack/fill).
+_HELPERS: dict[str, tuple[str, str]] = {
+  "rintf": ("float __esp32s3_rintf(float x)",
+    "if (!(__builtin_fabsf(x) < 8388608.0f)) return x;\n"
+    "  float t = __builtin_copysignf(8388608.0f, x);\n"
+    "  volatile float y = x + t;\n"
+    "  return __builtin_copysignf(y - t, x);"),
+  "rint_s8": ("signed char __esp32s3_rint_s8(float x, int c)",
+    'int r;\n  __asm__("round.s %0, %1, 0" : "=r"(r) : "f"(x));\n  __asm__("clamps %0, %0, 22" : "+r"(r));\n'
+    '  r += c;\n  __asm__("clamps %0, %0, 7" : "+r"(r));\n  return (signed char)r;'),
+  "fill": ("void __esp32s3_fill(void *d, int v, int n)",
+    "for (int i = 0; i < n / 4; i++) ((volatile int *)d)[i] = (v & 0xFF) * 0x01010101;"),
+  "pack": ("void __esp32s3_pack(volatile signed char *d, const signed char *s, int m, int n, int nb)",
+    "for (int i = 0; i < m; i++) for (int j = 0; j < nb; j++) *d++ = j < n ? *s++ : 0;"),
+  "zero": ("void __esp32s3_zero(void *s, int n)",
+    '__asm__ volatile("ee.zero.q q0\\n\\tloopgtz %1, 1f\\n\\tee.vst.128.ip q0, %0, 16\\n1:" : "+r"(s) : "r"(n) : "memory");'),
 }
-static inline float __esp32s3_rintf(float x) {
-  if (!(__builtin_fabsf(x) < 8388608.0f)) return x;
-  float t = __builtin_copysignf(8388608.0f, x);
-  volatile float y = x + t;
-  return __builtin_copysignf(y - t, x);
-}
-static inline void __esp32s3_fill(void *d, int v, int n) {
-  for (int i = 0; i < n / 4; i++) ((volatile int *)d)[i] = (v & 0xFF) * 0x01010101;
-}
-static inline void __esp32s3_pack(volatile signed char *d, const signed char *s, int m, int n, int nb) {
-  for (int i = 0; i < m; i++) for (int j = 0; j < nb; j++) *d++ = j < n ? *s++ : 0;
-}
-#ifdef __XTENSA__
-static inline signed char __esp32s3_rint_s8(float x, int c) {
-  int r;
-  __asm__("round.s %0, %1, 0" : "=r"(r) : "f"(x));
-  __asm__("clamps %0, %0, 22" : "+r"(r));
-  r += c;
-  __asm__("clamps %0, %0, 7" : "+r"(r));
-  return (signed char)r;
-}
-static inline void __esp32s3_zero(void *s, int n) {
-  __asm__ volatile("ee.zero.q q0\n\tloopgtz %1, 1f\n\tee.vst.128.ip q0, %0, 16\n1:" : "+r"(s) : "r"(n) : "memory");
-}
-#else
-static signed char __esp32s3_q[96];
-static inline void __esp32s3_zero(void *s, int n) { for (int i = 0; i < 4 * n; i++) ((int *)s)[i] = 0; }
-#define _ESP32S3_DOT(N, T) static inline int __esp32s3_dot_##N(const void *a, const void *b, int n) { \
-  int r = 0; for (int i = 0; i < n; i++) r += ((const T *)a)[i] * ((const T *)b)[i]; return r; }
-_ESP32S3_DOT(s8, signed char)
-_ESP32S3_DOT(s16, short)
-static inline signed char __esp32s3_rint_s8(float x, int c) {
-  union { float f; int i; } v = { x + 12582912.0f };
-  int r = (v.i > 0 ? v.i : 0) + c - 0x4B400000;
-  return (signed char)(r < -128 ? -128 : r > 127 ? 127 : r);
-}
-#endif
-#endif"""
 
-def _cdef(name:str, sig:str, xtensa:str, host:str) -> str:
-  return (f"#ifndef TINYGRAD_ESP32S3_{name}\n#define TINYGRAD_ESP32S3_{name}\nstatic inline {sig} {{\n"
-          f"#ifdef __XTENSA__\n  {xtensa}\n#else\n  {host}\n#endif\n}}\n#endif")
+def _cdef(name:str, sig:str, body:str) -> str:
+  return f"#ifndef TINYGRAD_ESP32S3_{name}\n#define TINYGRAD_ESP32S3_{name}\nstatic inline {sig} {{\n  {body}\n}}\n#endif"
 
 def _pie_qld(i:int, n:int) -> str:
   ld = "\\n".join(f"ee.vld.128.ip q{2+i+j},%[a],16" for j in range(n))
   return _cdef(f"QLD_{i}_{n}", f"void __esp32s3_qld_{i}_{n}(const void *a)",
-               f'__asm__ volatile("{ld}" : [a]"+r"(a) : "m"(*(const char (*)[{16*n}])a));',
-               f"for (int j = 0; j < {16*n}; j++) __esp32s3_q[{16*i}+j] = ((const signed char *)a)[j];")
+               f'__asm__ volatile("{ld}" : [a]"+r"(a) : "m"(*(const char (*)[{16*n}])a));')
 
 def _pie_qdot(op:str, dt:str, n:int, m:int) -> str:
   def step(e:int) -> str:
     return f"{'ip' if e % n != n - 1 else 'xp'} q{e%2},%[b],{'16' if e % n != n - 1 else '%[skip]'}"
-  per = 1 + n % 2
-  tail = (m - 1) % per + 1
+  per, tail = 1 + n % 2, (m - 1) % (1 + n % 2) + 1
   init = "ee.zero.accx" if op == "qdotz" else "ee.ld.accx.ip %[s],0"
   lines = [f"ee.vld.128.{step(0)}", f"ee.vld.128.{step(1)}", "loopgtz %[n],1f"]
   for cnt, is_tail in ((per, False), (tail, True)):
@@ -79,11 +46,9 @@ def _pie_qdot(op:str, dt:str, n:int, m:int) -> str:
       if is_tail and e >= cnt * n - 2: lines.append(f"ee.vmulas.{dt}.accx q{e%2},q{2+e%n}")
       else: lines.append(f"ee.vmulas.{dt}.accx.ld.{step(e+2)},q{e%2},q{2+e%n}")
       if e % n == n - 1: lines.append("ee.st.accx.ip %[s],8")
-  asm, acc = "\\n".join(lines), "0" if op == "qdotz" else "s[2*i]"
+  asm = "\\n".join(lines)
   return _cdef(f"{op}_{dt}_{n}_{m}", f"void __esp32s3_{op}_{dt}_{n}_{m}(int *s, const void *b, int skip)",
-               f'int n = {(m-tail)//per}; __asm__ volatile("{asm}" : [s]"+r"(s), [b]"+r"(b) : [skip]"r"(skip), [n]"r"(n) : "memory");',
-               f"for (int i = 0; i < {m}; i++) s[2*i] = {acc} + "
-               f"__esp32s3_dot_{dt}(__esp32s3_q, (const signed char *)b + i*(skip + {16*(n-1)}), {16*n//(int(dt[1:])//8)});")
+               f'int n = {(m-tail)//per}; __asm__ volatile("{asm}" : [s]"+r"(s), [b]"+r"(b) : [skip]"r"(skip), [n]"r"(n) : "memory");')
 
 def _const(u:UOp) -> int|None: return int(c.val) if (c:=u.src[0] if u.op is Ops.CAST else u).op is Ops.CONST else None
 
@@ -216,10 +181,11 @@ class _PIE:
     for u in [u for u in self.users if u.op is Ops.INDEX and u.src[0].without_after is x]:
       base, stores = self.wide(u.src[0]), [s for s in self.users[u] if s.op is Ops.STORE]
       self.subs[u] = at = base.index(u.src[1] * UOp.cconst(2, dtypes.int32))
-      zeros = [s for o in self.users[u.src[0]] if o.op is Ops.INDEX for s in self.users[o] if s.op is Ops.STORE and _const(s.src[1]) == 0]
-      for s in stores:
-        self.subs[s] = _native(f"__esp32s3_zero({{0}}, {ret.max_numel()//4});", base) if s in zeros and len(zeros) == n else \
-          _native("({0})[0] = {1}; ({0})[1] = {1} >> 31;", at, s.src[1])
+      if stores:
+        zeros = [s for o in self.users[u.src[0]] if o.op is Ops.INDEX for s in self.users[o] if s.op is Ops.STORE and _const(s.src[1]) == 0]
+        for s in stores:
+          self.subs[s] = _native(f"__esp32s3_zero({{0}}, {ret.max_numel()//4});", base) if s in zeros and len(zeros) == n else \
+            _native("({0})[0] = {1}; ({0})[1] = {1} >> 31;", at, s.src[1])
     return ret
 
 _X = UPat.var("x", dtypes.float32)
@@ -230,10 +196,11 @@ _A = UPat(Ops.ADD, dtypes.float32, src=(UPat.var("r"), UPat.cvar("c")), name="a"
 _LO = (_A < UPat.cvar(arg=-128.0)).where(UPat.cvar(arg=-128.0), _A).named("b")
 
 class ESP32S3Renderer(ClangRenderer):
-  has_shared, packed_args, supports_float4, hoist_loads, beam_loop_div, tensor_cores = False, False, False, False, 8, tc.esp32s3
+  has_shared, packed_args, supports_float4, beam_loop_div, tensor_cores = False, False, False, 8, tc.esp32s3
   cache_tile_bytes, tc_tile = 32768, (16, 24)
+  code_for_workitem = {"g": lambda x: f"__gidx{x}"}
   vec_widths, string_rewrite = {dtypes.int8: (16,), dtypes.int16: (8,)}, TCCRenderer.string_rewrite
-  code_for_op = {k: v for k, v in ClangRenderer.code_for_op.items() if k is not Ops.SQRT} | {Ops.TRUNC: lambda x, dtype: f"__esp32s3_truncf({x})"}
+  code_for_op = {k: v for k, v in ClangRenderer.code_for_op.items() if k not in (Ops.SQRT, Ops.TRUNC)}
   extra_matcher = pm_narrow_uint + PatternMatcher([
     (UPat(Ops.SINK, name="sink"), lambda sink: sink.substitute(subs) if (subs:=_PIE(sink).subs) else None),
     (UPat(Ops.WHERE, dtypes.float32, src=(UPat(Ops.CMPEQ), UPat(Ops.WHERE), UPat(Ops.WHERE)), name="w"),
@@ -246,7 +213,9 @@ class ESP32S3Renderer(ClangRenderer):
   def __init__(self, target:Target):
     from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler
     self.target = target
-    self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler(bool(target.interface))
+    cores = 1 if ",1c" in target.arch else max(1, min(2, getenv("ESP32S3_CORES", 2)))
+    self.global_max, self._has_gidx = (cores, 0, 0), False
+    self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler()
 
   def supported_dtypes(self):
     return Renderer.supported_dtypes(self) - {*dtypes.fp8s, dtypes.bfloat16, dtypes.half, dtypes.double, dtypes.long, dtypes.ulong}
@@ -259,14 +228,18 @@ class ESP32S3Renderer(ClangRenderer):
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
     s = "\n".join(kernel)
+    self._has_gidx = any(u.op is Ops.SPECIAL for u in uops)
+    self.extra_args = ["int __gidx0"] if self._has_gidx else []
     return super().render_kernel(function_name, kernel, bufs, uops, [
-      *(prefix or []), ESP32S3_PRELUDE,
+      *(prefix or []),
+      *(_cdef(k.upper(), sig, body) for k, (sig, body) in _HELPERS.items() if f"__esp32s3_{k}(" in s),
       *(_pie_qld(int(i), int(n)) for i, n in sorted(set(re.findall(r"__esp32s3_qld_(\d+)_(\d+)\(", s)))),
       *(_pie_qdot(o, t, int(n), int(m)) for o, t, n, m in sorted(set(re.findall(r"__esp32s3_(qdotz?)_(s\d+)_(\d+)_(\d+)\(", s)))),
     ])
 
   def _render_entry(self, function_name:str, bufs:list[tuple[str, tuple[UOp, bool]]]) -> str:
-    a = ", ".join(f"*(const {self.render_dtype(u.dtype)}*)(const void*)&a[{i}]" if u.addrspace is AddrSpace.ALU else f"(void*)(unsigned int)a[{i}]"
-                  for i, (_, (u, _)) in enumerate(bufs))
-    return (f'#ifdef TINYGRAD_ESP32S3_ENTRY\n__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a) {{ '
-            f'{function_name}({a}); }}\n#endif')
+    a = ", ".join([*(f"*(const {self.render_dtype(u.dtype)}*)(const void*)&a[{i}]" if u.addrspace is AddrSpace.ALU
+                     else f"(void*)(unsigned int)a[{i}]" for i, (_, (u, _)) in enumerate(bufs)),
+                   *(["gidx0"] if self._has_gidx else [])])
+    return (f'#ifdef TINYGRAD_ESP32S3_ENTRY\n__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) {{ '
+            f'(void)gidx0; {function_name}({a}); }}\n#endif')

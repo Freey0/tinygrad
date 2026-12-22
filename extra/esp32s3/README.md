@@ -3,8 +3,8 @@
 Full tinygrad support for Espressif **ESP32-S3** (dual-core 32-bit Xtensa LX7, single-precision FPU, 128-bit PIE SIMD):
 
 - **Dedicated `ESP32S3Renderer`** (`tinygrad/renderer/esp32s3.py`):
-  - Compatible with `xtensa-esp32s3-elf-gcc` (GCC `vector_size`, union bitcast, ILP32-safe literals, zero `libm` / freestanding `__esp32s3_truncf`).
-  - Automatic tinygrad dtype/op decomposition for unsupported hardware types (`fp8`, `bf16`, `fp16`, `int64`/`uint64`, `exp2`, `log2`, `sin`, `sqrt`).
+  - Compatible with `xtensa-esp32s3-elf-gcc` (GCC `vector_size`, union bitcast, ILP32-safe literals, zero `libm`, on-demand Xtensa helpers).
+  - Automatic tinygrad dtype/op decomposition for unsupported hardware types (`fp8`, `bf16`, `fp16`, `int64`/`uint64`, `exp2`, `log2`, `sin`, `sqrt`, `trunc`).
   - Native **PIE 128-bit SIMD** mapped directly onto tinygrad `TensorCore` / `WMMA`:
     - `1x1x16` `int8 x int8 -> int32` (`ee.vmulas.s8.accx`)
     - `1x1x8` `int16 x int16 -> int32` (`ee.vmulas.s16.accx`)
@@ -13,21 +13,17 @@ Full tinygrad support for Espressif **ESP32-S3** (dual-core 32-bit Xtensa LX7, s
       a 3x3 conv over 32 channels is one `16x1x288` `WMMA`. The renderer replaces it with calls to one assembly routine, `qdot`, that multiplies up to
       6 vectors held in registers with every row (`_PIE` in the renderer).
 
-## 1. Host Simulation & Kernel Inspection (No Hardware Needed)
+## 1. Kernel Inspection & QEMU Execution (No Hardware Needed)
 
 ```bash
-# Run tensors & PIE SIMD matmuls with the exact generated ESP32-S3 C kernels on host
-DEV=ESP32S3 python3 -c "from tinygrad import Tensor, dtypes; print((Tensor.ones(8, 32, dtype=dtypes.int8).matmul(Tensor.ones(32, 8, dtype=dtypes.int8), dtype=dtypes.int32)).numpy())"
-
 # Inspect generated C + Xtensa PIE assembly without running
 DEV=NULL:ESP32S3 DEBUG=4 python3 -c "from tinygrad import Tensor, dtypes; Tensor.empty(8, 32, dtype=dtypes.int8).matmul(Tensor.empty(32, 8, dtype=dtypes.int8), dtype=dtypes.int32).schedule_linear()"
 ```
 
 ### Run the real Xtensa code in QEMU
 
-The host simulation runs the C version of every PIE routine. `DEV=MOCK+ESP32S3` instead compiles the kernels with `xtensa-esp32s3-elf-gcc` and runs
-them, assembly included, in [Espressif's QEMU](https://github.com/espressif/qemu) behind the RPC firmware of section 3. CI runs tinygrad's op tests
-this way.
+`DEV=MOCK+ESP32S3` compiles kernels with `xtensa-esp32s3-elf-gcc` and runs the real Xtensa machine code, PIE assembly included, in
+[Espressif's QEMU](https://github.com/espressif/qemu) behind the RPC firmware of section 3. CI runs tinygrad's op tests this way.
 
 ```bash
 python3 $IDF_PATH/tools/idf_tools.py install xtensa-esp-elf qemu-xtensa
@@ -38,7 +34,7 @@ QEMU counts instructions, not cycles: measure speed on a board.
 
 ## 2. AOT Firmware Export (ESP-IDF / Arduino / PlatformIO)
 
-Exports standalone `.h` + `.c` + `CMakeLists.txt` with Flash-resident `const` weights (16-byte aligned) and the activations in one static SRAM arena laid out by tinygrad's memory planner (zero `malloc`, zero `libm`):
+Exports standalone `.h` + `.c` + `CMakeLists.txt` with Flash-resident `const` weights (16-byte aligned), dual-tier SRAM/PSRAM activation arenas (`sram_budget=196608`, spilling large tensors to `EXT_RAM_BSS_ATTR`), and optional FreeRTOS dual-core dispatch (zero `malloc`, zero `libm`):
 
 ```bash
 PYTHONPATH=. python3 extra/esp32s3/export_esp32s3.py --out build_esp32s3_mlp --name tiny_mlp
@@ -93,7 +89,7 @@ idf.py build flash
 ```bash
 PYTHONPATH=. DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodem101 python3 extra/esp32s3/bench_yolo_espnn.py --imgsz 320
 #   --mem auto          tensors in internal SRAM when they fit (default: all in PSRAM, like a deployed YOLO)
-#   --dual-core         let esp-nn split work over both cores (tinygrad kernels run on one)
+#   --dual-core         split work over both cores for both tinygrad (ESP32S3_CORES=2) and esp-nn
 #   --beam 2            BEAM-search the tinygrad kernels on the board
 #   --only "k3 s2"      regex over the layer names, to run a subset
 #   --json out.json     per-layer results

@@ -50,7 +50,7 @@ def _sample_outer_loop(ast:UOp, div:int) -> tuple[UOp, float]:
   # outermost output loop and scale the time back up
   if div <= 1: return ast, 1.0
   reduced = {r for u in ast.backward_slice if u.op is Ops.REDUCE for r in u.src[1:]}
-  loops = [r for r in ast.backward_slice if r.op is Ops.RANGE and r not in reduced and r.arg[0] in (AxisType.GLOBAL, AxisType.WEAK, AxisType.LOOP)
+  loops = [r for r in ast.backward_slice if r.op is Ops.RANGE and r not in reduced and r.arg[0] in (AxisType.WEAK, AxisType.LOOP)
            and r.src[0].op is Ops.CONST and r.src[0].arg > 1]
   if (r:=min(loops, key=lambda r: r.arg, default=None)) is None: return ast, 1.0
   return ast.substitute({r: r.replace(src=(r.src[0].replace(arg=(m:=max(1, (n:=r.src[0].arg) // div))), *r.src[1:]))}), n / m
