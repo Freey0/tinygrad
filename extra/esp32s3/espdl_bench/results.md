@@ -101,3 +101,13 @@ and person_reid.
 
 Most convolutions do not use the vector instructions. The backend finds int8 products after a cast to int32, but not when the padding is between the cast
 and the product, and not when the result of the layer before was stored as int32. That also takes 4 times the memory.
+
+## Steps of the compiler since 932de049a, one core, BEAM=0
+
+ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that step.
+
+| step | mnp | person_reid | espdet_pico_224_224_cat | yolo11n_320 | faster than ESP-DL |
+|---|---|---|---|---|---|
+| ESP-DL | 5.2 | 94.7 | 115.0 | 951.2 | |
+| 932de049a | 61.5 | 1599.3 | 2467.6 | 28748.8 | 0 of 23 |
+| the source of a widening cast is stored, not its result: int8 between two layers, not int32 | 12.0 | - | 817.5 | - | 0 |
