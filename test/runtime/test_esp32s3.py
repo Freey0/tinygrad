@@ -86,6 +86,12 @@ def check_wmma_operands():
     xp = np.pad(x[0].astype(int), ((1, 1), (1, 1), (0, 0)), constant_values=-110)
     ref = [[(xp[None, i:i+3, j:j+3]*w).sum((1, 2, 3)) for j in range(6)] for i in range(6)]
     np.testing.assert_array_equal(conv(Tensor(x), Tensor(w).permute(0, 3, 1, 2)).numpy()[0], ref)
+  # padded after the cast to int32, with a value that is an int8 and one that is not
+  x, w = I(1, 6, 6, 16), I(16, 3, 3, 16)
+  for pad in (0, 100, 200):
+    xp = np.pad(x[0].astype(int), ((1, 1), (1, 1), (0, 0)), constant_values=pad)
+    ref = [[(xp[None, i:i+3, j:j+3]*w).sum((1, 2, 3)) for j in range(6)] for i in range(6)]
+    np.testing.assert_array_equal(conv(Tensor(x).int(), Tensor(w).permute(0, 3, 1, 2), pad).numpy()[0], ref)
 
 def _is_mock() -> bool: return DEV.target("ESP32S3").interface == "MOCK"
 def _has_target() -> bool: return _is_mock() or bool(os.environ.get("ESP32S3_PORT") or os.environ.get("ESP32S3_ADDR"))
@@ -170,6 +176,9 @@ class TestESP32S3(unittest.TestCase):
       s_round = self._render(x.round())
       # 3x3 int8 conv padded with the input zero point (NHWC): the pad value becomes the gated 16B load's alt value, no per-lane select
       s_pad = self._render(conv(E(1, 10, 10, 32), E(8, 32, 3, 3)).contiguous())
+      # the same when the cast to int32 comes before the pad, as in conv(x.int(), padding=1), and between two convs in a row
+      def layer(x, co): return conv(x.int(), E(co, 3, 3, x.shape[3]).permute(0, 3, 1, 2), 0).rshift(8).clamp(-128, 127).cast(dtypes.int8)
+      s_pad_int, s_two = self._render(layer(E(1, 10, 10, 32), 16)), self._render(layer(layer(E(1, 10, 10, 32), 16), 32))
       # with OHWI weights each window tap's K chunks are contiguous in both operands: an output's whole window is one asm chain per tap
       # (each MAC loads the next vector) adding into its accumulator in ACCX
       s_chain = self._render(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous())
@@ -207,6 +216,8 @@ class TestESP32S3(unittest.TestCase):
     # round() is recognized as a whole and lowered to the FPU (if Tensor.round's decomposition changes, update _RINT)
     self.assertIn("__esp32s3_rintf(", b_round)
     self.assertIn("__esp32s3_qdot_s8_2_1(", b_pad)
+    for b, n in ((kernel_body(s_pad_int), 1), (kernel_body(s_two), 2)):
+      self.assertEqual((len(__import__("re").findall(r"\w+\(signed char\* restrict data0_", b)), b.count("__esp32s3_qdotz_s8_")), (n, n))
     # every padded tap (the edge rows and columns too) is a pointer to the input or to a block of the pad value, never a per-lane select
     self.assertNotIn("((signed char)(-110)):", b_pad)
     for b in (b_pad, b_chain):
@@ -233,7 +244,7 @@ class TestESP32S3(unittest.TestCase):
     # Compile every rendered kernel with xtensa-esp32s3-elf-gcc when available
     if (cc:=_xtensa_gcc()) is not None:
       with tempfile.TemporaryDirectory() as td:
-        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_first, s_i16, s_f32, s_round, s_pad, s_half, s_i64, s_add,
+        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_first, s_i16, s_f32, s_round, s_pad, s_pad_int, s_two, s_half, s_i64, s_add,
                                  s_mask, s_odd1, s_odd3, s_symk, s_inf, s_nan, s_odd_smp)):
           p = subprocess.run([cc, "-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-", "-o", f"{td}/k{i}.o"],
                              input=src.encode(), capture_output=True)

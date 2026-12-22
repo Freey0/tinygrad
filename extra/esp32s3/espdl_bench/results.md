@@ -111,3 +111,4 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | ESP-DL | 5.2 | 94.7 | 115.0 | 951.2 | |
 | 932de049a | 61.5 | 1599.3 | 2467.6 | 28748.8 | 0 of 23 |
 | the source of a widening cast is stored, not its result: int8 between two layers, not int32 | 12.0 | - | 817.5 | - | 0 |
+| the cast to int32 goes outside the pad: conv(x.int(), padding=1) uses the vector multiply-add | 12.0 | 770.0 | 664.0 | 19796.6 | 0 |

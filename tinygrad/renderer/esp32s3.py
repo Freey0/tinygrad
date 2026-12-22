@@ -117,6 +117,14 @@ pm_plan = PatternMatcher([(_INT_DOT, plan_pie)])
 
 _TRUE, _PAD, _LOAD = UOp.const(True), UPat.cvar("pad").or_casted(), UPat.var("buf").index(UPat.var("idx"), dtype=_I_OP)
 
+# conv(x.int(), padding=1) pads after the cast. The cast goes outside the gate if the pad value fits: then _INT_DOT finds a narrow operand
+_WIDE = UPat.var("x", _I_OP).cast(dtypes.int32)
+def _narrow_pad(x:UOp, pad:UOp) -> UOp|None: return x.const_like(pad.val) if x.dtype.min <= pad.val <= x.dtype.max else None
+pm_narrow_gate = PatternMatcher([
+  (UPat.var("g").where(_WIDE, _PAD), lambda g,x,pad: g.where(x, p).cast(dtypes.int32) if (p:=_narrow_pad(x, pad)) is not None else None),
+  (UPat.var("g").where(_PAD, _WIDE), lambda g,x,pad: g.where(p, x).cast(dtypes.int32) if (p:=_narrow_pad(x, pad)) is not None else None),
+])
+
 def _implies(a:UOp, b:UOp) -> bool: return graph_rewrite(uop_given_valid(graph_rewrite(a, sym), b), sym) is _TRUE
 
 # sym moved what it can: these bring the gates that are left to one form, gate.where(buf[idx], pad)
@@ -378,6 +386,8 @@ def _opt_short_rows(ctx, r:UOp, a:UOp, b:UOp):
 pm_opt = PatternMatcher([(_INT_DOT, _opt_simd_axis), (_INT_DOT, _opt_short_rows)])
 
 def _optimize_esp32s3(k):
+  k = k.copy()
+  k.ast = graph_rewrite(k.ast, pm_narrow_gate, name="narrow gates")
   tks = (pm_opt.rewrite(r, ctx=(k, r_idx)) for r_idx, r in enumerate(k.reduceops))
   return _apply_multicore(next((tk for tk in tks if tk is not None), None) or hand_coded_optimizations(k))
 
