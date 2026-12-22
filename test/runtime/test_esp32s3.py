@@ -6,15 +6,14 @@ from tinygrad import Context, Device, Tensor, Variable, dtypes
 from tinygrad.codegen import to_program
 from tinygrad.helpers import round_up
 from tinygrad.renderer.cstyle import ESP32S3Renderer
-from tinygrad.runtime.ops_esp32s3 import (ARCH_HOST_MOCK, CAP_DATA, CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE,
-                                          FMT_TO_CT, ESP32S3RPCClient, ESP32S3SimAllocator, _xtensa_gcc, rpc_pack, rpc_read)
+from tinygrad.runtime.ops_esp32s3 import (CAP_DATA, CMD_ALLOC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE, ESP32S3RPCClient, _xtensa_gcc,
+                                          rpc_pack, rpc_read)
 
 class MockBoard:
-  """the RPC firmware (extra/esp32s3/rpc_firmware) as a host mock board, served by a thread over a socket pair"""
+  """the RPC firmware's (extra/esp32s3/rpc_firmware) buffers, served by a thread over a socket pair: everything but running kernels"""
   def __init__(self):
     self.sock, self.srv = socket.socketpair()
     self.bufs: dict[int, tuple[ctypes.Array, int]] = {}  # buffer id -> (memory, board address)
-    self.libs: dict[int, tuple[ctypes._CFuncPtr, str]] = {}  # code buffer id -> (kernel, arg types)
     self.ids, self.vaddr = itertools.count(1), 0x3FC80000
     threading.Thread(target=self._serve, daemon=True).start()
   def transport(self): return self.sock.recv, self.sock.sendall, self.sock.close
@@ -30,42 +29,20 @@ class MockBoard:
       except Exception as e: out = rpc_pack(cmd, str(e).encode(), 1, seq)
       with suppress(OSError): self.srv.sendall(out)
 
-  def _host(self, va:int) -> int: return next(ctypes.addressof(m) + va - base for m, base in self.bufs.values() if base <= va < base + len(m))
   def _dispatch(self, cmd:int, p:bytes) -> bytes:
-    if cmd == CMD_PING: return struct.pack("<IIIIII", 1, 512*1024, 0, 128*1024, ARCH_HOST_MOCK, 240)
-    if cmd == CMD_RESET:
-      self.bufs.clear()
-      self.libs.clear()
+    if cmd == CMD_PING: return struct.pack("<IIIIII", 1, 512*1024, 0, 64*1024, 1, 240)
+    if cmd == CMD_RESET: self.bufs.clear()
     elif cmd == CMD_ALLOC:
       bid, va, sz = next(self.ids), self.vaddr, round_up(struct.unpack_from("<I", p)[0], 16)
       self.bufs[bid], self.vaddr = ((ctypes.c_uint8 * sz)(), va), va + sz
       return struct.pack("<II", bid, va)
-    elif cmd == CMD_FREE:
-      self.bufs.pop(bid:=struct.unpack("<I", p)[0])
-      self.libs.pop(bid, None)
+    elif cmd == CMD_FREE: self.bufs.pop(struct.unpack("<I", p)[0])
     elif cmd == CMD_WRITE:
       bid, off = struct.unpack_from("<II", p)
       ctypes.memmove(ctypes.addressof(self.bufs[bid][0]) + off, p[8:], len(p) - 8)
     elif cmd == CMD_READ:
       bid, off, sz = struct.unpack("<III", p)
       return ctypes.string_at(ctypes.addressof(self.bufs[bid][0]) + off, sz)
-    elif cmd == CMD_EXEC:
-      cid, _, nargs, _ = struct.unpack_from("<IIII", p)
-      if cid not in self.libs:  # the code is "<name> <arg types>" ('p' is a pointer), then the host library
-        blob = bytes(self.bufs[cid][0])
-        name, _, sig = blob[4:4+(n:=struct.unpack_from("<I", blob)[0])].decode().partition(" ")
-        with tempfile.NamedTemporaryFile(suffix=".so") as f:
-          f.write(blob[4+n:])
-          f.flush()
-          fn = getattr(ctypes.CDLL(f.name), name)
-        fn.argtypes = [ctypes.c_void_p if c == "p" else FMT_TO_CT[c] for c in sig]
-        self.libs[cid] = (fn, sig)
-      fn, sig = self.libs[cid]
-      args = [self._host(v) if c == "p" else struct.unpack(c, struct.pack("<I", v)[:struct.calcsize(c)])[0]
-              for v, c in zip(struct.unpack_from(f"<{nargs}I", p, 16), sig)]
-      st = time.perf_counter()
-      fn(*args)
-      return struct.pack("<iQ", 0, int((time.perf_counter() - st) * 1e6))
     else: raise RuntimeError(f"unknown cmd {cmd}")
     return b""
 
@@ -229,14 +206,6 @@ class TestESP32S3(unittest.TestCase):
       np.testing.assert_array_equal((Tensor(i64a) + Tensor(i64b)).numpy(), i64a + i64b)
       np.testing.assert_allclose((Tensor([1.0, 2.0, 3.0, 4.0]).realize() * Variable("s", 1, 10).bind(3)).numpy(), [3.0, 6.0, 9.0, 12.0])
 
-      # SRAM budget guard
-      alloc = ESP32S3SimAllocator(Device["ESP32S3"])
-      alloc.max_mem = 64
-      b1, b2 = alloc.alloc(32), alloc.alloc(32)
-      with self.assertRaises(MemoryError): alloc.alloc(16)
-      alloc.free(b1, 32)
-      alloc.free(b2, 32)
-
   def test_aot_export_compile_and_run(self):
     from extra.esp32s3.export_esp32s3 import export_esp32s3_component
     rng, cc = np.random.default_rng(123), shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
@@ -287,32 +256,27 @@ class TestESP32S3(unittest.TestCase):
     self.assertIn("(void*)(unsigned int)a[0]", w)
     self.assertIn("(void*)(unsigned int)a[1], *(const int*)(const void*)&a[2]); }", w)
 
-    # Full chunked client + DEV=SERIAL+ESP32S3 execution over the binary RPC wire protocol
+    # the client over the binary RPC wire protocol: chunked writes and reads, and the board's errors
     board = MockBoard()
     try:
       cli = ESP32S3RPCClient(*board.transport())
-      self.assertEqual(cli.ping()[4], ARCH_HOST_MOCK)
+      self.assertEqual(cli.ping()[0], 1)
       big = bytes(i & 0xFF for i in range(10000))
       bid, _ = cli.alloc(len(big), CAP_DATA)
       cli.write(bid, 0, big)
       self.assertEqual(cli.read(bid, 0, len(big)), big)
       cli.free(bid)
+      with self.assertRaisesRegex(RuntimeError, "ESP32S3 RPC error"): cli.read(bid, 0, 16)
     finally: board.stop()
 
+    # DEV=SERIAL+ESP32S3 keeps tensors in the board's buffers (running kernels needs the board itself, see bench_yolo_espnn.py)
     board = MockBoard()
     reopen_esp32s3()
     try:
       with patch("tinygrad.runtime.ops_esp32s3._open_tcp", return_value=board.transport()), \
            patch.dict(os.environ, {"ESP32S3_ADDR": "mock:1"}), Context(DEV="SERIAL+ESP32S3"):
-        a = np.arange(64, dtype=np.float32).reshape(4, 16)
-        b = np.ones((16, 4), dtype=np.float32)
-        np.testing.assert_allclose((Tensor(a) @ Tensor(b) + 1.0).numpy(), a @ b + 1.0)
-        rng = np.random.default_rng(99)
-        a8, b8 = Tensor(rng.integers(-100, 100, (4, 32), dtype=np.int8)), Tensor(rng.integers(-100, 100, (32, 8), dtype=np.int8))
-        assert_mm(a8, b8)
-        # Hardware-in-the-loop BEAM over RPC frees temporary CAP_EXEC slots via __del__ (no IRAM leak)
-        with Context(BEAM=1, IGNORE_BEAM_CACHE=1): assert_mm(a8, b8)
-        self.assertLessEqual(len(board.libs), 4)
+        a = np.arange(5000, dtype=np.float32)
+        np.testing.assert_equal(Tensor(a).numpy(), a)
     finally:
       reopen_esp32s3()
       board.stop()

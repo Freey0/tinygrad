@@ -10,7 +10,7 @@ from tinygrad.renderer.cstyle import ESP32S3Renderer
 # RPC frame (extra/esp32s3/rpc_firmware): 'TG' | cmd(u8) | flags(u8, nonzero is an error) | seq(u16) | len(u32) | payload | crc32(u32), LE
 RPC_HDR, RPC_CHUNK = struct.Struct("<2sBBHI"), 4096
 CMD_PING, CMD_ALLOC, CMD_FREE, CMD_WRITE, CMD_READ, CMD_EXEC, CMD_RESET = range(1, 8)
-CAP_DATA, CAP_EXEC, CAP_PSRAM, ARCH_ESP32S3, ARCH_HOST_MOCK = 0, 1, 2, 1, 0xFF
+CAP_DATA, CAP_EXEC, CAP_PSRAM = 0, 1, 2
 FMT_TO_CT: dict[str, Any] = {"?": ctypes.c_bool, "b": ctypes.c_int8, "B": ctypes.c_uint8, "h": ctypes.c_int16,
                              "H": ctypes.c_uint16, "i": ctypes.c_int32, "I": ctypes.c_uint32, "f": ctypes.c_float}
 
@@ -94,7 +94,6 @@ def _run(cmd:list[str], src:str|None=None) -> bytes:  # a compiler that writes c
     raise CompileError(f"ESP32S3 {pathlib.Path(cmd[0]).name} failed:\n{p.stderr.decode()}")
   return pathlib.Path(cmd[-1]).read_bytes()
 
-@functools.lru_cache(maxsize=64)
 def _xtensa_obj(src:str) -> bytes:  # with __tiny_entry, the start of a flat binary for the RPC board
   if (gcc:=_xtensa_gcc()) is None: raise CompileError("xtensa-esp32s3-elf-gcc not found: set ESP32S3_XTENSA_CC or install ESP-IDF")
   with tempfile.TemporaryDirectory() as td:
@@ -115,30 +114,16 @@ def _host_lib(src:str) -> bytes:
   with tempfile.TemporaryDirectory() as td:
     return _run([cc, "-x", "c", "-O2", "-fPIC", "-shared", "-Wall", "-Wno-unused-variable", "-", "-o", f"{td}/k.so"], src)
 
-class ESP32S3Compiler(Compiler):
-  # for the simulator a host library. For the board the C source (a host mock board builds that) and, with the Xtensa toolchain, its object:
-  # compiled in to_program, so BEAM's worker processes compile candidates in parallel and the disk cache keeps them
+class ESP32S3Compiler(Compiler):  # a host library for the simulator, an Xtensa object for the board (linked where its code lands)
   def __init__(self, board:bool):
     self.board = board
-    super().__init__(f"compile_esp32s3_{'rpc' if board else 'host'}")
-  def compile(self, src:str) -> bytes:
-    if not self.board: return _host_lib(src)
-    return struct.pack("<I", len(b:=src.encode())) + b + (_xtensa_obj(src) if _xtensa_gcc() is not None else b"")
+    super().__init__(f"compile_esp32s3_{'xtensa' if board else 'host'}")
+  def compile(self, src:str) -> bytes: return _xtensa_obj(src) if self.board else _host_lib(src)
 
 # the board is SERIAL+ESP32S3 (over serial or TCP), ESP32S3 alone is the simulator: the compiler only depends on the target, as the caches expect
 def get_esp32s3_compiler(target:Target) -> Compiler: return Compiler() if target.device == "NULL" else ESP32S3Compiler(target.interface == "SERIAL")
 
 # ***** Simulator: the kernels compiled for the host *****
-
-class ESP32S3SimAllocator(HostAllocator):
-  def __init__(self, dev:ESP32S3Device):
-    super().__init__(dev)
-    self.max_mem, self.used_mem = getenv("ESP32S3_MAX_MEM", 0), 0  # bytes of SRAM to simulate, 0 is unlimited
-  def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
-    if self.max_mem and self.used_mem + size > self.max_mem: raise MemoryError(f"ESP32S3 SRAM exceeded: {self.used_mem + size} > {self.max_mem}")
-    self.used_mem += size
-    return super()._alloc(size, options)
-  def _free(self, storage:BufferStorage, options:BufferSpec): self.used_mem -= len(storage.meta)
 
 class ESP32S3SimProgram(Program['ESP32S3Device']):
   def __init__(self, dev:ESP32S3Device, obj:TinyELF, links:dict[str, Program['ESP32S3Device']]):
@@ -170,18 +155,12 @@ class ESP32S3RPCAllocator(Allocator['ESP32S3Device']):
 
 class ESP32S3RPCProgram(Program['ESP32S3Device']):
   def __init__(self, dev:ESP32S3Device, obj:TinyELF, links:dict[str, Program['ESP32S3Device']]):
-    self.dev, self.signature, n = dev, obj.signature, struct.unpack_from("<I", obj.lib)[0]
-    src, o = obj.lib[4:4+n].decode(), obj.lib[4+n:]
-    if dev.arch_id == ARCH_HOST_MOCK:  # runs the host library, by name with the signature's arg types ('p' for a pointer)
-      meta = f"{obj.name} {''.join(unwrap(dt.fmt) if a is AddrSpace.ALU else 'p' for _, a, dt, _ in obj.signature)}".encode()
-      blob = struct.pack("<I", len(meta)) + meta + _host_lib(src)
-      self.code_id = dev.board.alloc(len(blob), CAP_EXEC)[0]
-    else:  # a flat binary only runs where it is linked: link at the last code address, and again if the new one is elsewhere
-      try:
-        blob = _xtensa_flat(o := o or _xtensa_obj(src), probe:=dev.exec_addr)
-        self.code_id, dev.exec_addr = dev.board.alloc(round_up(len(blob) + 256, 16), CAP_EXEC)
-        if dev.exec_addr != probe: blob = _xtensa_flat(o, dev.exec_addr)
-      except CompileError as e: raise RuntimeError(str(e)) from e  # BEAM skips a candidate on a RuntimeError
+    self.dev, self.signature = dev, obj.signature
+    try:  # a flat binary only runs where it is linked: link at the last code address, and again if the new one is elsewhere
+      blob = _xtensa_flat(obj.lib, probe:=dev.exec_addr)
+      self.code_id, dev.exec_addr = dev.board.alloc(round_up(len(blob) + 256, 16), CAP_EXEC)
+      if dev.exec_addr != probe: blob = _xtensa_flat(obj.lib, dev.exec_addr)
+    except CompileError as e: raise RuntimeError(str(e)) from e  # BEAM skips a candidate on a RuntimeError
     dev.board.write(self.code_id, 0, blob)
 
   def __del__(self):
@@ -199,17 +178,18 @@ class ESP32S3Device(Compiled):
   def __init__(self, device:str=""):
     self.rpc: ESP32S3RPCClient|None = None
     if DEV.target("ESP32S3").interface != "SERIAL":
-      super().__init__(device, ESP32S3SimAllocator(self), ESP32S3SimProgram, arch="xtensa-lx7-pie")
+      super().__init__(device, HostAllocator(self), ESP32S3SimProgram, arch="xtensa-lx7-pie")
       return
     port, addr = os.environ.get("ESP32S3_PORT", ""), os.environ.get("ESP32S3_ADDR", "")
     if not (port or addr):
       raise RuntimeError("SERIAL+ESP32S3 requires ESP32S3_PORT=/dev/... or ESP32S3_ADDR=host:port")
     self.rpc = ESP32S3RPCClient(*(_open_tcp(addr) if addr else _open_serial(port, getenv("ESP32S3_BAUD", 921600))))
-    self.arch_id, self.exec_addr = self.rpc.ping()[4], 0x40380000
+    self.rpc.ping()
     self.rpc.reset()
+    self.exec_addr = 0x40380000  # where the last program's code landed: the next one is linked there first
     # board buffers in internal SRAM first with PSRAM fallback, or PSRAM only with ESP32S3_PSRAM=1
     self.data_caps = CAP_PSRAM if getenv("ESP32S3_PSRAM", 0) else CAP_DATA
-    if DEBUG >= 1: print(f"ESP32S3 RPC connected (arch_id={self.arch_id})")
+    if DEBUG >= 1: print("ESP32S3 RPC connected")
     super().__init__(device, ESP32S3RPCAllocator(self), ESP32S3RPCProgram, arch="xtensa-lx7-pie")
   @property
   def board(self) -> ESP32S3RPCClient: return unwrap(self.rpc)
