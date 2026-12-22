@@ -244,8 +244,8 @@ class TestESP32S3(unittest.TestCase):
     # Compile every rendered kernel with xtensa-esp32s3-elf-gcc when available
     if (cc:=_xtensa_gcc()) is not None:
       with tempfile.TemporaryDirectory() as td:
-        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_first, s_i16, s_f32, s_round, s_pad, s_pad_int, s_two, s_half, s_i64, s_add,
-                                 s_mask, s_odd1, s_odd3, s_symk, s_inf, s_nan, s_odd_smp)):
+        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_first, s_i16, s_f32, s_round, s_pad, s_pad_int, s_two, s_half, s_i64,
+                                 s_add, s_mask, s_odd1, s_odd3, s_symk, s_inf, s_nan, s_odd_smp)):
           p = subprocess.run([cc, "-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-", "-o", f"{td}/k{i}.o"],
                              input=src.encode(), capture_output=True)
           self.assertEqual(p.returncode, 0, f"{cc} failed:\n{p.stderr.decode()}")
