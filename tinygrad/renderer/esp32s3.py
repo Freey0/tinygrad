@@ -78,7 +78,6 @@ def _pie_qdot(op:str, dt:str, n:int, m:int, mock:bool=False) -> str:
   return _cdef(f"{op}_{dt}_{n}_{m}", f"void __esp32s3_{op}_{dt}_{n}_{m}(int *s, const void *b, int skip)",
                f'{decls} = {(m-tail)//per}; __asm__ volatile("{asm}" : {outs} : [skip]"r"(skip), [n]"r"(n) : "memory");')
 
-def _const(u:UOp) -> int|None: return int(c.val) if (c:=u.src[0] if u.op is Ops.CAST else u).op is Ops.CONST else None
 def _is_const_rng(u:UOp) -> bool: return u.op is Ops.RANGE and u.src[0].op is Ops.CONST
 def _rlen(u:UOp) -> int: return int(u.vmax) + 1
 def _const_rngs(ax:AxisType, rngs:Iterable[UOp], *excl:Iterable[UOp]) -> list[UOp]:
@@ -120,23 +119,22 @@ pm_plan = PatternMatcher([(_INT_DOT, plan_pie)])
 
 # ***** layout: both operands become whole 16-byte aligned vectors in memory, no instructions here *****
 
-_TRUE, _PAD, _LOAD = UOp.const(True), UPat.cvar().or_casted("pad"), UPat.var("buf").index(UPat.var("idx"), dtype=_I_OP)
+_TRUE, _PAD, _LOAD = UOp.const(True), UPat.cvar("pad").or_casted(), UPat.var("buf").index(UPat.var("idx"), dtype=_I_OP)
 
 def _implies(a:UOp, b:UOp) -> bool: return graph_rewrite(uop_given_valid(graph_rewrite(a, sym), b), sym) is _TRUE
 
 # sym moved what it can: these bring the gates that are left to one form, gate.where(buf[idx], pad)
 pm_gate = PatternMatcher([
   # a load reads 0 where its index is invalid
-  (UPat.var("buf").index(UPat.var("a").where(UPat.var("idx"), UPat(Ops.CONST, arg=Invalid)), dtype=_I_OP, name="x"),
-   lambda a,buf,idx,x: a.where(buf.index(idx), x.const_like(0))),
+  (UPat.var("buf").index(UPat.var("a").where(UPat.var("idx"), UPat(Ops.CONST, arg=Invalid)), dtype=_I_OP),
+   lambda a,buf,idx: a.where(buf.index(idx), UOp.const(0))),
   # the pad value is on the false side
   (UPat.var("a").where(_PAD, UPat((Ops.INDEX, Ops.WHERE), _I_OP, name="x")), lambda a,x,pad: a.logical_not().where(x, pad)),
   # where the outer gate decides the inner one, the inner one is not needed
   (UPat.var("a").where(UPat.var("b").where(UPat.var("x", _I_OP), UPat.var("y")), _PAD), lambda a,b,x,y,pad:
    a.where(x, pad) if _implies(a, b) else a.where(y, pad) if _implies(a, b.logical_not()) else None),
   # two gates with the same pad value are one gate
-  (UPat.var("a").where(UPat.var("b").where(UPat.var("x", _I_OP), UPat.cvar().or_casted("y")), _PAD), lambda a,b,x,y,pad:
-   (a & b).where(x, pad) if _const(y) == _const(pad) else None),
+  (UPat.var("a").where(UPat.var("b").where(UPat.var("x", _I_OP), _PAD), _PAD), lambda a,b,x,pad: (a & b).where(x, pad)),
 ])
 
 class LayoutCtx(NamedTuple):
@@ -151,7 +149,7 @@ def _once(ctx:LayoutCtx, n:int, dt:DType, code:tuple, *args:UOp) -> UOp:
 
 def _pad_block(ctx:LayoutCtx, gate:UOp, x:UOp, pad:UOp, buf:UOp, idx:UOp) -> UOp|None:
   # filled byte by byte
-  if (v:=unwrap(_const(pad))) != 0 and x.dtype != dtypes.int8: return None
+  if (v:=int(pad.val)) != 0 and x.dtype != dtypes.int8: return None
   block = _once(ctx, Q_HOLD_MAX * _vlen(x.dtype), x.dtype, ("fill", v, Q_HOLD_MAX * SIMD_BYTES))
   return gate.where(x, block.index(UOp.const(0, dtypes.weakint)))
 
@@ -216,13 +214,12 @@ def _vectors(x:UOp, ks:list[UOp], rows:list[UOp], tile:dict[UOp, UOp]) -> list[V
     at = first | {r: r.const_like(v) for r, v in zip(outer, vals)}
     base, g = [graph_rewrite(u.substitute(at), sym) for u in (idx, gate)]
     if base.divides(vlen) is None: return None
-    terms = list(base.split_uop(Ops.ADD))
-    key, off = (buf, frozenset(t for t in terms if _const(t) is None), g, pad), sum(_const(t) or 0 for t in terms)
+    root, off = (None, base.val) if base.op is Ops.CONST else base.pop_const()
     for o in range(0, size, vlen):
       ptr = _at(buf, base + o)
       # an INDEX is a pointer in a call's args, src[0] of the pad value is its block
       if g is not _TRUE: ptr = _ncall(("select",), g.load() if g.op is Ops.INDEX else g, ptr, unwrap(pad).src[0], dtype=x.dtype, inline=True)
-      vecs.append(Vec(key, (off + o) * x.dtype.itemsize, ptr))
+      vecs.append(Vec((buf, root, g, pad), (int(off) + o) * x.dtype.itemsize, ptr))
   return vecs
 
 def _pads_in_memory(ctx:LayoutCtx, x:UOp) -> UOp:
