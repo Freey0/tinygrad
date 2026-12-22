@@ -56,6 +56,7 @@ static void core1_worker(void *arg) {
   (void)arg;
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    __asm__ volatile("isync" ::: "memory");
     g_job.fn(g_job.args, 1);
     xTaskNotifyGive(g_c0_task);
   }
@@ -126,21 +127,6 @@ __attribute__((weak)) int tinygrad_rpc_ext(uint8_t cmd, const uint8_t *p, uint32
   return -1;
 }
 
-static void *iram_pool_alloc(uint32_t sz) {
-  uintptr_t base = (uintptr_t)g_iram_pool;
-  for (uint32_t cand = 0, next; cand + sz <= IRAM_POOL_SIZE; cand = next) {
-    next = cand;
-    for (int i = 0; i < MAX_BUFS; i++) {
-      if (!g_bufs[i].used || g_bufs[i].caps != CAP_EXEC) continue;
-      uint32_t lo = (uint32_t)((uintptr_t)g_bufs[i].ptr - base);
-      uint32_t hi = lo + g_bufs[i].size;
-      if (cand < hi && lo < cand + sz && hi > next) next = (hi + 15u) & ~15u;
-    }
-    if (next == cand) return (void *)(base + cand);
-  }
-  return NULL;
-}
-
 static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len) {
   uint32_t u[4] = {0};
   if (len >= 4) memcpy(u, p, len < 16 ? len : 16);
@@ -176,10 +162,18 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
       int slot = -1;
       for (int i = 0; i < MAX_BUFS && slot < 0; i++) if (!g_bufs[i].used) slot = i;
       if (slot < 0) { send_err(cmd, seq, 2, "full"); return; }
+      if (u[0] > 0xFFFFFFF0u) { send_err(cmd, seq, 3, "oom"); return; }
       uint32_t sz = u[0] ? ((u[0] + 15u) & ~15u) : 16u;
       uint32_t cap = (u[1] == CAP_PSRAM ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL) | MALLOC_CAP_8BIT;
-      void *ptr = (u[1] == CAP_EXEC) ? iram_pool_alloc(sz) : heap_caps_aligned_alloc(16, sz, cap);
-      if (!ptr && u[1] == CAP_DATA) ptr = heap_caps_aligned_alloc(16, sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      void *ptr = NULL;
+      if (u[1] == CAP_EXEC) {
+        int taken = 0;
+        for (int i = 0; i < MAX_BUFS; i++) if (g_bufs[i].used && g_bufs[i].caps == CAP_EXEC) taken = 1;
+        if (!taken && sz <= IRAM_POOL_SIZE) ptr = g_iram_pool;
+      } else {
+        ptr = heap_caps_aligned_alloc(16, sz, cap);
+        if (!ptr && u[1] == CAP_DATA) ptr = heap_caps_aligned_alloc(16, sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      }
       if (!ptr) { send_err(cmd, seq, 3, "oom"); return; }
       g_bufs[slot] = (rpc_buf_t){ 1, (uint8_t)u[1], sz, ptr };
       uint32_t out[2] = { (uint32_t)(slot + 1), (uint32_t)(uintptr_t)ptr };
@@ -187,17 +181,17 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
       return;
     }
     case CMD_WRITE:
-      if (len < 8 || !b || u[1] + (len - 8) > b->size) { send_err(cmd, seq, 4, "write oob"); return; }
+      if (len < 8 || !b || u[1] > b->size || (len - 8) > b->size - u[1]) { send_err(cmd, seq, 4, "write oob"); return; }
       buf_rw(b, u[1], (uint8_t *)(p + 8), len - 8, 1);
       send_frame(cmd, 0, seq, NULL, 0);
       return;
     case CMD_READ:
-      if (len < 12 || !b || u[1] + u[2] > b->size || u[2] > RPC_MAX_PAYLOAD) { send_err(cmd, seq, 4, "read oob"); return; }
+      if (len < 12 || !b || u[1] > b->size || u[2] > b->size - u[1] || u[2] > RPC_MAX_PAYLOAD) { send_err(cmd, seq, 4, "read oob"); return; }
       buf_rw(b, u[1], RPC_TX_BODY, u[2], 0);
       send_frame(cmd, 0, seq, RPC_TX_BODY, u[2]);
       return;
     case CMD_EXEC: {
-      if (len < 16 || !b || b->caps != CAP_EXEC || u[1] >= b->size || u[2] > MAX_ARGS || len < 16 + u[2] * 4) {
+      if (len < 16 || !b || b->caps != CAP_EXEC || u[1] >= b->size || u[2] > MAX_ARGS || u[3] > 2 || len < 16 + u[2] * 4) {
         send_err(cmd, seq, 5, "bad exec");
         return;
       }
@@ -208,7 +202,7 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
       (void)esp_cache_msync(b->ptr, b->size, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
 #endif
       void (*entry)(const uint32_t *, int) = (void (*)(const uint32_t *, int))((uintptr_t)b->ptr + u[1]);
-      uint32_t ncores = u[3] > 1 ? 2 : 1;
+      uint32_t ncores = u[3] == 2 ? 2 : 1;
       int64_t t0 = esp_timer_get_time();
 #ifdef TINYGRAD_HAS_SMP
       if (ncores == 2 && g_c1_task) {

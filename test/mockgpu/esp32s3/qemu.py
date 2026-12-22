@@ -1,6 +1,6 @@
 # DEV=MOCK+ESP32S3: the board is Espressif's QEMU, running the RPC firmware. Kernels take the board's whole path: the Xtensa compiler, the flat binary
 # linked at its load address, the RPC protocol and the PIE assembly
-import atexit, functools, os, pathlib, shutil, socket, subprocess, tempfile
+import atexit, functools, pathlib, shutil, socket, subprocess, tempfile
 from tinygrad.helpers import getenv, unwrap
 from tinygrad.runtime import ops_esp32s3
 
@@ -34,8 +34,9 @@ def build_firmware(out:pathlib.Path) -> pathlib.Path:
                   str(pathlib.Path(__file__).with_name("esp_idf_shim.c")), "-lgcc", "-lc", "-o", str(out / "firmware.elf")], check=True)
   return out / "firmware.elf"
 
-def start_qemu(addr:str="", timeout:float=60.0):
+def start_qemu(timeout:float=60.0):
   if (exe:=qemu()) is None: raise RuntimeError("MOCK+ESP32S3 needs Espressif's qemu-system-xtensa: idf_tools.py install qemu-xtensa")
+  sock: socket.socket|None = None
   with tempfile.TemporaryDirectory() as td, socket.create_server(("127.0.0.1", 0)) as srv:
     srv.settimeout(timeout)
     proc = subprocess.Popen([exe, "-M", "esp32s3", "-m", f"{getenv('MOCK_PSRAM_MB', 32)}M",
@@ -43,14 +44,20 @@ def start_qemu(addr:str="", timeout:float=60.0):
                              "-kernel", str(build_firmware(pathlib.Path(td)))], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE)
     atexit.register(proc.kill)
-    try: sock = srv.accept()[0]
-    except TimeoutError as e:
+    try:
+      sock = srv.accept()[0]
+      sock.settimeout(timeout)
+      # the ELF is read before the CPU runs: wait for the first answer before its directory goes away
+      sock.sendall(ops_esp32s3.rpc_pack(ops_esp32s3.CMD_PING))
+      ops_esp32s3.rpc_read(sock.recv)
+    except BaseException as e:
+      if sock is not None: sock.close()
       proc.kill()
-      raise RuntimeError(f"QEMU did not start: {proc.communicate()[1].decode()}") from e
-    sock.settimeout(timeout)
-    # the ELF is read before the CPU runs: wait for the first answer before its directory goes away
-    sock.sendall(ops_esp32s3.rpc_pack(ops_esp32s3.CMD_PING))
-    ops_esp32s3.rpc_read(sock.recv)
+      err = proc.communicate()[1].decode()
+      atexit.unregister(proc.kill)
+      if isinstance(e, TimeoutError): raise RuntimeError(f"QEMU did not start: {err}") from e
+      raise
+  assert sock is not None
   def recv(n:int) -> bytes:
     if not (ret:=sock.recv(n)): raise RuntimeError(f"QEMU ended with code {proc.wait()} (81: break, 82: exception, 83: double exception)")
     return ret
@@ -60,22 +67,3 @@ def start_qemu(addr:str="", timeout:float=60.0):
     proc.wait()
     atexit.unregister(proc.kill)
   return recv, sock.sendall, close
-
-# QEMU 9.2.2 (20260417) loads the 40-bit accumulator without its sign (ee.ld.accx.ip), the hardware does not: the sum starts at 0 here, and the
-# old value is added to its low 32 bits afterwards
-def without_accx_reload(src:str) -> str:
-  def fix(l:str) -> str:
-    if "ee.ld.accx.ip %[s],0" not in l: return l
-    l = l.replace("ee.ld.accx.ip %[s],0", "ee.zero.accx").replace(
-      "ee.st.accx.ip %[s],8", r"rur.accx_0 %[t]\nl32i %[v],%[s],0\nadd %[t],%[t],%[v]\ns32i %[t],%[s],0\naddi %[s],%[s],8")
-    return l.replace("int n =", "int t, v, n =").replace('[b]"+r"(b) :', '[b]"+r"(b), [t]"=&r"(t), [v]"=&r"(v) :')
-  return "\n".join(map(fix, src.split("\n")))
-
-class QEMUCompiler(ops_esp32s3.ESP32S3Compiler):
-  def __init__(self):
-    super().__init__()
-    if self.cachekey is not None: self.cachekey = "compile_esp32s3_qemu"  # never served to the board
-  def compile(self, src:str) -> bytes: return super().compile(without_accx_reload(src))
-
-os.environ["ESP32S3_ADDR"] = "qemu"
-ops_esp32s3.ESP32S3Compiler, ops_esp32s3._open_tcp = QEMUCompiler, start_qemu  # type: ignore[misc]

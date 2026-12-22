@@ -5,13 +5,10 @@ Full tinygrad support for Espressif **ESP32-S3** (dual-core 32-bit Xtensa LX7, s
 - **Dedicated `ESP32S3Renderer`** (`tinygrad/renderer/esp32s3.py`):
   - Compatible with `xtensa-esp32s3-elf-gcc` (GCC `vector_size`, union bitcast, ILP32-safe literals, zero `libm`, on-demand Xtensa helpers).
   - Automatic tinygrad dtype/op decomposition for unsupported hardware types (`fp8`, `bf16`, `fp16`, `int64`/`uint64`, `exp2`, `log2`, `sin`, `sqrt`, `trunc`).
-  - Native **PIE 128-bit SIMD** mapped directly onto tinygrad `TensorCore` / `WMMA`:
-    - `1x1x16` `int8 x int8 -> int32` (`ee.vmulas.s8.accx`)
-    - `1x1x8` `int16 x int16 -> int32` (`ee.vmulas.s16.accx`)
-    - Automatic 16-byte coalesced vector loads for `int8`/`int16`.
-    - What the heuristics or BEAM unroll around a `WMMA` stays in it as more rows and a longer K (`pm_merge_wmma` in `tinygrad/codegen/__init__.py`):
-      a 3x3 conv over 32 channels is one `16x1x288` `WMMA`. The renderer replaces it with calls to one assembly routine, `qdot`, that multiplies up to
-      6 vectors held in registers with every row (`_PIE` in the renderer).
+  - Native **PIE 128-bit SIMD** lowered directly before `expander` (`pre_expand_matcher` + `optimize()` in `ESP32S3Renderer`, zero GPU `TensorCore`/`WMMA` overhead):
+    - 16-wide `int8 x int8 -> int32` (`ee.vmulas.s8.accx`) and 8-wide `int16 x int16 -> int32` (`ee.vmulas.s16.accx`).
+    - Direct symbolic 16-byte slice lowering into `qld` / `qdot` / `qdotz` assembly chunks (holding up to 6 vectors in Q registers across up to 16 output rows in 64-bit ACCX slots), plus loop-invariant weight packing for short non-16B reductions (e.g. `3x3x3 = 27`) and zero-copy padded-tap handling.
+    - Generalized FPU requantization (`round.s` + `clamps`) for `int8`/`int16` arbitrary `(lo, hi)` bounds.
 
 ## 1. Kernel Inspection & QEMU Execution (No Hardware Needed)
 

@@ -904,6 +904,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if out.op is not Ops.INDEX or len(out.src)-1 != len((b:=out.src[0]).shape): return None
     offset = (sum(i*s for i,s in zip(out.src[1:], strides_for_shape(b.shape))) - rng).ssimplify()
     if not isinstance(offset, int): return None
+    # ESP32-S3 PIE SIMD ignores the low 4 address bits, so non-16B-aligned views cannot be zero-copy
+    if dev is not None and any(d.startswith("ESP32S3") for d in to_tuple(dev)) and (offset * b.element_size()) % 16 != 0: return None
     if b.op is not Ops.BITCAST: return b, offset
     osz, isz = b.element_size(), b.src[0].element_size()
     if (offset*osz) % isz or (self.numel()*osz) % isz: return b, offset
@@ -1228,11 +1230,12 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return ret if axis is None else ret.unshard(axis)
 
   @staticmethod
-  def native(code:Any, src:UOp|None=None, shape:tuple[sint, ...]|None=None, dtype:DType|None=None, fmt:bool=False) -> UOp:
+  def native(code:Any, src:UOp|None=None, shape:tuple[sint, ...]|None=None, dtype:DType|None=None, fmt:bool=False,
+             ops:int=0, read_only:bool=False) -> UOp:
     if shape is not None or dtype is not None:
       assert src is None, f"native either receives src or {dtype=} and {shape=}"
       src = UOp.param(-1, dtype or dtypes.void, shape or ())
-    return UOp(Ops.NATIVE, src=(src,) if src is not None else (), arg=NativeInfo(code, fmt))
+    return UOp(Ops.NATIVE, src=(src,) if src is not None else (), arg=NativeInfo(code, fmt, ops, read_only))
 
   def call(self, *srcs:UOp, grad_fxn:Callable|None=None,
            precompile:bool=False, precompile_backward:bool=False, inline:bool=False, hcq:HCQInfo|None=None) -> UOp:
@@ -1367,8 +1370,10 @@ class ProgramInfo:
       if u.op is Ops.PARAM: _params.append(u)
       if u.op is Ops.PARAM and u.addrspace != AddrSpace.ALU: _globals.append(u.arg.slot)
       if u.op in (Ops.STORE, Ops.LOAD) and (buf:=u.src[0].buf_uop).op is Ops.PARAM: (outs if u.op is Ops.STORE else ins).append(buf.arg.slot)
-      # a callee is opaque, its buffer args count as written
-      if u.op is Ops.CALL: outs += [s.buf_uop.arg.slot for s in u.src[1:] if s.addrspace not in (None, AddrSpace.ALU) and s.buf_uop.op is Ops.PARAM]
+      # a callee is opaque, its buffer args count as written unless marked read_only
+      if u.op is Ops.CALL:
+        (ins if u.body.op is Ops.NATIVE and u.body.arg.read_only else outs).extend(
+          s.buf_uop.arg.slot for s in u.src[1:] if s.addrspace not in (None, AddrSpace.ALU) and s.buf_uop.op is Ops.PARAM)
       if u.op is Ops.SPECIAL: (local_size if u.arg[0] == 'l' else global_size)[int(u.arg[-1])] = cast(sint, u.src[0].ssimplify())
     if not outs and not ins: outs = ins = _globals # if neither is inferred, default to all buffers
     return ProgramInfo(tuple(global_size), tuple(local_size),
@@ -1384,6 +1389,8 @@ class NativeInfo:
   # renderer specific
   code: Any
   fmt: bool = False
+  ops: int = 0
+  read_only: bool = False  # does not write any Ops.PARAM buffer arguments
 
 @dataclass(frozen=True)
 class CallInfo:

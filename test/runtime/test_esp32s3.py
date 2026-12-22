@@ -5,9 +5,9 @@ import numpy as np
 from tinygrad import Context, Device, Tensor, Variable, dtypes
 from tinygrad.codegen import to_program
 from tinygrad.engine.realize import runtime_cache
-from tinygrad.helpers import round_up
+from tinygrad.helpers import DEV, round_up
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
-from tinygrad.runtime.ops_esp32s3 import (CAP_DATA, CAP_EXEC, CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE,
+from tinygrad.runtime.ops_esp32s3 import (CAP_DATA, CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE,
                                           ESP32S3RPCClient, _xtensa_gcc, rpc_pack, rpc_read)
 
 class MockBoard:
@@ -68,8 +68,8 @@ def assert_mm(a:Tensor, b:Tensor):
 def check_wmma_operands():
   rng = np.random.default_rng(3)
   def I(*s, hi=128, dt=np.int8): return rng.integers(-hi, hi, s, dtype=dt)
-  # rows that are no multiple of 16 bytes, one at a time and unrolled together, consecutive in memory and strided
-  for k, n in [(20, 7), (24, 16), (27, 12), (80, 24), (400, 5)]:
+  # rows that are no multiple of 16 bytes, one at a time and unrolled together, consecutive in memory and strided (incl. n=1 odd m)
+  for k, n in [(16, 1), (16, 3), (16, 5), (20, 7), (24, 16), (27, 12), (80, 24), (400, 5)]:
     a, b = I(3, k), I(n, k)
     assert_mm(Tensor(a), Tensor(b).T)
     assert_mm(Tensor(a[0]), Tensor(b).T)
@@ -87,8 +87,9 @@ def check_wmma_operands():
     ref = [[(xp[None, i:i+3, j:j+3]*w).sum((1, 2, 3)) for j in range(6)] for i in range(6)]
     np.testing.assert_array_equal(conv(Tensor(x), Tensor(w).permute(0, 3, 1, 2)).numpy()[0], ref)
 
-def _has_target() -> bool: return bool(os.environ.get("ESP32S3_PORT") or os.environ.get("ESP32S3_ADDR"))
-def _target_dev() -> str: return "MOCK+ESP32S3" if os.environ.get("ESP32S3_ADDR") == "qemu" else "SERIAL+ESP32S3"
+def _is_mock() -> bool: return DEV.target("ESP32S3").interface == "MOCK"
+def _has_target() -> bool: return _is_mock() or bool(os.environ.get("ESP32S3_PORT") or os.environ.get("ESP32S3_ADDR"))
+def _target_dev() -> str: return "MOCK+ESP32S3" if _is_mock() else "SERIAL+ESP32S3"
 
 def kernel_body(src:str) -> str: return "\n".join(k.split("\nvoid ", 1)[1] for k in src.split("#ifdef TINYGRAD_ESP32S3_ENTRY") if "\nvoid " in k)
 
@@ -108,28 +109,50 @@ class TestESP32S3(unittest.TestCase):
       self.assertLess(time.perf_counter() - st, 1.0, f"pattern at {pat.location} compiles slowly")
 
   def test_beam_samples_outer_loop(self):
-    # BEAM times an ESP32-S3 candidate on 1/8 of its outermost output loop and scales the time by the loop's n/m
-    from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
+    # BEAM shrinks the outermost output loop when total loop work exceeds max_work, and scales the time by n/m
     from tinygrad.codegen.opt.postrange import Scheduler
     from tinygrad.codegen.opt.search import _sample_outer_loop
-    from tinygrad.uop.ops import Ops
+    from tinygrad.uop.ops import Ops, AxisType
     with Context(DEV="NULL:ESP32S3"):
       ren = Device["NULL"].renderer
-      self.assertEqual(ren.beam_loop_div, 8)
       t = E(1, 12, 20, 16).permute(0, 3, 1, 2).pad(((0, 0), (0, 0), (1, 1), (1, 1)), value=-110)
       ast = t.conv2d(E(8, 16, 3, 3), dtype=dtypes.int32).schedule_linear().src[0].body
-      oast = hand_coded_optimizations(Scheduler(ast, ren)).get_optimized_ast(name_override="test")
-      sampled, factor = _sample_outer_loop(oast, 8)
-      from tinygrad.uop.ops import AxisType
+      oast = ren.optimize(Scheduler(ast, ren)).get_optimized_ast(name_override="test")
+      sampled, factor = _sample_outer_loop(oast, 65536)
       reduced = {r.arg for u in oast.toposort() if u.op is Ops.REDUCE for r in u.src[1:]}
       before, after = ({r.arg: r.src[0].arg for r in a.toposort() if r.op is Ops.RANGE} for a in (oast, sampled))
       changed = [k for k in before if before[k] != after[k]]
       self.assertEqual(len(changed), 1)
       self.assertNotIn(changed[0], reduced)
       self.assertEqual(changed[0], min(k for k in before if k not in reduced and k[0] in (AxisType.WEAK, AxisType.LOOP) and before[k] > 1))
-      self.assertEqual((after[changed[0]], factor), (max(1, before[changed[0]] // 8), before[changed[0]] / after[changed[0]]))
+      self.assertEqual(factor, before[changed[0]] / after[changed[0]])
+      self.assertGreater(factor, 1.0)
       self.assertIn("ee.vmulas.s8.accx", to_program(sampled, ren).src[2].arg)
-      self.assertEqual(_sample_outer_loop(oast, 1), (oast, 1.0))
+      self.assertEqual(_sample_outer_loop(oast, 0), (oast, 1.0))
+      # Triangular/dependent outer loops must reject OptOps.SWAP and must not be shrunk by _sample_outer_loop
+      from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
+      from tinygrad.uop.ops import KernelInfo, UOp
+      i, p_out, p_in = UOp.range(8, 0, AxisType.WEAK), UOp.param(0, dtypes.float32, 64), UOp.param(1, dtypes.float32, 64)
+      j = UOp.range(i + 1, 1, AxisType.WEAK)
+      tri_ast = UOp.sink(p_out.index(i * 8 + j).store(p_in.index(i * 8 + j)).end(i, j), arg=KernelInfo(name="tri"))
+      with self.assertRaises(KernelOptError): Scheduler(tri_ast, ren).apply_opt(Opt(OptOps.SWAP, 0, 1))
+      k_rect = UOp.range(8, 1, AxisType.WEAK)
+      rect_ast = UOp.sink(p_out.index(i * 8 + k_rect).store(p_in.index(i * 8 + k_rect)).end(i, k_rect), arg=KernelInfo(name="rect"))
+      Scheduler(rect_ast, ren).apply_opt(Opt(OptOps.SWAP, 0, 1))
+      s_tri, f_tri = _sample_outer_loop(tri_ast, 4)
+      self.assertIs(s_tri, tri_ast)
+      self.assertEqual(f_tri, 1.0)
+      # Multi-output kernel with bare scalar STORE must not split into dual-core GLOBAL(2)
+      r0 = UOp.range(65536, 0, AxisType.WEAK)
+      mo_ast = UOp.sink(UOp.param(0, dtypes.float32, 65536).index(r0).store(UOp.param(2, dtypes.float32, 65536).index(r0) + 1.0).end(r0),
+                        UOp.param(1, dtypes.float32, 1).index(UOp.const(0, dtypes.weakint)).store(UOp.const(1.0, dtypes.float32)),
+                        arg=KernelInfo(name="mo"))
+      self.assertNotIn("__gidx0", to_program(mo_ast, ren).src[2].arg)
+    # BEAM cache suffix isolates MOCK vs hardware and 1c vs 2c
+    from tinygrad.helpers import Target
+    self.assertEqual(ESP32S3Renderer(Target("ESP32S3", "ESP32S3", "xtensa-lx7-pie")).suffix, "2c")
+    self.assertEqual(ESP32S3Renderer(Target("ESP32S3", "ESP32S3", "xtensa-lx7-pie,1c")).suffix, "1c")
+    self.assertEqual(ESP32S3Renderer(Target("ESP32S3", "ESP32S3", "xtensa-lx7-pie", interface="MOCK")).suffix, "MOCK_2c")
 
   def test_codegen_pie_freestanding_and_gcc(self):
     with Context(DEV="NULL:ESP32S3"):
@@ -153,6 +176,13 @@ class TestESP32S3(unittest.TestCase):
       s_half = self._render(E(16, dt=dtypes.half) * 2.0 + 1.0)
       s_i64 = self._render(E(8, dt=dtypes.int64) + E(8, dt=dtypes.int64))
       s_add = self._render(E(16, dt=dtypes.float) + E(16, dt=dtypes.float))
+      # Regressions: bool-buffer gate loads memory; n=1 odd m emits exact loads; symbolic K & inf/nan clamp don't crash
+      s_mask = self._render(E(4, 1, dt=dtypes.bool).where(E(4, 32), 0).matmul(E(8, 32).T, dtype=dtypes.int32))
+      s_odd1 = self._render(E(16).matmul(E(16), dtype=dtypes.int32))
+      s_odd3 = self._render(E(4, 16).matmul(E(3, 16).T, dtype=dtypes.int32))
+      s_symk = self._render(E(4, 32)[:, :Variable("k", 1, 32).bind(16)].matmul(E(32, 8)[:Variable("k", 1, 32).bind(16), :], dtype=dtypes.int32))
+      s_inf = self._render(x.round().add(float("inf")).clip(-128.0, 127.0).cast(dtypes.int8))
+      s_nan = self._render(x.round().clip(float("nan"), 127.0).cast(dtypes.int8))
     # helpers are emitted strictly on demand; simple elementwise kernels have zero prelude and stay single-core
     self.assertNotIn("__esp32s3_", s_add)
     self.assertNotIn("__gidx0", s_add)
@@ -162,11 +192,11 @@ class TestESP32S3(unittest.TestCase):
     b_i8, b_i16, b_f32, b_round, b_pad, b_chain = map(kernel_body, (s_i8, s_i16, s_f32, s_round, s_pad, s_chain))
     self.assertIn("__esp32s3_qdotz_s8_2_1(", b_i8)
     # a GEMV's 16 outputs share the vector: at most 6 of its 16-byte vectors are held in q registers for 16 rows of the matrix, whose sums stay in
-    # 64-bit slots over the K loop, or for PW+GAP over the K and spatial loops. A single dot product is one row
-    for tok in ("__esp32s3_zero(buf0, 8);", "__esp32s3_qld_0_6(", "__esp32s3_qdot_s8_6_16(buf0+0, "): self.assertIn(tok, kernel_body(s_gemv))
+    # 64-bit ACCX slots over the K loop, or for PW+GAP over the K and spatial loops. A single dot product is one row
+    for tok in ("__esp32s3_zero(buf0, 8);", "__esp32s3_qld_0_6(", "__esp32s3_qdot_s8_6_16((buf0+0), "): self.assertIn(tok, kernel_body(s_gemv))
     self.assertIn("__esp32s3_qdotz_s8_2_12(", kernel_body(s_fc32))
-    self.assertIn("__esp32s3_qdot_s8_2_16(buf0+0, ", kernel_body(s_pw_gap))
-    for tok in ("__esp32s3_zero(buf0, 1);", "__esp32s3_qdot_s8_6_1(buf0+0, "): self.assertIn(tok, kernel_body(s_dot))
+    self.assertIn("__esp32s3_qdot_s8_2_16((buf0+0), ", kernel_body(s_pw_gap))
+    for tok in ("__esp32s3_zero(buf0, 1);", "__esp32s3_qdot_s8_6_1((buf0+0), "): self.assertIn(tok, kernel_body(s_dot))
     self.assertIn("__esp32s3_qdotz_s16_3_1(", b_i16)
     # trunc() is decomposed in UOp IR (no C prelude helper, no libm)
     self.assertNotIn("__esp32s3_truncf", s_f32)
@@ -175,19 +205,29 @@ class TestESP32S3(unittest.TestCase):
     self.assertIn("__esp32s3_qdot_s8_2_1(", b_pad)
     # every padded tap (the edge rows and columns too) is a pointer to the input or to a block of the pad value, never a per-lane select
     self.assertNotIn("((signed char)(-110)):", b_pad)
-    for b in (b_pad, b_chain): self.assertRegex(b, r"__esp32s3_fill\(buf1, -110, 96\);[^$]* : \(const void\*\)\(buf1\)\)\);")
+    for b in (b_pad, b_chain): self.assertRegex(b, r"__esp32s3_fill\((buf\d+), -110, 96\);[^$]* : \(const void\*\)\(\1\)\);")
     self.assertIn("ee.vmulas.s8.accx.ld.ip", s_chain)
     self.assertEqual((b_chain.count("__esp32s3_qdotz_s8_6_8("), b_chain.count("__esp32s3_qdot_s8_6_8("), b_chain.count("__esp32s3_qld_")), (1, 2, 9))
-    self.assertEqual(kernel_body(s_first).count("__esp32s3_pack(buf2, data2_864, 32, 27, 32);"), 1)
+    self.assertEqual(len(__import__("re").findall(r"__esp32s3_pack\(buf\d+, data2_864, 32, 27, 32\);", kernel_body(s_first))), 1)
     self.assertIn("__esp32s3_qdotz_s8_2_16(", kernel_body(s_first))
     # a matmul's columns are gathered value by value, and no int16 rows share registers: not unrolled for 16 outputs, the code would not fit
     for s_strided in (s_i8, s_i16): self.assertEqual(kernel_body(s_strided).count("__esp32s3_qdot"), 1)
+    # bool-buffer gate loads from memory instead of testing pointer truthiness
+    self.assertRegex(kernel_body(s_mask), r"\*\(data\d+_\d+\+[^)]+\)")
+    # n=1 m=1 uses single load without q1 preload; n=1 m=3 uses tail=3 (0 loop iters + 2 preloads + 1 tail load = 3 exact loads, zero OOB)
+    self.assertIn("__esp32s3_qdotz_s8_1_1(", s_odd1)
+    self.assertNotIn("q1,", s_odd1)
+    self.assertIn("__esp32s3_qdotz_s8_1_3(", s_odd3)
+    self.assertIn("int n = 0;", s_odd3)
+    self.assertEqual(s_odd3.split("1:", 1)[1].count(".ld."), 1)
+    self.assertNotIn("__esp32s3_rint_", s_inf + s_nan)
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
       self.assertNotIn(bad, s_i8 + s_f32)
     # Compile every rendered kernel with xtensa-esp32s3-elf-gcc when available
     if (cc:=_xtensa_gcc()) is not None:
       with tempfile.TemporaryDirectory() as td:
-        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_first, s_i16, s_f32, s_round, s_pad, s_half, s_i64, s_add)):
+        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_first, s_i16, s_f32, s_round, s_pad, s_half, s_i64, s_add,
+                                 s_mask, s_odd1, s_odd3, s_symk, s_inf, s_nan)):
           p = subprocess.run([cc, "-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-", "-o", f"{td}/k{i}.o"],
                              input=src.encode(), capture_output=True)
           self.assertEqual(p.returncode, 0, f"{cc} failed:\n{p.stderr.decode()}")
@@ -250,7 +290,20 @@ class TestESP32S3(unittest.TestCase):
         xp = np.pad(cx.astype(np.int32), ((0, 0), (1, 1), (1, 1), (0, 0)), constant_values=pv)
         ref = np.array([[[np.einsum("abc,oabc->o", xp[0, i:i+3, j:j+3], cw.astype(np.int32)) for j in range(0, w, st)] for i in range(0, h, st)]])
         np.testing.assert_array_equal(got, ref)
-      assert_mm(Tensor(rng.integers(-64, 64, (35,), dtype=np.int8))[1:33], Tensor(rng.integers(-64, 64, (16, 32), dtype=np.int8)).T)
+      u_x = rng.integers(-64, 64, (35,), dtype=np.int8)
+      u_w = rng.integers(-64, 64, (16, 32), dtype=np.int8)
+      assert_mm(Tensor(u_x)[1:33], Tensor(u_w).T)
+      assert_mm(Tensor(u_x).realize()[1:33].contiguous(), Tensor(u_w).T)
+      # Bool-buffer gated PIE operand
+      mb = np.array([[True], [False], [True], [False]])
+      ma, mw = rng.integers(-64, 64, (4, 32), dtype=np.int8), rng.integers(-64, 64, (8, 32), dtype=np.int8)
+      np.testing.assert_array_equal(Tensor(mb).where(Tensor(ma), 0).matmul(Tensor(mw).T, dtype=dtypes.int32).numpy(),
+                                    np.where(mb, ma, 0).astype(np.int32) @ mw.T.astype(np.int32))
+      # Symbolic Variable K on int8 matmul
+      vk = Variable("vk", 1, 32).bind(16)
+      sa, sb = rng.integers(-64, 64, (4, 32), dtype=np.int8), rng.integers(-64, 64, (32, 8), dtype=np.int8)
+      np.testing.assert_array_equal(Tensor(sa).realize()[:, :vk].matmul(Tensor(sb).realize()[:vk, :], dtype=dtypes.int32).numpy(),
+                                    sa[:, :16].astype(np.int32) @ sb[:16, :].astype(np.int32))
 
       # Emulated half / bf16 / fp8 / int64 + symbolic Variable
       np.testing.assert_allclose((Tensor([1.5, -2.25, 0.0, 4.0], dtype=dtypes.half) * 3.0 - 0.5).float().numpy(), [4.0, -7.25, -0.5, 11.5], atol=1e-2)
@@ -271,9 +324,13 @@ class TestESP32S3(unittest.TestCase):
       # 2) Multi-layer INT8 PIE model (#ifndef deduplication of PIE helpers + 16-byte alignment trap)
       wa, wb = Tensor(rng.integers(-32, 32, (32, 16), dtype=np.int8)).realize(), Tensor(rng.integers(-32, 32, (16, 16), dtype=np.int8)).realize()
       def i8net(x:Tensor): return (x.matmul(wa, dtype=dtypes.int32) // 64).clip(-128, 127).cast(dtypes.int8).matmul(wb, dtype=dtypes.int32)
+      # 3) Dual-core INT8 matmul (static zero-malloc FreeRTOS worker + uniform uintptr_t wrapper, no per-statement structs)
+      wc = Tensor(rng.integers(-32, 32, (16, 64), dtype=np.int8)).realize()
+      def i8smp(x:Tensor): return x.matmul(wc.T, dtype=dtypes.int32)
       cases = [
         ("esp_mlp", mlp, rng.standard_normal((2, 16)).astype(np.float32), np.float32, "esp_mlp_arena"),
         ("esp_i8", i8net, rng.integers(-64, 64, (4, 32), dtype=np.int8), np.int32, "ee.vmulas.s8.accx"),
+        ("esp_smp", i8smp, rng.integers(-64, 64, (64, 64), dtype=np.int8), np.int32, "xTaskCreateStaticPinnedToCore"),
       ]
       for name, fn, x_test, out_dt, check_tok in cases:
         y_ref = fn(Tensor(x_test)).numpy()
@@ -282,6 +339,8 @@ class TestESP32S3(unittest.TestCase):
           src_txt = info["source"].read_text()
           self.assertIn(check_tok, src_txt)
           self.assertIn("static __attribute__((noinline)) void ", src_txt)
+          self.assertNotIn("xTaskCreatePinnedToCore(", src_txt)
+          self.assertNotIn("_tg_c0_t", src_txt)
           self.assertEqual("must be 16-byte aligned" in info["header"].read_text(), x_test.dtype == np.int8)
           self.assertEqual("__builtin_trap();" in src_txt, x_test.dtype == np.int8)
           if name == "esp_mlp":
@@ -289,49 +348,73 @@ class TestESP32S3(unittest.TestCase):
             self.assertGreater(sp["psram_arena_bytes"], 0)
             self.assertLessEqual(sp["sram_arena_bytes"], 64)
             self.assertIn("esp_mlp_psram_arena", sp["source"].read_text())
+            sp0 = export_esp32s3_component(fn, Tensor(np.zeros_like(x_test)), out_dir=td, model_name=name, sram_budget=0)
+            self.assertEqual(sp0["sram_arena_bytes"], 0)
+            self.assertGreater(sp0["psram_arena_bytes"], 0)
             info = export_esp32s3_component(fn, Tensor(np.zeros_like(x_test)), out_dir=td, model_name=name)
           if (xt:=_xtensa_gcc()) is not None:
             px = subprocess.run([xt, "-c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-Wall", "-Wno-unused-variable",
                                  "-I", td, str(info["source"]), "-o", str(pathlib.Path(td) / f"{name}.o")], capture_output=True)
             self.assertEqual(px.returncode, 0, px.stderr.decode())
+            if name == "esp_smp":
+              # Also verify the ESP_PLATFORM static FreeRTOS worker (with StaticSemaphore_t) compiles cleanly under -Wall -Werror
+              (pathlib.Path(td) / "freertos").mkdir(exist_ok=True)
+              (pathlib.Path(td) / "esp_attr.h").write_text("#define EXT_RAM_BSS_ATTR\n")
+              (pathlib.Path(td) / "freertos/FreeRTOS.h").write_text(
+                "#include <stdint.h>\ntypedef uint8_t StackType_t; typedef int BaseType_t; typedef unsigned UBaseType_t;\n"
+                "typedef struct { int d; } StaticTask_t; typedef struct { int d; } StaticSemaphore_t;\n"
+                "typedef void *TaskHandle_t; typedef void *SemaphoreHandle_t; typedef void (*TaskFunction_t)(void *);\n"
+                "#define pdTRUE 1\n#define portMAX_DELAY 0xFFFFFFFFu\nBaseType_t xPortGetCoreID(void);\n")
+              (pathlib.Path(td) / "freertos/semphr.h").write_text(
+                "SemaphoreHandle_t xSemaphoreCreateBinaryStatic(StaticSemaphore_t *);\n"
+                "BaseType_t xSemaphoreGive(SemaphoreHandle_t); BaseType_t xSemaphoreTake(SemaphoreHandle_t, uint32_t);\n")
+              (pathlib.Path(td) / "freertos/task.h").write_text(
+                "uint32_t ulTaskNotifyTake(BaseType_t, uint32_t); BaseType_t xTaskNotifyGive(TaskHandle_t);\n"
+                "UBaseType_t uxTaskPriorityGet(TaskHandle_t);\n"
+                "TaskHandle_t xTaskCreateStaticPinnedToCore(TaskFunction_t, const char *, uint32_t, void *, UBaseType_t, "
+                "StackType_t *, StaticTask_t *, BaseType_t);\n")
+              ps = subprocess.run([xt, "-c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-DESP_PLATFORM", "-Wall", "-Werror",
+                                   "-Wno-unused-variable", "-I", td, str(info["source"]), "-o", str(pathlib.Path(td) / f"{name}_idf.o")],
+                                  capture_output=True)
+              self.assertEqual(ps.returncode, 0, ps.stderr.decode())
           if _has_target() and (xt:=_xtensa_gcc()) is not None:
             # Compile & run the real Xtensa AOT component on QEMU or board (.text in IRAM, .rodata/.bss in DRAM)
-            from tinygrad.runtime.ops_esp32s3 import _run
+            from tinygrad.runtime.ops_esp32s3 import _run, xtensa_link
             inc = f'#include "{name}.h"'
             src_aot = (f'#undef TINYGRAD_ESP32S3_ENTRY\n{src_txt.replace(inc, info["header"].read_text())}\n'
                        f'__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) '
                        f'{{ (void)gidx0; {name}_forward((const void*)(unsigned int)a[0], (void*)(unsigned int)a[1]); }}\n')
-            if os.environ.get("ESP32S3_ADDR") == "qemu":
-              from test.mockgpu.esp32s3.qemu import without_accx_reload
-              src_aot = without_accx_reload(src_aot)
             with open_esp32s3(_target_dev()):
               dev = Device["ESP32S3"]
               rpc = dev.rpc
               assert rpc is not None
-              _run([xt, "-x", "c", "-O2", "-c", "-ffreestanding", "-nostdlib", "-mlongcalls", "-", "-o", f"{td}/aot.o"], src_aot)
-              cid, caddr = rpc.alloc(16384, CAP_EXEC)
+              obj = _run([xt, "-x", "c", "-O2", "-c", "-ffreestanding", "-nostdlib", "-mlongcalls", "-", "-o", f"{td}/aot.o"], src_aot)
+              dev.loaded.clear()
               did, daddr = rpc.alloc(max(round_up(info["flash_weight_bytes"] + info["sram_arena_bytes"] + 1024, 16), 16), CAP_DATA)
-              pathlib.Path(f"{td}/aot.ld").write_text(
-                f"ENTRY(__tiny_entry)\nSECTIONS {{ . = 0x{caddr:08x}; .text : {{ *(.literal*) *(.text.entry) *(.text*) }} "
-                f". = 0x{daddr:08x}; .data : {{ *(.rodata*) *(.data*) *(.bss*) *(COMMON) }} /DISCARD/ : {{ *(.comment) *(.xt*) }} }}\n")
-              elf = _run([xt, "-nostdlib", f"-T{td}/aot.ld", "-Wl,--gc-sections", f"{td}/aot.o", "-lgcc", "-o", f"{td}/aot.elf"])
-              oc = xt.rsplit("gcc", 1)[0] + "objcopy"
-              tbin = _run([oc, "-O", "binary", "-j", ".text", f"{td}/aot.elf", f"{td}/t.bin"])
-              dbin = _run([oc, "-O", "binary", "-j", ".data", f"{td}/aot.elf", f"{td}/d.bin"])
-              rpc.write(cid, 0, tbin)
+              tbin, entry_off, dbin = xtensa_link(obj, dev.iram_base, daddr)
+              rpc.write(dev.iram_id, 0, tbin)
               if dbin: rpc.write(did, 0, dbin)
               xin_id, xin_addr = rpc.alloc(max(round_up(x_test.nbytes, 16), 16), CAP_DATA)
               yout_id, yout_addr = rpc.alloc(max(round_up(y_ref.nbytes, 16), 16), CAP_DATA)
               rpc.write(xin_id, 0, x_test.tobytes())
-              entry_off = struct.unpack_from("<I", elf, 24)[0] - caddr
-              st, _ = struct.unpack("<iQ", rpc.call(CMD_EXEC, struct.pack("<6I", cid, entry_off, 2, 0, xin_addr, yout_addr)))
+              st, _ = struct.unpack("<iQ", rpc.call(CMD_EXEC, struct.pack("<6I", dev.iram_id, entry_off, 2, 0, xin_addr, yout_addr)))
               self.assertEqual(st, 0)
               y_out = np.frombuffer(rpc.read(yout_id, 0, y_ref.nbytes), dtype=out_dt).reshape(y_ref.shape)
               np.testing.assert_allclose(y_out, y_ref, rtol=1e-4, atol=1e-4)
-              if x_test.dtype == np.int8 and os.environ.get("ESP32S3_ADDR") == "qemu":
+              if x_test.dtype == np.int8 and _is_mock():
                 # Unaligned int8 pointer must trap inside real Xtensa QEMU (exit code 81/82)
                 with self.assertRaisesRegex(RuntimeError, "QEMU ended with code"):
-                  rpc.call(CMD_EXEC, struct.pack("<6I", cid, entry_off, 2, 0, xin_addr + 4, yout_addr))
+                  rpc.call(CMD_EXEC, struct.pack("<6I", dev.iram_id, entry_off, 2, 0, xin_addr + 4, yout_addr))
+
+      # Identity and unused-input AOT exports must not raise KeyError and must compile cleanly
+      with tempfile.TemporaryDirectory() as td:
+        edge_cases = [("esp_id", lambda x: x, (Tensor.zeros(16),)), ("esp_unused", lambda x, y: x + 1.0, (Tensor.zeros(16), Tensor.zeros(8)))]
+        for nm, fn_edge, inps in edge_cases:
+          ei = export_esp32s3_component(fn_edge, *inps, out_dir=td, model_name=nm)
+          if (xt:=_xtensa_gcc()) is not None:
+            pe = subprocess.run([xt, "-c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-Wall", "-Werror",
+                                 "-Wno-unused-variable", "-I", td, str(ei["source"]), "-o", str(pathlib.Path(td) / f"{nm}.o")], capture_output=True)
+            self.assertEqual(pe.returncode, 0, pe.stderr.decode())
 
   def test_rpc_codec_wire_protocol_and_xtensa_wrapper(self):
     # Frame sync past UART noise + CRC error check
@@ -364,6 +447,19 @@ class TestESP32S3(unittest.TestCase):
       with self.assertRaisesRegex(RuntimeError, "ESP32S3 RPC error"): cli.read(bid, 0, 16)
     finally: board.stop()
 
+    # xtensa_link separates both .rodata and .bss into .data on pass 1 and pass 2
+    if (xt:=_xtensa_gcc()) is not None:
+      from tinygrad.runtime.ops_esp32s3 import _run, xtensa_link
+      with tempfile.TemporaryDirectory() as td:
+        obj = _run([xt, "-x", "c", "-O2", "-c", "-ffreestanding", "-nostdlib", "-mlongcalls", "-", "-o", f"{td}/ro.o"],
+                   'static const unsigned char tbl[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};\n'
+                   'static int bss_acc[8];\n'
+                   '__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int g) {\n'
+                   '  ((int*)(unsigned int)a[0])[0] = tbl[g & 15] + bss_acc[g & 7]; bss_acc[g & 7]++;\n}\n')
+      t1, _, d1 = xtensa_link(obj, 0x40380000)
+      t2, _, d2 = xtensa_link(obj, 0x40380000, 0x3FC80000)
+      self.assertTrue(len(t1) > 0 and len(t2) > 0 and len(d1) >= 48 and len(d2) <= round_up(len(d1), 16))
+
     # DEV=SERIAL+ESP32S3 keeps tensors in the board's buffers (running kernels needs the board itself, see bench_yolo_espnn.py)
     board = MockBoard()
     try:
@@ -394,6 +490,11 @@ class TestESP32S3(unittest.TestCase):
       rq = np.array([-500.0, -128.6, -127.5, -0.5, 0.5, 126.5, 127.4, 500.0], dtype=np.float32)
       np.testing.assert_array_equal(Tensor(rq).round().add(-10).clip(-128, 127).cast(dtypes.int8).numpy(),
                                     np.clip(np.round(rq) - 10, -128, 127).astype(np.int8))
+      np.testing.assert_array_equal(Tensor(rq).round().add(5).clip(0, 127).cast(dtypes.int8).numpy(),
+                                    np.clip(np.round(rq) + 5, 0, 127).astype(np.int8))
+      rq16 = np.array([-40000.0, -32768.4, -0.5, 0.5, 32767.4, 40000.0], dtype=np.float32)
+      np.testing.assert_array_equal(Tensor(rq16).round().clip(-32768, 32767).cast(dtypes.int16).numpy(),
+                                    np.clip(np.round(rq16), -32768, 32767).astype(np.int16))
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_board_code_memory(self):

@@ -34,13 +34,17 @@ def rpc_read(read_fn:Callable[[int], bytes]) -> tuple[int, int, int, bytes]:
 def _open_serial(port:str, baud:int, timeout:float=10.0):
   import termios as T
   fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-  attrs = T.tcgetattr(fd)
-  attrs[0] = attrs[1] = attrs[3] = 0
-  attrs[2] = (attrs[2] & ~(T.CSIZE | T.PARENB | T.CSTOPB)) | T.CS8 | T.CREAD | T.CLOCAL
-  attrs[6][T.VMIN], attrs[6][T.VTIME] = 0, 0
-  if (bc:=getattr(T, f"B{baud}", None)) is not None: attrs[4] = attrs[5] = bc
-  T.tcsetattr(fd, T.TCSANOW, attrs)
-  T.tcflush(fd, T.TCIOFLUSH)
+  try:
+    attrs = T.tcgetattr(fd)
+    attrs[0] = attrs[1] = attrs[3] = 0
+    attrs[2] = (attrs[2] & ~(T.CSIZE | T.PARENB | T.CSTOPB)) | T.CS8 | T.CREAD | T.CLOCAL
+    attrs[6][T.VMIN], attrs[6][T.VTIME] = 0, 0
+    if (bc:=getattr(T, f"B{baud}", None)) is not None: attrs[4] = attrs[5] = bc
+    T.tcsetattr(fd, T.TCSANOW, attrs)
+    T.tcflush(fd, T.TCIOFLUSH)
+  except BaseException:
+    os.close(fd)
+    raise
   def read(n:int) -> bytes: return os.read(fd, n) if select.select([fd], [], [], timeout)[0] else b""
   def write(data:bytes):
     mv = memoryview(data)
@@ -91,16 +95,30 @@ def _run(cmd:list[str], src:str|None=None) -> bytes:
   if p.returncode: raise CompileError(f"ESP32S3 {pathlib.Path(cmd[0]).name} failed:\n{p.stderr.decode()}")
   return pathlib.Path(cmd[-1]).read_bytes()
 
+def _elf32_sections(elf:bytes, nobits:bool=False) -> tuple[int, dict[str, bytes]]:
+  e_entry, _, e_shoff = struct.unpack_from("<III", elf, 24)
+  e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", elf, 46)
+  shs = [struct.unpack_from("<10I", elf, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+  strtab = shs[e_shstrndx][4]
+  secs: dict[str, bytes] = {}
+  for sh_name, sh_type, _, _, sh_off, sh_size, *_ in shs:
+    if sh_size and (sh_type == 1 or (nobits and sh_type == 8)):
+      name = elf[strtab + sh_name:elf.index(b"\0", strtab + sh_name)].decode()
+      secs[name] = elf[sh_off:sh_off + sh_size] if sh_type == 1 else b"\0" * sh_size
+  return e_entry, secs
+
 @functools.lru_cache(maxsize=64)
-def _xtensa_flat(obj:bytes, addr:int) -> tuple[bytes, int]:
+def xtensa_link(obj:bytes, text_addr:int, data_addr:int=0) -> tuple[bytes, int, bytes]:
+  """Link an Xtensa .o at text_addr (and optional DRAM data_addr for .rodata/.data/.bss) without objcopy."""
   gcc = unwrap(_xtensa_gcc())
+  data_sec = (f". = 0x{data_addr:08x}; " if data_addr else ". = ALIGN(16); ") + ".data : { *(.rodata*) *(.data*) *(.bss*) *(COMMON) }"
   with tempfile.TemporaryDirectory() as td:
     pathlib.Path(f"{td}/k.o").write_bytes(obj)
-    pathlib.Path(f"{td}/k.ld").write_text(f"ENTRY(__tiny_entry)\nSECTIONS {{ . = 0x{addr:08x}; .text : {{ *(.literal*) *(.text.entry) *(.text*) "
-                                          "*(.rodata*) } /DISCARD/ : { *(.comment) *(.xtensa.info) *(.xt.*) } }\n")
+    pathlib.Path(f"{td}/k.ld").write_text(f"ENTRY(__tiny_entry)\nSECTIONS {{ . = 0x{text_addr:08x}; .text : {{ *(.literal*) *(.text.entry) "
+                                          f"*(.text*) }} {data_sec} /DISCARD/ : {{ *(.comment) *(.xtensa.info) *(.xt.*) }} }}\n")
     elf = _run([gcc, "-nostdlib", f"-T{td}/k.ld", "-Wl,--gc-sections", f"{td}/k.o", "-lgcc", "-o", f"{td}/k.elf"])
-    entry_off = struct.unpack_from("<I", elf, 24)[0] - addr
-    return _run([gcc.rsplit("gcc", 1)[0] + "objcopy", "-O", "binary", f"{td}/k.elf", f"{td}/k.bin"]), entry_off
+  entry, secs = _elf32_sections(elf, nobits=True)
+  return secs.get(".text", b""), entry - text_addr, secs.get(".data", b"")
 
 class ESP32S3Compiler(Compiler):
   def __init__(self): super().__init__("compile_esp32s3_xtensa")
@@ -123,45 +141,101 @@ class ESP32S3RPCAllocator(Allocator['ESP32S3Device']):
 class ESP32S3RPCProgram(Program['ESP32S3Device']):
   def __init__(self, dev:'ESP32S3Device', obj:TinyELF, links:dict[str, Program['ESP32S3Device']]):
     self.dev, self.signature, self.lib = dev, obj.signature, obj.lib
+    self.entry_off = 0
 
   def _load(self):
-    rpc, loaded, probe = unwrap(self.dev.rpc), self.dev.loaded, self.dev.exec_addr
+    rpc, loaded = unwrap(self.dev.rpc), self.dev.loaded
+    est = min(self.dev.iram_size, round_up(sum(len(v) for v in _elf32_sections(self.lib)[1].values()) + 2048, 16))
     try:
-      blob, self.entry_off = _xtensa_flat(self.lib, probe)
       while True:
-        try: self.code_id, self.dev.exec_addr = rpc.alloc(round_up(len(blob) + 256, 16), CAP_EXEC)
-        except RuntimeError:
-          # the code memory is full: the program that ran the longest ago leaves it, and is loaded again when it runs
-          if not loaded: raise
-          rpc.free(loaded.pop(next(iter(loaded))))
-        else: break
-      if self.dev.exec_addr != probe: blob, self.entry_off = _xtensa_flat(self.lib, self.dev.exec_addr)
-      rpc.write(self.code_id, 0, blob)
+        off, gap = self.dev._iram_gap(est)
+        if off is None:
+          if not loaded: raise RuntimeError(f"ESP32S3 kernel too large for {self.dev.iram_size} B IRAM pool")
+          _, _, old_ro = loaded.pop(next(iter(loaded)))
+          if old_ro is not None: rpc.free(old_ro)
+          continue
+        text, entry_off, rodata = xtensa_link(self.lib, self.dev.iram_base + off)
+        ro_id: int|None = None
+        try:
+          if rodata:
+            # Keep .rodata/.data/.bss in DRAM so non-32-bit loads/stores never hit IRAM
+            ro_sz = max(round_up(len(rodata), 16), 16)
+            ro_id, ro_addr = rpc.alloc(ro_sz, CAP_DATA)
+            text, entry_off, rodata = xtensa_link(self.lib, self.dev.iram_base + off, ro_addr)
+            if len(rodata) > ro_sz: raise RuntimeError(f"ESP32S3 .data grew after relocation ({len(rodata)} > {ro_sz})")
+            rpc.write(ro_id, 0, rodata)
+          need = max(round_up(len(text), 16), 16)
+          if need <= gap:
+            rpc.write(self.dev.iram_id, off, text)
+            self.entry_off = off + entry_off
+            loaded[self] = (off, need, ro_id)
+            return
+        except BaseException:
+          if ro_id is not None:
+            with contextlib.suppress(Exception): rpc.free(ro_id)
+          raise
+        if ro_id is not None: rpc.free(ro_id)
+        est = need
     except CompileError as e: raise RuntimeError(str(e)) from e
 
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), wait:bool=False, **kw) -> float|None:
-    if self.dev.loaded.pop(self, None) is None: self._load()
-    self.dev.loaded[self] = self.code_id
+    if (entry:=self.dev.loaded.pop(self, None)) is None: self._load()
+    else: self.dev.loaded[self] = entry
     kargs = [struct.unpack("<I", struct.pack(f"<{unwrap(dt.fmt)}", x).ljust(4, b"\0")[:4])[0] if a is AddrSpace.ALU else x.addr
              for x, (_, a, dt, _) in zip(args, self.signature)]
-    resp = unwrap(self.dev.rpc).call(CMD_EXEC, struct.pack(f"<4I{len(kargs)}I", self.code_id, self.entry_off, len(kargs), global_size[0], *kargs))
+    resp = unwrap(self.dev.rpc).call(CMD_EXEC, struct.pack(f"<4I{len(kargs)}I", self.dev.iram_id, self.entry_off, len(kargs), global_size[0], *kargs))
     st, us = struct.unpack("<iQ", resp)
     if st != 0: raise RuntimeError(f"ESP32S3 kernel exec failed: {st}")
     return (us / 1e6) if wait else None
 
-class ESP32S3Device(Compiled):
-  renderers = [ESP32S3Renderer]
-  def __init__(self, device:str=""):
+class SERIALIface:
+  count = 1
+  def __init__(self, dev:'ESP32S3Device', device_id:int):
     port, addr = os.environ.get("ESP32S3_PORT", ""), os.environ.get("ESP32S3_ADDR", "")
     if not (port or addr): raise RuntimeError("ESP32S3 requires DEV=MOCK+ESP32S3 (QEMU) or ESP32S3_PORT=/dev/... / ESP32S3_ADDR=host:port")
-    self.rpc: ESP32S3RPCClient|None = ESP32S3RPCClient(*(_open_tcp(addr) if addr else _open_serial(port, 921600)))
-    self.rpc.ping()
-    self.rpc.reset()
-    self.exec_addr, self.loaded = 0x40380000, dict[ESP32S3RPCProgram, int]()
+    self.transport = _open_serial(port, 921600) if port else _open_tcp(addr)
+
+class TCPIface:
+  count = 1
+  def __init__(self, dev:'ESP32S3Device', device_id:int):
+    if not (addr:=os.environ.get("ESP32S3_ADDR", "")): raise RuntimeError("set ESP32S3_ADDR=host:port")
+    self.transport = _open_tcp(addr)
+
+class MOCKIface:
+  count = 1
+  def __init__(self, dev:'ESP32S3Device', device_id:int):
+    from test.mockgpu.esp32s3.qemu import start_qemu
+    self.transport = start_qemu()
+
+class ESP32S3Device(Compiled):
+  ifaces = [SERIALIface, TCPIface, MOCKIface]
+  renderers = [ESP32S3Renderer]
+  def __init__(self, device:str=""):
+    self.iface = self._select_iface(device)
+    self.rpc: ESP32S3RPCClient|None = ESP32S3RPCClient(*self.iface.transport)
+    try:
+      self.rpc.reset()
+      _, _, _, self.iram_size, _, _ = self.rpc.ping()
+      self.iram_id, self.iram_base = self.rpc.alloc(self.iram_size, CAP_EXEC)
+    except BaseException:
+      self.rpc.close()
+      self.rpc = None
+      raise
+    self.loaded: dict[ESP32S3RPCProgram, tuple[int, int, int|None]] = {}
     self.data_caps = CAP_PSRAM if getenv("ESP32S3_PSRAM", 0) else CAP_DATA
     self.sram_max = getenv("ESP32S3_SRAM_MAX", 0)
-    cores = max(1, min(2, getenv("ESP32S3_CORES", 2)))
+    t = DEV.target("ESP32S3")
+    cores = max(1, min(2, t.get("cores", getenv("ESP32S3_CORES", 2))))
     super().__init__(device, ESP32S3RPCAllocator(self), ESP32S3RPCProgram, arch="xtensa-lx7-pie" if cores == 2 else f"xtensa-lx7-pie,{cores}c")
+
+  def _iram_gap(self, need:int) -> tuple[int|None, int]:
+    """First-fit free interval [off, off+gap) in the host-managed IRAM pool with gap >= need."""
+    occ = sorted((off, off + sz) for off, sz, _ in self.loaded.values())
+    cur = 0
+    for lo, hi in [*occ, (self.iram_size, self.iram_size)]:
+      if lo - cur >= need: return cur, lo - cur
+      cur = max(cur, hi)
+    return None, 0
 
   def synchronize(self, timeout:int|None=None): pass
 
@@ -171,5 +245,3 @@ class ESP32S3Device(Compiled):
     rpc, self.rpc = self.rpc, None
     with contextlib.suppress(Exception): rpc.reset()
     rpc.close()
-
-if DEV.target("ESP32S3").interface == "MOCK": import test.mockgpu.esp32s3.qemu  # noqa: F401  # pylint: disable=unused-import

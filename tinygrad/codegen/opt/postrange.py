@@ -159,7 +159,10 @@ class Scheduler:
       else:
         ends = [s.src[1:] for s in self.ast.src if s.op is Ops.END]
         check(rng is not altrng and rng.axis_type == altrng.axis_type == AxisType.WEAK and not ({rng, altrng} & self.reduce_ranges)
-              and bool(ends) and all(rng in e and altrng in e for e in ends) and not any(u.op is Ops.STAGE for u in self.ast.backward_slice),
+              and bool(ends) and len(ends) == len(self.ast.src) and all(rng in e and altrng in e for e in ends)
+              and not any(u.op is Ops.STAGE for u in self.ast.backward_slice)
+              and not rng.src[0].ranges and not altrng.src[0].ranges
+              and not any(rng in r.src[0].ranges or altrng in r.src[0].ranges for r in self.rngs),
               "swap only for outer loops")
       self.ast = self.ast.substitute({rng:rng.replace(arg=(rng.axis_type, *altrng.axis_id)),
                                       altrng:altrng.replace(arg=(altrng.axis_type, *rng.axis_id))},
@@ -172,10 +175,10 @@ class Scheduler:
 
   def _apply_tc_opt(self, use_tensor_cores:int, axis:int, tc_select:int, opt_level:int) -> None|list[UOp]:
     if not (reduceops := self.reduceops): raise KernelOptError("no reduce ops for TensorCore")
-    for reduceop in (reduceops if opt_level >= 1 else reduceops[:1]):
-      if reduceop.arg[0] is not Ops.ADD: continue
+    reduceop = reduceops[0]
+    if reduceop.arg[0] is Ops.ADD:
       mul = reduceop.src[0] if reduceop.src[0].op is not Ops.CAST else reduceop.src[0].src[0]
-      if mul.op is not Ops.MUL: continue
+      if mul.op is not Ops.MUL: return None
       in0, in1 = mul.src
       for tc in self.ren.tensor_cores if tc_select == -1 else [self.ren.tensor_cores[tc_select]]:
         if self.ren.target.device in ("CUDA", "NV") and tc.dtype_in == dtypes.float and not ALLOW_TF32: continue
@@ -184,11 +187,9 @@ class Scheduler:
           in0_ranges = sorted([u for u in in0.ranges if u not in in1.ranges], key=lambda x: x.arg, reverse=True)
           in1_ranges = sorted([u for u in in1.ranges if u not in in0.ranges], key=lambda x: x.arg, reverse=True)
           red_ranges = sorted(reduceop.src[1:], key=lambda x: x.arg, reverse=True)
-          if tc.dims[1] == 1: in0_ranges = [u for u in in0_ranges if u not in self.reduce_ranges] or [UOp.const(0, dtypes.int)]
-          if tc.dims[0] == 1: in1_ranges = [u for u in in1_ranges if u not in self.reduce_ranges] or [UOp.const(0, dtypes.int)]
           if DEBUG >= 3:
-            print(f"TC({axis}): {[(x.axis_id,x.vmax+1) for x in in0_ranges if x.op is Ops.RANGE]}",
-                              f"{[(x.axis_id,x.vmax+1) for x in in1_ranges if x.op is Ops.RANGE]} {[(x.axis_id,x.vmax+1) for x in red_ranges]}")
+            print(f"TC({axis}): {[(x.axis_id,x.vmax+1) for x in in0_ranges]}",
+                              f"{[(x.axis_id,x.vmax+1) for x in in1_ranges]} {[(x.axis_id,x.vmax+1) for x in red_ranges]}")
           if not len(in0_ranges) or not len(in1_ranges) or not len(red_ranges): continue
 
           # pick ranges
@@ -265,5 +266,5 @@ def apply_opts(ast:UOp, ren:Renderer, beam:int=0) -> UOp:
     from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
     # NOTE: hand_coded_optimizations doesn't support multiblock opts yet
     if not any(u.op is Ops.STAGE for u in ast.backward_slice):
-      k = hand_coded_optimizations(k)
+      k = ren.optimize(k) or hand_coded_optimizations(k)
   return k.get_optimized_ast(name_override=ki.name if ki.name != "test" else None)

@@ -45,15 +45,21 @@ def _time_program(prg:UOp, var_vals:dict[str, int], args:list[UOp], early_stop:f
     if early_stop is not None and early_stop < min(tms): break
   return tms
 
-def _sample_outer_loop(ast:UOp, div:int) -> tuple[UOp, float]:
-  # where the global axes are loops in the kernel (no launch dims to shrink, see get_test_global_size), time the first 1/div of the
-  # outermost output loop and scale the time back up
-  if div <= 1: return ast, 1.0
+def _sample_outer_loop(ast:UOp, max_work:int) -> tuple[UOp, float]:
+  # where global axes are loops in the kernel (no launch dims to shrink, see get_test_global_size), shrink the outermost
+  # output loop when total loop work exceeds max_work and scale the measured time back up
+  if max_work <= 0 or not ast.src or not all(s.op is Ops.END for s in ast.src): return ast, 1.0
+  all_rngs = [r for r in ast.backward_slice if r.op is Ops.RANGE and r.src[0].op is Ops.CONST and r.src[0].arg > 1]
+  ends = [s.src[1:] for s in ast.src]
+  total = max((prod(r.src[0].arg for r in s.backward_slice if r.op is Ops.RANGE and r.src[0].op is Ops.CONST and r.src[0].arg > 1)
+               for s in ast.src), default=0)
   reduced = {r for u in ast.backward_slice if u.op is Ops.REDUCE for r in u.src[1:]}
-  loops = [r for r in ast.backward_slice if r.op is Ops.RANGE and r not in reduced and r.arg[0] in (AxisType.WEAK, AxisType.LOOP)
-           and r.src[0].op is Ops.CONST and r.src[0].arg > 1]
-  if (r:=min(loops, key=lambda r: r.arg, default=None)) is None: return ast, 1.0
-  return ast.substitute({r: r.replace(src=(r.src[0].replace(arg=(m:=max(1, (n:=r.src[0].arg) // div))), *r.src[1:]))}), n / m
+  dep = {d for r in ast.backward_slice if r.op is Ops.RANGE for d in r.src[0].ranges}
+  loops = [r for r in all_rngs if r not in reduced and r not in dep and r.arg[0] in (AxisType.WEAK, AxisType.LOOP) and all(r in e for e in ends)]
+  if total <= max_work or (r:=min(loops, key=lambda r: r.arg, default=None)) is None: return ast, 1.0
+  n = r.src[0].arg
+  m = max(2 if n > 2 else 1, min(n - 1, n * max_work // total))
+  return ast.substitute({r: r.replace(src=(r.src[0].replace(arg=m), *r.src[1:]))}), n / m
 
 class TimeoutException(Exception): pass
 def timeout_handler(signum, frame):
@@ -92,8 +98,10 @@ def _try_compile(x:tuple[int,Scheduler,int]) -> tuple[int, tuple[UOp, float, flo
 
 # get dictionary of all possible actions
 def get_kernel_actions(s:Scheduler, include_0=True, max_up:int|None=None) -> dict[int, Scheduler]:
-  acted, max_up, max_lcl = {0:s} if include_0 else {}, getenv("BEAM_UPCAST_MAX", 256) if max_up is None else max_up, getenv("BEAM_LOCAL_MAX", 1024)
-  for i,a in enumerate(actions):
+  acted, max_lcl = {0:s} if include_0 else {}, getenv("BEAM_LOCAL_MAX", 1024)
+  if max_up is None: max_up = getenv("BEAM_UPCAST_MAX", 4096 if s.ren.pre_expand_matcher.patterns else 256)
+  extra = [] if s.ren.has_local else [Opt(op=OptOps.SPLIT, axis=axis, arg=(amt, AxisType.UPCAST)) for amt in [8, 16] for axis in range(10)]
+  for i,a in enumerate(actions + extra):
     if a.axis is not None and a.op is not OptOps.TC:
       if (a.axis >= s.shape_len) or (a.op is OptOps.SPLIT and isinstance(arg:=a.arg, tuple) and s.full_shape[a.axis] == arg[0]
                                      and replace(a, arg=(0,)+arg[1:]) in actions): continue
@@ -138,13 +146,13 @@ def beam_search(s:Scheduler, amt:int, allow_test_size=True):
     for i,p in params.items():
       args[i] = UOp.const(var_vals[p.expr], p.dtype) if p.addrspace is AddrSpace.ALU else UOp.new_buffer(s.ren.target.device, p.max_numel(), p.dtype)
     exiting, st = False, time.perf_counter()
-    loop_div = getenv("BEAM_LOOP_DIV", s.ren.beam_loop_div) if allow_test_size else 1
+    max_work = getenv("BEAM_MAX_LOOP_WORK", 65536 if s.ren.target.device == "ESP32S3" else 0) if allow_test_size else 0
     dev = Device[s.ren.target.device]
     while not exiting:
       candidates: list[Scheduler] = flatten([get_kernel_actions(si, include_0=False).values() for si,_ in beam])
       timed: list[tuple[Scheduler, float]] = []
       least_compute_ops = math.inf
-      for i, proc in ((map if pool is None else pool.imap_unordered)(_try_compile, ((i, c, loop_div) for i, c in enumerate(candidates)))):
+      for i, proc in ((map if pool is None else pool.imap_unordered)(_try_compile, ((i, c, max_work) for i, c in enumerate(candidates)))):
         if proc is None: continue
         prg, compile_et, factor = proc
         if (lib:=prg.src[3].arg) in seen_libs: continue

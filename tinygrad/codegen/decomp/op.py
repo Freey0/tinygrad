@@ -128,10 +128,11 @@ def trunc_f(x:UOp) -> UOp|None:
   if x.dtype not in (dtypes.float16, dtypes.float32, dtypes.float64): return None
   eb, mb = dtypes.finfo(x.dtype)
   udt, idt = {16: (dtypes.uint16, dtypes.int16), 32: (dtypes.uint32, dtypes.int32), 64: (dtypes.uint64, dtypes.int64)}[x.dtype.bitsize]
-  u, sign, mant, ones = x.bitcast(udt), 1 << (x.dtype.bitsize - 1), (1 << mb) - 1, (1 << x.dtype.bitsize) - 1
-  e = ((u >> mb) & ((1 << eb) - 1)).cast(idt) - ((1 << (eb - 1)) - 1)
-  sh = (e < 0).where(0, (e < mb).where(e, 0)).cast(udt)
-  mask = (e < 0).where(u.const_like(sign), (u.const_like(mant) >> sh) ^ u.const_like(ones))
-  return (e < mb).where(u & mask, u).bitcast(x.dtype)
+  u, z_i, mb_i = x.bitcast(udt), UOp.cconst(0, idt), UOp.cconst(mb, idt)
+  sign, mant, ones = UOp.cconst(1 << (x.dtype.bitsize - 1), udt), UOp.cconst((1 << mb) - 1, udt), UOp.cconst((1 << x.dtype.bitsize) - 1, udt)
+  e = ((u >> UOp.cconst(mb, udt)) & UOp.cconst((1 << eb) - 1, udt)).cast(idt) + UOp.cconst(-((1 << (eb - 1)) - 1), idt)
+  sh = (e < z_i).where(z_i, (e < mb_i).where(e, z_i)).cast(udt)
+  mask = (e < z_i).where(sign, (mant >> sh) ^ ones)
+  return (e < mb_i).where(u & mask, u).bitcast(x.dtype)
 
 pm_trunc_decomp = PatternMatcher([(UPat(Ops.TRUNC, src=(UPat.var("x"),)), trunc_f)])

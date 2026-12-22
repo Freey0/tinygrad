@@ -101,6 +101,8 @@ class Estimates:
         flops += (mults * (2 if u.op is Ops.MULACC else 1)) * u.max_numel()
       elif u.op is Ops.WMMA and u not in excluded:
         flops += 2 * prod(u.arg[0]) // u.arg[2] * mults
+      elif u.op is Ops.CALL and u.body.op is Ops.NATIVE and u.body.arg.ops:
+        flops += u.body.arg.ops * mults
     return Estimates(flops, lds, sum(mem.values())).simplify()
 
 class Renderer:
@@ -109,19 +111,15 @@ class Renderer:
   inline_prefix: str|None = None
   # TODO: make this generic with a list of supported types
   supports_float4: bool = True
-  vec_widths: dict[DType, tuple[int, ...]] = {}  # vector load widths, stores of these dtypes stay scalar
   has_local: bool = True
   has_shared: bool = True
   # NOTE: these two should be in (x,y,z) order to match the max_sizes argument in get_grouped_dims
   global_max: tuple[int, ...]|None = (0x8FFFFFFF,) * (3) # TODO: Ops.SPECIAL int32 indexes right now
   local_max: tuple[int, ...]|None = (0x8FFFFFFF,) * (3) # TODO: Ops.SPECIAL int32 indexes right now
   global_prod_max: tuple[int, ...]|None = None
-  # BEAM times candidates on the first 1/beam_loop_div of their outermost output loop (for global axes that are loops in the kernel)
-  beam_loop_div: int = 1
   shared_max: int = 32768
-  cache_tile_bytes: int = 0
-  tc_tile: tuple[int, int]|None = None
   tensor_cores: list[TensorCore] = []
+  pre_expand_matcher: PatternMatcher = PatternMatcher([])
   extra_matcher: PatternMatcher = PatternMatcher([])
   packed_args: bool = False
   code_for_op: dict[Ops, Callable] = {}
@@ -130,6 +128,7 @@ class Renderer:
 
   def __init__(self, target:Target): self.target = target
   def __reduce__(self): return self.__class__, (self.target,)
+  def optimize(self, k): return None
   def render(self, uops:list[UOp]) -> str: raise NotImplementedError("needs a renderer")
   def asm(self, prg:UOp) -> bytes: raise NotImplementedError("needs an assembler")
   def supported_dtypes(self) -> set[DType]:

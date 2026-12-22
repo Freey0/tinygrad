@@ -119,6 +119,7 @@ def main():
   lk = pathlib.Path(__file__).parent / "espnn_bench/dependencies.lock"
   ver = m.group(1) if lk.exists() and (m := re.search(r"espressif/esp-nn:.*?version: ([\w.\-]+)", lk.read_text(), re.S)) else "?"
   _, sram, psram, iram, _, mhz = rpc.ping()
+  iram = iram or Device[dev].iram_size
   layers = yolov8_conv_layers(args.variant, args.imgsz)
   uniq = Counter(layers)
   todo = [(L, n) for L, n in uniq.items() if re.search(args.only, layer_info(L)[3])]
