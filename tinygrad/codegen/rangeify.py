@@ -184,6 +184,37 @@ def remove_invariant_axes(ind, st, x):
   varying = [r if r in x.ranges else UOp.const(0) for r in st.src[1:]]
   return x.stage(*varying, arg=st.arg).index(*[sr if sr.op is Ops.CONST else ir for ir,sr in zip(ind.src[1:], varying)])
 
+# a removable STAGE is not visible outside, so its dtype and the order of its axes are free
+
+def stage_narrow(ind:UOp, st:UOp, c:UOp, x:UOp) -> UOp|None:
+  if st.arg is None or not st.arg.removable or not can_lossless_cast(x.dtype, c.dtype): return None
+  return x.stage(*st.src[1:], arg=st.arg).index(*ind.src[1:]).cast(c.dtype)
+
+def axis_order(ind:UOp, rngs:list[UOp]) -> list[UOp]:
+  # the rngs that an INDEX has, outermost first: by dimension, then by stride
+  pos: dict[UOp, tuple[int, int]] = {}
+  for i,s in enumerate(ind.src[1:]):
+    for t,c in [t.pop_const(Ops.MUL) for t in s.get_idx().split_uop(Ops.ADD)]:
+      for r in rngs:
+        if r in t.ranges: pos[r] = min(pos.get(r, (i, 0)), (i, -abs(int(c))))
+  return sorted(pos, key=lambda r: pos[r])
+
+def stage_in_read_order(ind:UOp, st:UOp, x:UOp) -> UOp|None:
+  # the axes get the order they have in what the STAGE reads, if one INDEX has all of them and the others agree
+  if st.arg is None or not st.arg.removable: return None
+  rngs = [r for r in st.src[1:] if r.op is Ops.RANGE]
+  reads = [axis_order(u, rngs) for u in x.toposort(gate=lambda u: u.op is not Ops.STAGE and not kernel_boundary(u)) if u.op is Ops.INDEX]
+  if len(order:=max(reads, key=len, default=[])) != len(rngs) or order == rngs or len(set(order)) != len(rngs): return None
+  if any(read != [r for r in order if r in read] for read in reads): return None
+  new = iter(order)
+  perm = [st.src.index(next(new)) if r.op is Ops.RANGE else i for i,r in enumerate(st.src[1:], 1)]
+  return x.stage(*[st.src[i] for i in perm], arg=st.arg).index(*[ind.src[i] for i in perm])
+
+pm_stage_storage = PatternMatcher([
+  (UPat.var("x").cast(name="c").stage(name="st", allow_any_len=True).index(name="ind", allow_any_len=True), stage_narrow),
+  (UPat.var("x").stage(name="st", allow_any_len=True).index(name="ind", allow_any_len=True), stage_in_read_order),
+])
+
 pm_simplify_graph = PatternMatcher([
   (UPat.var("x").stage(name="st", allow_any_len=True).index(name="ind", allow_any_len=True), remove_invariant_axes),
   (UPat(Ops.RESHAPE, src=(UPat(GroupOp.Defines, name="x"), UPat(Ops.STACK, src=()))), lambda x: x),
@@ -200,6 +231,7 @@ def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_push_ranges, bottom_up=True, name="push ranges")
   tsink = graph_rewrite(tsink, pm_simplify_graph+pm_views+symbolic+pm_reduce_simplify, name="simplify graph")
 
+  tsink = graph_rewrite(tsink, pm_stage_storage, name="stage storage")
   tsink = graph_rewrite(tsink, pm_count_buffers, ctx={}, walk=True, name="count buffers")
   tsink = graph_rewrite(tsink, pm_stage_to_store+pm_views+pm_push_ranges, ctx=next(UOp.unique_num), bottom_up=True, name="stage to store")
   tsink = graph_rewrite(tsink, pm_split_kernels, bottom_up=True, name="split kernels")

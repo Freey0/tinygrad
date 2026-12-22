@@ -1364,6 +1364,16 @@ class TestSchedule(unittest.TestCase):
       linear, _ = check_schedule((y.reshape(8, 1) * Tensor.empty(8, 32, dtype=dtypes.int32)).sum(1), 2)
       self.assertEqual(linear.src[0].src[1].dtype, stored)
 
+  def test_stage_storage(self):
+    # four NHWC buffers are concatenated and read as NCHW int32: what is stored between is int8 in the order of the buffers
+    xs = [Tensor.empty(4, 6, 8, dtype=dtypes.int8) for _ in range(4)]
+    y = Tensor.cat(*xs, dim=2).permute(2, 0, 1).unsqueeze(0).int().conv2d(Tensor.empty(4, 32, 1, 1, dtype=dtypes.int8))
+    linear, _ = check_schedule(y, 2)
+    self.assertEqual(linear.src[0].src[1].dtype, dtypes.int8)
+    store = next(u for u in linear.src[0].body.toposort() if u.op is Ops.STORE)
+    # the channels are the innermost axis: the index is ..+channel
+    self.assertEqual([int(t.src[0].val) for t in store.src[0].src[1].split_uop(Ops.ADD) if t.op is Ops.RANGE], [8*4])
+
   def test_softmax_backward(self):
     Tensor.manual_seed(0)
     x = Tensor.randn(4, 12, 64, 64).realize()

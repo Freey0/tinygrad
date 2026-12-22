@@ -113,3 +113,4 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | the source of a widening cast is stored, not its result: int8 between two layers, not int32 | 12.0 | - | 817.5 | - | 0 |
 | the cast to int32 goes outside the pad: conv(x.int(), padding=1) uses the vector multiply-add | 12.0 | 770.0 | 664.0 | 19796.6 | 0 |
 | the exporter stores the weights in the order in which their kernel reads them, if that lets it use the vector multiply-add | 12.0 | 770.4 | 521.2 | 2538.7 | 0 |
+| the scheduler's own buffers: narrow also behind a pool or a concat, and in the axis order of what they read (NHWC stays NHWC) | 12.0 | 770.4 | 472.1 | 2054.4 | 0 |
