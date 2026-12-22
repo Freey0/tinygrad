@@ -83,11 +83,10 @@ class ESP32S3RPCClient:
 
 # ***** Compilers *****
 
-def _find_cc(env_var:str, *names:str) -> str|None:  # also finds ESP-IDF's newest Xtensa toolchain
-  esp = [str(p) for n in names for p in sorted(pathlib.Path.home().glob(f".espressif/tools/xtensa-esp-elf/*/xtensa-esp-elf/bin/{n}"))[-1:]]
-  return getenv(env_var, "") or next((p for n in names if (p:=shutil.which(n))), None) or next(iter(esp), None)
 @functools.cache
-def _xtensa_gcc() -> str|None: return _find_cc("ESP32S3_XTENSA_CC", "xtensa-esp32s3-elf-gcc", "xtensa-esp-elf-gcc")
+def _xtensa_gcc() -> str|None:  # on PATH (ESP-IDF's export.sh), else ESP-IDF's newest installed toolchain
+  esp = sorted(pathlib.Path.home().glob(".espressif/tools/xtensa-esp-elf/*/xtensa-esp-elf/bin/xtensa-esp32s3-elf-gcc"))
+  return shutil.which("xtensa-esp32s3-elf-gcc") or (str(esp[-1]) if esp else None)
 
 def _run(cmd:list[str], src:str|None=None) -> bytes:  # a compiler that writes cmd[-1]
   if (p:=subprocess.run(cmd, input=None if src is None else src.encode(), capture_output=True)).returncode:
@@ -95,7 +94,7 @@ def _run(cmd:list[str], src:str|None=None) -> bytes:  # a compiler that writes c
   return pathlib.Path(cmd[-1]).read_bytes()
 
 def _xtensa_obj(src:str) -> bytes:  # with __tiny_entry, the start of a flat binary for the RPC board
-  if (gcc:=_xtensa_gcc()) is None: raise CompileError("xtensa-esp32s3-elf-gcc not found: set ESP32S3_XTENSA_CC or install ESP-IDF")
+  if (gcc:=_xtensa_gcc()) is None: raise CompileError("xtensa-esp32s3-elf-gcc not found: install ESP-IDF")
   with tempfile.TemporaryDirectory() as td:
     return _run([gcc, "-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-DTINYGRAD_ESP32S3_ENTRY", "-", "-o", f"{td}/k.o"], src)
 
@@ -110,7 +109,7 @@ def _xtensa_flat(obj:bytes, addr:int) -> bytes:  # obj linked to run at addr, as
     return _run([gcc.rsplit("gcc", 1)[0] + "objcopy", "-O", "binary", f"{td}/k.elf", f"{td}/k.bin"])
 
 def _host_lib(src:str) -> bytes:
-  if (cc:=_find_cc("ESP32S3_CC", "clang", "cc", "gcc")) is None: raise CompileError("no host C compiler: set ESP32S3_CC")
+  if (cc:=next(filter(None, map(shutil.which, ("clang", "cc", "gcc"))), None)) is None: raise CompileError("no host C compiler")
   with tempfile.TemporaryDirectory() as td:
     return _run([cc, "-x", "c", "-O2", "-fPIC", "-shared", "-Wall", "-Wno-unused-variable", "-", "-o", f"{td}/k.so"], src)
 
@@ -183,7 +182,7 @@ class ESP32S3Device(Compiled):
     port, addr = os.environ.get("ESP32S3_PORT", ""), os.environ.get("ESP32S3_ADDR", "")
     if not (port or addr):
       raise RuntimeError("SERIAL+ESP32S3 requires ESP32S3_PORT=/dev/... or ESP32S3_ADDR=host:port")
-    self.rpc = ESP32S3RPCClient(*(_open_tcp(addr) if addr else _open_serial(port, getenv("ESP32S3_BAUD", 921600))))
+    self.rpc = ESP32S3RPCClient(*(_open_tcp(addr) if addr else _open_serial(port, 921600)))
     self.rpc.ping()
     self.rpc.reset()
     self.exec_addr = 0x40380000  # where the last program's code landed: the next one is linked there first

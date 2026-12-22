@@ -919,9 +919,6 @@ class ESP32S3Renderer(ClangRenderer):
     vec = self._render_dtype(dt, count, AddrSpace.REG)
     return f"typedef {self.render_dtype(dt)} {vec} __attribute__((aligned({dt.itemsize}), vector_size({dt.itemsize*count})));"
 
-  def render_index(self, x:UOp, buf:UOp, idx:UOp):
-    return self[buf] if (buf.addrspace == AddrSpace.ALU or buf.op is Ops.CALL) and buf.max_numel() == 1 else super().render_index(x, buf, idx)
-
   def _render(self, uops:list[UOp]): return super()._render(_pie_rewrite(uops, self.render_type) if any(u.op is Ops.WMMA for u in uops) else uops)
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
