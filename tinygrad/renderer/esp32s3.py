@@ -821,7 +821,11 @@ def _opt_simd_axis(ctx, r:UOp, a:UOp, b:UOp):
   if vec_ok and a.dtype == dtypes.int8:
     m = _INT_DOT.match(tk.reduceops[r_idx], {})[0]
     own_a, own_b = [_const_rngs(AxisType.WEAK, m[x].ranges, m[y].ranges, tk.reduce_ranges) for x, y in ("ab", "ba")]
-    if (own:=own_b or own_a) and (d:=_factor(_rlen(own[-1]), OUT_TILE)) > 1:
+    # not the pixels of a padded input: each has other gates, so all of their windows would be copied value by value
+    uops = tk.reduceops[r_idx].toposort()
+    gates = [u.src[0] for u in uops if u.op is Ops.WHERE] + [u.src[1].get_valid() for u in uops if u.op is Ops.INDEX]
+    own = [u for u in own_b or own_a if not any(u in g.ranges for g in gates)]
+    if own and (d:=_factor(_rlen(own[-1]), OUT_TILE)) > 1:
       tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(own[-1]), (d, AxisType.UPCAST)))
   tk = _tile_dcache(tk)
   return tk if pm_plan.rewrite(tk.reduceops[r_idx]) is not None else None

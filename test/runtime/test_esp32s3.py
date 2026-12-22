@@ -364,6 +364,16 @@ class TestESP32S3(unittest.TestCase):
         self.assertEqual(stats["num_kernels"], kernels)
         for i in range(2 if fn is with_values else 1): self.assertIn(f"((void*)output{i},", src)
 
+  def test_aot_export_padded_single_channel(self):
+    # every vector of a padded input is read or it is zeros: the windows are not copied value by value, also if there are no output channels to unroll
+    from extra.esp32s3.export_esp32s3 import export_esp32s3
+    with Context(DEV="CPU"):
+      w = Tensor(np.random.default_rng(7).integers(-32, 32, (1, 32, 5, 5), dtype=np.int8)).realize()
+      def f(x:Tensor): return x.int().permute(0, 3, 1, 2).conv2d(w, padding=2)
+      _, src, _ = export_esp32s3(f, Tensor(np.zeros((1, 16, 16, 32), dtype=np.int8)))
+    self.assertIn("? (const void*)", src)
+    self.assertNotIn("?*(data1", src)
+
   def test_aot_export_compile_and_run(self):
     from extra.esp32s3.export_esp32s3 import export_esp32s3_component
     rng = np.random.default_rng(123)

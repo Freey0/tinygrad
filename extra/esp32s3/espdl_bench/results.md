@@ -121,3 +121,4 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | the table of an activation is done in the kernel of the conv before it, one buffer less; the arena is packed in the best of four orders | **3.9** | **84.6** | **95.3** | **792.2** | 14 |
 | the input of a transposed conv is stored as it is, not with zeros between its values: yolo11n_seg fits, 5769.1 ms (ESP-DL 4980.2) | **3.9** | **84.6** | **95.3** | **792.2** | 14 |
 | data times data (attention): a factor that is read again and again is stored for 16 lanes first, like weights; yolo11n 640 3179.2 (3890.4), pose 3680.0 and 3679.7 (4361.2, 4420.3), seg 4673.6 (4980.2) | **3.9** | **84.6** | **95.3** | **772.3** | 18 |
+| a padded conv with one output channel does not copy its windows value by value: pedestrian_detect 104.6 (107.6) | **3.9** | **84.6** | **95.3** | **772.3** | 19 |
