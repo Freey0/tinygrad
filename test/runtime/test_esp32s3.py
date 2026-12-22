@@ -209,10 +209,11 @@ class TestESP32S3(unittest.TestCase):
     self.assertIn("__esp32s3_qdot_s8_2_1(", b_pad)
     # every padded tap (the edge rows and columns too) is a pointer to the input or to a block of the pad value, never a per-lane select
     self.assertNotIn("((signed char)(-110)):", b_pad)
-    for b in (b_pad, b_chain): self.assertRegex(b, r"__esp32s3_fill\((buf\d+), -110, 96\);[^$]* : \(const void\*\)\(\1\)\);")
+    for b in (b_pad, b_chain):
+      self.assertRegex(b, r"< 96; (\w+)\+\+\) \{\n *\*\((buf\d+)\+\1\) = \(\(signed char\)\(-110\)\);[^$]* : \(const void\*\)\(\2\)\);")
     self.assertIn("ee.vmulas.s8.accx.ld.ip", s_chain)
     self.assertEqual((b_chain.count("__esp32s3_qdotz_s8_6_8("), b_chain.count("__esp32s3_qdot_s8_6_8("), b_chain.count("__esp32s3_qld_")), (1, 2, 9))
-    self.assertEqual(len(__import__("re").findall(r"__esp32s3_pack\(buf\d+, data2_864, 32, 27, 32\);", kernel_body(s_first))), 1)
+    self.assertEqual(len(__import__("re").findall(r"\(\w+<27\)\?\*\(data2_864\+", kernel_body(s_first))), 1)
     self.assertIn("__esp32s3_qdotz_s8_2_16(", kernel_body(s_first))
     # a matmul's columns are gathered value by value, and no int16 rows share registers: not unrolled for 16 outputs, the code would not fit
     for s_strided in (s_i8, s_i16): self.assertEqual(kernel_body(s_strided).count("__esp32s3_qdot"), 1)
@@ -312,6 +313,10 @@ class TestESP32S3(unittest.TestCase):
                          (Tensor(mb).where(p0, Tensor(mc).where(Tensor(ma), p1)), np.where(mb, p0, np.where(mc, ma, p1)))]:
           np.testing.assert_array_equal(got.cast(dtypes.int8).matmul(Tensor(mw).T, dtype=dtypes.int32).numpy(),
                                         ref.astype(np.int32) @ mw.T.astype(np.int32))
+      # int16 operands with a pad value whose two bytes differ
+      pa, pw = rng.integers(-3000, 3000, (30, 32), dtype=np.int16), rng.integers(-3000, 3000, (12, 32), dtype=np.int16)
+      np.testing.assert_array_equal(Tensor(pa).pad(((1, 1), (0, 0)), value=300).matmul(Tensor(pw).T, dtype=dtypes.int32).numpy(),
+                                    np.pad(pa.astype(np.int32), ((1, 1), (0, 0)), constant_values=300) @ pw.T.astype(np.int32))
       # a choice between two buffers is not a gate with a pad value
       ca, cb, cw = [rng.integers(-64, 64, sh, dtype=np.int8) for sh in ((40, 64), (40, 64), (12, 64))]
       cm = np.arange(40).reshape(40, 1) % 3 == 0
@@ -512,7 +517,7 @@ class TestESP32S3(unittest.TestCase):
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_board_pie_asm_smoke(self):
-    # Exercises the real Xtensa inline assembly primitives on hardware or QEMU (qld/qdot/qdotz, fill, pack, round.s/clamps, trunc)
+    # Exercises the real Xtensa inline assembly primitives on hardware or QEMU (qld/qdot/qdotz, zero, round.s/clamps, trunc)
     rng = np.random.default_rng(42)
     with open_esp32s3(_target_dev()):
       check_wmma_operands()

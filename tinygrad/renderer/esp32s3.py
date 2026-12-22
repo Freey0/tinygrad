@@ -1,5 +1,5 @@
 import itertools, math, re
-from typing import Callable, Iterable, NamedTuple, Sequence
+from typing import Callable, Iterable, Iterator, NamedTuple, Sequence
 from tinygrad.codegen.decomp.op import pm_trunc_decomp
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
@@ -13,17 +13,13 @@ from tinygrad.uop.symbolic import invalid_gate, sym, uop_given_valid
 # ESP32-S3 Xtensa LX7 + 128-bit PIE SIMD hardware parameters
 SIMD_BYTES, Q_HOLD_MAX, OUT_TILE, VEC_TILE, DCACHE_BYTES, PACK_MAX_BYTES, MULTICORE_MIN_WORK = 16, 6, 16, 24, 32768, 2048, 65536
 
-# On-demand freestanding C/Xtensa helpers (no libm/libc; volatile prevents GCC from folding rintf or emitting memset)
+# On-demand freestanding C/Xtensa helpers (no libm/libc; volatile prevents GCC from folding rintf)
 _HELPERS: dict[str, tuple[str, str]] = {
   "rintf": ("float __esp32s3_rintf(float x)",
     "if (!(__builtin_fabsf(x) < 8388608.0f)) return x;\n"
     "  float t = __builtin_copysignf(8388608.0f, x);\n"
     "  volatile float y = x + t;\n"
     "  return __builtin_copysignf(y - t, x);"),
-  "fill": ("void __esp32s3_fill(void *d, int v, int n)",
-    "for (int i = 0; i < n / 4; i++) ((volatile unsigned int *)d)[i] = (unsigned int)(v & 0xFF) * 0x01010101u;"),
-  "pack": ("void __esp32s3_pack(volatile signed char *d, const signed char *s, int m, int n, int nb)",
-    "for (int i = 0; i < m; i++) for (int j = 0; j < nb; j++) *d++ = j < n ? *s++ : 0;"),
   "zero": ("void __esp32s3_zero(void *s, int n)",
     '__asm__ volatile("ee.zero.q q0\\n\\tloopgtz %1, 1f\\n\\tee.vst.128.ip q0, %0, 16\\n1:" : "+r"(s) : "r"(n) : "memory");'),
 }
@@ -139,17 +135,16 @@ pm_gate = PatternMatcher([
 class LayoutCtx(NamedTuple):
   written: set[UOp]        # buffers the kernel stores to
   cache: dict[tuple, UOp]  # buffers that are filled once per kernel
+  axis: Iterator[int]      # ids of new loops
 
-def _once(ctx:LayoutCtx, n:int, dt:DType, code:str, *args:UOp) -> UOp:
-  if (key:=(dt, code, args)) not in ctx.cache:
-    buf = UOp.alloc((n,), dt, addrspace=AddrSpace.REG)
-    ctx.cache[key] = buf.after(_ncall(code, buf, *args))
+def _once(ctx:LayoutCtx, key:tuple, shape:tuple[int, ...], dt:DType, value:Callable[..., UOp]) -> UOp:
+  if key not in ctx.cache:
+    buf, rngs = UOp.alloc((prod(shape),), dt, addrspace=AddrSpace.REG), [UOp.range(s, next(ctx.axis)) for s in shape]
+    ctx.cache[key] = buf.after(_at(buf, _flat_index(rngs)).store(value(*rngs)).end(*rngs))
   return ctx.cache[key]
 
-def _pad_block(ctx:LayoutCtx, gate:UOp, x:UOp, pad:UOp, buf:UOp, idx:UOp) -> UOp|None:
-  # filled byte by byte
-  if (v:=int(pad.val)) != 0 and x.dtype != dtypes.int8: return None
-  block = _once(ctx, Q_HOLD_MAX * _vlen(x.dtype), x.dtype, f"__esp32s3_fill({{0}}, {v}, {Q_HOLD_MAX * SIMD_BYTES});")
+def _pad_block(ctx:LayoutCtx, gate:UOp, x:UOp, pad:UOp, buf:UOp, idx:UOp) -> UOp:
+  block = _once(ctx, (x.dtype, pad.val), (Q_HOLD_MAX * _vlen(x.dtype),), x.dtype, lambda i: x.const_like(pad.val))
   return gate.where(x, block.index(UOp.const(0, dtypes.weakint)))
 
 # the pad value is read from memory too: from a block of it, as long as the most vectors that are loaded at once
@@ -178,7 +173,8 @@ def _pack_rows(ctx:tuple[LayoutCtx, list[UOp], list[UOp], list[UOp]], buf:UOp, i
   k_len, nk, total = _size(ks), _size(new_ks), buf.max_numel()
   if buf in lctx.written or _dense_tail(idx, rows + ks)[0] != 0 or total % k_len != 0 or (total // k_len) * nk > PACK_MAX_BYTES: return None
   if (row:=graph_rewrite(idx.substitute({r: r.const_like(0) for r in rows + ks}), sym).divides(k_len)) is None: return None
-  packed = _once(lctx, (total // k_len) * nk, buf.dtype, f"__esp32s3_pack({{0}}, {{1}}, {total // k_len}, {k_len}, {nk});", buf)
+  # an invalid index reads 0
+  packed = _once(lctx, (buf, k_len, nk), (total // k_len, nk), buf.dtype, lambda r, k: buf.index((r * k_len + k).valid(k < k_len)))
   return _at(packed, (row + _flat_index(rows)) * nk + _flat_index(new_ks))
 
 # the rows of a small constant matrix are padded with zeros to whole vectors once per kernel (e.g. 3x3x3 = 27 to 32 bytes)
@@ -192,8 +188,9 @@ def _stack_copy(x:UOp, rngs:list[UOp], ks:list[UOp], new_ks:list[UOp]) -> UOp:
   row = _flat_index(rngs) * nk
   return _at(tmp.after(tmp.index(row + _flat_index(ks)).store(x).end(*rngs, *ks)), row + _flat_index(new_ks))
 
-# a vector in memory: with a gate, all of it is either read or the pad value, which is the start of a block that a call has filled
-_BLOCK = UPat(Ops.INDEX, _I_OP, src=(UPat(Ops.AFTER, src=(UPat(), UPat(Ops.CALL))), UPat(Ops.CONST, arg=0)), name="pad")
+# a vector in memory: with a gate, all of it is either read or the pad value, which is the start of a block that a loop has filled with a constant
+_FILL = UPat(Ops.END, src=(UPat(Ops.STORE, src=(UPat(), UPat.cvar().or_casted())), UPat(Ops.RANGE)))
+_BLOCK = UPat(Ops.INDEX, _I_OP, src=(UPat(Ops.AFTER, src=(UPat(Ops.ALLOC), _FILL)), UPat(Ops.CONST, arg=0)), name="pad")
 _MEM = UPat.any(_LOAD, UPat.var("gate").where(_LOAD, _BLOCK))
 def _memory(x:UOp) -> dict[str, UOp]: return next(iter(_MEM.match(x, {})), {})
 
@@ -283,7 +280,9 @@ def _lower_dot(r:UOp, a:UOp, b:UOp) -> UOp|None:
 pm_pie = PatternMatcher([(_INT_DOT, _lower_dot)])
 
 def _lower_pie(sink:UOp) -> UOp:
-  ctx = LayoutCtx({u.src[0].buf_uop for u in sink.toposort() if u.op is Ops.STORE}, {})
+  uops = sink.toposort()
+  ctx = LayoutCtx({u.src[0].buf_uop for u in uops if u.op is Ops.STORE}, {},
+                  itertools.count(max((u.axis_id[0] for u in uops if u.op is Ops.RANGE), default=-1) + 1))
   return graph_rewrite(graph_rewrite(sink, pm_layout, ctx=ctx, name="pie layout", walk=True), pm_pie, name="lower pie")
 
 # ***** the C helpers a kernel calls, by name *****

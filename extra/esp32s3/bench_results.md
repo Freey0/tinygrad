@@ -32,6 +32,8 @@ esp-nn 1.6.0 (`CONFIG_NN_OPTIMIZED`, bit-exact requant). Times are the sum over 
 | 19 (2 cores) | same code with `--dual-core` (2 cores for both tinygrad via `gidx0` and esp-nn) | 587 | 662 | 0.89x | 167 (0.92x) | 420 (0.87x) | 1 |
 | 20 | PIE lowering, operand access and scheduling as pattern matchers (aed8d1693). No change in speed: its parent (5f07c6673), run before and after it, takes 947 ms too, no layer differs by more than 0.1% | 947 | 1035 | 0.92x | 255 (1.00x) | 693 (0.89x) | 1 |
 | 20 (2 cores) | same code with `--dual-core`; the parent takes 584 and 586 ms | 584 | 656 | 0.89x | 167 (0.92x) | 417 (0.88x) | 1 |
+| 21 | pad blocks and packed weights are filled by plain UOp loops instead of two C helpers. No change in speed: its parent (e9a6b45f5) takes 947 ms, single layers move by -0.5% to +0.9% | 948 | 1035 | 0.92x | 255 (1.00x) | 694 (0.89x) | 1 |
+| 21 (2 cores) | same code with `--dual-core`; the parent takes 586 ms | 584 | 657 | 0.89x | 167 (0.92x) | 417 (0.88x) | 1 |
 
 The esp-nn time depends on where its scratch buffer is: 1035 ms with the buffer in internal RAM for all 40 shapes (`mem/s` ends in `/I`, step 18),
 1486 ms on the same board and firmware when the internal RAM is taken and it goes to PSRAM (`/P`). The 1435 ms of steps 0 to 17 is most likely the
