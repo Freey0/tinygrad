@@ -376,13 +376,28 @@ class TestESP32S3(unittest.TestCase):
         y = ((x.int().permute(0, 3, 1, 2).conv2d(wg, bias) + 16) >> 5).clip(-128, 127).cast(dtypes.int8)
         z = ((y.int().conv2d(wh, bias, groups=32, padding=1) + 32) >> 6).clip(-128, 127)
         return (z < 0).where(((z * sl.int() + 8) >> 4).clip(-128, 127), z).cast(dtypes.int8).permute(0, 2, 3, 1)
-      # the same without the lanes: the sums of the first one can leave their 20 bits, the second one wraps around
+      # the sums can leave the 20 bits of a lane, so they are done in pieces. The second one wraps around, which the lanes do not
       wi = Tensor(rng.integers(64, 128, (16, 128, 1, 1), dtype=np.int8)).realize()
       def i8wide(x:Tensor): return ((x.int().permute(0, 3, 1, 2).conv2d(wi) + 64) >> 7).clip(-128, 127).cast(dtypes.int8).permute(0, 2, 3, 1)
       def i8wrap(x:Tensor): return (x.int().permute(0, 3, 1, 2).conv2d(wg) >> 3).cast(dtypes.int8).permute(0, 2, 3, 1)
+      # 7) the int8 operations between the convs, 16 values at a time: concat, sum, max pool, table, and a cast that must not wrap
+      table = Tensor(rng.integers(-128, 128, 256, dtype=np.int8)).realize()
+      def i8ops(x:Tensor):
+        a, b = ((x.int().permute(0, 3, 1, 2).conv2d(wg, bias) + 16) >> 5).clip(-128, 127).cast(dtypes.int8).split(16, dim=1)
+        pool = b.max_pool2d((3, 3), 1, 1, 1)
+        both = (a.int() + pool).clip(-128, 127).cast(dtypes.int8)
+        return a.cat(table[both.bitcast(dtypes.uint8)], pool, dim=1).permute(0, 2, 3, 1)
+      # the vectors are signed: uint8 values above 127 are not compared with them
+      def u8ops(x:Tensor):
+        y = x.bitcast(dtypes.uint8)
+        pool = y.permute(0, 3, 1, 2).max_pool2d((3, 3), 1, 1, 1).permute(0, 2, 3, 1)
+        return pool.cat(y.maximum(200), (x < 0).where(y, 200).cast(dtypes.uint8), dim=3)
+      lanes = {"esp_lanes", "esp_ops"}
       cases = [
         ("esp_lanes", i8lanes, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.srcmb.s8.qacc"),
-        ("esp_wide", i8wide, np.full((1, 2, 2, 128), 127, dtype=np.int8), np.int8, "ee.vmulas.s8.accx"),
+        ("esp_wide", i8wide, np.full((1, 2, 2, 128), 127, dtype=np.int8), np.int8, "__esp32s3_qsum("),
+        ("esp_ops", i8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vlut("),
+        ("esp_u8", u8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.uint8, "esp_u8_forward("),
         ("esp_wrap", i8wrap, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.vmulas.s8.accx"),
         ("esp_conv", i8conv, rng.integers(-64, 64, (1, 6, 5, 16), dtype=np.int8), np.int32, "__esp32s3_qdotz_s8_4_16("),
         ("esp_mlp", mlp, rng.standard_normal((2, 16)).astype(np.float32), np.float32, "esp_mlp_arena"),
@@ -396,7 +411,7 @@ class TestESP32S3(unittest.TestCase):
           info = export_esp32s3_component(fn, Tensor(np.zeros_like(x_test)), out_dir=td, model_name=name)
           src_txt = info["source"].read_text()
           self.assertIn(check_tok, src_txt)
-          self.assertEqual("ee.srcmb" in src_txt, name == "esp_lanes")
+          self.assertEqual("ee.srcmb" in src_txt, name in lanes)
           self.assertIn("static __attribute__((noinline)) void ", src_txt)
           self.assertNotIn("xTaskCreatePinnedToCore(", src_txt)
           self.assertNotIn("_tg_c0_t", src_txt)
@@ -412,7 +427,7 @@ class TestESP32S3(unittest.TestCase):
             self.assertGreater(sp0["psram_arena_bytes"], 0)
             info = export_esp32s3_component(fn, Tensor(np.zeros_like(x_test)), out_dir=td, model_name=name)
           if (xt:=_xtensa_gcc()) is not None:
-            px = subprocess.run([xt, "-c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-Wall", "-Wno-unused-variable",
+            px = subprocess.run([xt, "-c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-Wall", "-Werror", "-Wno-unused-variable",
                                  "-I", td, str(info["source"]), "-o", str(pathlib.Path(td) / f"{name}.o")], capture_output=True)
             self.assertEqual(px.returncode, 0, px.stderr.decode())
             if name == "esp_smp":

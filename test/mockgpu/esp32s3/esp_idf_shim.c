@@ -23,7 +23,8 @@ __asm__(
   " fault 0x280, 81\n fault 0x300, 82\n fault 0x340, 82\n fault 0x3c0, 83\n"
   ".org _vectors+0x400\n _start:\n movi a2,0\n wsr.windowbase a2\n rsync\n movi a2,1\n wsr.windowstart a2\n rsync\n"
   " movi a2,_vectors\n wsr.vecbase a2\n movi a2,0x40020\n wsr.ps a2\n rsync\n movi a2,9\n wsr.cpenable a2\n rsync\n"
-  " movi a1,_stack\n movi a0,0\n movi a8,shim_main\n callx8 a8\n .text\n");
+  /* a frame of its own: a window that is spilled looks for the stack pointer of the caller 12 bytes below its own */
+  " movi a2,_stack\n addi a1,a2,-64\n addi a3,a1,-16\n s32i a2,a3,4\n movi a0,0\n movi a8,shim_main\n callx8 a8\n .text\n");
 
 static uint32_t ccount(void) { uint32_t r; __asm__ volatile("rsr.ccount %0" : "=r"(r)); return r; }
 

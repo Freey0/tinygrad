@@ -115,3 +115,4 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | the exporter stores the weights in the order in which their kernel reads them, if that lets it use the vector multiply-add | 12.0 | 770.4 | 521.2 | 2538.7 | 0 |
 | the scheduler's own buffers: narrow also behind a pool or a concat, and in the axis order of what they read (NHWC stays NHWC) | 12.0 | 770.4 | 472.1 | 2054.4 | 0 |
 | 16 output channels at a time in QACC, if the exporter can prove from the weights that 20 bits are enough: depthwise, 1x1 and 3x3 convs | 7.0 | 505.4 | 126.7 | 1272.2 | 0 |
+| all int8 operations 16 values at a time (concat, sum, PReLU, table, max pool), 20-bit sums that are too small are done in pieces, and the output channels of a conv are stored where its input channels were | **3.9** | **84.6** | 117.7 | 1031.6 | 2 |

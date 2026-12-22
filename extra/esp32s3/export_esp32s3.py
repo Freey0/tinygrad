@@ -9,7 +9,7 @@ from tinygrad.codegen import create_linear, to_program
 from tinygrad.dtype import DType, _to_np_dtype
 from tinygrad.engine.realize import link_linear
 from tinygrad.helpers import Target, dedup, partition, prod, round_up, unwrap
-from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_BITS, LANES, fits_lanes
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_MAX, LANES, fits_lanes, value_bounds
 from tinygrad.uop.ops import Ops, PatternMatcher, UOp, graph_rewrite
 from tinygrad.uop.symbolic import invalid_gate
 from extra.export_model import compile_net, iter_kernel_calls
@@ -81,7 +81,7 @@ def reorder_weights(linear:UOp, ren:ESP32S3Renderer) -> UOp:
       if own and int(own[-1].vmax) % LANES == LANES - 1:
         o, rest = own[-1], [r for r in order if r is not own[-1]]
         lanes = data.transpose([axes.index(r) for r in [o, *rest]]).reshape(-1, LANES, data.size // int(o.vmax + 1))
-        layouts.insert(0, ([o // LANES, *rest, o % LANES], "ee.srcmb", lanes.transpose(0, 2, 1)))
+        layouts.insert(0, ([o // LANES, *rest, o % LANES], "s8.qacc", lanes.transpose(0, 2, 1)))
       for exprs, instr, value in layouts:
         flat = UOp.const(0, dtypes.weakint)
         for r in exprs: flat = flat * (int(r.vmax) + 1) + r
@@ -110,8 +110,9 @@ def _linear(u:UOp) -> bool:
   terms = [t.pop_const(Ops.MUL)[0] for t in idx.split_uop(Ops.ADD)]
   return all(r.src[0].op is Ops.CONST for r in idx.ranges) and all(t in idx.ranges or t.op is Ops.CONST for t in terms)
 
-def _sum_bounds(shr:UOp, args:list[UOp], written:set[int]) -> tuple[int, int]|None:
-  """(sum(a*w) + b) >> s with constants w and b: the least and the largest value that a partial sum can have, for any a"""
+def _sum_steps(shr:UOp, args:list[UOp], written:set[int], known:dict[UOp, tuple[int, int]]) -> tuple[np.ndarray, np.ndarray]|None:
+  """(sum(a*w) + b) >> s with constants w and b: the least and the largest value of every step, for any a that is possible, and of b as the last one:
+  arrays (outputs, steps). The steps have the order that reorder_weights gives them"""
   sums, rest = partition(shr.src[0].split_uop(Ops.ADD), lambda u: u.op is Ops.REDUCE)
   if len(sums) != 1 or sums[0].arg[0] is not Ops.ADD or sums[0].src[0].op is not Ops.MUL: return None
   def const_load(u:UOp) -> tuple[UOp, np.ndarray]|None:
@@ -121,30 +122,51 @@ def _sum_bounds(shr:UOp, args:list[UOp], written:set[int]) -> tuple[int, int]|No
   a, b = sums[0].src[0].src
   if (w:=const_load(b)) is None: a, w = b, const_load(a)
   if w is None or a.dtype not in dtypes.ints: return None
-  ks = list(sums[0].src[1:])
-  own = [r for r in w[0].ranges if r not in ks]
-  taps = [r for r in ks if r in w[0].ranges]
-  v = _values(*w, own + taps)
-  n, dims = prod(int(r.vmax) + 1 for r in ks if r not in taps), tuple(range(len(own), len(own) + len(taps)))
-  # a is 0 where it is padding
-  prods = np.stack([v * int(a.vmin), v * int(a.vmax), v * 0])
-  lo, hi = n * prods.min(axis=0).sum(axis=dims), n * prods.max(axis=0).sum(axis=dims)
+  ks, own = list(sums[0].src[1:]), [r for r in w[0].ranges if r not in sums[0].src[1:]]
+  if (found:=_reading_order(shr, w[0].src[0].arg.slot)) is None or not set(ks) <= set(taps:=[r for r in found[2] if r in ks]): return None
+  v, (lo, hi) = _values(*w, own + taps), value_bounds(a, known)
+  v = v.reshape(prod(v.shape[:len(own)]), -1)
+  b_all = np.zeros([int(r.vmax) + 1 for r in own], np.int64)
   for u in rest:
-    if u.op is Ops.CONST: lo, hi = lo + int(u.val), hi + int(u.val)
-    elif (c:=const_load(u)) is not None and set(c[0].ranges) <= set(own): lo, hi = lo + (x:=_values(*c, own)), hi + x
+    if u.op is Ops.CONST: b_all = b_all + int(u.val)
+    elif (c:=const_load(u)) is not None and set(c[0].ranges) <= set(own): b_all = b_all + _values(*c, own)
     else: return None
-  return int(lo.min()), int(hi.max())
+  prods = np.stack([v * lo, v * hi, v * 0])  # a is 0 where it is padding
+  return tuple(np.concatenate([p, b_all.reshape(-1, 1)], axis=1) for p in (prods.min(axis=0), prods.max(axis=0)))  # type: ignore[return-value]
+
+def _fitting_steps(shr:UOp, args:list[UOp], written:set[int], known:dict[UOp, tuple[int, int]]) -> int|None:
+  """See fits_lanes: 0 if all steps fit, or how many do"""
+  if (found:=_sum_steps(shr, args, written, known)) is None: return None
+  neg, pos = [np.cumsum(np.concatenate([x[:, -1:].clip(*c), x[:, :-1]], axis=1), axis=1) for x, c in zip(found, ((None, 0), (0, None)))]
+  # b is added first, so what it is alone has to fit too
+  if -neg.min() <= LANE_MAX and pos.max() <= LANE_MAX: return 0
+  total = neg.shape[1] - 1
+  for parts in range(2, 17):
+    n = round_up(-(-total // parts), 16 if total % 16 == 0 else 1)
+    at = [*range(0, total, n), total]
+    if all(max(-(neg[:, j] - neg[:, i]).min(), (pos[:, j] - pos[:, i]).max()) <= LANE_MAX for i, j in zip(at, at[1:])): return n
+  return None
 
 def state_narrow_sums(linear:UOp) -> UOp:
-  """The weights and biases are known here: tell the renderer which sums fit in the narrow lanes of the vector accumulator."""
+  """The weights and biases are known here, and from them the values that every buffer can have: tell the renderer which sums fit in the narrow lanes
+  of the vector accumulator."""
   calls = list(iter_kernel_calls(linear))
-  written = {id(c.src[1].buffer.base) for c in calls if c.src[1].op is not Ops.PARAM}
+  def buf(u:UOp) -> int|UOp: return u if u.op is Ops.PARAM else id(u.buffer.base)
+  written, bounds = {id(c.src[1].buffer.base) for c in calls if c.src[1].op is not Ops.PARAM}, {}
   new: dict[UOp, UOp] = {}
   for c in calls:
-    bounds = {u: _sum_bounds(u, list(c.src[1:]), written) for u in c.body.toposort() if u.op is Ops.SHR and u.dtype == dtypes.int32}
-    found = {u: u.replace(src=(fits_lanes(u.src[0]), u.src[1])) for u, b in bounds.items()
-             if b is not None and -(1 << LANE_BITS-1) <= b[0] and b[1] < 1 << LANE_BITS-1}
-    if found: new[c] = c.replace(src=(c.body.substitute(found), *c.src[1:]))
+    args, known = list(c.src[1:]), {}
+    for p in c.body.toposort():
+      if p.op is not Ops.PARAM or p.dtype not in (dtypes.int8, dtypes.uint8): continue
+      if (d:=_const_data(args[p.arg.slot], written)) is not None: known[p] = int(d.min()), int(d.max())
+      elif buf(args[p.arg.slot]) in bounds: known[p] = bounds[buf(args[p.arg.slot])]
+    for st in [u for u in c.body.toposort() if u.op is Ops.STORE and u.src[0].op is Ops.INDEX]:
+      if (p:=st.src[0].src[0]).op is not Ops.PARAM or p.dtype not in (dtypes.int8, dtypes.uint8): continue
+      b, old = value_bounds(st.src[1], known), bounds.get(buf(args[p.arg.slot]))
+      bounds[buf(args[p.arg.slot])] = b if old is None else (min(b[0], old[0]), max(b[1], old[1]))
+    shrs = [u for u in c.body.toposort() if u.op is Ops.SHR and u.dtype == dtypes.int32]
+    fits = {u: n for u in shrs if (n:=_fitting_steps(u, args, written, known)) is not None}
+    if fits: new[c] = c.replace(src=(c.body.substitute({u: u.replace(src=(fits_lanes(u.src[0], n), u.src[1])) for u, n in fits.items()}), *args))
   return linear.substitute(new)
 
 _SMP_HELPER = (pathlib.Path(__file__).with_name("esp32s3_smp.h")).read_text().strip()
