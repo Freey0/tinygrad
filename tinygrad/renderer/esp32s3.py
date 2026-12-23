@@ -74,16 +74,15 @@ def _qtaps(n:int, wide:bool) -> Helper:
   return _asm("qtaps", "const void *a, const void *w, int s", lines, '"+r"(a), "+r"(w)', '"r"(s)', n, wide=wide)
 
 def _qrowu(n:int, wide:bool) -> Helper:
-  """n values from any address of a, each times its own vector of w"""
+  """n values from any address of a, each times its own vector of w. Long rows are a loop, except for the last values"""
   size, lanes = 1 + wide, SIMD_BYTES // (1 + wide)
-  lines, first = list[str](), [f"ee.vld.128.ip q{1+i},%1,16" for i in range(min(n, 2))]
-  for i in range(n):
-    if i % lanes == 0:
-      lines += [f"addi %2,%0,{min(lanes, n-i)*size-1}", f"ee.ld.128.usar.ip q0,%0,{16 if i+lanes < n else 0}", "ee.vld.128.ip q3,%2,0",
-                *first[:1], "ee.src.q q0,q0,q3", *first[1:]]
-      first = []
-    ld, at = (".ld.incp", f"q{1+i%2},%1,") if i+2 < n else ("", "")
-    lines.append(f"ee.vsmulas.s8.qacc{ld} {at}q{1+i%2},q0,{i%lanes}")
+  def group(left:int, first:Sequence[str]=()) -> list[str]:  # the values from the next vector of a, if so many are left
+    macs = [f"ee.vsmulas.s8.qacc{f'.ld.incp q{1+i%2},%1,' if i+2 < left else ' '}q{1+i%2},q0,{i}" for i in range(min(left, lanes))]
+    return [f"addi %2,%0,{len(macs)*size-1}", f"ee.ld.128.usar.ip q0,%0,{16 if left > lanes else 0}", "ee.vld.128.ip q3,%2,0",
+            *first[:1], "ee.src.q q0,q0,q3", *first[1:], *macs]
+  w, loops = [f"ee.vld.128.ip q{1+i},%1,16" for i in range(min(n, 2))], (n - 2) // lanes if n > 48 else 0
+  lines = [*w, f"movi %2,{loops}", "loopgtz %2,1f", *group(n), "1:"] if loops else []
+  for left in range(n - loops*lanes, 0, -lanes): lines += group(left, () if lines else w)
   return _asm("qrowu", "const void *a, const void *w", lines, '"+r"(a), "+r"(w), "=&r"(e)', "", n, wide=wide, decl="const void *e;\n  ")
 
 def _qrow(g:int, n:int|None, wide:bool) -> Helper:
@@ -670,10 +669,10 @@ pm_mac = PatternMatcher([
   (_run("vectors"), lambda ctx,u,a,n,by: _mac(ctx, u, _qtaps(n.val, ctx.wide), by.val*ctx.size)
    if by.val % ctx.n == 0 and a.src[1].divides(ctx.n) is not None else None),
   (_run("vectors"), lambda ctx,u,a,n,by: _mac(ctx, u, "qtapsu"+ctx.kind, by.val*ctx.size, n, ctx.used(ctx.size))),
-  # a value of a for every step: they are apart, or next to each other in aligned groups, at any address or too many for that
+  # a value of a for every step: they are apart, or next to each other in aligned groups or at any address
   (_run("values"), lambda ctx,u,a,n,by: _mac(ctx, u, "qcol"+ctx.kind, n, by.val*ctx.size) if n.val > 1 and by.val != 1 else None),
   (_run("values"), lambda ctx,u,a,n,by: _mac_groups(ctx, u, a, n.val)),
-  (_run("values"), lambda ctx,u,a,n,by: _mac(ctx, u, _qrowu(n.val, ctx.wide)) if 3 <= n.val <= 48 else None),
+  (_run("values"), lambda ctx,u,a,n,by: _mac(ctx, u, _qrowu(n.val, ctx.wide)) if n.val > 2 else None),
   (_run("values"), lambda ctx,u,a,n,by: _mac(ctx, u, _qrow(1, None, ctx.wide), n)),
 ])
 

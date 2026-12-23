@@ -258,7 +258,7 @@ class TestESP32S3(unittest.TestCase):
   def test_helpers_do_not_move_the_stack_pointer(self):
     """the compiler can give any pointer that is only an input in the stack pointer. If the helper moves it, an interrupt overwrites the stack"""
     from tinygrad.renderer.esp32s3 import _HELPERS, _qjoin, _qrow, _qrowu, _qstart, _qtaps, _qwide, qemu_code
-    made = [h(*args, wide) for wide in (False, True) for h, args in [(_qtaps, (1,)), (_qtaps, (5,)), (_qrowu, (3,)), (_qrowu, (40,)),
+    made = [h(*args, wide) for wide in (False, True) for h, args in [(_qtaps, (1,)), (_qtaps, (5,)), (_qrowu, (3,)), (_qrowu, (99,)),
                                                                      (_qrow, (8, None)), (_qrow, (8, 2))]]
     found = 0
     for h in [*_HELPERS.values(), *made, _qjoin(7, 2, 0), _qjoin(9, 3, 1), _qstart(1), _qwide(9)]:
@@ -419,14 +419,14 @@ class TestESP32S3(unittest.TestCase):
       lx = np.full((5000, 16), -128, dtype=np.int8)
       np.testing.assert_array_equal(Tensor(lx).int().sum(0).numpy(), lx.astype(np.int32).sum(0))
       # rows from addresses that are not aligned, with numbers of channels that are no multiple of 8, for int8 and int16
-      for C, off, udt in itertools.product((3, 7, 11, 17, 33, 45), (0, 1, 13), (np.int8, np.int16)):
+      for C, off, udt in itertools.product((3, 7, 11, 17, 33, 45, 49, 51), (0, 1, 13), (np.int8, np.int16)):
         ux, uw = rng.integers(-128, 128, (20, 64), dtype=udt), rng.integers(-60, 60, (C, 16), dtype=udt)
         np.testing.assert_array_equal((Tensor(ux)[:, off:off+C].int() @ Tensor(uw).int() >> 9).clip(-128, 127).cast(Tensor(ux).dtype).numpy(),
                                       np.clip((ux[:, off:off+C].astype(np.int32) @ uw.astype(np.int32)) >> 9, -128, 127))
       # int8 NHWC 3x3 convs padded with a nonzero zero point (stride 1 and 2): vectors in runs of 6 and less, an odd number of them in one group and
       # an odd number of rows, several groups and window loops, and 3 input channels (27 values packed into 2 vectors) for 1 or more loops of rows
       for (h, w, ci, co, st, pv) in [
-        (7, 5, 32, 4, 1, -110), (6, 6, 16, 3, 2, -128), (4, 5, 80, 32, 1, -110), (4, 4, 128, 16, 1, 5), (3, 3, 16, 7, 1, 0),
+        (7, 5, 32, 4, 1, -110), (6, 6, 16, 3, 2, -128), (4, 5, 80, 32, 1, -110), (4, 4, 128, 16, 1, 5), (3, 3, 16, 7, 1, 0), (4, 4, 51, 16, 1, 5),
         (8, 7, 3, 16, 2, -128), (5, 6, 3, 32, 1, -128), (5, 4, 3, 5, 1, 7), (6, 5, 2, 16, 1, -1),
       ]:
         cx, cw = rng.integers(-128, 128, (1, h, w, ci), dtype=np.int8), rng.integers(-128, 128, (co, 3, 3, ci), dtype=np.int8)
