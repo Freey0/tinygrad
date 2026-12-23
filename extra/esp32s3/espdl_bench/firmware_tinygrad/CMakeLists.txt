@@ -7,3 +7,8 @@ endif()
 set(EXTRA_COMPONENT_DIRS "$ENV{MODEL_DIR}")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(firmware_tinygrad)
+# weights that are used in PSRAM are not in the image: bench.py takes them out of model.c.obj and sends them, that is much faster than flash
+if("$ENV{WEIGHTS}" STREQUAL "psram")
+  idf_component_get_property(model model COMPONENT_LIB)
+  target_compile_definitions(${model} PRIVATE "MODEL_WEIGHT_ATTR=__attribute__((section(\".ext_ram_noinit\")))")
+endif()

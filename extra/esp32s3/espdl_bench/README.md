@@ -12,7 +12,9 @@ DOANet, ..) on an ESP32-S3 N8R8, once with ESP-DL and once as the C that `export
   `rpc_firmware/main/tinygrad_rpc.c` plus the commands to load, set, run and get, with the board settings in `sdkconfig.board`.
 
 Both sides run the whole model in one call that the chip times, with the same input. Their tensors are all in PSRAM (ESP-DL's default, `sram_budget=0`
-here), the weights are where ESP-DL's own components have them: in flash for the YOLO11n models, copied to PSRAM for the others.
+here), the weights are where ESP-DL's own components have them: in flash for the YOLO11n models, copied to PSRAM for the others. With tinygrad these
+others are not in flash at all: `build` takes them out of the image (`weights.bin`), `run` writes them to PSRAM over USB, which takes 1.4 s/MB instead of
+8.7. The firmware runs nothing before their crc is right.
 
 DOANet is the exception to "the same": a large part of it is float, and the last bit of a softmax already changes its output. In the emulator it is up to
 71 away from ESP-DL, the values go up to about 9400, and so is the same translation on a PC. It is also the only streaming model: what it keeps for its

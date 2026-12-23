@@ -172,13 +172,14 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
   ]
   source = "\n\n".join([
     f'#include "{model_name}.h"\n#ifndef {pfx}_ARENA_ATTR\n#define {pfx}_ARENA_ATTR\n#endif\n'
+    f'#ifndef {pfx}_WEIGHT_ATTR\n#define {pfx}_WEIGHT_ATTR\n#endif\n'
     f'#ifndef {pfx}_PSRAM_ATTR\n#ifdef ESP_PLATFORM\n#include "esp_attr.h"\n#define {pfx}_PSRAM_ATTR EXT_RAM_BSS_ATTR\n#else\n'
     f'#define {pfx}_PSRAM_ATTR\n#endif\n#endif',
     *([_SMP_HELPER] if wrappers else []),
     *([_COPY_HELPER] if copies else []),
     *functions.values(),
-    *(f"static const unsigned char {k}_flash[{b.nbytes}] __attribute__((aligned(16))) = {{\n{_hexdump(bytes(b.as_memoryview()))}\n}};"
-      for k, b in weights.items()),
+    *(f"static const unsigned char {k}_flash[{b.nbytes}] {pfx}_WEIGHT_ATTR __attribute__((aligned(16))) = "
+      f"{{\n{_hexdump(bytes(b.as_memoryview()))}\n}};" for k, b in weights.items()),
     *arenas, *wrappers.values(), f"{fwd} {{\n{check}" + "".join(calls) + "}\n"])
   return header, source, {"flash_weight_bytes": flash_bytes, "sram_arena_bytes": sram_bytes, "psram_arena_bytes": psram_bytes,
                           "num_kernels": num_kernels}

@@ -25,6 +25,7 @@ OUT = HERE / "build"
 os.environ.setdefault("BENCHMARK_LOG_FILE", f"{cache_dir}/esp32s3_board.jsonl")  # one for all checkouts, usage reads it
 PSRAM_MB = 8.34  # there are 8.39 MB, the firmware itself takes 0.04
 CMD_LOAD, CMD_RUN, CMD_SET, CMD_GET, CMD_FLASH_CRC, CMD_FLASH_WRITE = range(0x50, 0x56)
+CMD_WEIGHTS = 0x54  # tinygrad's firmware
 CHUNK = 4096
 
 VERSION = "3.3.17"  # of ESP-DL, also in firmware_espdl/main/idf_component.yml
@@ -113,6 +114,9 @@ def build_export(name:str, cores:int) -> None:
   # copyfile gives them a new time: with the older one of the export, ninja would keep the previous model
   for f in (folder(name, cores) / "model").iterdir(): shutil.copyfile(f, component / f.name)
   idf("firmware_tinygrad", build, folder(name, cores) / "flash.bin", MODEL_DIR=str(component), WEIGHTS=weights_in(name))
+  # the weights that are not in the image, as they are in memory: nothing else puts data in this section. It is empty if they are in flash
+  subprocess.run(["xtensa-esp32s3-elf-objcopy", "-O", "binary", "-j", ".ext_ram_noinit", build / "esp-idf/model/CMakeFiles/__idf_model.dir/model.c.obj",
+                  folder(name, cores) / "weights.bin"], check=True)
 
 def build(names:list[str], cores:int, engines:list[str], jobs:int) -> None:
   if "espdl" in engines:
@@ -121,7 +125,7 @@ def build(names:list[str], cores:int, engines:list[str], jobs:int) -> None:
   if "tinygrad" not in engines: return
   for n in names:  # what was measured with ESP-DL stays
     shutil.rmtree(folder(n, cores) / "model", ignore_errors=True)
-    for old in ("flash.bin", "tinygrad.npz", "tinygrad.txt"): (folder(n, cores) / old).unlink(missing_ok=True)
+    for old in ("flash.bin", "weights.bin", "tinygrad.npz", "tinygrad.txt"): (folder(n, cores) / old).unlink(missing_ok=True)
   for name, error in exports(names, cores, "model", jobs):
     try:
       if error is not None: raise error
@@ -224,6 +228,12 @@ def measure(rpc:ESP32S3RPCClient, name:str, cores:int, engine:str, iters:int) ->
     if u32(rpc.call(CMD_FLASH_CRC, struct.pack("<I", len(data)))) != zlib.crc32(data):
       for o in range(0, len(data), CHUNK): rpc.call(CMD_FLASH_WRITE, struct.pack("<I", o) + data[o:o+CHUNK])
     load = struct.pack("<3I", len(data), 0, weights_in(name) == "psram")
+  else:
+    data = (folder(name, cores) / "weights.bin").read_bytes()
+    data += bytes(-len(data) % 4)  # like the linker
+    with WallTimeEvent("board_weights"):
+      for o in range(0, len(data), CHUNK): rpc.call(CMD_WEIGHTS, struct.pack("<I", o) + data[o:o+CHUNK])
+    load = struct.pack("<2I", len(data), zlib.crc32(data))
   psram, us = u32(rpc.call(CMD_LOAD, load)), []
   for _ in range(iters):
     for i, a in enumerate(make_inputs(m)):
@@ -285,9 +295,9 @@ def usage() -> None:
       part = min(left, end % 3600 or 3600)
       hours[time.strftime("%m-%d %H:00", time.localtime(end - part))][x["field"]] += part
       end, left = end - part, left - part
-  print("| hour | board in use | flash | model runs | programs waited, min |\n|---|---|---|---|---|")
+  print("| hour | board in use | flash | weights by USB | model runs | programs waited, min |\n|---|---|---|---|---|---|")
   for h, t in sorted(hours.items()):
-    print(f"| {h} | {' | '.join(f'{t[k]/36:.0f}%' for k in ('board', 'board_flash', 'board_model'))} | {t['board_wait']/60:.1f} |")
+    print(f"| {h} | {' | '.join(f'{t[k]/36:.0f}%' for k in ('board', 'board_flash', 'board_weights', 'board_model'))} | {t['board_wait']/60:.1f} |")
 
 if __name__ == "__main__":
   p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

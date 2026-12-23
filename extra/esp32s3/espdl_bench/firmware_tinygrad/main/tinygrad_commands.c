@@ -4,10 +4,14 @@
 #include <string.h>
 #include "esp_heap_caps.h"
 #include "esp_psram.h"
+#include "esp_rom_crc.h"
 #include "esp_timer.h"
 #include "model_tensors.h"  // N_INPUTS, N_STATES, N_OUTPUTS, TENSOR_BYTES and FORWARD(t), written by bench.py
 
-enum { CMD_LOAD = 0x50, CMD_RUN, CMD_SET, CMD_GET };
+enum { CMD_LOAD = 0x50, CMD_RUN, CMD_SET, CMD_GET, CMD_WEIGHTS };
+
+// the weights, if they are not in the image
+extern uint8_t _ext_ram_noinit_start[], _ext_ram_noinit_end[];
 
 // the inputs, the states that a streaming model gets from its last run, the outputs, the states for its next run
 enum { N_TENSORS = N_INPUTS + N_STATES + N_OUTPUTS + N_STATES };
@@ -21,10 +25,17 @@ static int fail(uint8_t *resp, uint32_t cap, uint32_t *rlen, const char *msg) {
 }
 
 int tinygrad_rpc_ext(uint8_t cmd, const uint8_t *p, uint32_t len, uint8_t *resp, uint32_t cap, uint32_t *rlen) {
-  if (cmd < CMD_LOAD || cmd > CMD_GET) return -1;
+  if (cmd < CMD_LOAD || cmd > CMD_WEIGHTS) return -1;
   uint32_t u[3] = {0};
   memcpy(u, p, len < sizeof(u) ? len : sizeof(u));
-  if (cmd == CMD_LOAD) {  // -> PSRAM in use
+  const uint32_t weights = _ext_ram_noinit_end - _ext_ram_noinit_start;
+  if (cmd == CMD_WEIGHTS) {  // offset, data
+    if (len < 4 || u[0] > weights || len - 4 > weights - u[0]) return fail(resp, cap, rlen, "more weights than the model has");
+    memcpy(_ext_ram_noinit_start + u[0], p + 4, len - 4);
+    return 0;
+  }
+  if (cmd == CMD_LOAD) {  // bytes and crc of the weights -> PSRAM in use
+    if (u[0] != weights || u[1] != esp_rom_crc32_le(0, _ext_ram_noinit_start, weights)) return fail(resp, cap, rlen, "these are not the weights of the model");
     for (int i = 0; i < N_TENSORS; i++)
       if (!g_tensor[i] && !(g_tensor[i] = heap_caps_aligned_alloc(16, (g_size[i] + 31u) & ~15u, MALLOC_CAP_SPIRAM)))
         return fail(resp, cap, rlen, "the model does not fit");

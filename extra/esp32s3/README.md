@@ -53,6 +53,7 @@ PYTHONPATH=. python3 extra/esp32s3/export_esp32s3.py --out build_esp32s3_int8 --
 ```
 
 Drop the generated folder into your ESP-IDF project's `components/` directory and call `tiny_mlp_forward(in_ptr, out_ptr)`. To move large activation arenas into PSRAM, compile with `-DTINY_MLP_ARENA_ATTR=EXT_RAM_BSS_ATTR`.
+`TINY_MLP_WEIGHT_ATTR` does the same for the weights, for example to put them in a section of their own.
 
 Weights that the cache would lose again and again are copied from Flash to the PSRAM arena before the kernel that reads them. With
 `CONFIG_SPIRAM_RODATA` all constants are in PSRAM from the start, and the copies compile to nothing.
