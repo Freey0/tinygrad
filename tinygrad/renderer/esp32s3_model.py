@@ -10,7 +10,7 @@ from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.codegen import simplify_axes
 from tinygrad.device import Buffer
 from tinygrad.dtype import DType, _to_np_dtype, dtypes
-from tinygrad.helpers import partition, prod, round_up, unwrap
+from tinygrad.helpers import partition, prod, unwrap
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_BITS, LANE_MAX, LANES, PIECE_MAX, _cval, _is_const_rng, _rlen, _strip, fits_lanes, \
                                       index_step, lane_axes, lane_count, pm_lane_exact, pm_lane_store, pm_narrow_gate, split_lane, value_bounds
 from tinygrad.tensor import Tensor
@@ -171,8 +171,8 @@ def _constant(u:UOp, axes:Sequence[UOp], const:ConstData) -> np.ndarray|None:
   if u.op is not Ops.INDEX or u.src[0].op is not Ops.PARAM or (d:=const(u.src[0].arg.slot)) is None or (reads:=_reads(u, axes)) is None: return None
   return np.where(reads[1], d.astype(np.int64)[np.where(reads[1], reads[0], 0)], 0)
 
-def _fitting_steps(shr:UOp, const:ConstData, lanes:int) -> int|None:
-  """See fits_lanes, for (sum(a*w) + b) >> s with constants w and b, and any a that is possible: 0 if all steps fit, or how many do"""
+def _fitting_cuts(shr:UOp, const:ConstData, lanes:int) -> tuple[int, ...]|None:
+  """See fits_lanes, for (sum(a*w) + b) >> s with constants w and b, and any a that is possible: where the sum has to be cut"""
   sums, rest = partition(shr.src[0].split_uop(Ops.ADD), lambda u: u.op is Ops.REDUCE)
   if len(sums) != 1 or sums[0].arg[0] is not Ops.ADD or (mul:=_strip(sums[0].src[0])).op is not Ops.MUL: return None
   for f, a in (mul.src, mul.src[::-1]):
@@ -190,17 +190,19 @@ def _fitting_steps(shr:UOp, const:ConstData, lanes:int) -> int|None:
   prods = np.stack([w*0, *[w*v for v in value_bounds(a)]])
   neg, pos = [np.cumsum(np.concatenate([f(b, 0), x], axis=1), axis=1) for f, x in ((np.minimum, prods.min(axis=0)), (np.maximum, prods.max(axis=0)))]
   # for int16 the lanes have 40 bits, but an int32 sum wraps around before
-  if lanes == 8: return 0 if max(-neg.min(), pos.max()) <= min((1 << 39) - 1, int(shr.dtype.max)) else None
+  if lanes == 8: return () if max(-neg.min(), pos.max()) <= min((1 << 39) - 1, int(shr.dtype.max)) else None
   # a sum that reaches the limit of its lane stays there. If the steps after that cannot bring it back into the range of int8, the result is the same
   back = LANE_MAX - (127 << (_cval(shr.src[1]) or LANE_BITS))
   if np.abs(b).max() <= LANE_MAX and not ((pos > LANE_MAX) & (neg - neg[:, -1:] > back)).any() and \
-     not ((-neg > LANE_MAX) & (pos[:, -1:] - pos >= back)).any(): return 0
-  total = neg.shape[1] - 1
-  for parts in range(2, 17):
-    n = round_up(-(-total // parts), 16 if total % 16 == 0 else 1)
-    at = [*range(0, total, n), total]
-    if all(max(-(neg[:, j] - neg[:, i]).min(), (pos[:, j] - pos[:, i]).max()) <= PIECE_MAX for i, j in zip(at, at[1:])): return n
-  return None
+     not ((-neg > LANE_MAX) & (pos[:, -1:] - pos >= back)).any(): return ()
+  # every piece is as long as it can be. The first one starts with b, the others with the low bits that are left in the lanes
+  at, total = [0], neg.shape[1] - 1
+  while (i:=at[-1]) < total:
+    least, most = [x - (x[:, i:i+1] if i else 0) for x in (neg, pos)]
+    fits = (least.min(axis=0) >= -LANE_MAX) & (most.max(axis=0) <= (PIECE_MAX if i else LANE_MAX))
+    if not (ends:=[j for j in (*range(i, total, 16 if total % 16 == 0 else 1), total) if j > i and fits[j]]): return None
+    at.append(ends[-1])
+  return tuple(at[1:-1])
 
 def narrow_constants(c:UOp, const:ConstData) -> list[UOp]:
   """int64 constants, like the biases of int16 convolutions, are stored as int32 if all their values fit"""
@@ -229,7 +231,7 @@ def state_bounds(bounds:dict[Buffer, tuple[int, int]], body:UOp, args:list[UOp],
     (lo, hi), old = value_bounds(st.src[1].substitute(known)), bounds.get(k)
     bounds[k] = (lo, hi) if old is None else (min(lo, old[0]), max(hi, old[1]))
   shrs = [u for u in body.toposort() if u.op is Ops.SHR and u.dtype in (dtypes.int32, dtypes.int64)]
-  fits = {u: n for u in shrs if (n:=_fitting_steps(u, const, lane_count(body))) is not None}
+  fits = {u: n for u in shrs if (n:=_fitting_cuts(u, const, lane_count(body))) is not None}
   return body.substitute({u: u.replace(src=(fits_lanes(u.src[0], n), u.src[1])) for u, n in fits.items()})
 
 def share_constants(first:dict[tuple, UOp], c:UOp, const:ConstData) -> list[UOp]:

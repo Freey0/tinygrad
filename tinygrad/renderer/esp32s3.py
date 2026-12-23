@@ -98,38 +98,24 @@ def _qrow(g:int, n:int|None, wide:bool) -> Helper:
   if n is not None: return _asm("qrow", "const void *a, const void *w", lines, '"+r"(a), "+r"(w)', "", g, n, wide=wide)
   return _asm("qrow", "const void *a, const void *w, int n", lines, '"+r"(a), "+r"(w)', '"r"(n - 1)', g, wide=wide)
 
-# a sum that leaves the lanes: after every piece, what is above LOW_BITS goes to 16 int16 sums, and only the rest stays in the lanes
+# a sum that leaves the lanes is cut: what is above LOW_BITS goes to a vector of int8, and only the rest stays in the lanes
 LANES, LANE_BITS, LOW_BITS = SIMD_BYTES, 20, 12
 
 def _qwide(shift:int) -> Helper:
-  """the vectors that qsplit and qjoin need: two masks for the rest, the limits of int8, and the factors for *g and for the rest"""
+  """the vectors that qsplit and qjoin need: a mask for the rest, and what the lowest bit of the vectors of int8 is after the shift"""
   mask = sum(((1 << LOW_BITS)-1) << LANE_BITS*i for i in range(8))
-  m = [mask >> 32*i & 0xffffffff for i in range(5)]
-  factors = [(1 << LOW_BITS-shift)*0x01010101, 0x01010101] if shift < LOW_BITS else [0x00010001, 0]
-  words = [*m[:4], m[4], m[4], 0, 0, *[x for v in (0x007f007f, 0xff80ff80, *factors) for x in [v]*4]]
+  words = [*[mask >> 32*i & 0xffffffff for i in range(4)], *[(1 << LOW_BITS - min(shift, LOW_BITS))*0x01010101]*4]
   return _helper("qwide", "unsigned *o", "\n  ".join(f"o[{i}] = {x:#x}u;" for i, x in enumerate(words)), shift, once=True)
 
-def _qsplit(shift:int|None=None) -> Helper:
-  """qsplit: *o = *g + (lanes >> LOW_BITS), the lanes keep the rest. With a shift qjoin: *o = (*g << LOW_BITS + lanes) >> shift, saturated to int8"""
-  split = ["ee.st.qacc_l.l.128.ip %0,16", "ee.st.qacc_h.l.128.ip %0,16", "ee.st.qacc_l.h.32.ip %0,4", "ee.st.qacc_h.h.32.ip %0,-36",
-           f"movi.n %4,{LOW_BITS}", "ee.srcmb.s8.qacc q0,%4,0", "ee.zero.q q1", "ee.vcmp.lt.s8 q1,q0,q1", "ee.vzip.8 q0,q1",
-           "ee.vld.128.ip q2,%2,16", "ee.vld.128.ip q3,%2,0", "ee.vadds.s16 q2,q2,q0", "ee.vadds.s16 q3,q3,q1"]
-  by = (16, 16, -32)
-  rest = ["ee.vld.128.ip q4,%3,16", "ee.vld.128.ip q5,%3,16", *[f"ee.vld.128.ip q{i},%0,{by[i]}" for i in range(3)],
-          "ee.andq q0,q0,q4", "ee.andq q1,q1,q4", "ee.andq q2,q2,q5", *[f"ee.vst.128.ip q{i},%0,{by[i]}" for i in range(3)],
-          "ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,16", "ee.ld.qacc_l.h.32.ip %0,4", "ee.ld.qacc_h.h.32.ip %0,0"]
-  narrow = [*[f"ee.v{op}.s16 q{i},q{i},q{by}" for op, by in (("min", 6), ("max", 7)) for i in (2, 3)], "ee.vunzip.8 q2,q3"]
-  if shift is None: lines = [*split, "ee.vst.128.ip q2,%1,16", "ee.vst.128.ip q3,%1,0", *rest]
-  elif shift < LOW_BITS:  # (int8(*g) << LOW_BITS-shift) + (rest >> shift): the lanes add and saturate them
-    lines = [*split, "addi %3,%3,32", "ee.vld.128.ip q6,%3,16", "ee.vld.128.ip q7,%3,-48", *narrow, "mv.qr q3,q2", *rest, f"movi.n %4,{shift}",
-             "ee.srcmb.s8.qacc q0,%4,0", "addi %3,%3,32", "ee.vld.128.ip q4,%3,16", "ee.vld.128.ip q5,%3,0", "ee.zero.qacc",
-             "ee.vmulas.s8.qacc q3,q4", "ee.vmulas.s8.qacc q0,q5", "movi.n %4,0", "ee.srcmb.s8.qacc q0,%4,0", "ee.vst.128.ip q0,%1,0"]
-  else:
-    more = ["ee.vld.128.ip q5,%3,0", f"ssai {shift-LOW_BITS}", "ee.vmul.s16 q2,q2,q5", "ee.vmul.s16 q3,q3,q5"] if shift > LOW_BITS else []
-    lines = [*split, "addi %3,%3,32", "ee.vld.128.ip q6,%3,16", "ee.vld.128.ip q7,%3,16", *more, *narrow, "ee.vst.128.ip q2,%1,0"]
-  return _asm("qsplit" if shift is None else "qjoin", "void *o, const void *g, const void *c", lines,
-              '"+r"(p), "+r"(o), "+r"(g), "+r"(c), "=&r"(t)', "", *(() if shift is None else (shift,)),
-              decl="unsigned v[12] __attribute__((aligned(16))), *p = v; int t;\n  ")
+def _qjoin(shift:int, cuts:int, high:int) -> Helper:
+  """(lanes + (sum(h) << LOW_BITS)) >> shift, saturated: h are so many vectors that qsplit has made, and then those that qstart has made.
+  srcmb leaves the shifted sums in the lanes. The vectors of qstart have one sign, so it does not matter if the last ones reach the limit"""
+  low = min(shift, LOW_BITS)
+  adds = [x for n, at in ((cuts, 1), (high, 2)) if n for x in
+          (f"ee.vld.128.ip q0,%{at},16", *[f"ee.vmulas.s8.qacc.ld.ip q0,%{at},16,q0,q2"]*(n-1), "ee.vmulas.s8.qacc q0,q2")]
+  return _asm("qjoin", "void *o, const void *h, const unsigned *b, const unsigned *c", ["ee.srcmb.s8.qacc q1,%4,0", "ee.vld.128.ip q2,%3,0", *adds,
+    "ee.srcmb.s8.qacc q0,%5,0", "ee.vst.128.ip q0,%0,0"], '"+r"(o), "+r"(h), "+r"(b), "+r"(c)', f'"r"({low}), "r"({shift-low})', shift, cuts, high,
+    decl="b += 12; c += 4;\n  ")
 
 def _qld(i:int, n:int) -> Helper:
   ld = "\\n".join(f"ee.vld.128.ip q{2+i+j},%[a],16" for j in range(n))
@@ -171,12 +157,16 @@ _QBIAS = _helper("qbias", "unsigned *o, const int *a, int add",
   "    o[4*h] = (v0 & 0xfffffu) | v1 << 20; o[4*h+1] = (v1 >> 12 & 0xffu) | (v2 & 0xfffffu) << 8 | v3 << 28;\n"
   "    o[4*h+2] = (v3 >> 4 & 0xffffu) | v4 << 16; o[4*h+3] = (v4 >> 16 & 0xfu) | (v5 & 0xfffffu) << 4 | v6 << 24;\n"
   "    o[8+h] = (v6 >> 8 & 0xfffu) | v7 << 12;\n  }", once=True)
-_QSTART = _helper("qstart", "unsigned *o, const int *b, int add", "int l[16]; short *g = (short*)(o + 12);\n"
-  "  for (int i = 0; i < 16; i++) {\n    int x = b[i] + add, h = x >> 12;\n"
-  "    l[i] = x & 4095; g[i] = h > 24575 ? 24575 : h < -24575 ? -24575 : h;\n  }\n  __esp32s3_qbias(o, l, 0);", once=True)
+def _qstart(high:int) -> Helper:
+  """the start of a sum that is cut, if nobody knows its bias: the low bits for the lanes, and so many vectors with the rest"""
+  h = _helper("qstart", "unsigned *o, const int *b, int add", "int l[16]; signed char *h = (signed char*)(o + 12);\n"
+    f"  for (int i = 0; i < 16; i++) {{\n    int x = b[i] + add, r = x >> {LOW_BITS};\n    l[i] = x & {(1 << LOW_BITS)-1};\n"
+    f"    for (int j = 0; j < {high}; j++) {{ int v = r > 127 ? 127 : r < -128 ? -128 : r; h[16*j+i] = (signed char)v; r -= v; }}\n  }}\n"
+    "  __esp32s3_qbias(o, l, 0);", high, once=True)
+  return h._replace(code=f"{_QBIAS.code}\n{h.code}")
 
 # those that are not made for certain numbers, by name. No libm and no libc: volatile keeps GCC from folding rintf
-_HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True), _qsplit(),
+_HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
   _helper("rintf", "float x",
     "if (!(__builtin_fabsf(x) < 8388608.0f)) return x;\n"
     "  float t = __builtin_copysignf(8388608.0f, x);\n"
@@ -195,9 +185,13 @@ _HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True), _qs
     "    for (int i = 0; i < 4; i++) { long long x = (long long)a[i] + add; l[i] = (unsigned)x; u[i] = (unsigned)(x >> 32) & 0xffu; }\n"
     "    o[4*h] = l[0]; o[4*h+1] = u[0] | l[1] << 8; o[4*h+2] = l[1] >> 24 | u[1] << 8 | l[2] << 16;\n"
     "    o[4*h+3] = l[2] >> 16 | u[2] << 16 | l[3] << 24; o[8+h] = l[3] >> 8 | u[3] << 24;\n  }", wide=True, once=True),
-  # the start of a sum in pieces: the low bits of what is added to it for the lanes, and 16 int16 with the rest. If that is too large, 64 pieces
-  # cannot bring the sum back into the range of the output
-  _QSTART._replace(code=f"{_QBIAS.code}\n{_QSTART.code}"),
+  # h[at] = lanes >> LOW_BITS, the lanes keep the rest. The highest 32 bits of both halves do not need a vector
+  _asm("qsplit", "signed char *h, int at, const void *c", ["ee.st.qacc_l.l.128.ip %0,16", "ee.st.qacc_h.l.128.ip %0,-16", "rur.qacc_l_4 %3",
+       "rur.qacc_h_4 %4", "ee.srcmb.s8.qacc q0,%5,0", "ee.vst.128.ip q0,%1,0", "and %3,%3,%6", "and %4,%4,%6", "ee.vld.128.ip q2,%2,0",
+       "ee.vld.128.ip q0,%0,16", "ee.vld.128.ip q1,%0,-16", "ee.andq q0,q0,q2", "ee.andq q1,q1,q2", "ee.vst.128.ip q0,%0,16",
+       "ee.vst.128.ip q1,%0,-16", "ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,0", "wur.qacc_l_4 %3", "wur.qacc_h_4 %4"],
+       '"+r"(p), "+r"(h), "+r"(c), "=&r"(a), "=&r"(b)', f'"r"({LOW_BITS}), "r"(0xfff00f)',
+       decl="unsigned v[8] __attribute__((aligned(16))), *p = v; int a, b;\n  h += at;\n  "),
   # adds the 16 lanes to 32-bit sums and starts again with 0
   _helper("qflush", "int *s",
     "unsigned v[10] __attribute__((aligned(16))), *o = v;\n"
@@ -342,11 +336,11 @@ def _at(buf:UOp, idx:UOp) -> UOp: return buf.index(graph_rewrite(idx, sym))
 LANE_MAX = (1 << LANE_BITS-1) - 1
 PIECE_MAX = LANE_MAX - (1 << LOW_BITS) + 1  # the rest of the pieces before is in the lanes too
 
-def fits_lanes(acc:UOp, steps:int=0) -> UOp:
+def fits_lanes(acc:UOp, cuts:tuple[int, ...]=()) -> UOp:
   """The identity, with a statement from who knows the constants, like the exporter: lanes of LANE_BITS are enough for acc, as they saturate at every
-  step, if acc is shifted and saturated to int8 afterwards. With steps: no partial sum leaves them in any piece of that many steps, without what is
-  added to the sum. The steps are counted in the order in which the constant factor has them in memory"""
-  return UOp.native(("fits", steps), dtype=acc.dtype, read_only=True).call(acc)
+  step, if acc is shifted and saturated to int8 afterwards. With cuts: no partial sum leaves them, if only LOW_BITS stay there after so many steps.
+  What is added to the sum is there first. The steps are counted in the order in which the constant factor has them in memory"""
+  return UOp.native(("fits", cuts), dtype=acc.dtype, read_only=True).call(acc)
 pm_forget_fits = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="how"), UPat.var("acc"))), lambda how,acc: acc if how.arg.code[0] == "fits" else None)])
 
@@ -439,7 +433,7 @@ class Lanes(Calls):
         self.call("qinit", self.packed([UOp.const(add, dtypes.int32)]), gate=gate)
         for a, b in zip(muls[::2], muls[1::2]): self.call(_qtaps(1, self.n == 8), a, b, 0, gate=gate, ops=2*self.n)
         self.call(f"qout{self.kind}", dst, shift, gate=gate)
-      case ("dot", shift, steps), (r, *rest): self.dot(r, rest, shift, steps, dst, gate)
+      case ("dot", shift, cuts), (r, *rest): self.dot(r, rest, shift, cuts, dst, gate)
       case ("ins", name, *imm), args: self.call(name, dst, *[self.value(x, gate) for x in args], *imm, gate=gate)
 
   def fits(self, u:UOp) -> bool: return self.lo <= (l:=value_bounds(u))[0] and l[1] <= self.hi
@@ -455,7 +449,7 @@ class Lanes(Calls):
       self.ctx.cache[key] = table.after(fill.done().end(*new.values()))
     return _at(self.ctx.cache[key], _flat_index(groups)*size)
 
-  def packed(self, rest:list[UOp], name:str="", size:int=12) -> UOp:
+  def packed(self, rest:list[UOp], name:Helper|str="", size:int=12) -> UOp:
     """what is added to a sum, an int32 INDEX or nothing and a constant, as LANE_BITS wide lanes: a helper makes so many words of 16 values"""
     loads, consts = partition([u.src[0] if u.op is Ops.CAST and u.dtype == dtypes.int64 else u for u in rest], lambda u: _cval(u) is None)
     name, add = name or "qbias"+self.kind, sum(unwrap(_cval(c)) for c in consts)
@@ -467,7 +461,7 @@ class Lanes(Calls):
 
   def used(self, size:int=1) -> UOp: return UOp.const(self.n*size, dtypes.int32) if self.count is None else self.count*size
 
-  def dot(self, r:UOp, rest:list[UOp], shift:int, steps:int|None, dst:UOp, gate:UOp) -> None:
+  def dot(self, r:UOp, rest:list[UOp], shift:int, cuts:tuple[int, ...]|None, dst:UOp, gate:UOp) -> None:
     """(sum(a*w) + rest) >> shift, saturated: w has the values for consecutive lanes in one vector"""
     if (mul:=_strip(r.src[0])).op is not Ops.MUL or not all(map(self.fits, mul.src)) or not all(map(_is_const_rng, ks:=list(r.src[1:]))):
       raise NoLanes("not a dot product")
@@ -476,9 +470,13 @@ class Lanes(Calls):
     one, add, most = max(1, *map(abs, prods)), sum(max(abs(int(u.vmin)), abs(int(u.vmax))) for u in rest), self.limit(r)
     # see fits_lanes: after a sum has reached its limit, so little is left that it does not come back
     if self.n == LANES and add <= most: most = max(most, 2*LANE_MAX - (127 << shift))
-    # so many steps fit with any values, that is at least 31
-    if steps is None: steps = 0 if _size(ks)*one + add <= most else max(PIECE_MAX // one // LANES, 1) * LANES
-    if steps and (self.n == 8 or not 6 <= shift <= 18 or _size(ks) > 64*steps): raise NoLanes("the sum can leave the lanes")
+    high = 0
+    if cuts is None and (total:=_size(ks)*one) + add > most:
+      # so many steps fit with any values, that is at least 31. The bias has as many vectors as can matter
+      cuts = tuple(range(n:=max(PIECE_MAX // one // LANES, 1) * LANES, _size(ks), n))
+      high = (min(add, total + (128 << shift)) + (1 << LOW_BITS)) // (127 << LOW_BITS) + 1
+    is_cut = len(cuts:=cuts or ()) + high > 0
+    if is_cut and (self.n == 8 or not 6 <= shift <= 18 or len(cuts) > 62): raise NoLanes("the sum can leave the lanes")
     def ungated(u:UOp) -> UOp:
       while u.op is Ops.WHERE and _implies(gate, u.src[0]): u = u.src[1]
       return u
@@ -492,26 +490,28 @@ class Lanes(Calls):
       # where all of a padded window is inside, the gates do not cut its rows into pieces: most outputs are there
       inside, merged = _TRUE.uand(*dict.fromkeys(x.gate for x in runs)), None
       if sum(x.gate is not _TRUE for x in runs) > 1: merged = self.runs(a, w, ks, own, inside=True)
-      start = self.packed(rest, *(("qstart", 20) if steps else ()))
+      start = self.packed(rest, *((_qstart(high), 12 + 4*high) if high else ()))
       self.call("qinit", start, gate=gate)
-      if steps and not runs: raise NoLanes("a sum of nothing")
-      pieces = (self.temp(LANES, dtypes.int16), start.src[0].index(start.src[1] + 12), self.once(_qwide(shift), 24)) if steps else None
-      if merged is not None: self.add(merged, own, steps, pieces, _and(gate, inside))
-      self.add(runs, own, steps, pieces, gate, None if merged is None else inside)
+      pieces = (self.temp(LANES*max(len(cuts), 1)), self.once(_qwide(shift), 8)) if is_cut else None
+      if merged is not None: self.add(merged, own, cuts, pieces, _and(gate, inside))
+      self.add(runs, own, cuts, pieces, gate, None if merged is None else inside)
       if pieces is None: return self.call(f"qout{self.kind}", dst, shift, gate=gate)
-      return self.call(_qsplit(shift), dst, pieces[0], pieces[2], gate=gate)
+      return self.call(_qjoin(shift, len(cuts), high), dst, pieces[0], start, pieces[1], gate=gate)
     raise NoLanes("no factor has consecutive values for the lanes")
 
-  def add(self, runs:list[Run], own:bool, steps:int, pieces:tuple[UOp, UOp, UOp]|None, gate:UOp, unless:UOp|None=None) -> None:
-    """adds the products of the runs to the accumulator. If they are too many for it, it is split after every so many steps"""
-    if pieces is not None:
-      runs = [Run(x.gate, 0, _at(x.a.src[0], x.a.src[1] + i*x.step), _at(x.w.src[0], x.w.src[1] + i*self.n),
-                  min(steps - (x.pos+i) % steps, x.n - i), x.step, x.pos+i)
-              for x in runs for i in range(x.n) if i == 0 or (x.pos + i) % steps == 0]
+  def add(self, runs:list[Run], own:bool, cuts:tuple[int, ...], pieces:tuple[UOp, UOp]|None, gate:UOp, unless:UOp|None=None) -> None:
+    """adds the products of the runs to the accumulator, which is split at the cuts"""
+    if cuts:
+      runs = [Run(x.gate, 0, _at(x.a.src[0], x.a.src[1] + (i-x.pos)*x.step), _at(x.w.src[0], x.w.src[1] + (i-x.pos)*self.n), j-i, x.step, i)
+              for x in runs for i, j in itertools.pairwise([x.pos, *[c for c in cuts if x.pos < c < x.pos+x.n], x.pos+x.n])]
+    left = list(enumerate(cuts))
+    def split(pos:int) -> None:
+      while pieces is not None and left and left[0][1] <= pos:
+        self.call("qsplit", pieces[0], left.pop(0)[0]*LANES, pieces[1], gate=gate, unless=unless)
     def grouped(g:int) -> bool: return all(x.n % g == 0 and x.step == 1 and x.a.src[1].divides(g) is not None for x in runs)
-    first = True
     g = 1 if own else next(g for g in (self.n, self.n//2, 1) if g == 1 or grouped(g))
-    for i, x in enumerate(runs):
+    for x in runs:
+      split(x.pos)
       by, wide, more = x.step * self.dt.itemsize, self.n == 8, tuple[UOp|int, ...]()
       helper: Helper|str
       if own and x.step % self.n == 0 and x.a.src[1].divides(self.n) is not None: helper, more = _qtaps(x.n, wide), (by,)
@@ -521,10 +521,7 @@ class Lanes(Calls):
       elif g > 1 and x.n//g <= 2: helper = _qrow(g, x.n//g, wide)
       else: helper, more = _qrow(g, None, wide), (x.n//g,)
       self.call(helper, x.a, x.w, *more, gate=_and(gate, x.gate), unless=unless, ops=2*self.n*x.n)
-      # qjoin splits the last piece, but it reads the high sums from where the first split has put them
-      if pieces is not None and (runs[i+1].pos // steps != x.pos // steps if i < len(runs)-1 else first):
-        self.call("qsplit", pieces[0], pieces[1 if first else 0], pieces[2], gate=gate, unless=unless)
-        first = False
+    if cuts: split(cuts[-1])
 
   def total(self, r:UOp) -> UOp:
     """a pointer to 16 int32 sums of int8 values"""
@@ -730,11 +727,11 @@ def _vec_sum(ctx:Lanes, u:UOp) -> UOp|None:
   """(a dot product + rest) >> shift, or (a*b + c*d + .. + add) >> shift"""
   if ctx.lane not in u.ranges or (u.dtype == dtypes.int64 and ctx.n == LANES): return None
   acc, shift = (u.src[0], _cval(u.src[1])) if u.op is Ops.SHR else (u, 0)
-  steps = None
-  if acc.op is Ops.CALL and acc.src[0].arg.code[0] == "fits": acc, steps = acc.src[1], acc.src[0].arg.code[1]
+  cuts = None
+  if acc.op is Ops.CALL and acc.src[0].arg.code[0] == "fits": acc, cuts = acc.src[1], acc.src[0].arg.code[1]
   if shift is None or not 0 <= shift < (LANE_BITS if ctx.n == LANES else 32): return None
   sums, rest = partition(graph_rewrite(acc, sym).split_uop(Ops.ADD), lambda x: x.op is Ops.REDUCE)
-  if sums: return UOp.native(("dot", shift, steps)).call(sums[0], *rest) if len(sums) == 1 else None
+  if sums: return UOp.native(("dot", shift, cuts)).call(sums[0], *rest) if len(sums) == 1 else None
   consts, terms = partition(rest, lambda t: _cval(t) is not None)
   add, factors, most = sum(unwrap(_cval(c)) for c in consts), [], 0
   for t in terms:

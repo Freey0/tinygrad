@@ -591,6 +591,12 @@ class TestESP32S3(unittest.TestCase):
       self.assertGreater(np.abs(np.cumsum(xs * lw.astype(int), axis=-1)).max(), 900000)
       wt = Tensor(lw.reshape(32, 128, 1, 1)).realize()
       def i8limit(x:Tensor): return ((x.int().permute(0, 3, 1, 2).conv2d(wt) + 128) >> 8).clip(-128, 127).cast(dtypes.int8).permute(0, 2, 3, 1)
+      # biases that a lane cannot hold, and sums that bring them back into the range of int8
+      sb, row = rng.choice([-1, 1], (32, 1)), rng.choice([-60, 60], 128)
+      xb = np.sign(row) * rng.integers(105, 128, (1, 4, 4, 128))
+      wbig, bbig = Tensor((sb*row).astype(np.int8).reshape(32, 128, 1, 1)).realize(), Tensor((sb[:, 0]*-890000).astype(np.int32)).realize()
+      def i8bias(x:Tensor):
+        return ((x.int().permute(0, 3, 1, 2).conv2d(wbig, bbig) + 512) >> 10).clip(-128, 127).cast(dtypes.int8).permute(0, 2, 3, 1)
       def i8wrap(x:Tensor): return (x.int().permute(0, 3, 1, 2).conv2d(wg) >> 3).cast(dtypes.int8).permute(0, 2, 3, 1)
       # 7) the int8 operations between the convs, 16 values at a time: concat, sum, max pool, table, and a cast that must not wrap
       table = Tensor(rng.integers(-128, 128, 256, dtype=np.int8)).realize()
@@ -669,14 +675,15 @@ class TestESP32S3(unittest.TestCase):
         c = req(b.int().conv2d(rw[2]), 6)
         d = (c.int() + x.permute(0, 3, 1, 2)).clip(-128, 127).cast(dtypes.int8)
         return req(d.cat(c, dim=1).int().conv2d(rw[3], stride=2, padding=1), 7).permute(0, 2, 3, 1)
-      lanes = {"esp_wide", "esp_pieces", "esp_limit", "esp_lanes", "esp_ops", "esp_fuse", "esp_odd", "esp_table", "esp_attn", "esp_rows"}
+      lanes = {"esp_wide", "esp_pieces", "esp_bias", "esp_limit", "esp_lanes", "esp_ops", "esp_fuse", "esp_odd", "esp_table", "esp_attn", "esp_rows"}
       cases = [
         ("esp_lanes", i8lanes, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.srcmb.s8.qacc"),
-        ("esp_wide", i8wide, np.full((1, 2, 2, 128), 127, dtype=np.int8), np.int8, "__esp32s3_qjoin_7("),
-        ("esp_pieces", i8pieces, rng.integers(-128, 128, (1, 5, 6, 64), dtype=np.int8), np.int8, "__esp32s3_qjoin_10("),
+        ("esp_wide", i8wide, np.full((1, 2, 2, 128), 127, dtype=np.int8), np.int8, "__esp32s3_qjoin_7_"),
+        ("esp_pieces", i8pieces, rng.integers(-128, 128, (1, 5, 6, 64), dtype=np.int8), np.int8, "__esp32s3_qjoin_10_"),
+        ("esp_bias", i8bias, xb.astype(np.int8), np.int8, "__esp32s3_qstart_"),
         ("esp_limit", i8limit, xs.reshape(1, 16, 16, 128).astype(np.int8), np.int8, "__esp32s3_qrow_16("),
         ("esp_ops", i8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vlut("),
-        ("esp_fuse", i8fuse, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qsplit("),
+        ("esp_fuse", i8fuse, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qjoin_"),
         ("esp_odd", i8odd, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vput("),
         ("esp_table", i8table, rng.integers(-128, 128, (1, 4, 16, 16), dtype=np.int8), np.int8, "__esp32s3_vlut("),
         ("esp_attn", i8attn, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qcol("),
@@ -708,7 +715,7 @@ class TestESP32S3(unittest.TestCase):
             self.assertRegex(src_txt, r"%\d+\)|&\d+\)")
             self.assertRegex(src_txt, r"row\[\d+\]\+\+")
           self.assertIn(check_tok, src_txt)
-          self.assertEqual("__esp32s3_qsplit(" in src_txt, name in ("esp_wide", "esp_pieces", "esp_fuse"), name)
+          self.assertEqual("__esp32s3_qsplit(" in src_txt, name in ("esp_wide", "esp_pieces", "esp_bias"), name)
           self.assertEqual("  _tg_copy(" in src_txt, name in ("esp_rows", "esp_pieces"))
           self.assertEqual("ee.srcmb.s8" in src_txt, name in lanes)
           self.assertEqual("ee.srcmb.s16" in src_txt, name in ("esp_int16", "esp_first"))
