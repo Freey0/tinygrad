@@ -536,132 +536,43 @@ class Lanes:
   def splat(self, val:int) -> UOp:
     return _at(_once(self.ctx, ("splat", self.dt, val), (self.n,), self.dt, lambda i: UOp.const(val, self.dt)), UOp.const(0, dtypes.weakint))
 
-  def strip(self, u:UOp) -> UOp:
-    """without casts that change nothing: what is left is int8 or int16, or wider and saturated"""
-    while True:
-      if u.op is Ops.BITCAST and u.dtype.itemsize == u.src[0].dtype.itemsize == 1: u = u.src[0]
-      elif u.op is Ops.CAST and u.dtype in dtypes.sints and u.src[0].dtype in dtypes.sints:
-        if (b:=value_bounds(u.src[0], {}))[0] < u.dtype.min or b[1] > u.dtype.max: raise NoLanes("the cast wraps around")
-        u = u.src[0]
-      else: return u
+  def select(self, u:UOp) -> UOp:
+    """the vector sat(u) as instructions"""
+    v = graph_rewrite(_vec(u), pm_vec, ctx=self, bottom_up=True, name="select vectors")
+    if any(x.op is Ops.CALL and x.src[0].arg.code == "vec" for x in v.toposort()): raise NoLanes("an operation without vectors")
+    return v
 
-  def value(self, u:UOp, gate:UOp=_TRUE) -> UOp:
-    """a pointer to the vector sat8(u)"""
-    if (c:=_cval(u:=self.strip(u))) is not None: return self.splat(c - 256 if u.dtype == dtypes.uint8 and c > 127 else max(self.lo, min(self.hi, c)))
-    if u.op is Ops.INDEX and u.src[1].get_valid() is _TRUE and self.lane in u.ranges and (p:=self.aligned(u)) is not None: return p
+  def value(self, v:UOp, gate:UOp) -> UOp:
+    """a pointer to a selected vector. Pointers and numbers are already what a call needs"""
+    if v.op is not Ops.CALL: return v
+    if v.src[0].arg.code[0] == "splat": return self.splat(v.src[0].arg.code[1])
     for g in (_TRUE, gate):
-      if (u, g) in self.done: return self.done[(u, g)]
-    self.into(u, t:=self.temp(), gate)
-    self.done[(u, gate)] = t
+      if (v, g) in self.done: return self.done[(v, g)]
+    self.emit(v, t:=self.temp(), gate)
+    self.done[(v, gate)] = t
     return t
 
-  def aligned(self, load:UOp) -> UOp|None:
-    if load.dtype.itemsize != self.dt.itemsize or _stride(idx:=load.src[1].get_idx(), self.lane) != 1: return None
-    return None if (at:=graph_rewrite(idx.substitute(self.zero), sym)).divides(self.n) is None else load.src[0].index(at)
-
-  def into(self, u:UOp, dst:UOp, gate:UOp=_TRUE) -> None:
-    """dst = u where gate, saturated"""
+  def into(self, u:UOp, dst:UOp, gate:UOp=_TRUE) -> None: self.emit(self.select(u), dst, gate)
+  def emit(self, v:UOp, dst:UOp, gate:UOp) -> None:
+    """dst = v where gate"""
     if gate.op is Ops.CONST and not gate.val: return
-    u = self.strip(u)
-    wide = (dtypes.int32, dtypes.int64) if self.n == 8 else (dtypes.int32,)
-    if _cval(u) is None and u.dtype not in (dtypes.int8, dtypes.int16 if self.n == 8 else dtypes.uint8, *wide): raise NoLanes(f"dtype {u.dtype}")
-    if u.dtype == dtypes.uint8 and _cval(u) is None:
-      # the vectors are signed: uint8 values are only copied and selected
-      if u.op not in (Ops.INDEX, Ops.WHERE): raise NoLanes("an operation on uint8")
-      if u.op is Ops.WHERE: u = u.replace(src=(u.src[0], *[x if (c:=_cval(x)) is None else UOp.const(c, dtypes.uint8) for x in u.src[1:]]))
-    if u.op is Ops.WHERE and self.lane not in u.src[0].ranges:
-      self.into(u.src[1], dst, _and(gate, u.src[0]))
-      self.into(u.src[2], dst, _and(gate, u.src[0].logical_not()))
-    elif _cval(u) is not None: self.call("__esp32s3_vcopy({1}, {2});", dst, self.value(u), gate=gate)
-    elif self.lane not in u.ranges:
-      if u.op is not Ops.INDEX or u.dtype != self.dt or u.src[1].get_valid() is not _TRUE: raise NoLanes("the same value for all lanes")
-      self.call(f"__esp32s3_vdup{self.kind}({{1}}, {{2}});", dst, u.src[0].index(u.src[1].get_idx()), gate=gate)
-    elif u.op is Ops.INDEX: self.load(u, dst, gate)
-    elif u.dtype != dtypes.uint8 and (m:=u.src if u.op is Ops.MAX else _min_args(u)) is not None:
-      op, (a, b) = "vmax" if u.op is Ops.MAX else "vmin", m
-      if (c:=_cval(a)) is not None: a, b = b, a
-      if (c:=_cval(b)) is not None and (c <= self.lo if op == "vmax" else c >= self.hi): return self.into(a, dst, gate)  # saturated anyway
-      self.call(f"__esp32s3_{op}{self.kind}({{1}}, {{2}}, {{3}});", dst, self.value(a, gate), self.value(b, gate), gate=gate)
-    elif u.op is Ops.WHERE: self.select(u.src[0], u.src[1], u.src[2], dst, gate)
-    elif u.op is Ops.REDUCE and u.arg[0] is Ops.MAX: self.pool(u, dst, gate)
-    elif u.op in (Ops.SHR, Ops.ADD, Ops.MUL, Ops.SHL, Ops.CALL) and u.dtype in wide: self.arithmetic(u, dst, gate)
-    else: raise NoLanes(f"no lowering for {u.op}")
-
-  def load(self, u:UOp, dst:UOp, gate:UOp) -> None:
-    buf, idx, valid = u.src[0], u.src[1].get_idx(), u.src[1].get_valid()
-    if self.lane in valid.ranges: raise NoLanes("a part of a vector is valid")
-    if valid is not _TRUE: self.call("__esp32s3_vcopy({1}, {2});", dst, self.splat(0), gate=_and(gate, valid.logical_not()))
-    gate = _and(gate, valid)
-    if gate.op is Ops.CONST and not gate.val: return
-    if (p:=self.aligned(u)) is not None: self.call("__esp32s3_vcopy({1}, {2});", dst, p, gate=gate)
-    elif _stride(idx, self.lane) == 1:
-      p = _at(buf, graph_rewrite(idx.substitute(self.zero), sym))
-      if buf.dtype.itemsize == self.dt.itemsize: self.call("__esp32s3_vget({1}, {2}, {3});", dst, p, self.used(self.dt.itemsize), gate=gate)
-      elif buf.dtype == dtypes.int8: self.call("__esp32s3_vext({1}, {2});", dst, p, gate=gate)
-      else: raise NoLanes(f"a load of {buf.dtype}")
-    elif self.n == 8 and buf.dtype == dtypes.int16: self.table(buf, idx, dst, gate)
-    elif self.n == LANES and idx.op is Ops.CAST and idx.src[0].dtype == dtypes.uint8 and u.src[0].max_numel() == 256:
-      table = self.once("vwide", 256, _at(buf, UOp.const(0, dtypes.weakint)))
-      self.call("__esp32s3_vlut({1}, {2}, {3});", dst, table, self.value(idx.src[0], gate), gate=gate)
-    else: raise NoLanes("the values are not consecutive in memory")
-
-  def table(self, buf:UOp, idx:UOp, dst:UOp, gate:UOp) -> None:
-    """dst = buf[(v + add) >> shift]"""
-    x, shift, add = idx, 0, 0
-    while x.op is Ops.CAST: x = x.src[0]
-    if x.op in (Ops.SHR, Ops.DIV, Ops.TRUNCDIV) and (c:=_cval(x.src[1])) is not None and c > 0:
-      if x.op is not Ops.SHR and (c & (c-1) or value_bounds(x.src[0], {})[0] < 0): raise NoLanes("the index of a table")
-      x, shift = x.src[0], c if x.op is Ops.SHR else c.bit_length() - 1
-    if x.op is Ops.ADD and (c:=_cval(x.src[1])) is not None: x, add = x.src[0], c
-    if (b:=value_bounds(x, {}))[0] < self.lo or b[1] > self.hi: raise NoLanes("the index of a table")
-    self.call(f"__esp32s3_vlut16({{1}}, {{2}}, {{3}}, {add}, {shift});", dst, _at(buf, UOp.const(0, dtypes.weakint)), self.value(x, gate), gate=gate)
-
-  def select(self, cond:UOp, a:UOp, b:UOp, dst:UOp, gate:UOp) -> None:
-    while cond.op in (Ops.CMPEQ, Ops.CMPNE) and cond.src[0].dtype == dtypes.bool and (c:=_cval(cond.src[1])) is not None:
-      if bool(c) is (cond.op is Ops.CMPNE): a, b = b, a
-      cond = cond.src[0]
-    if cond.op is not Ops.CMPLT: raise NoLanes(f"condition {cond.op}")
-    x, y = cond.src
-    for v in (x, y):
-      if _cval(v) is None and v.dtype not in dtypes.ints or not self.fits(v): raise NoLanes("wide compare")
-    self.call(f"__esp32s3_vsel{self.kind}({{1}}, {{2}}, {{3}}, {{4}}, {{5}});", dst, *[self.value(v, gate) for v in (x, y, a, b)], gate=gate)
-
-  def pool(self, u:UOp, dst:UOp, gate:UOp) -> None:
-    if not all(map(_is_const_rng, u.src[1:])): raise NoLanes("a window of variable size")
-    self.call("__esp32s3_vcopy({1}, {2});", dst, self.splat(self.lo), gate=gate)
-    for vals in itertools.product(*(range(_rlen(r)) for r in u.src[1:])):
-      x, g = _simplify(u.src[0], {r: r.const_like(v) for r, v in zip(u.src[1:], vals)}), gate
-      while x.op is Ops.WHERE and self.lane not in x.src[0].ranges and (c:=_cval(x.src[2])) is not None and c <= self.lo:
-        x, g = x.src[1], _and(g, x.src[0])
-      if _cval(x) is not None and unwrap(_cval(x)) <= self.lo or (g.op is Ops.CONST and not g.val): continue
-      self.call(f"__esp32s3_vmax{self.kind}({{1}}, {{1}}, {{2}});", dst, self.value(x, g), gate=g)
-
-  def arithmetic(self, u:UOp, dst:UOp, gate:UOp) -> None:
-    acc, shift = (u.src[0], _cval(u.src[1])) if u.op is Ops.SHR else (u, 0)
-    steps = None
-    if acc.op is Ops.CALL: acc, steps = acc.src[1], _fits_steps(acc.src[0])
-    if shift is None or not 0 <= shift < (LANE_BITS if self.n == LANES else 32): raise NoLanes("shift")
-    sums, rest = partition(graph_rewrite(acc, sym).split_uop(Ops.ADD), lambda x: x.op is Ops.REDUCE)
-    if len(sums) == 1: return self.dot(sums[0], rest, shift, steps, dst, gate)
-    if sums: raise NoLanes("more than one sum")
-    add, terms = 0, []
-    for t in rest:
-      if (c:=_cval(t)) is not None: add += c
-      elif t.op is Ops.SHL and (c:=_cval(t.src[1])) is not None: terms.append((t.src[0], UOp.const(1 << c, dtypes.int32)))
-      else: terms.append((t.src[0], t.src[1]) if t.op is Ops.MUL else (t, UOp.const(1, dtypes.int32)))
-    bounds = [(value_bounds(a, {}), value_bounds(b, {})) for a, b in terms]
-    if sum(max(abs(i*j) for i in x for j in y) for x, y in bounds) + abs(add) > self.limit(u): raise NoLanes("a sum of products leaves the lanes")
-    muls = []
-    for a, b in terms:
-      if _cval(a) is not None: a, b = b, a
-      n, c = 1, _cval(b)
-      while c is not None and c > self.hi: n, c = n * 2, c // 2 if c % 2 == 0 else -1
-      if n > 4 or c == -1 and n > 1: raise NoLanes("a large factor")
-      if not self.fits(a) or (c is None and not self.fits(b)): raise NoLanes("a wide factor")
-      muls += [(self.value(a, gate), self.value(b, gate) if c is None else self.splat(c))] * n
-    self.call("__esp32s3_qinit({1});", self.packed([UOp.const(add, dtypes.int32)]), gate=gate)
-    for a, b in muls: self.call(f"__esp32s3_qtaps{self.kind}_1({{1}}, {{2}}, 0);", a, b, gate=gate, ops=2*self.n)
-    self.call(f"__esp32s3_qout{self.kind}({{1}}, {shift});", dst, gate=gate)
+    match (v.src[0].arg.code if v.op is Ops.CALL else ("splat",)), v.src[1:]:
+      case ("splat", *_), _: self.call("__esp32s3_vcopy({1}, {2});", dst, self.value(v, gate), gate=gate)
+      case ("if",), (cond, a, b):
+        self.emit(a, dst, _and(gate, cond))
+        self.emit(b, dst, _and(gate, cond.logical_not()))
+      case ("pool",), steps:
+        self.call("__esp32s3_vcopy({1}, {2});", dst, self.splat(self.lo), gate=gate)
+        for cond, x in zip(steps[::2], steps[1::2]):
+          if (g:=_and(gate, cond)).op is Ops.CONST and not g.val: continue
+          self.call(f"__esp32s3_vmax{self.kind}({{1}}, {{1}}, {{2}});", dst, self.value(x, g), gate=g)
+      case ("muls", add, shift), factors:
+        muls = [self.value(x, gate) for x in factors]
+        self.call("__esp32s3_qinit({1});", self.packed([UOp.const(add, dtypes.int32)]), gate=gate)
+        for a, b in zip(muls[::2], muls[1::2]): self.call(f"__esp32s3_qtaps{self.kind}_1({{1}}, {{2}}, 0);", a, b, gate=gate, ops=2*self.n)
+        self.call(f"__esp32s3_qout{self.kind}({{1}}, {shift});", dst, gate=gate)
+      case ("dot", shift, steps), (r, *rest): self.dot(r, rest, shift, steps, dst, gate)
+      case code, args: self.call(code, dst, *[self.value(x, gate) for x in args], gate=gate)
 
   def fits(self, u:UOp) -> bool: return self.lo <= (l:=value_bounds(u, {}))[0] and l[1] <= self.hi
   def limit(self, u:UOp) -> int: return min(self.most, int(u.dtype.max))  # what an exact sum with the dtype of u can be
@@ -705,8 +616,8 @@ class Lanes:
   def dot(self, r:UOp, rest:list[UOp], shift:int, steps:int|None, dst:UOp, gate:UOp) -> None:
     """(sum(a*w) + rest) >> shift, saturated: w has the values for consecutive lanes in one vector"""
     if self.n == 8:
-      if (mul:=self.strip(r.src[0])).op is not Ops.MUL or not all(map(self.fits, mul.src)): raise NoLanes("not a dot product of int16")
-      m = {k: u if (u:=self.strip(f)).dtype == dtypes.int16 else u.cast(dtypes.int16) for k, f in zip("ab", mul.src)}
+      if (mul:=_strip(r.src[0])).op is not Ops.MUL or not all(map(self.fits, mul.src)): raise NoLanes("not a dot product of int16")
+      m = {k: u if (u:=_strip(f)).dtype == dtypes.int16 else u.cast(dtypes.int16) for k, f in zip("ab", mul.src)}
     elif not (m:=next(iter(_INT_DOT.match(r, {})), {})):
       # a factor is a value in the range of int8, for example a sum that is clamped, but its cast to int8 is gone
       if r.src[0].op is not Ops.MUL or r.dtype != dtypes.int32: raise NoLanes("not a dot product")
@@ -768,10 +679,10 @@ class Lanes:
 
   def total(self, r:UOp) -> UOp:
     """a pointer to 16 int32 sums of int8 values"""
-    ks, x, loops = list(r.src[1:]), self.strip(r.src[0]), self.loops
+    ks, x, loops = list(r.src[1:]), _strip(r.src[0]), self.loops
     if self.n != LANES or not self.fits(x) or not all(map(_is_const_rng, ks)): raise NoLanes("not a sum of int8")
     if (n:=_size(ks))*max(map(abs, value_bounds(x, {}))) > self.most: raise NoLanes("the sum can leave the lanes")
-    if x.op is Ops.INDEX and x.src[1].get_valid() is _TRUE and not any(k in x.src[0].ranges for k in ks) and (p:=self.aligned(x)) is not None and \
+    if (p:=self.select(x)).op is Ops.INDEX and not any(k in p.src[0].ranges for k in ks) and \
        (by:=_stride(p.src[1], ks[-1])) is not None and by % self.n == 0:
       a, n, loops = _at(p.src[0], p.src[1].substitute({ks[-1]: ks[-1].const_like(0)})), _rlen(ks[-1]), (*loops, *ks[:-1])
     else:  # it is calculated, and that needs the accumulator too: all values are stored first
@@ -845,6 +756,111 @@ class Lanes:
         ok = all(visit(at | {inner: k0 + v}, 8, k0) for v in range(0, _rlen(inner), 8))
       if not ok: raise NoLanes("a is not in memory")
     return ret
+
+# ***** which instruction calculates a vector: vec(u) stands for the values of u for consecutive lanes, saturated. Every rule replaces it by an
+# instruction, and by the vec of what that needs. An expression has no vectors if a vec is left at the end *****
+
+def _vec(u:UOp) -> UOp: return UOp.native("vec").call(u)
+def _is_vec(*src:UPat, op:Ops|tuple[Ops, ...]|None=None, dtype=None, name:str="u", **kwargs) -> UPat:
+  return UPat(Ops.CALL, src=(UPat.native("vec"), UPat(op, dtype, src or None, name=name, **kwargs)))
+def _ins(name:str, *args:UOp, imm:tuple[int, ...]=()) -> UOp:
+  """a helper that writes one vector: its arguments are vectors, pointers and numbers"""
+  return UOp.native(f"__esp32s3_{name}({', '.join([*(f'{{{i+1}}}' for i in range(len(args)+1)), *map(str, imm)])});").call(*args)
+
+def _strip(u:UOp) -> UOp:
+  """without casts that change nothing: what is left is int8 or int16, or wider and saturated"""
+  while (u.op is Ops.BITCAST and u.dtype.itemsize == u.src[0].dtype.itemsize == 1) or \
+        (u.op is Ops.CAST and u.dtype in dtypes.sints and u.src[0].dtype in dtypes.sints and
+         u.dtype.min <= (b:=value_bounds(u.src[0], {}))[0] and b[1] <= u.dtype.max): u = u.src[0]
+  return u
+
+def _vec_const(ctx:Lanes, u:UOp) -> UOp|None:
+  if (c:=_cval(u)) is None or (u.dtype == dtypes.uint8 and ctx.n != LANES): return None
+  return UOp.native(("splat", c - 256 if u.dtype == dtypes.uint8 and c > 127 else max(ctx.lo, min(ctx.hi, c)))).call()
+
+def _vec_load(ctx:Lanes, u:UOp) -> UOp|None:
+  buf, idx, valid = u.src[0], u.src[1].get_idx(), u.src[1].get_valid()
+  if valid is not _TRUE:
+    return None if ctx.lane in valid.ranges else UOp.native(("if",)).call(valid.logical_not(), _vec(u.const_like(0)), _vec(buf.index(idx)))
+  if ctx.lane not in idx.ranges: return _ins(f"vdup{ctx.kind}", u) if u.dtype == ctx.dt else None
+  if _stride(idx, ctx.lane) != 1: return None
+  p = _at(buf, idx.substitute(ctx.zero))
+  if u.dtype.itemsize != ctx.dt.itemsize: return _ins("vext", p) if u.dtype == dtypes.int8 else None
+  return p if p.src[1].divides(ctx.n) is not None else _ins("vget", p, ctx.used(ctx.dt.itemsize))
+
+def _vec_table(ctx:Lanes, buf:UOp, x:UOp) -> UOp|None:
+  """buf[(x + add) >> shift]"""
+  if ctx.n == LANES: return None
+  shift = add = 0
+  while x.op is Ops.CAST: x = x.src[0]
+  if x.op in (Ops.SHR, Ops.DIV, Ops.TRUNCDIV) and (c:=_cval(x.src[1])) is not None and c > 0:
+    if x.op is not Ops.SHR and (c & (c-1) or value_bounds(x.src[0], {})[0] < 0): return None
+    x, shift = x.src[0], c if x.op is Ops.SHR else c.bit_length() - 1
+  if x.op is Ops.ADD and (c:=_cval(x.src[1])) is not None: x, add = x.src[0], c
+  return _ins("vlut16", _at(buf, UOp.const(0, dtypes.weakint)), _vec(x), imm=(add, shift)) if ctx.fits(x) else None
+
+def _vec_minmax(ctx:Lanes, op:str, a:UOp, b:UOp) -> UOp:
+  if _cval(a) is not None: a, b = b, a
+  if (c:=_cval(b)) is not None and (c <= ctx.lo if op == "vmax" else c >= ctx.hi): return _vec(a)  # saturated anyway
+  return _ins(op + ctx.kind, _vec(a), _vec(b))
+
+def _vec_pool(ctx:Lanes, u:UOp) -> UOp|None:
+  """the maximum of a window, step by step: the steps are pairs of a gate and a vector"""
+  if not all(map(_is_const_rng, u.src[1:])): return None
+  steps: list[UOp] = []
+  for vals in itertools.product(*(range(_rlen(r)) for r in u.src[1:])):
+    x, g = _simplify(u.src[0], {r: r.const_like(v) for r, v in zip(u.src[1:], vals)}), _TRUE
+    while x.op is Ops.WHERE and ctx.lane not in x.src[0].ranges and (c:=_cval(x.src[2])) is not None and c <= ctx.lo:
+      x, g = x.src[1], _and(g, x.src[0])
+    if (c:=_cval(x)) is None or c > ctx.lo: steps += [g, _vec(x)]
+  return UOp.native(("pool",)).call(*steps)
+
+def _vec_sum(ctx:Lanes, u:UOp) -> UOp|None:
+  """(a dot product + rest) >> shift, or (a*b + c*d + .. + add) >> shift"""
+  if ctx.lane not in u.ranges or (u.dtype == dtypes.int64 and ctx.n == LANES): return None
+  acc, shift = (u.src[0], _cval(u.src[1])) if u.op is Ops.SHR else (u, 0)
+  steps = None
+  if acc.op is Ops.CALL: acc, steps = acc.src[1], _fits_steps(acc.src[0])
+  if shift is None or not 0 <= shift < (LANE_BITS if ctx.n == LANES else 32): return None
+  sums, rest = partition(graph_rewrite(acc, sym).split_uop(Ops.ADD), lambda x: x.op is Ops.REDUCE)
+  if sums: return UOp.native(("dot", shift, steps)).call(sums[0], *rest) if len(sums) == 1 else None
+  consts, terms = partition(rest, lambda t: _cval(t) is not None)
+  add, factors, most = sum(unwrap(_cval(c)) for c in consts), [], 0
+  for t in terms:
+    a, b = t.src if t.op is Ops.MUL else (t.src[0], UOp.const(1 << c, dtypes.int32)) if t.op is Ops.SHL and (c:=_cval(t.src[1])) is not None else \
+           (t, UOp.const(1, dtypes.int32))
+    most += max(abs(i*j) for i in value_bounds(a, {}) for j in value_bounds(b, {}))
+    if _cval(a) is not None: a, b = b, a
+    n, c = 1, _cval(b)
+    while c is not None and c > ctx.hi: n, c = n * 2, c // 2 if c % 2 == 0 else -1
+    if n > 4 or (c == -1 and n > 1): return None  # a large factor
+    if not ctx.fits(a) or (c is None and not ctx.fits(b)): return None
+    factors += [_vec(a), _vec(b if c is None else UOp.const(c, dtypes.int32))] * n
+  return UOp.native(("muls", add, shift)).call(*factors) if most + abs(add) <= ctx.limit(u) else None
+
+_INT, _A, _B = (*dtypes.sints, dtypes.uint8), UPat.var("a"), UPat.var("b")
+pm_vec = PatternMatcher([
+  (_is_vec(op=(Ops.CAST, Ops.BITCAST)), lambda u: _vec(x) if (x:=_strip(u)) is not u else None),
+  (_is_vec(op=(Ops.CONST, Ops.CAST)), _vec_const),
+  # the same condition for all lanes
+  (_is_vec(UPat.var("c"), _A, _B, op=Ops.WHERE, dtype=_INT), lambda ctx,u,c,a,b:
+   UOp.native(("if",)).call(c, _vec(a.cast(u.dtype)), _vec(b.cast(u.dtype))) if ctx.lane not in c.ranges else None),
+  # memory
+  (_is_vec(op=Ops.INDEX, dtype=(dtypes.int8, dtypes.uint8, dtypes.int16)), _vec_load),
+  (_is_vec(UPat.var("buf"), UPat.var("x", dtypes.uint8).cast(), op=Ops.INDEX, dtype=(dtypes.int8, dtypes.uint8)), lambda ctx,u,buf,x:
+   _ins("vlut", ctx.once("vwide", 256, _at(buf, UOp.const(0, dtypes.weakint))), _vec(x)) if ctx.n == LANES and buf.max_numel() == 256 else None),
+  (_is_vec(UPat.var("buf"), UPat.var("x"), op=Ops.INDEX, dtype=dtypes.int16), lambda ctx,u,buf,x: _vec_table(ctx, buf, x)),
+  # the vectors are signed: uint8 values are only copied and selected
+  (_is_vec(_A, _B, op=Ops.MAX, dtype=dtypes.sints), lambda ctx,u,a,b: _vec_minmax(ctx, "vmax", a, b)),
+  (_is_vec(_A < _B, _A, _B, op=Ops.WHERE, dtype=dtypes.sints), lambda ctx,u,a,b: _vec_minmax(ctx, "vmin", a, b)),
+  (_is_vec(UPat((Ops.CMPEQ, Ops.CMPNE), src=(UPat.var("c", dtypes.bool), UPat.cvar("k").or_casted()), name="eq"), _A, _B, op=Ops.WHERE, dtype=_INT),
+   lambda u,eq,c,k,a,b: _vec(c.where(b, a) if bool(k.val) is (eq.op is Ops.CMPNE) else c.where(a, b))),
+  (_is_vec(UPat.var("x") < UPat.var("y"), _A, _B, op=Ops.WHERE, dtype=_INT), lambda ctx,u,x,y,a,b:
+   _ins(f"vsel{ctx.kind}", *[_vec(v) for v in (x, y, a.cast(u.dtype), b.cast(u.dtype))])
+   if all((_cval(v) is not None or v.dtype in dtypes.ints) and ctx.fits(v) for v in (x, y)) else None),
+  (_is_vec(op=Ops.REDUCE, dtype=dtypes.sints, arg=(Ops.MAX, 0)), _vec_pool),
+  (_is_vec(op=(Ops.SHR, Ops.ADD, Ops.MUL, Ops.SHL, Ops.CALL), dtype=(dtypes.int32, dtypes.int64)), _vec_sum),
+])
 
 def _load_at(x:UOp, at:dict[UOp, UOp]) -> tuple[UOp, UOp, UOp]|None:
   """x with some axes fixed, as (gate, buffer, index): it is 0 where the gate is false. None if it is anything else"""
