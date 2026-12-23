@@ -371,6 +371,12 @@ class TestESP32S3(unittest.TestCase):
     self.assertNotIn("if (", kernel_body(src))
     want = ((a.astype(np.int64) @ b.T.astype(np.int64) + 16384) >> 15).clip(-32768, 32767)
     with open_esp32s3(_target_dev()): np.testing.assert_array_equal(mul(Tensor(a), Tensor(b)).numpy(), want)
+    # the cores can not become the lanes of a vector then
+    from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
+    from tinygrad.codegen.opt.postrange import AxisType, Scheduler
+    with Context(DEV="NULL:ESP32S3"): k = Scheduler((E(7, 3) + 1).schedule_linear().src[0].body, Device["NULL"].renderer)
+    k.apply_opt(Opt(OptOps.SPLIT, 0, (2, AxisType.GLOBAL, True)))
+    with self.assertRaises(KernelOptError): k.apply_opt(Opt(OptOps.SPLIT, k.axis_types.index(AxisType.GLOBAL), (0, AxisType.UPCAST)))
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_conv_without_prune(self):
