@@ -12,7 +12,7 @@ from tinygrad.device import Buffer
 from tinygrad.dtype import DType, _to_np_dtype, dtypes
 from tinygrad.helpers import partition, prod, round_up, unwrap
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_BITS, LANE_MAX, LANES, PIECE_MAX, _cval, _is_const_rng, _rlen, _strip, fits_lanes, \
-                                      lane_axes, lane_count, pm_lane_exact, pm_lane_store, pm_narrow_gate, split_lane, value_bounds
+                                      index_step, lane_axes, lane_count, pm_lane_exact, pm_lane_store, pm_narrow_gate, split_lane, value_bounds
 from tinygrad.tensor import Tensor
 from tinygrad.uop.ops import Ops, UOp, graph_rewrite
 from tinygrad.uop.symbolic import sym
@@ -45,11 +45,6 @@ def evaluate(u:UOp, at:dict[UOp, np.ndarray]) -> np.ndarray|None:
     elif x.op is not Ops.RANGE: return None
   return done.get(u)
 
-def _step(idx:UOp, r:UOp) -> int:
-  """how far an index goes from the first step of an axis to the second one, 0 if that is not known"""
-  first = dict.fromkeys(idx.ranges, np.asarray(0))
-  return 0 if (a:=evaluate(idx, first)) is None or (b:=evaluate(idx, first | {r: np.asarray(1)})) is None else abs(int(b) - int(a))
-
 def _reads(load:UOp, axes:Sequence[UOp]) -> tuple[np.ndarray, np.ndarray]|None:
   """the index of a load for all steps of the axes, and if it is valid. None if it depends on anything else"""
   at = dict(zip(axes, np.indices(shape:=[_rlen(r) for r in axes])))
@@ -70,7 +65,7 @@ def split_concats(linear:UOp) -> UOp:
     if (found:=_single_store(c.body)) is None or found[1].src[0].dtype not in _SMALL: continue
     (end, st, idx), n = found, lane_count(c.body)
     for o in end.src[1:]:
-      if _step(idx, o) != 1: continue
+      if index_step(idx, o) != 1: continue
       conds = [u for u in st.src[1].toposort() if u.op is Ops.CMPLT and u.src[0] is o and u.src[1].op is Ops.CONST]
       cuts = [0]
       for at in sorted({int(u.src[1].val) for u in conds if 0 < u.src[1].val <= o.vmax}):
@@ -118,7 +113,7 @@ def _layout(x:Factor, lane:UOp|None, n:int, lo:int=0, hi:int|None=None) -> list[
   idxs = [[u.src[1].get_idx() for u in v.toposort() if u.op is Ops.INDEX] for v in (x.f, x.other)]
   # 0 is outermost: it is an axis that decides which of two buffers is read, like in a concat
   def ordered(axes:Iterable[UOp], idxs:list[UOp]) -> list[UOp]:
-    return sorted(axes, key=lambda r: (-(max([_step(i, r) for i in idxs], default=0) or sys.maxsize), r.arg))
+    return sorted(axes, key=lambda r: (-(max([abs(index_step(i, r) or 0) for i in idxs], default=0) or sys.maxsize), r.arg))
   def whole(r:UOp) -> Part: return (r, lambda at: at - lo, hi - lo) if r is lane and hi is not None else (r, lambda at: at, _rlen(r))
   outer = [whole(r) for r in ordered(x.f.ranges, idxs[0]) if r not in x.ks and (r is not lane or not n)]
   inner = [whole(r) for r in ordered(x.f.ranges, idxs[1]) if r in x.ks]
