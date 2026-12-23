@@ -769,9 +769,8 @@ def _ins(name:str, *args:UOp, imm:tuple[int, ...]=()) -> UOp:
 
 def _strip(u:UOp) -> UOp:
   """without casts that change nothing: what is left is int8 or int16, or wider and saturated"""
-  while (u.op is Ops.BITCAST and u.dtype.itemsize == u.src[0].dtype.itemsize == 1) or \
-        (u.op is Ops.CAST and u.dtype in dtypes.sints and u.src[0].dtype in dtypes.sints and
-         u.dtype.min <= (b:=value_bounds(u.src[0], {}))[0] and b[1] <= u.dtype.max): u = u.src[0]
+  while u.op is Ops.CAST and u.dtype in dtypes.sints and u.src[0].dtype in dtypes.sints and \
+        u.dtype.min <= (b:=value_bounds(u.src[0], {}))[0] and b[1] <= u.dtype.max: u = u.src[0]
   return u
 
 def _vec_const(ctx:Lanes, u:UOp) -> UOp|None:
@@ -832,15 +831,17 @@ def _vec_sum(ctx:Lanes, u:UOp) -> UOp|None:
     most += max(abs(i*j) for i in value_bounds(a, {}) for j in value_bounds(b, {}))
     if _cval(a) is not None: a, b = b, a
     n, c = 1, _cval(b)
-    while c is not None and c > ctx.hi: n, c = n * 2, c // 2 if c % 2 == 0 else -1
-    if n > 4 or (c == -1 and n > 1): return None  # a large factor
+    while c is not None and not ctx.lo <= c <= ctx.hi and c % 2 == 0: n, c = n * 2, c // 2
+    if n > 4 or (c is not None and not ctx.lo <= c <= ctx.hi): return None  # a large factor
     if not ctx.fits(a) or (c is None and not ctx.fits(b)): return None
     factors += [_vec(a), _vec(b if c is None else UOp.const(c, dtypes.int32))] * n
   return UOp.native(("muls", add, shift)).call(*factors) if most + abs(add) <= ctx.limit(u) else None
 
 _INT, _A, _B = (*dtypes.sints, dtypes.uint8), UPat.var("a"), UPat.var("b")
 pm_vec = PatternMatcher([
-  (_is_vec(op=(Ops.CAST, Ops.BITCAST)), lambda u: _vec(x) if (x:=_strip(u)) is not u else None),
+  (_is_vec(op=Ops.CAST), lambda u: _vec(x) if (x:=_strip(u)) is not u else None),
+  # int8 vectors have the bits of uint8 values, int16 vectors would need the values
+  (_is_vec(UPat.var("x", (dtypes.int8, dtypes.uint8)), op=Ops.BITCAST), lambda ctx,u,x: _vec(x) if ctx.n == LANES else None),
   (_is_vec(op=(Ops.CONST, Ops.CAST)), _vec_const),
   # the same condition for all lanes
   (_is_vec(UPat.var("c"), _A, _B, op=Ops.WHERE, dtype=_INT), lambda ctx,u,c,a,b:
@@ -887,6 +888,7 @@ def _lane_store(ctx:LayoutCtx, end:UOp, o:UOp, x:UOp) -> UOp|None:
       if len(part) != 1 or part[0].op is not Ops.CMPLT or _stride(part[0].src[0], lane) != 1 or lane in part[0].src[1].ranges: continue
       count = graph_rewrite((part[0].src[1] - part[0].src[0].substitute(at)).cast(dtypes.int32).minimum(_rlen(lane)), sym)
       value = graph_rewrite(x.substitute({part[0]: _TRUE}), sym)
+    if o.dtype == dtypes.uint8 and value.op is Ops.BITCAST: value = value.src[0]  # only the bits are stored
     lanes, gate = Lanes(ctx, lane, loops, count), graph_rewrite(_TRUE.uand(*rest), sym)
     dst = _at(o.src[0], graph_rewrite(idx.substitute(at), sym))
     try:

@@ -256,6 +256,20 @@ class TestESP32S3(unittest.TestCase):
     with open_esp32s3(_target_dev()): check_wmma_operands()
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  def test_vector_values(self):
+    """the values that a vector can not have: uint8 between int16 values, and factors that are not int8"""
+    rng = np.random.default_rng(0)
+    x, a, b = rng.integers(-128, 128, (4, 16), dtype=np.int8), *rng.integers(-3000, 3000, (2, 4, 16), dtype=np.int16)
+    table = rng.integers(-30000, 30000, (256,), dtype=np.int16)
+    with open_esp32s3(_target_dev()):
+      xt, at, bt, tt = [Tensor(v).realize() for v in (x, a, b, table)]
+      np.testing.assert_array_equal((xt.bitcast(dtypes.uint8) < 100).where(at, bt).numpy(), np.where(x.view(np.uint8) < 100, a, b))
+      np.testing.assert_array_equal(tt[xt.bitcast(dtypes.uint8)].numpy(), table[x.view(np.uint8)])
+      for c in (-128, -129, -200, 200):
+        out = ((xt.int() * c) >> 8).clip(-128, 127).cast(dtypes.int8)
+        np.testing.assert_array_equal(out.numpy(), np.clip((x.astype(int) * c) >> 8, -128, 127), err_msg=f"factor {c}")
+
+  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_ops_pie_dtypes_trunc_var_and_sram(self):
     rng = np.random.default_rng(7)
     with open_esp32s3(_target_dev()):
