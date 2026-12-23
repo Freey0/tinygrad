@@ -883,16 +883,17 @@ class TestESP32S3(unittest.TestCase):
           dev = Device["ESP32S3"]
           rpc = dev.rpc
           assert rpc is not None
-          dev.loaded.clear()
+          for prg in list(dev.loaded): dev.unload(prg)
+          code, base, _ = dev.code_memory(CAP_EXEC)
           did, daddr = rpc.alloc(max(round_up(len(d1), 16), 16), CAP_DATA)
           oid, oaddr = rpc.alloc(16, CAP_DATA)
-          eo, secs = xtensa_relocate(elf, {".text": dev.iram_base + 0x100, ".data": daddr})
-          rpc.write(dev.iram_id, 0x100, secs[".text"])
+          eo, secs = xtensa_relocate(elf, {".text": base + 0x100, ".data": daddr})
+          rpc.write(code, 0x100, secs[".text"])
           # Run twice at g=0: first gives tbl[0]+0=1, second gives tbl[0]+1=2 (verifies .rodata read + .bss write!)
           rpc.write(did, 0, secs[".data"])
           got_vals = []
           for _ in range(2):
-            st, _ = struct.unpack("<iQ", rpc.call(CMD_EXEC, struct.pack("<5I", dev.iram_id, 0x100 + eo, 1, 0, oaddr)))
+            st, _ = struct.unpack("<iQ", rpc.call(CMD_EXEC, struct.pack("<5I", code, 0x100 + eo, 1, 0, oaddr)))
             self.assertEqual(st, 0)
             got_vals.append(struct.unpack("<i", rpc.read(oid, 0, 4))[0])
           self.assertEqual(got_vals, [1, 2])

@@ -199,7 +199,7 @@ def esp32s3_program(header:str, source:str, signature:tuple, model_name:str="mod
   args = ", ".join(f"*(const {ctype(dt)}*)&a[{i}]" if space is AddrSpace.ALU else f"(void*)a[{i}]" for i, (_, space, dt, _) in enumerate(signature))
   # the second core belongs to the firmware, that has the function to use it in the argument after the last
   smp = "#define TINYGRAD_ESP32S3_SMP_H\nstatic void (*_tg_run2)(void (*)(const uintptr_t *, int), const uintptr_t *);\n" * ("_tg_run2" in source)
-  src = (f'#define {pfx}_WEIGHT_ATTR __attribute__((section(".{weights}")))\n#define {pfx}_PSRAM_ATTR __attribute__((section(".noinit")))\n'
+  src = (f'#define {pfx}_WEIGHT_ATTR __attribute__((section(".{weights}")))\n#define {pfx}_PSRAM_ATTR __attribute__((section(".arena")))\n'
          + ("#define CONFIG_SPIRAM_RODATA 1\n" if weights == "psram" else "") + header + smp + source.removeprefix(include) +
          '__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int g) { (void)g; '
          + (f"_tg_run2 = (void*)a[{len(signature)}]; " if smp else "") + f"{model_name}_forward({args}); }}\n")
