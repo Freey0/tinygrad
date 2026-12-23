@@ -102,6 +102,18 @@ Do not put `lockf` around a program that takes the lock itself: it fails, and `b
 `with board(port):` of `bench.py` from the flash to the last answer. The lock does not remember which firmware is on the board: flash yours again if
 somebody else has used it in the meantime. `usage` knows what used `board()`, not what opened the port itself or was started with `lockf`.
 
+**Large programs.** A program runs from the 64 KB of IRAM that the firmware keeps for it. A larger one is written to the flash partition `code` of
+`rpc_firmware/partitions.csv` and runs from there, just as the code of a firmware does. Only the sectors that change are written. `ESP32S3_FLASH=1` does
+that with every program. The partition has 1 MB, so that the table fits a board with 2 MB of flash: make it larger for a model with its weights in flash.
+A whole model from section 1 runs that way too, without an ESP-IDF project of its own:
+
+```python
+from extra.esp32s3.export_esp32s3 import export_esp32s3, esp32s3_program
+header, source, stats = export_esp32s3(model, *inputs)
+run = Device["ESP32S3"].runtime(esp32s3_program(header, source, stats["signature"], weights="psram"))  # or "flash"
+seconds = run(*[buf._buf for buf in buffers], wait=True)  # inputs, then outputs
+```
+
 To keep every board buffer in PSRAM (instead of internal SRAM first), set `ESP32S3_PSRAM=1`. To keep only the buffers over N bytes there, set
 `ESP32S3_SRAM_MAX=N`.
 

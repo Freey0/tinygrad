@@ -76,7 +76,7 @@ def _in_turns(calls:list[tuple[str, list[str]]]) -> str:
           + (f"    int row[{len(kernels)}] = {{0}};\n" if numbered else "")
           + f"    for (int i = 0; i < {len(order)}; i++) switch (order[i]) {{\n{cases}    }}\n  }}\n")
 
-def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budget:int=196608) -> tuple[str, str, dict[str, int]]:
+def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budget:int=196608) -> tuple[str, str, dict[str, Any]]:
   """The model as C (header, source, stats): Flash weights, 16B-aligned SRAM/PSRAM arenas (sram_budget=0 spills all to PSRAM, <0 unlimited),
   and zero-malloc dual-core dispatch."""
   in_ts = [x.contiguous().realize() for x in inputs]

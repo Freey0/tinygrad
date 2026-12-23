@@ -191,8 +191,9 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
         else if (u[1] == CAP_FLASH) ptr = flash_map(&sz);  /* always all of it */
         else if (sz <= IRAM_POOL_SIZE) ptr = g_iram_pool;
       } else {
-        ptr = heap_caps_aligned_alloc(16, sz, cap);
-        if (!ptr && u[1] == CAP_DATA) ptr = heap_caps_aligned_alloc(16, sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        // PSRAM has a cache with lines of 64 bytes: a model whose tensors start in the middle of one is up to 7% slower
+        ptr = heap_caps_aligned_alloc(u[1] == CAP_PSRAM ? 64 : 16, sz, cap);
+        if (!ptr && u[1] == CAP_DATA) ptr = heap_caps_aligned_alloc(64, sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
       }
       if (!ptr) { send_err(cmd, seq, 3, "oom"); return; }
       g_bufs[slot] = (rpc_buf_t){ 1, (uint8_t)u[1], sz, ptr };
