@@ -892,21 +892,19 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     from tinygrad.codegen.prepare import pm_mops
     from tinygrad.uop.symbolic import symbolic
 
-    # WEBGPU and CL do not support views.
+    # WEBGPU, CL and ESP32S3 do not support views.
     # WEBGPU requires that minUniformBufferOffsetAlignment be at least 32 bytes: https://gpuweb.github.io/gpuweb/#adapter-capability-guarantees
     # CL 1.1 provides the clCreateSubBuffer API, but at the time of writing, relevant CL runtimes (rusticl, adreno, nvidia, amd) do not provide
     # reasonable values for CL_DEVICE_MEM_BASE_ADDR_ALIGN. cl_ext_buffer_device_address could potentially help, but this extension is not provided
     # by relevant CL runtimes at time of writing.
-    if (dev:=self.device) is not None and any(d.startswith(("WEBGPU", "CL")) for d in to_tuple(dev)): return None
+    # The vector code of ESP32S3 needs buffers that are aligned to 16 bytes.
+    if (dev:=self.device) is not None and any(d.startswith(("WEBGPU", "CL", "ESP32S3")) for d in to_tuple(dev)): return None
 
     rng = UOp.range(self.numel(), 0)
     out = graph_rewrite(self.flatten().index(rng), pm_mops+symbolic, name="contiguous_view_offset")
     if out.op is not Ops.INDEX or len(out.src)-1 != len((b:=out.src[0]).shape): return None
     offset = (sum(i*s for i,s in zip(out.src[1:], strides_for_shape(b.shape))) - rng).ssimplify()
     if not isinstance(offset, int): return None
-    if dev is not None:
-      from tinygrad.device import Device
-      if any(offset * b.element_size() % ren.view_align for ren in Device.renderer_types(dev)): return None
     if b.op is not Ops.BITCAST: return b, offset
     osz, isz = b.element_size(), b.src[0].element_size()
     if (offset*osz) % isz or (self.numel()*osz) % isz: return b, offset

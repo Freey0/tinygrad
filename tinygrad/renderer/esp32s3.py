@@ -937,7 +937,7 @@ def _turns(uops:list[UOp]) -> list[UOp]:
   return ret
 
 class ESP32S3Renderer(ClangRenderer):
-  has_shared, packed_args, supports_float4, view_align = False, False, False, SIMD_BYTES
+  has_shared, packed_args, supports_float4 = False, False, False
   code_for_workitem = {"g": lambda x: f"__gidx{x}"}
   # no libm. From 2**23 on every float is an integer, or inf or nan
   code_for_op = {**{k: v for k, v in ClangRenderer.code_for_op.items() if k is not Ops.SQRT}, Ops.TRUNC: lambda x,dtype:

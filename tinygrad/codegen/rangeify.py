@@ -91,7 +91,7 @@ def count_uses(tsink:UOp) -> dict[UOp, UOp]:
   for x in reversed(tsink.toposort()):
     if (use:=uses[x]) is SENTINEL and is_storage(x) and not x.is_virtual:
       keep = x.op in GroupOp.Elementwise and (dev:=x.device or tsink.device) is not None and \
-        any(ren.slow_to_repeat(x) for ren in Device.renderer_types(dev))
+        any(ren.slow_to_repeat(x) for d in to_tuple(dev) for ren in Device.get_class(d).renderers[:1])
       stages.setdefault(x, x.stage(arg=StageOpts(device=x.device or tsink.device, removable=not keep)))
     # A kernel, a movement op, or a REDUCE are all distinct uses. If a uop receives >1 distinct use, it gets staged.
     # A concat is not a use of its own, so its parts are staged too.

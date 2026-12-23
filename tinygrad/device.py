@@ -45,8 +45,6 @@ class _Device:
     return replace(t, arch=d.arch or "", interface=t.interface or iface, props=",".join(f"{k}={v}" for k, v in (d.props | t.opts).items()))
   def renderer_for(self, device:str, hcq=False) -> Renderer:
     return select_renderer(replace(t:=DEV.target((d:=self.target_for(device)).device, arch=d.arch), renderer=hcq and d.get("hcq", "") or t.renderer))
-  def renderer_types(self, device:str|tuple[str, ...]) -> list[Renderer|type[Renderer]]:  # opens no device
-    return [self.renderer_for(d) if d.startswith("NULL") else ren for d in to_tuple(device) for ren in self.get_class(d).renderers[:1]]
   @property
   def default(self) -> Compiled: return self[self.DEFAULT]
   def get_available_devices(self) -> Iterator[str]:

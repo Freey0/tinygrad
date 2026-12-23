@@ -85,13 +85,14 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
   fn, externs = Tensor.export(*outs)
   in_uops = [x.uop.base for x in in_ts]
   repl = [UOp.param(in_uops.index(e), e.dtype, e.max_numel(), "NULL") if e in in_uops else e for e in externs]
-  # Retarget graph to NULL:ESP32S3 so create_linear/pm_contiguous_views enforce ESP32S3Renderer.view_align (16B) while weights stay readable on host
-  fn_esp = fn.substitute({u: u.replace(arg=replace(u.arg, device="NULL")) for u in fn.toposort()
+  # no device is opened if DEV has the arch, and the weights stay readable on the host
+  fn_esp = fn.substitute({u: u.replace(arg=replace(u.arg, device="ESP32S3")) for u in fn.toposort()
                           if hasattr(u.arg, "device") and u.arg.device is not None})
-  with Context(DEV="NULL:ESP32S3", NO_MEMORY_PLANNER=1):
+  with Context(DEV="ESP32S3::xtensa-lx7-pie", NO_MEMORY_PLANNER=1):
     linear = create_linear(fn_esp)
-    linear = linear.substitute({u: u.replace(arg=replace(u.arg, device=repl[u.arg.slot].device))
-                                for u in linear.toposort() if u.op is Ops.EXTERN and u.arg.name is None})
+    # what is only used inside gets its memory below, NULL does not allocate any
+    linear = linear.substitute({u: u.replace(arg=replace(u.arg, device=repl[u.arg.slot].device if u.op is Ops.EXTERN else "NULL"))
+                                for u in linear.toposort() if u.op is Ops.ALLOC or u.op is Ops.EXTERN and u.arg.name is None})
     linked = link_linear(linear, repl)
   ren, out_bufs = ESP32S3Renderer(Target("NULL", "ESP32S3", "xtensa-lx7-pie", props="aot=1")), [o.uop.base.buffer for o in outs]
   linked, turns = ren.prepare_model(linked, ()), []

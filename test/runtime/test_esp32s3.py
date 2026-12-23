@@ -575,7 +575,7 @@ class TestESP32S3(unittest.TestCase):
       # 3) Dual-core INT8 matmul (static zero-malloc FreeRTOS worker + uniform uintptr_t wrapper, no per-statement structs)
       wc = Tensor(rng.integers(-32, 32, (16, 64), dtype=np.int8)).realize()
       def i8smp(x:Tensor): return x.matmul(wc.T, dtype=dtypes.int32)
-      # 4) Unaligned slice view inside AOT model (NULL:ESP32S3 trace must enforce view_align=16 and copy rather than aliasing)
+      # 4) Unaligned slice view inside AOT model (it must be copied, the vector code needs aligned buffers)
       wd = Tensor(rng.integers(-32, 32, (16, 32), dtype=np.int8)).realize()
       def i8slice(x:Tensor): return x[1:33].contiguous().matmul(wd.T, dtype=dtypes.int32)
       # 5) NHWC convs with nn.Conv2d's OIHW filters, one of them depthwise: the export stores the filters in the order in which they are read
