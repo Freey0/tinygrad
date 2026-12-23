@@ -136,6 +136,7 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | kernels that follow each other take turns, a row each | **3.7** | **58.0** | **68.8** | **592.0** | 23 |
 | an attention does one head after the other | **3.7** | **58.0** | **68.8** | **592.0** | 23 |
 | what every step of the outermost loop reads again stays in the cache | **3.7** | **58.0** | **68.8** | **592.0** | 23 |
+| PReLU is one helper: the comparison, the product and the choice stay in registers; mbf 330.4 (457.8), mfn 169.3 (246.1) | **3.4** | **58.0** | **68.8** | **592.0** | 23 |
 
 ## tinygrad after these steps, one core, BEAM=0 (2026-12-23)
 
@@ -144,7 +145,7 @@ The fastest of 5 runs after the first, of 2 for the models that a later step cha
 | model | ESP-DL ms | tinygrad ms | tinygrad / ESP-DL | PSRAM MB | outputs |
 |---|---|---|---|---|---|
 | human_face_detect_msr_s8_v1 | 30.9 | 10.7 | 0.35x | 0.24 / 0.19 | same |
-| human_face_detect_mnp_s8_v1 | 5.2 | 3.7 | 0.71x | 0.17 / 0.20 | same |
+| human_face_detect_mnp_s8_v1 | 5.2 | 3.4 | 0.65x | 0.17 / 0.20 | same |
 | person_reid_feat_osn_s8_v1 | 94.7 | 58.0 | 0.61x | 0.45 / 0.45 | same |
 | pedestrian_detect_pico_s8_v1 | 107.6 | 71.7 | 0.67x | 0.93 / 0.67 | same |
 | espdet_pico_224_224_face | 123.8 | 73.4 | 0.59x | 0.74 / 0.67 | same |
@@ -155,8 +156,8 @@ The fastest of 5 runs after the first, of 2 for the models that a later step cha
 | espdet_pico_416_416_dog | 415.9 | 229.0 | 0.55x | 1.62 / 1.50 | same |
 | espdet_pico_224_224_hand | 114.7 | 68.5 | 0.60x | 0.76 / 0.70 | same |
 | mobilenetv2_0_5_128_128_gesture | 65.2 | 34.9 | 0.54x | 1.02 / 0.87 | same |
-| human_face_feat_mfn_s8_v1 | 246.1 | 183.6 | 0.75x | 2.10 / 1.55 | same |
-| human_face_feat_mbf_s8_v1 | 457.8 | 343.5 | 0.75x | 4.31 / 4.31 | same |
+| human_face_feat_mfn_s8_v1 | 246.1 | 169.3 | 0.69x | 2.10 / 1.55 | same |
+| human_face_feat_mbf_s8_v1 | 457.8 | 330.4 | 0.72x | 4.31 / 4.31 | same |
 | imagenet_cls_mobilenetv2_s8_v1 | 426.0 | 293.7 | 0.69x | 5.27 / 4.06 | same |
 | coco_detect_yolo11n_320_s8_v1 | 951.2 | 592.0 | 0.62x | 1.10 / 1.24 | same |
 | coco_detect_yolo11n_s8_v1 | 3890.4 | 2379.5 | 0.61x | 4.37 / 5.31 | same |

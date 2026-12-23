@@ -133,7 +133,11 @@ def _pie_qdot(op:str, dt:str, n:int, m:int, mock:bool=False) -> str:
 
 _VECTOR_OPS: dict[str, tuple[int, list[str]]] = {
   "vcopy": (1, []), **{x: (2, [f"ee.{x}.s8 q0,q0,q1"]) for x in ("vmax", "vmin")},
-  "vsel": (4, ["ee.vcmp.lt.s8 q0,q0,q1", "ee.andq q2,q2,q0", "ee.notq q0,q0", "ee.andq q0,q0,q3", "ee.orq q0,q0,q2"])}  # a < b ? c : d
+  "vsel": (4, ["ee.vcmp.lt.s8 q0,q0,q1", "ee.andq q2,q2,q0", "ee.notq q0,q0", "ee.andq q0,q0,q3", "ee.orq q0,q0,q2"]),  # a < b ? c : d
+  # a < 0 ? (a*b - c) >> s : a, or 2*a. The sum of a lane that is not negative is 0
+  **{f"vprelu{x}": (3, ["ee.zero.q q3", "ee.vcmp.lt.s8 q4,q0,q3", "ee.vmin.s8 q5,q0,q3", "ee.vmax.s8 q0,q0,q3", "ee.zero.qacc",
+                        "ee.vmulas.s8.qacc q5,q1", "ee.vmulas.s8.qacc q4,q2", *twice, "ee.srcmb.s8.qacc q1,%4,0", "ee.orq q0,q0,q1"])
+     for x, twice in (("", []), ("2", ["ee.vadds.s8 q0,q0,q0"]))}}
 
 _QACC_OPS = ("qinit", "qout", "qtaps", "qtapsu", "qadd", "qrow", "qrowu", "qcol")
 # a sum that leaves the lanes: after every piece, what is above LOW_BITS goes to 16 int16 sums, and only the rest stays in the lanes
@@ -189,9 +193,10 @@ def _pie_lanes(kind:str, args:list[str]) -> str:
     return asm(kind+s16, "void *o, const void *a, int n", [*(x.replace("{e}", "2") for x in unaligned), "ee.vst.128.ip q0,%1,0"],
                '"+r"(a), "+r"(o), "+r"(e)').replace("{\n  ", "{\n  int e = n - 1;\n  ", 1)
   if (ops:=_VECTOR_OPS.get(kind)) is not None:  # o = op(a, ..), vectors in memory
-    names = "abcd"[:ops[0]]
-    return asm(kind+s16, "void *o" + "".join(f", const void *{x}" for x in names), [*(f"ee.vld.128.ip q{i},%{i+1},0" for i in range(ops[0])), *ops[1],
-               "ee.vst.128.ip q0,%0,0"], ", ".join(f'"+r"({x})' for x in "o" + names))
+    names, shift = "abcd"[:ops[0]], any("%4" in x for x in ops[1])
+    return asm(kind+s16, "void *o" + "".join(f", const void *{x}" for x in names) + ", int s"*shift, [
+               *(f"ee.vld.128.ip q{i},%{i+1},0" for i in range(ops[0])), *ops[1], "ee.vst.128.ip q0,%0,0"],
+               ", ".join(f'"+r"({x})' for x in "o" + names), '"r"(s)'*shift)
   if kind == "qtapsu":  # like qtaps for any address of a, of whose vectors e bytes are used
     lines = ["loopgtz %2,1f", "add %3,%0,%5", "ee.ld.128.usar.xp q0,%0,%4", "ee.vld.128.ip q1,%3,0", "ee.src.q q0,q0,q1", "ee.vld.128.ip q2,%1,16",
              "ee.vmulas.s8.qacc q0,q2", "1:"]
@@ -536,7 +541,7 @@ class Lanes(Calls):
 
   def select(self, u:UOp) -> UOp:
     """the vector sat(u) as instructions"""
-    v = graph_rewrite(_vec(u), pm_vec, ctx=self, bottom_up=True, name="select vectors")
+    v = graph_rewrite(graph_rewrite(_vec(u), pm_vec, ctx=self, bottom_up=True, name="select vectors"), pm_vec_fused, ctx=self, name="fuse vectors")
     if any(x.op is Ops.CALL and x.src[0].arg.code == "vec" for x in v.toposort()): raise NoLanes("an operation without vectors")
     return v
 
@@ -827,6 +832,17 @@ pm_vec = PatternMatcher([
   (_is_vec(op=Ops.REDUCE, dtype=dtypes.sints, arg=(Ops.MAX, 0)), _vec_pool),
   (_is_vec(op=(Ops.SHR, Ops.ADD, Ops.MUL, Ops.SHL, Ops.CALL), dtype=(dtypes.int32, dtypes.int64)), _vec_sum),
 ])
+
+def _vec_prelu(ctx:Lanes, u:UOp, x:UOp, zero:UOp, neg:UOp, pos:UOp) -> UOp|None:
+  """x < 0 ? (x*a + half) >> shift : x, or 2*x"""
+  def code(v:UOp): return v.src[0].arg.code if v.op is Ops.CALL else ()
+  match code(zero), (code(neg), *neg.src[1:]), (code(pos), *pos.src[1:]):
+    case ("splat", 0), (("muls", half, shift), a, b), (more, *twice) if code(u) == ("ins", f"vsel{ctx.kind}") and x in (a, b):
+      if half != (1 << shift) >> 1 or -half < ctx.lo: return None
+      if pos is not x and (more != ("muls", 0, 0) or x not in twice or [("splat", 2)] != [code(v) for v in twice if v is not x]): return None
+      return _ins(f"vprelu{'2'*(pos is not x)}{ctx.kind}", x, b if a is x else a, UOp.native(("splat", -half)).call(), imm=(shift,))
+  return None
+pm_vec_fused = PatternMatcher([(UPat(Ops.CALL, src=(UPat(), *map(UPat.var, ("x", "zero", "neg", "pos"))), name="u"), _vec_prelu)])
 
 def _load_at(x:UOp, at:dict[UOp, UOp]) -> tuple[UOp, UOp, UOp]|None:
   """x with some axes fixed, as (gate, buffer, index): it is 0 where the gate is false. None if it is anything else"""

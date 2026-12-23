@@ -275,6 +275,19 @@ class TestESP32S3(unittest.TestCase):
         np.testing.assert_array_equal(out.numpy(), np.clip((m.astype(int) @ w) >> 3, lo, hi).sum(0), err_msg=f"clamp {lo} {hi}")
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  def test_prelu(self):
+    """every value with every factor. The half that is added for a shift of 9 is no int8 factor: that PReLU is still selected"""
+    def prelu(x:Tensor, a:Tensor, shift:int, times:int) -> Tensor:
+      neg = ((x.int() * a.int() + (1 << shift-1)) >> shift).clip(-128, 127).cast(dtypes.int8)
+      return (x < 0).where(neg, (x.int() * times).clip(-128, 127).cast(dtypes.int8) if times > 1 else x)
+    x, a = np.repeat(np.arange(-128, 128, dtype=np.int8), 256), np.tile(np.arange(-128, 128, dtype=np.int8), 256)
+    for shift, times, helper in ((1, 1, "vprelu"), (7, 2, "vprelu2"), (8, 1, "vprelu"), (9, 1, "vsel")):
+      with self.subTest(shift=shift, times=times):
+        with Context(DEV="NULL:ESP32S3"): self.assertIn(f" __esp32s3_{helper}((", self._render(prelu(E(64), E(64), shift, times)))
+        want = np.where(x < 0, (x.astype(int) * a + (1 << shift-1)) >> shift, x.astype(int) * times).clip(-128, 127)
+        with open_esp32s3(_target_dev()): np.testing.assert_array_equal(prelu(Tensor(x), Tensor(a), shift, times).numpy(), want)
+
+  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_ops_pie_dtypes_trunc_var_and_sram(self):
     rng = np.random.default_rng(7)
     with open_esp32s3(_target_dev()):
