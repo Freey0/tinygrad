@@ -311,6 +311,13 @@ class TestESP32S3(unittest.TestCase):
         want = np.where(x < 0, (x.astype(int) * a + (1 << shift-1)) >> shift, x.astype(int) * times).clip(-128, 127)
         with open_esp32s3(_target_dev()): np.testing.assert_array_equal(prelu(Tensor(x), Tensor(a), shift, times).numpy(), want)
 
+  def test_load_that_is_never_valid(self):
+    # cut and joined twice at the same place: in the first part of the second concat is a load of the second part of the first one
+    with Context(DEV="NULL:ESP32S3"):
+      x = E(100, 64)
+      y = x[:96].cat(x[96:])
+      self.assertIn("__esp32s3_vcopy(", kernel_body(self._render(y[:96].cat(y[96:]).contiguous())))
+
   def test_scalar_loops_follow_the_output(self):
     """the exporter changes the order of values in memory. A copy still writes one line of the cache after the other, whatever its loops are"""
     from tinygrad.uop import Ops

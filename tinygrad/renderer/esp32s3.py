@@ -638,6 +638,7 @@ def _vec_const(ctx:Lanes, u:UOp) -> UOp|None:
 
 def _vec_load(ctx:Lanes, u:UOp) -> UOp|None:
   buf, idx, valid = u.src[0], u.src[1].get_idx(), u.src[1].get_valid()
+  if idx.is_invalid: return _vec(u.const_like(0))  # it is never read
   if valid is not _TRUE:
     return None if ctx.lane in valid.ranges else _sel("if", valid.logical_not(), _vec(u.const_like(0)), _vec(buf.index(idx)))
   if ctx.lane not in idx.ranges: return _sel(f"vdup{ctx.kind}", u) if u.dtype == ctx.dt else None
