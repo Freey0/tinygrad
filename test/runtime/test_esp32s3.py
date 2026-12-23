@@ -156,6 +156,7 @@ class TestESP32S3(unittest.TestCase):
       x = E(16, dt=dtypes.float)
       s_f32 = self._render(x.exp2() + x.log2() + x.sin() + x.sqrt() + x.trunc())
       s_floor = self._render(x.add(0.5).floor().clip(-128, 127).cast(dtypes.int8))
+      s_round = self._render(x.round().add(-10).clip(-128, 127).cast(dtypes.int8))
       # 3x3 int8 conv padded with the input zero point (NHWC): with OHWI weights the channels of a tap are consecutive in both operands
       s_chain = self._render(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous())
       # the same when the cast to int32 comes before the pad, as in conv(x.int(), padding=1), and between two convs in a row
@@ -183,12 +184,13 @@ class TestESP32S3(unittest.TestCase):
     for b, tok in ((s_i8, "qdot_2("), (s_i16, "qdot16_3("), (s_gemv, "qdot_8("), (s_fc32, "qdot_2("), (s_dot, "qdot_8("), (s_pw_gap, "qdot_2("),
                    (s_chain, "qdot_2("), (s_mask, "qdot_2("), (s_one, "qdot_1("), (s_odd_smp, "qdot_8(")):
       self.assertEqual(set(re.findall(r"__esp32s3_(\w+\()", kernel_body(b))), {tok})
-    # no libm, and one instruction for floor() with a clamp
+    # no libm, and one instruction for floor() and round() with a clamp
     self.assertNotIn("truncf(", s_f32)
-    self.assertIn("__esp32s3_floor_s8_m128_127(", kernel_body(s_floor))
-    # a row of taps is unrolled
+    self.assertIn("__esp32s3_floor_m128_127(", kernel_body(s_floor))
+    self.assertIn("__esp32s3_round_m118_137(", kernel_body(s_round))
+    # the taps are unrolled
     for b, n in ((kernel_body(s_pad_int), 1), (kernel_body(s_two), 2)):
-      self.assertEqual([len(re.findall(x, b)) for x in (r"\w+\(signed char\* restrict data0_", r"__esp32s3_qdot_\d\(")], [n, 3*n])
+      self.assertEqual([len(re.findall(x, b)) for x in (r"\w+\(signed char\* restrict data0_", r"__esp32s3_qdot_\d\(")], [n, 9*n])
     # every padded tap (the edge rows and columns too) is a pointer to the input or to a block of the pad value, never a per-lane select
     self.assertNotIn("((signed char)(-110)):", b_chain)
     self.assertRegex(b_chain, r"< 32; (\w+)\+\+\) \{\n *\*\((buf\d+)\+\1\) = \(\(signed char\)\(-110\)\);[^$]* \? \(data1_\w+\+[^?:]* : \(\2\+0\)\)")
@@ -201,7 +203,7 @@ class TestESP32S3(unittest.TestCase):
     # Compile every rendered kernel with xtensa-esp32s3-elf-gcc when available
     if (cc:=_xtensa_gcc()) is not None:
       with tempfile.TemporaryDirectory() as td:
-        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_i16, s_f32, s_floor, s_pad_int, s_two, s_half, s_i64, s_add,
+        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_i16, s_f32, s_floor, s_round, s_pad_int, s_two, s_half, s_i64, s_add,
                                  s_mask, s_one, s_symk, s_inf, s_nan, s_odd_smp)):
           p = subprocess.run([cc, "-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-", "-o", f"{td}/k{i}.o"],
                              input=src.encode(), capture_output=True)
@@ -391,10 +393,12 @@ class TestESP32S3(unittest.TestCase):
       with Context(DEV="CPU"): rounded, floored = Tensor(rv).round().numpy(), Tensor(rv).floor().numpy()
       np.testing.assert_array_equal(Tensor(rv).round().numpy(), rounded)
       np.testing.assert_array_equal(Tensor(rv).floor().numpy(), floored)
-      # and floor.s with clamps
-      for lo, hi, fdt in ((-128, 127, dtypes.int8), (-32768, 32767, dtypes.int16), (-5, 90, dtypes.int16)):
-        np.testing.assert_array_equal(Tensor(rv[~np.isnan(rv)]).add(0.5).floor().clip(lo, hi).cast(fdt).numpy(),
-                                      np.clip(np.floor(rv[~np.isnan(rv)] + np.float32(0.5)), lo, hi).astype(np.int64))
+      # and floor.s and round.s with clamps
+      nv = rv[~np.isnan(rv)]
+      for lo, hi, fdt in ((-128, 127, dtypes.int8), (-32768, 32767, dtypes.int16), (-5, 90, dtypes.int16), (0, 255, dtypes.uint8)):
+        np.testing.assert_array_equal(Tensor(nv).add(0.5).floor().clip(lo, hi).cast(fdt).numpy(), np.clip(np.floor(nv + np.float32(0.5)), lo, hi))
+        for zp in (0, -10, 128):
+          np.testing.assert_array_equal(Tensor(nv).round().add(zp).clip(lo, hi).cast(fdt).numpy(), np.clip(np.round(nv) + zp, lo, hi))
 
       # PIE int8 & int16 exact matmul (including fused broadcasted bias add)
       for dt, np_dt, shapes in [(dtypes.int8, np.int8, [(4, 16, 4), (8, 32, 12), (5, 48, 7)]),

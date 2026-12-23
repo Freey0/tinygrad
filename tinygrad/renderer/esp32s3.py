@@ -129,12 +129,11 @@ def _qjoin(shift:int, cuts:int, high:int) -> Helper:
     "ee.srcmb.s8.qacc q0,%5,0", "ee.vst.128.ip q0,%2,0"], '"+r"(h), "+r"(b)', f'"r"(o), "r"(c), "r"({low}), "r"({shift-low})', shift, cuts, high,
     decl="b += 12; c += 4;\n  ")
 
-def _floor(dt:DType, lo:int, hi:int) -> Helper:
-  """floor(x), clamped"""
-  ctype, bits = "signed char" if dt == dtypes.int8 else "short", {(-128, 127): 7, (-32768, 32767): 15}.get((lo, hi))
+def _to_int(kind:str, lo:int, hi:int) -> Helper:
+  """floor(x) or round(x), clamped"""
+  bits = {(-128, 127): 7, (-32768, 32767): 15}.get((lo, hi))
   clamp = f'__asm__("clamps %0, %0, {bits}" : "+r"(r));' if bits else f"if (r < {lo}) r = {lo}; if (r > {hi}) r = {hi};"
-  return _helper("floor", "float x", f'int r;\n  __asm__("floor.s %0, %1, 0" : "=r"(r) : "f"(x));\n  {clamp}\n  return ({ctype})r;',
-                 f"s{8*dt.itemsize}", lo, hi, ret=ctype)
+  return _helper(kind, "float x", f'int r;\n  __asm__("{kind}.s %0, %1, 0" : "=r"(r) : "f"(x));\n  {clamp}\n  return r;', lo, hi, ret="int")
 
 _QBIAS = _helper("qbias", "unsigned *o, const int *a, int add",
   "for (int h = 0; h < 2; h++, a += 8) {\n"
@@ -796,7 +795,7 @@ def _to_store(u:UOp) -> tuple[UOp, UOp, list[UOp]]|None:
        ((la:=_load_at(a, {})) is None or la[2].op is Ops.CONST or index_step(la[2].src[1], ks[-1]) != 1): return w, a, ks
   return None
 
-DOT_VECTORS = 8  # so many vectors are one call, more are a loop
+DOT_VECTORS, DOT_CALLS = 8, 16  # so many vectors are one call, and so many calls have no loop
 def _dot(ctx:LayoutCtx, u:UOp) -> UOp|None:
   """an exact sum of products of two factors that are consecutive in memory along the same axis: a helper adds the products of two rows"""
   if (mul:=_strip(u.src[0])).op is not Ops.MUL or any(r.axis_type is AxisType.UPCAST for r in (*u.ranges, *u.src[1:])): return None
@@ -815,8 +814,9 @@ def _dot(ctx:LayoutCtx, u:UOp) -> UOp|None:
       rows.append(p)
     h = _qdot(n, vlen == 8)
     row = _ncall(f"__esp32s3_{h.name}({{0}}, {{1}})", *rows, helpers=[h], dtype=dtypes.int32, ops=2*n*vlen)
-    axes = [r for x in u.src[1:] if (r:=rest if x is k else x).vmax > 0]
-    if axes and _is_const_rng(r:=axes[-1]) and _rlen(r) <= DOT_VECTORS:  # a short loop is unrolled: that is one check for the padding less
+    axes, calls = [r for x in u.src[1:] if (r:=rest if x is k else x).vmax > 0], 1
+    # short loops are unrolled: then the padding is checked outside of the loop over the outputs
+    while axes and _is_const_rng(r:=axes[-1]) and (calls:=calls*_rlen(r)) <= DOT_CALLS:
       axes, row = axes[:-1], functools.reduce(UOp.add, [row.substitute({r: r.const_like(i)}) for i in range(_rlen(r))])
     return u.replace(src=(row, *axes)) if axes else row
   if (found:=_to_store(u)) is None: return None
@@ -933,13 +933,19 @@ def _optimize_esp32s3(k):
   k.ast = graph_rewrite(k.ast, pm_forget_fits, name="no lanes")
   return _apply_multicore(hand_coded_optimizations(k if k.reduceops else _order_loops(k, None)))
 
-# floor(x) that is clamped and cast to int8 or int16: there are instructions for this
-_T = UPat(Ops.TRUNC, src=(_X:=UPat.var("x", dtypes.float32),))
-_AT_LEAST = ((v:=(_X < _T).where(_T + -1.0, _T)) < UPat.cvar("lo")).where(UPat.cvar("lo"), v)
-def _floor_clamp(x:UOp, lo:UOp, hi:UOp, out:UOp) -> UOp|None:
-  if not (float(lo.arg).is_integer() and float(hi.arg).is_integer() and out.dtype.min <= lo.arg <= hi.arg <= out.dtype.max): return None
-  h = _floor(out.dtype, int(lo.arg), int(hi.arg))
-  return _ncall(f"__esp32s3_{h.name}({{0}})", x, helpers=[h], dtype=out.dtype)
+# floor(x) and round(x), as they are after the symbolic rules: there are instructions for them
+_X = UOp.variable("x", dtypes.float32.min, dtypes.float32.max, dtypes.float32)
+_ROUNDED = {"floor": graph_rewrite(_X.floor(), sym), "round": graph_rewrite(_X.round(), sym)}
+_AT_LEAST = ((v:=UPat.var("v", dtypes.float32)) < UPat.cvar("lo")).where(UPat.cvar("lo"), v)
+def _clamped_int(v:UOp, lo:UOp, hi:UOp, out:UOp) -> UOp|None:
+  v, c = v.pop_const()
+  if not all(float(x).is_integer() for x in (lo.val, hi.val, c)) or not out.dtype.min <= lo.val <= hi.val <= out.dtype.max: return None
+  for x, (kind, rounded) in itertools.product([u.src[0] for u in v.toposort() if u.op is Ops.TRUNC], _ROUNDED.items()):
+    if rounded.substitute({_X: x}) is not v: continue
+    h = _to_int(kind, int(lo.val-c), int(hi.val-c))
+    ret = _ncall(f"__esp32s3_{h.name}({{0}})", x, helpers=[h], dtype=dtypes.int32)
+    return (ret + int(c) if c else ret).cast(out.dtype)
+  return None
 
 def _turns(uops:list[UOp]) -> list[UOp]:
   """The loops that start where the last one of them stopped, in this kernel or in the one before: what was used last is still in the data cache.
@@ -978,7 +984,7 @@ class ESP32S3Renderer(ClangRenderer):
     (UPat(Ops.SINK, name="sink"), _lower_pie),
   ])
   extra_matcher = pm_narrow_uint + PatternMatcher([
-    ((UPat.cvar("hi") < _AT_LEAST).where(UPat.cvar("hi"), _AT_LEAST).cast(_I_OP, name="out"), _floor_clamp),
+    ((UPat.cvar("hi") < _AT_LEAST).where(UPat.cvar("hi"), _AT_LEAST).cast((*_I_OP, dtypes.uint8), name="out"), _clamped_int),
   ])
 
   def __init__(self, target:Target):
