@@ -1,5 +1,4 @@
 import itertools, re, sys
-from dataclasses import replace
 from typing import Callable, Iterable, Iterator, NamedTuple, Sequence
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
@@ -350,9 +349,9 @@ def _max_bounds(r:UOp, x:UOp) -> UOp:
   return x
 pm_bounds = pm_forget_fits + PatternMatcher([(UPat(Ops.REDUCE, arg=(Ops.MAX, 0), src=(UPat.var("x"),), allow_any_len=True, name="r"), _max_bounds)])
 
-def value_bounds(u:UOp, known:dict[UOp, tuple[int, int]]) -> tuple[int, int]:
-  """The least and the largest value of an integer expression. known: the same for the values of buffers"""
-  u = graph_rewrite(u.substitute({p: p.replace(arg=replace(p.arg, vmin_vmax=b)) for p, b in known.items()}), pm_bounds)
+def value_bounds(u:UOp) -> tuple[int, int]:
+  """the least and the largest value of an integer expression"""
+  u = graph_rewrite(u, pm_bounds)
   return int(u.vmin), int(u.vmax)
 
 class NoLanes(Exception): pass
@@ -431,7 +430,7 @@ class Lanes(Calls):
       case ("dot", shift, steps), (r, *rest): self.dot(r, rest, shift, steps, dst, gate)
       case ("ins", name, *imm), args: self.call(name, dst, *[self.value(x, gate) for x in args], *imm, gate=gate)
 
-  def fits(self, u:UOp) -> bool: return self.lo <= (l:=value_bounds(u, {}))[0] and l[1] <= self.hi
+  def fits(self, u:UOp) -> bool: return self.lo <= (l:=value_bounds(u))[0] and l[1] <= self.hi
   def limit(self, u:UOp) -> int: return min(self.most, int(u.dtype.max))  # what an exact sum with the dtype of u can be
 
   def once(self, name:str, size:int, *args:UOp|int, groups:Sequence[UOp]=(), gate:UOp=_TRUE) -> UOp:
@@ -461,7 +460,7 @@ class Lanes(Calls):
     if (mul:=_strip(r.src[0])).op is not Ops.MUL or not all(map(self.fits, mul.src)) or not all(map(_is_const_rng, ks:=list(r.src[1:]))):
       raise NoLanes("not a dot product")
     f0, f1 = [u if (u:=_strip(f)).dtype == self.dt else u.cast(self.dt) for f in mul.src]
-    prods = [i*j for i in value_bounds(f0, {}) for j in value_bounds(f1, {})]
+    prods = [i*j for i in value_bounds(f0) for j in value_bounds(f1)]
     one, add, most = max(1, *map(abs, prods)), sum(max(abs(int(u.vmin)), abs(int(u.vmax))) for u in rest), self.limit(r)
     # see fits_lanes: after a sum has reached its limit, so little is left that it does not come back
     if self.n == LANES and add <= most: most = max(most, 2*LANE_MAX - (127 << shift))
@@ -518,7 +517,7 @@ class Lanes(Calls):
     """a pointer to 16 int32 sums of int8 values"""
     ks, x = list(r.src[1:]), _strip(r.src[0])
     if _rlen(self.lane) != LANES or not self.fits(x) or not all(map(_is_const_rng, ks)): raise NoLanes("not a sum of int8")
-    if (n:=_size(ks))*max(map(abs, value_bounds(x, {}))) > self.most: raise NoLanes("the sum can leave the lanes")
+    if (n:=_size(ks))*max(map(abs, value_bounds(x))) > self.most: raise NoLanes("the sum can leave the lanes")
     if (p:=self.select(x)).op is Ops.INDEX and not any(k in p.src[0].ranges for k in ks) and _size(ks[:-1]) <= 64 and \
        (by:=_stride(p.src[1], ks[-1])) is not None and by % self.n == 0:
       n, rows = _rlen(ks[-1]), [_at(p.src[0], p.src[1].substitute({k: k.const_like(v) for k, v in zip(ks, (*vals, 0))}))
@@ -670,7 +669,7 @@ def _ins(name:str, *args:UOp, imm:tuple[int, ...]=()) -> UOp:
 def _strip(u:UOp) -> UOp:
   """without casts that change nothing: what is left is int8 or int16, or wider and saturated"""
   while u.op is Ops.CAST and u.dtype in dtypes.sints and u.src[0].dtype in dtypes.sints and \
-        u.dtype.min <= (b:=value_bounds(u.src[0], {}))[0] and b[1] <= u.dtype.max: u = u.src[0]
+        u.dtype.min <= (b:=value_bounds(u.src[0]))[0] and b[1] <= u.dtype.max: u = u.src[0]
   return u
 
 def _vec_const(ctx:Lanes, u:UOp) -> UOp|None:
@@ -693,7 +692,7 @@ def _vec_table(ctx:Lanes, buf:UOp, x:UOp) -> UOp|None:
   shift = add = 0
   while x.op is Ops.CAST: x = x.src[0]
   if x.op in (Ops.SHR, Ops.DIV, Ops.TRUNCDIV) and (c:=_cval(x.src[1])) is not None and c > 0:
-    if x.op is not Ops.SHR and (c & (c-1) or value_bounds(x.src[0], {})[0] < 0): return None
+    if x.op is not Ops.SHR and (c & (c-1) or value_bounds(x.src[0])[0] < 0): return None
     x, shift = x.src[0], c if x.op is Ops.SHR else c.bit_length() - 1
   if x.op is Ops.ADD and (c:=_cval(x.src[1])) is not None: x, add = x.src[0], c
   return _ins("vlut16", _at(buf, UOp.const(0, dtypes.weakint)), _vec(x), imm=(add, shift)) if ctx.fits(x) else None
@@ -728,7 +727,7 @@ def _vec_sum(ctx:Lanes, u:UOp) -> UOp|None:
   for t in terms:
     a, b = t.src if t.op is Ops.MUL else (t.src[0], UOp.const(1 << c, dtypes.int32)) if t.op is Ops.SHL and (c:=_cval(t.src[1])) is not None else \
            (t, UOp.const(1, dtypes.int32))
-    most += max(abs(i*j) for i in value_bounds(a, {}) for j in value_bounds(b, {}))
+    most += max(abs(i*j) for i in value_bounds(a) for j in value_bounds(b))
     if _cval(a) is not None: a, b = b, a
     n, c = 1, _cval(b)
     while c is not None and not ctx.lo <= c <= ctx.hi and c % 2 == 0: n, c = n * 2, c // 2

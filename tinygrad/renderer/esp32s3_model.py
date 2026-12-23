@@ -17,6 +17,8 @@ from tinygrad.tensor import Tensor
 from tinygrad.uop.ops import Ops, UOp, graph_rewrite
 from tinygrad.uop.symbolic import sym
 
+_SMALL = (dtypes.int8, dtypes.uint8, dtypes.int16)
+
 # Most steps get the call of a kernel and a function for the data of its constant buffers. They return the calls that take its place
 ConstData = Callable[[int], np.ndarray|None]
 
@@ -65,7 +67,7 @@ def split_concats(linear:UOp) -> UOp:
   next one starts at a multiple of 16 from its own start"""
   parts: dict[UOp, list[UOp]] = {}
   for c in linear.src:
-    if (found:=_single_store(c.body)) is None or found[1].src[0].dtype not in (dtypes.int8, dtypes.uint8, dtypes.int16): continue
+    if (found:=_single_store(c.body)) is None or found[1].src[0].dtype not in _SMALL: continue
     (end, st, idx), n = found, lane_count(c.body)
     for o in end.src[1:]:
       if _step(idx, o) != 1: continue
@@ -162,11 +164,11 @@ def lay_out(ren:ESP32S3Renderer, bounds:dict[Buffer, tuple[int, int]], c:UOp, co
         store = p.replace(arg=replace(p.arg, slot=0)).index(pos).store(value).end(*axes)
         args.append(UOp.new_buffer(args[0].device, size, dtypes.int8))
         before.append(c.replace(src=(body.replace(src=(store,)), args[-1], *[args[u.arg.slot] for u in params])))
-    new_body = state_narrow_sums(bounds, body.substitute(moved, walk=True), args, lambda slot: data[slot] if slot in data else const(slot))
+    new_body = state_bounds(bounds, body.substitute(moved, walk=True), args, lambda slot: data[slot] if slot in data else const(slot))
     if split_lane(Scheduler(graph_rewrite(new_body, pm_narrow_gate), ren), pm, lane, m) is None: continue
     for slot, d in data.items(): args[slot] = _buffer(d, args[slot]) if d is not None else args[slot]
     return [*before, c.replace(src=(new_body, *args))]
-  return [c.replace(src=(state_narrow_sums(bounds, body, list(c.src[1:]), const), *c.src[1:]))]
+  return [c.replace(src=(state_bounds(bounds, body, list(c.src[1:]), const), *c.src[1:]))]
 
 def _constant(u:UOp, axes:Sequence[UOp], const:ConstData) -> np.ndarray|None:
   """the values of a constant for all steps of the axes, 0 where it is not read"""
@@ -174,7 +176,7 @@ def _constant(u:UOp, axes:Sequence[UOp], const:ConstData) -> np.ndarray|None:
   if u.op is not Ops.INDEX or u.src[0].op is not Ops.PARAM or (d:=const(u.src[0].arg.slot)) is None or (reads:=_reads(u, axes)) is None: return None
   return np.where(reads[1], d.astype(np.int64)[np.where(reads[1], reads[0], 0)], 0)
 
-def _fitting_steps(shr:UOp, const:ConstData, known:dict[UOp, tuple[int, int]], lanes:int) -> int|None:
+def _fitting_steps(shr:UOp, const:ConstData, lanes:int) -> int|None:
   """See fits_lanes, for (sum(a*w) + b) >> s with constants w and b, and any a that is possible: 0 if all steps fit, or how many do"""
   sums, rest = partition(shr.src[0].split_uop(Ops.ADD), lambda u: u.op is Ops.REDUCE)
   if len(sums) != 1 or sums[0].arg[0] is not Ops.ADD or (mul:=_strip(sums[0].src[0])).op is not Ops.MUL: return None
@@ -190,7 +192,7 @@ def _fitting_steps(shr:UOp, const:ConstData, known:dict[UOp, tuple[int, int]], l
   n, order = prod(map(_rlen, own)), np.argsort(unwrap(_reads(_strip(f), [*own, *ks]))[0].reshape(prod(map(_rlen, own)), -1)[0])
   w, b = w.reshape(n, -1)[:, order], b.reshape(n, 1)
   # a is 0 where it is padding. b is added first, so what it is alone has to fit too
-  prods = np.stack([w*0, *[w*v for v in value_bounds(a, known)]])
+  prods = np.stack([w*0, *[w*v for v in value_bounds(a)]])
   neg, pos = [np.cumsum(np.concatenate([f(b, 0), x], axis=1), axis=1) for f, x in ((np.minimum, prods.min(axis=0)), (np.maximum, prods.max(axis=0)))]
   # for int16 the lanes have 40 bits, but an int32 sum wraps around before
   if lanes == 8: return 0 if max(-neg.min(), pos.max()) <= min((1 << 39) - 1, int(shr.dtype.max)) else None
@@ -219,31 +221,26 @@ def narrow_constants(c:UOp, const:ConstData) -> list[UOp]:
     args[slot] = _buffer(d.astype(np.int32), args[slot])
   return [c.replace(src=(c.body.substitute(subs, walk=True), *args))]
 
-def state_narrow_sums(bounds:dict[Buffer, tuple[int, int]], body:UOp, args:list[UOp], const:ConstData) -> UOp:
-  """The weights and biases are known here, and from them the values that every buffer can have, which bounds collects: tell the renderer which sums
-  fit in the narrow lanes of the vector accumulator."""
+def state_bounds(bounds:dict[Buffer, tuple[int, int]], body:UOp, args:list[UOp], const:ConstData) -> UOp:
+  """The weights and biases are known here, and from them the values that every buffer can have, which bounds collects. What the kernel reads is told
+  to it as the range of a parameter, and also which sums fit in the narrow lanes of the vector accumulator"""
   # a buffer that has memory already, like an input or a state, can have other values before it is written
   def buf(p:UOp) -> Buffer|None: return b if (b:=_memory(args[p.arg.slot])) is not None and not b.is_allocated() else None
-  known, small = {}, (dtypes.int8, dtypes.uint8, dtypes.int16)
-  for p in body.toposort():
-    if p.op is not Ops.PARAM or p.dtype not in small: continue
-    if (d:=const(p.arg.slot)) is not None: known[p] = int(d.min()), int(d.max())
-    elif (k:=buf(p)) is not None and k in bounds: known[p] = bounds[k]
-  for st in [u for u in body.toposort() if u.op is Ops.STORE and u.src[0].op is Ops.INDEX]:
-    if (p:=st.src[0].src[0]).op is not Ops.PARAM or p.dtype not in small or (k:=buf(p)) is None: continue
-    b, old = value_bounds(st.src[1], known), bounds.get(k)
-    bounds[k] = b if old is None else (min(b[0], old[0]), max(b[1], old[1]))
+  stores, known = {u.src[0].src[0]: u for u in body.toposort() if u.op is Ops.STORE and u.src[0].op is Ops.INDEX}, dict[UOp, UOp]()
+  for u in _loads(body):
+    if u.dtype not in _SMALL or (p:=u.src[0]) in stores: continue
+    b = (int(d.min()), int(d.max())) if (d:=const(p.arg.slot)) is not None else None if (k:=buf(p)) is None else bounds.get(k)
+    if b is None: continue
+    if b[0] != b[1]: known[p] = p.replace(arg=replace(p.arg, vmin_vmax=b))
+    else: known[u] = u.src[1].get_valid().where(u.const_like(b[0]), u.const_like(0))  # it is not read at all
+  body = body.substitute(known)
+  for p, st in stores.items():
+    if p.op is not Ops.PARAM or p.dtype not in _SMALL or (k:=buf(p)) is None: continue
+    (lo, hi), old = value_bounds(st.src[1].substitute(known)), bounds.get(k)
+    bounds[k] = (lo, hi) if old is None else (min(lo, old[0]), max(hi, old[1]))
   shrs = [u for u in body.toposort() if u.op is Ops.SHR and u.dtype in (dtypes.int32, dtypes.int64)]
-  fits = {u: n for u in shrs if (n:=_fitting_steps(u, const, known, lane_count(body))) is not None}
-  body = body.substitute({u: u.replace(src=(fits_lanes(u.src[0], n), u.src[1])) for u, n in fits.items()})
-  # a clamp that is not needed with these values, for example because they come from a ReLU, is stated again: without it the cast could wrap around
-  clamps = {}
-  for u in body.toposort():
-    if u.op is not Ops.CAST or u.dtype not in (dtypes.int8, dtypes.int16) or u.src[0].dtype not in (dtypes.int32, dtypes.int64): continue
-    least, most = int(u.dtype.min), int(u.dtype.max)
-    (lo, hi), (klo, khi) = value_bounds(x:=u.src[0], {}), value_bounds(x, known)
-    if (lo < least or hi > most) and least <= klo and khi <= most: clamps[u] = u.replace(src=(x.maximum(least).minimum(most),))
-  return body.substitute(clamps)
+  fits = {u: n for u in shrs if (n:=_fitting_steps(u, const, lane_count(body))) is not None}
+  return body.substitute({u: u.replace(src=(fits_lanes(u.src[0], n), u.src[1])) for u, n in fits.items()})
 
 def share_constants(first:dict[tuple, UOp], c:UOp, const:ConstData) -> list[UOp]:
   """Constants with the same content are stored once: kernels that share their weights each got a copy of them when these were changed"""

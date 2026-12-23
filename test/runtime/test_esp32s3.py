@@ -634,7 +634,8 @@ class TestESP32S3(unittest.TestCase):
         y = ((x.int().permute(0, 3, 1, 2).conv2d(wg, bias) + 16) >> 5).clip(-128, 127).cast(dtypes.int8)
         y, k = (y:=y.permute(0, 2, 3, 1).reshape(40, 32).contiguous()), y.permute(1, 0)
         a = ((y.int().matmul(k[:, :32].cat(k[:, 32:], dim=1).int()) + 64) >> 7).clip(-128, 127)  # 40, 40
-        a = ((a * scale.int() + 32) >> 6).clip(-128, 127).cast(dtypes.int8).contiguous()
+        # one value for all: of a constant it is known, the other one is loaded
+        a = ((((a * scale.int() + 32) >> 6).clip(-128, 127) * y[0, :1].int() + 32) >> 6).clip(-128, 127).cast(dtypes.int8).contiguous()
         return ((a.permute(1, 0).int().matmul(y.int()) + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
       # 12) int16: 8 lanes of 40 bits, with int64 sums and biases, a table between two convs, int8 weights and an int8 output, 20 channels
       sw = [Tensor(rng.integers(-2000, 2000, n, dtype=np.int16)).realize() for n in ((20, 16, 1, 1), (20, 1, 3, 3))]
@@ -713,7 +714,7 @@ class TestESP32S3(unittest.TestCase):
           self.assertEqual("ee.srcmb.s16" in src_txt, name in ("esp_int16", "esp_first"))
           if name == "esp_first": self.assertEqual(len(re.findall(r"^ +__esp32s3_qout16", src_txt, re.M)), 2)
           if name == "esp_attn":
-            self.assertIn("__esp32s3_vdup(", src_txt)
+            self.assertEqual(len(re.findall(r"^ +__esp32s3_vdup\(", src_txt, re.M)), 1)
             self.assertGreater(src_txt.count("static int __turn;"), 1)
           if name == "esp_table": self.assertIn("ee.ldxq.32", src_txt)  # 16 values of a table without a scalar register
           self.assertIn("static __attribute__((noinline)) void ", src_txt)
