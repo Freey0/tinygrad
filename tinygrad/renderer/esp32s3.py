@@ -966,6 +966,11 @@ def _tile_dcache(k):
   """32KB D-Cache tiling: tile & hoist innermost exclusive weight loop when all outputs share the outer loops"""
   if len(axes:=k.upcastable_dims()) < 2: return k
   outer = [k.rngs[i] for i in axes]
+  # a factor that has the last two loops for itself, like the values of an attention with its heads and channels: the first of them outermost
+  if len(axes) > 2 and sum(x.src[0].max_numel() * x.src[0].dtype.itemsize for x in k.bufs
+                           if [r in x.src[1].ranges for r in outer] == [False]*(len(axes)-2) + [True]*2) > DCACHE_BYTES:
+    for aa, bb in reversed(list(itertools.pairwise(axes[:-1]))): k.apply_opt(Opt(OptOps.SWAP, aa, bb))
+    return k
   inner, n = outer[-1], _rlen(outer[-1])
   own = sum(x.src[0].max_numel() * x.src[0].dtype.itemsize for x in k.bufs
             if inner in x.src[1].ranges and not any(r in x.src[1].ranges for r in outer[:-1]))

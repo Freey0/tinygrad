@@ -134,6 +134,7 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | sums that leave the 20-bit lanes stay in vectors | **3.7** | **60.9** | **88.7** | **614.6** | 23 |
 | the helpers of the inner loops are never calls, those of the start always | **3.7** | **60.5** | **88.6** | **602.7** | 23 |
 | kernels that follow each other take turns, a row each | **3.7** | **58.0** | **68.8** | **592.0** | 23 |
+| an attention does one head after the other | **3.7** | **58.0** | **68.8** | **592.0** | 23 |
 
 ## tinygrad after these steps, one core, BEAM=0 (2026-12-23)
 
@@ -157,10 +158,10 @@ The fastest of 5 runs after the first, of 2 for the models that a later step cha
 | human_face_feat_mbf_s8_v1 | 457.8 | 343.5 | 0.75x | 4.31 / 4.31 | same |
 | imagenet_cls_mobilenetv2_s8_v1 | 426.0 | 293.7 | 0.69x | 5.27 / 4.06 | same |
 | coco_detect_yolo11n_320_s8_v1 | 951.2 | 592.0 | 0.62x | 1.10 / 1.24 | same |
-| coco_detect_yolo11n_s8_v1 | 3890.4 | 2392.6 | 0.62x | 4.37 / 5.31 | same |
-| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 2844.4 | 0.65x | 4.18 / 5.07 | same |
-| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 2844.1 | 0.64x | 4.18 / 5.07 | same |
-| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 3321.9 | 0.67x | 6.02 / 7.63 | same |
-| yolo26n_512_s8_s3 | 2336.6 | 1624.5 | 0.70x | 5.58 / 6.35 | same |
-| yolo26n_640_s8_s3 | 3777.2 | 2676.2 | 0.71x | 7.06 / 8.33 | same |
+| coco_detect_yolo11n_s8_v1 | 3890.4 | 2379.5 | 0.61x | 4.37 / 5.31 | same |
+| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 2804.6 | 0.64x | 4.18 / 5.07 | same |
+| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 2804.2 | 0.63x | 4.18 / 5.07 | same |
+| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 3308.9 | 0.66x | 6.02 / 7.63 | same |
+| yolo26n_512_s8_s3 | 2336.6 | 1622.0 | 0.69x | 5.58 / 6.35 | same |
+| yolo26n_640_s8_s3 | 3777.2 | 2651.1 | 0.70x | 7.06 / 8.33 | same |
 | doanet_int16_no_stft_streaming_mf1536 | 358.6 | 298.7 | 0.83x | 4.28 / 4.14 | 91 of 3240 differ, by at most 3 (float) |
