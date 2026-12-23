@@ -268,6 +268,11 @@ class TestESP32S3(unittest.TestCase):
       for c in (-128, -129, -200, 200):
         out = ((xt.int() * c) >> 8).clip(-128, 127).cast(dtypes.int8)
         np.testing.assert_array_equal(out.numpy(), np.clip((x.astype(int) * c) >> 8, -128, 127), err_msg=f"factor {c}")
+      # a sum that is clamped to int16 in a kernel with int8 vectors
+      m, w = rng.integers(-100, 100, (32, 24), dtype=np.int8), rng.integers(-100, 100, (24, 32), dtype=np.int8)
+      for lo, hi in ((-32768, 32767), (-128, 127)):
+        out = (Tensor(m).matmul(Tensor(w), dtype=dtypes.int32) >> 3).clip(lo, hi).sum(0)
+        np.testing.assert_array_equal(out.numpy(), np.clip((m.astype(int) @ w) >> 3, lo, hi).sum(0), err_msg=f"clamp {lo} {hi}")
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_ops_pie_dtypes_trunc_var_and_sram(self):

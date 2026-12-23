@@ -883,7 +883,7 @@ def _lane_requant(ctx:LayoutCtx, x:UOp, y:UOp, lo:UOp, hi:UOp) -> UOp|None:
   for lane in _const_rngs(AxisType.UPCAST, y.ranges):
     if _rlen(lane) not in (LANES // 2, LANES): continue
     if _const_rngs(AxisType.UPCAST, loops:=[r for r in y.ranges if r is not lane]): continue
-    lanes = Lanes(ctx, lane, loops)
+    if not (lanes:=Lanes(ctx, lane, loops)).fits(x): continue  # a vector saturates to its own type
     try: lanes.into(x, t:=lanes.temp())
     except NoLanes: continue
     return t.src[0].after(*lanes.last).index(lane).cast(x.dtype)
