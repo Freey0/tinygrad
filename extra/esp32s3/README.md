@@ -1,14 +1,28 @@
 # tinygrad ESP32-S3 Backend
 
-Full tinygrad support for Espressif **ESP32-S3** (dual-core 32-bit Xtensa LX7, single-precision FPU, 128-bit PIE SIMD):
+tinygrad on the Espressif **ESP32-S3** (dual-core 32-bit Xtensa LX7, single-precision FPU, 128-bit PIE SIMD). A model runs directly on the board, or it is
+exported as C. Both ways have the same compiler and the same kernels.
 
-- **Dedicated `ESP32S3Renderer`** (`tinygrad/renderer/esp32s3.py`):
-  - Compatible with `xtensa-esp32s3-elf-gcc` (GCC `vector_size`, union bitcast, ILP32-safe literals, zero `libm`, on-demand Xtensa helpers).
-  - Automatic tinygrad dtype/op decomposition for unsupported hardware types (`fp8`, `bf16`, `fp16`, `int64`/`uint64`, `exp2`, `log2`, `sin`, `sqrt`, `trunc`).
-  - Native **PIE 128-bit SIMD** lowered directly before `expander` (`pre_expand_matcher` + `optimize()` in `ESP32S3Renderer`, zero GPU `TensorCore`/`WMMA` overhead):
-    - 16-wide `int8 x int8 -> int32` (`ee.vmulas.s8.accx`) and 8-wide `int16 x int16 -> int32` (`ee.vmulas.s16.accx`).
-    - Direct symbolic 16-byte slice lowering into `qld` / `qdot` / `qdotz` assembly chunks (holding up to 6 vectors in Q registers across up to 16 output rows in 64-bit ACCX slots), plus loop-invariant weight packing for short non-16B reductions (e.g. `3x3x3 = 27`) and zero-copy padded-tap handling.
-    - Generalized FPU requantization (`round.s` + `clamps`) for `int8`/`int16` arbitrary `(lo, hi)` bounds.
+## How a kernel becomes C
+
+There are five decisions, each in one place:
+
+| decision | where | made from |
+|---|---|---|
+| 1. which values are stored, and as which type | tinygrad's scheduler, `slow_to_repeat` | the graph |
+| 2. which axis has the vectors | `lane_axes`, `split_lane` in `tinygrad/renderer/esp32s3.py` | the order of the output and of both factors in memory |
+| 3. the layout of the weights, and how many products fit in a sum | `lay_out`, `state_bounds` in `tinygrad/renderer/esp32s3_model.py` | the axis of 2, the values of the weights |
+| 4. the order of the loops, tiles, two cores | `_optimize_esp32s3` in the renderer | the axis of 2, the size of the cache |
+| 5. the instructions | `pm_vec` and `Lanes` in the renderer | all of the above |
+
+3 needs to know which data never changes. This is known for an export and for `TinyJit(f, prune=True)` (section 3). All else works without it.
+
+- `Lanes` lowers an expression for 16 `int8` values at a time, or 8 with `int16`: the rules `pm_vec` select an instruction for every operation. Sums of
+  products use one of two accumulators. QACC has a sum for each of the 16 values, but of only 20 bits: for results that are shifted and stored as `int8`.
+  ACCX has one sum of 40 bits: for exact `int32` results.
+- Every instruction sequence is a C helper (`Helper`), and a call takes its definition along.
+- What only an export needs is in `extra/esp32s3`: `export_esp32s3.py` places the buffers in SRAM and PSRAM and writes the C, `row_schedule.py` lets kernels
+  that follow each other take turns to do one row each.
 
 ## 1. Kernel Inspection & QEMU Execution (No Hardware Needed)
 

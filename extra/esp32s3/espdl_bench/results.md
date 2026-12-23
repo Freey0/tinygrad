@@ -144,6 +144,7 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | weights that the cache loses again and again are copied from flash to PSRAM first, only for models with weights in flash: 640 2165.2 (3890.4), pose 2556.2 (4361.2, 4420.3), seg 3021.5 (4980.2) | **3.4** | **57.7** | **68.7** | **546.2** | 23 |
 | a sum that would leave its 20 bits is not split if it cannot come back from the limit into int8: the accumulator saturates at every step; mbf 307.6 (457.8), mfn 160.4 (246.1), imagenet 272.0 (426.0) | **3.4** | **55.9** | **68.6** | **538.4** | 23 |
 | a value that one kernel reads is read right after it is written, so that more kernels take turns by rows, if that gains more: ESPDet 416 223.5 (415.5), person_reid 52.4 (94.7) | **3.4** | **52.4** | **66.1** | **534.4** | 23 |
+| the known range of a buffer is in the kernel that reads it, and clamps that are not needed then are gone: person_reid 44.0 (94.7) | **3.4** | **44.0** | **66.1** | **534.5** | 23 |
 
 ## tinygrad after these steps, one core, BEAM=0 (2026-12-23)
 
@@ -153,24 +154,24 @@ The fastest of 5 runs after the first, of 2 for the models that a later step cha
 |---|---|---|---|---|---|
 | human_face_detect_msr_s8_v1 | 30.9 | 10.8 | 0.35x | 0.24 / 0.19 | same |
 | human_face_detect_mnp_s8_v1 | 5.2 | 3.4 | 0.65x | 0.17 / 0.20 | same |
-| person_reid_feat_osn_s8_v1 | 94.7 | 52.4 | 0.55x | 0.45 / 0.45 | same |
+| person_reid_feat_osn_s8_v1 | 94.7 | 44.0 | 0.46x | 0.45 / 0.45 | same |
 | pedestrian_detect_pico_s8_v1 | 107.6 | 71.3 | 0.66x | 0.93 / 0.67 | same |
 | espdet_pico_224_224_face | 123.8 | 73.0 | 0.59x | 0.74 / 0.67 | same |
-| espdet_pico_416_416_face | 415.5 | 223.5 | 0.54x | 1.62 / 1.50 | same |
+| espdet_pico_416_416_face | 415.5 | 223.4 | 0.54x | 1.62 / 1.50 | same |
 | espdet_pico_224_224_cat | 115.0 | 66.1 | 0.57x | 0.76 / 0.70 | same |
 | espdet_pico_416_416_cat | 411.7 | 223.6 | 0.54x | 1.62 / 1.50 | same |
 | espdet_pico_224_224_dog | 115.7 | 66.2 | 0.57x | 0.76 / 0.70 | same |
-| espdet_pico_416_416_dog | 415.9 | 223.9 | 0.54x | 1.62 / 1.50 | same |
+| espdet_pico_416_416_dog | 415.9 | 224.5 | 0.54x | 1.62 / 1.50 | same |
 | espdet_pico_224_224_hand | 114.7 | 65.7 | 0.57x | 0.76 / 0.70 | same |
 | mobilenetv2_0_5_128_128_gesture | 65.2 | 35.0 | 0.54x | 1.02 / 0.87 | same |
 | human_face_feat_mfn_s8_v1 | 246.1 | 160.4 | 0.65x | 2.10 / 1.57 | same |
 | human_face_feat_mbf_s8_v1 | 457.8 | 307.6 | 0.67x | 4.31 / 4.33 | same |
 | imagenet_cls_mobilenetv2_s8_v1 | 426.0 | 272.0 | 0.64x | 5.27 / 4.06 | same |
-| coco_detect_yolo11n_320_s8_v1 | 951.2 | 534.4 | 0.56x | 1.10 / 1.24 | same |
-| coco_detect_yolo11n_s8_v1 | 3890.4 | 2138.6 | 0.55x | 4.37 / 5.31 | same |
-| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 2517.7 | 0.58x | 4.18 / 5.08 | same |
-| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 2517.7 | 0.57x | 4.18 / 5.08 | same |
-| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 2980.1 | 0.60x | 6.02 / 7.56 | same |
-| yolo26n_512_s8_s3 | 2336.6 | 1558.4 | 0.67x | 5.58 / 6.35 | same |
-| yolo26n_640_s8_s3 | 3777.2 | 2572.3 | 0.68x | 7.06 / 8.34 | same |
-| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 241.5 | 0.67x | 4.28 / 4.15 | 138 of 3240 differ, by at most 3 (float) |
+| coco_detect_yolo11n_320_s8_v1 | 951.2 | 534.5 | 0.56x | 1.10 / 1.24 | same |
+| coco_detect_yolo11n_s8_v1 | 3890.4 | 2132.6 | 0.55x | 4.37 / 5.31 | same |
+| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 2515.7 | 0.58x | 4.18 / 5.08 | same |
+| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 2515.6 | 0.57x | 4.18 / 5.08 | same |
+| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 2979.3 | 0.60x | 6.02 / 7.56 | same |
+| yolo26n_512_s8_s3 | 2336.6 | 1558.3 | 0.67x | 5.58 / 6.35 | same |
+| yolo26n_640_s8_s3 | 3777.2 | 2565.8 | 0.68x | 7.06 / 8.34 | same |
+| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 241.4 | 0.67x | 4.28 / 4.15 | 138 of 3240 differ, by at most 3 (float) |
