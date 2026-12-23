@@ -288,6 +288,21 @@ class TestESP32S3(unittest.TestCase):
         with open_esp32s3(_target_dev()): np.testing.assert_array_equal(prelu(Tensor(x), Tensor(a), shift, times).numpy(), want)
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  def test_loop_goes_backwards(self):
+    """the weights have 3 parts of 12 KB, and every part reads the input again: for 50 pixels that is more than the cache keeps, so the pixels go
+    back and forth. For 2 pixels only the loop over the parts can use what is still in the cache"""
+    def conv(x:Tensor, w:Tensor) -> Tensor:  # w: blocks of 16 output channels
+      y = (x.reshape(-1, 1, w.shape[1], 1).int() * w.reshape(1, *w.shape)).sum(2)
+      return ((y + 256) >> 9).clip(-128, 127).cast(dtypes.int8)
+    rng = np.random.default_rng(0)
+    for pixels, turns in ((100, 50), (4, 3)):  # two cores
+      x, w = rng.integers(-128, 128, (pixels, 256), dtype=np.int8), rng.integers(-128, 128, (9, 256, 16), dtype=np.int8)
+      with Context(DEV="NULL:ESP32S3"): src = self._render(conv(E(*x.shape), E(*w.shape)))
+      self.assertEqual(re.findall(r"< (\d+); \w+ \+= \w+_by\)", src), [str(turns)])
+      want = ((np.einsum("pi,bio->pbo", x.astype(np.int32), w.astype(np.int32)) + 256) >> 9).clip(-128, 127)
+      with open_esp32s3(_target_dev()): np.testing.assert_array_equal(conv(Tensor(x), Tensor(w)).numpy(), want)
+
+  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_ops_pie_dtypes_trunc_var_and_sram(self):
     rng = np.random.default_rng(7)
     with open_esp32s3(_target_dev()):
@@ -641,11 +656,12 @@ class TestESP32S3(unittest.TestCase):
       ]
       for name, fn, x_test, out_dt, check_tok in cases:
         y_ref = fn(Tensor(x_test)).numpy()
-        # the kernels take turns only on one core, and only if their values do not fit in the cache
-        rows = [patch("tinygrad.renderer.esp32s3.getenv", lambda k, d=0: 1 if k == "ESP32S3_CORES" else getenv(k, d)),
-                patch.multiple("extra.esp32s3.row_schedule", IN_CACHE=1, START=0, START_BIAS=0, START_TABLE=0)] if name == "esp_rows" else []
+        # only on one core: the kernels take turns if their values do not fit in the cache, and a loop starts where the one before it stopped
+        one_core = patch("tinygrad.renderer.esp32s3.getenv", lambda k, d=0: 1 if k == "ESP32S3_CORES" else getenv(k, d))
+        patches = {"esp_rows": [one_core, patch.multiple("extra.esp32s3.row_schedule", IN_CACHE=1, START=0, START_BIAS=0, START_TABLE=0)],
+                   "esp_attn": [one_core, patch("tinygrad.renderer.esp32s3.DCACHE_BYTES", 256)]}.get(name, [])
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
-          for p in rows: stack.enter_context(p)
+          for p in patches: stack.enter_context(p)
           info = export_esp32s3_component(fn, Tensor(np.zeros_like(x_test)), out_dir=td, model_name=name)
           src_txt = info["source"].read_text()
           if name == "esp_rows":
@@ -656,7 +672,9 @@ class TestESP32S3(unittest.TestCase):
           self.assertEqual("ee.srcmb.s8" in src_txt, name in lanes)
           self.assertEqual("ee.srcmb.s16" in src_txt, name in ("esp_int16", "esp_first"))
           if name == "esp_first": self.assertEqual(len(re.findall(r"^ +__esp32s3_qout16", src_txt, re.M)), 2)
-          if name == "esp_attn": self.assertIn("__esp32s3_vdup(", src_txt)
+          if name == "esp_attn":
+            self.assertIn("__esp32s3_vdup(", src_txt)
+            self.assertGreater(src_txt.count("static int __turn;"), 1)
           if name == "esp_table": self.assertIn("ee.ldxq.32", src_txt)  # 16 values of a table without a scalar register
           self.assertIn("static __attribute__((noinline)) void ", src_txt)
           self.assertNotIn("xTaskCreatePinnedToCore(", src_txt)

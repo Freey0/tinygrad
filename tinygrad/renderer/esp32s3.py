@@ -1068,11 +1068,31 @@ def _trunc(x:UOp) -> UOp:
   return ((u & UOp.cconst((1 << 31) - 1, dtypes.uint32)) < UOp.cconst(0x4b000000, dtypes.uint32)).where(whole.bitcast(dtypes.float32), x)
 pm_trunc = PatternMatcher([(UPat(Ops.TRUNC, src=(UPat.var("x"),)), _trunc)])
 
+def _turns(uops:list[UOp]) -> list[UOp]:
+  """The loops that start where the last one of them stopped, in this kernel or in the one before: what was used last is still in the data cache.
+  They are the outermost loops that use more than the cache keeps, or the loop in one if every step of that one reads a buffer again and uses more"""
+  nest, ret = list[UOp](), list[UOp]()
+  if any(u.op is Ops.PARAM and u.addrspace is AddrSpace.ALU for u in uops): return ret  # one row of a kernel, the next one is another kernel's
+  uses = [(u.src[0].buf_uop, {r for x in UOp.sink(u.src[1]).toposort(lambda x: x.op is not Ops.RANGE) for r in x.src if r.op is Ops.RANGE})
+          for u in uops if u.op is Ops.INDEX and u.src[0].buf_uop.op is Ops.PARAM]
+  for u in uops:
+    if u.op in {Ops.END, Ops.BACKEDGE}: nest.pop()
+    if u.op is not Ops.RANGE: continue
+    if len(nest) < 2 and u.axis_type is AxisType.WEAK and all(r.src[0].vmin == r.src[0].vmax for r in (u, *nest)):
+      steps = {b: _rlen(nest[0]) if any(nest[0] in ls for c, ls in uses if c is b) else 1 for b, ls in uses if ls & {u, *nest}} if nest else \
+              {b: 1 for b, ls in uses if u in ls}
+      if 1 in steps.values() and sum(b.max_numel() * b.dtype.itemsize // n for b, n in steps.items()) > DCACHE_BYTES:
+        ret = [*[r for r in ret if r not in nest], u]
+    nest.append(u)
+  return ret
+
 class ESP32S3Renderer(ClangRenderer):
   has_shared, packed_args, supports_float4, view_align = False, False, False, SIMD_BYTES
   code_for_workitem = {"g": lambda x: f"__gidx{x}"}
   code_for_op = {k: v for k, v in ClangRenderer.code_for_op.items() if k not in (Ops.SQRT, Ops.TRUNC)}
-  string_rewrite = TCCRenderer.string_rewrite
+  string_rewrite = PatternMatcher([(UPat(Ops.RANGE, name="x"), lambda ctx,x: None if x not in ctx.turns else
+    f"for (int {ctx[x]}_by = (__turn ^= 1) ? 1 : -1, {ctx[x]} = {ctx[x]}_by > 0 ? 0 : {_rlen(x)-1}; (unsigned){ctx[x]} < {_rlen(x)}; "
+    f"{ctx[x]} += {ctx[x]}_by) {{")]) + TCCRenderer.string_rewrite
   pre_expand_matcher = PatternMatcher([
     (UPat(Ops.REDUCE, arg=(Ops.ADD, 0), src=(UPat(Ops.REDUCE, arg=(Ops.ADD, 0), name="inner"),), allow_any_len=True, name="outer"),
      lambda inner, outer: inner.replace(src=inner.src + outer.src[1:]) if inner.dtype == outer.dtype else None),
@@ -1114,10 +1134,17 @@ class ESP32S3Renderer(ClangRenderer):
       return f"{self._render_dtype(x.dtype)} *{self[x]} = __builtin_alloca_with_align({size}, {SIMD_BYTES*8});"
     return super().render_buffer(x)[:-1] + " __attribute__((aligned(16)));"
 
+  def _render(self, uops:list[UOp]):
+    self.turns = _turns(uops)
+    return super()._render(uops)
+
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
     called = [n for u in uops if u.op is Ops.CALL and u.body.op is Ops.NATIVE for n in re.findall(r"__esp32s3_(\w+)\(", str(u.body.arg.code))]
     if "qstart" in (names:=set(called)): names.add("qbias")
     hdr = [*(prefix or []), *(_helper_def(n, self.target.interface == "MOCK") for n in sorted(names))]
+    # all kernels of a model have one variable, but not if they run on two cores
+    if self.turns and self.target.get("aot", 0) and self.global_max[0] == 1: hdr.append("static int __turn;")
+    elif self.turns: kernel = ["  int __turn = 0;", *kernel]
     self.extra_args = ["int __gidx0"] if any(u.op is Ops.SPECIAL for u in uops) else []
     return super().render_kernel(function_name, kernel, bufs, uops, hdr or None)
 
