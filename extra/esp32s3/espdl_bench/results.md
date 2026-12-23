@@ -146,6 +146,7 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | a value that one kernel reads is read right after it is written, so that more kernels take turns by rows, if that gains more: ESPDet 416 223.5 (415.5), person_reid 52.4 (94.7) | **3.4** | **52.4** | **66.1** | **534.4** | 23 |
 | the known range of a buffer is in the kernel that reads it, and clamps that are not needed then are gone: person_reid 44.0 (94.7) | **3.4** | **44.0** | **66.1** | **534.5** | 23 |
 | the pieces of a sum that leaves the lanes keep one int8 vector each instead of int16 sums, and are as long as the weights allow | **3.4** | **44.0** | **66.1** | **533.0** | 23 |
+| a float that is looked up by a small integer is looked up again instead of stored (softmax) | **3.4** | **44.0** | **66.1** | **531.2** | 23 |
 
 ## tinygrad after these steps, one core, BEAM=0 (2026-12-23)
 
@@ -168,11 +169,11 @@ The fastest of 5 runs after the first, of 2 for the models that a later step cha
 | human_face_feat_mfn_s8_v1 | 246.1 | 160.3 | 0.65x | 2.10 / 1.57 | same |
 | human_face_feat_mbf_s8_v1 | 457.8 | 306.6 | 0.67x | 4.31 / 4.33 | same |
 | imagenet_cls_mobilenetv2_s8_v1 | 426.0 | 270.7 | 0.64x | 5.27 / 4.06 | same |
-| coco_detect_yolo11n_320_s8_v1 | 951.2 | 533.0 | 0.56x | 1.10 / 1.24 | same |
-| coco_detect_yolo11n_s8_v1 | 3890.4 | 2128.4 | 0.55x | 4.37 / 5.31 | same |
-| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 2507.6 | 0.57x | 4.18 / 5.08 | same |
-| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 2507.5 | 0.57x | 4.18 / 5.08 | same |
-| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 2938.6 | 0.59x | 6.02 / 7.56 | same |
-| yolo26n_512_s8_s3 | 2336.6 | 1552.4 | 0.66x | 5.58 / 6.35 | same |
-| yolo26n_640_s8_s3 | 3777.2 | 2563.5 | 0.68x | 7.06 / 8.34 | same |
+| coco_detect_yolo11n_320_s8_v1 | 951.2 | 531.2 | 0.56x | 1.10 / 1.24 | same |
+| coco_detect_yolo11n_s8_v1 | 3890.4 | 2088.2 | 0.54x | 4.37 / 5.31 | same |
+| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 2468.6 | 0.57x | 4.18 / 5.08 | same |
+| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 2468.3 | 0.56x | 4.18 / 5.08 | same |
+| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 2902.3 | 0.58x | 6.02 / 7.56 | same |
+| yolo26n_512_s8_s3 | 2336.6 | 1521.9 | 0.65x | 5.58 / 6.35 | same |
+| yolo26n_640_s8_s3 | 3777.2 | 2482.8 | 0.66x | 7.06 / 8.34 | same |
 | doanet_int16_no_stft_streaming_mf1536 | 358.6 | 241.4 | 0.67x | 4.28 / 4.15 | 138 of 3240 differ, by at most 3 (float) |

@@ -7,7 +7,7 @@ from tinygrad.uop.symbolic import symbolic, invalid_pat
 from tinygrad.uop.spec import type_verify, spec_kernel_graph
 from tinygrad.codegen.simplify import pm_load_collapse, pm_reduce_simplify
 from tinygrad.device import Device
-from tinygrad.dtype import can_lossless_cast
+from tinygrad.dtype import can_lossless_cast, dtypes
 from tinygrad.helpers import dedup, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
 from tinygrad.codegen.prepare import pm_views
 from tinygrad.codegen.indexing import apply_movement_op
@@ -199,7 +199,8 @@ def fuse_lookup(ctx:Counter[tuple[UOp, ...]], t:UOp, x:UOp) -> UOp|None:
   # if this is the only one that reads it, once for each element. ctx: how often the STAGE with these axes is read
   uops = x.toposort(gate=lambda u: u.op is not Ops.STAGE and not kernel_boundary(u))
   reads = [u for u in uops if u.op is Ops.INDEX]
-  if any(u.op is Ops.REDUCE for u in uops) or not any(s.op_in_backward_slice_with_self(Ops.INDEX) for u in reads for s in u.src[1:]): return None
+  tables = [u for u in reads if any(s.op_in_backward_slice_with_self(Ops.INDEX) for s in u.src[1:])]
+  if any(u.op is Ops.REDUCE for u in uops) or not tables: return None
   loops = {r for s in (t if t.op is Ops.STAGE else t.src[0]).src[1:] for r in s.ranges}
   for ind in reads:
     st, axes = ind.src[0], [r for r in ind.src[1:] if r.op is not Ops.CONST]
@@ -207,7 +208,9 @@ def fuse_lookup(ctx:Counter[tuple[UOp, ...]], t:UOp, x:UOp) -> UOp|None:
     if len(axes) != len(loops) or set(axes) != loops: continue
     value = st.src[0].substitute(dict(zip(st.src[1:], ind.src[1:])), extra_pm=pm_gate_ranges)
     return t.replace(src=tuple(x.substitute({ind: value}) if s is x else s for s in t.src))
-  # it is still as slow as a REDUCE to repeat
+  # a float is faster to look up again than to load, if it is wider than what it is looked up by
+  if x.dtype in dtypes.floats and any(u.dtype.itemsize < x.dtype.itemsize and loops <= set(u.ranges) for u in reads if u not in tables): return None
+  # the others are still as slow as a REDUCE to repeat
   return t.replace(arg=replace(t.arg, removable=False)) if t.op is Ops.STAGE and t.arg is not None and t.arg.removable else None
 
 pm_fuse_lookup = PatternMatcher([
