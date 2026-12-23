@@ -260,8 +260,7 @@ def apply_opts(ast:UOp, ren:Renderer, beam:int=0) -> UOp:
     with Context(ALLOW_DEVICE_USAGE=1):
       k = beam_search(k, beam, bool(getenv("BEAM_ESTIMATE", 1)))
   elif not NOOPT and ki.applied_opts == ():
-    from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
     # NOTE: hand_coded_optimizations doesn't support multiblock opts yet
     if not any(u.op is Ops.STAGE for u in ast.backward_slice):
-      k = ren.optimize(k) or hand_coded_optimizations(k)
+      k = ren.optimize(k)
   return k.get_optimized_ast(name_override=ki.name if ki.name != "test" else None)
