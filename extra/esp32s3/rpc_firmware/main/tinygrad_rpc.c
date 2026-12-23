@@ -18,6 +18,10 @@
 #include "soc/ext_mem_defs.h"
 #define TINYGRAD_HAS_FLASH 1
 #endif
+#if defined(__has_include) && __has_include("esp_app_desc.h")
+#include "esp_app_desc.h"
+#define TINYGRAD_HAS_APP_DESC 1
+#endif
 #ifndef TINYGRAD_USE_UART0
 #include "driver/usb_serial_jtag.h"
 #define IO_RD(p, n) usb_serial_jtag_read_bytes((p), (n), pdMS_TO_TICKS(100))
@@ -151,6 +155,12 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
   rpc_buf_t *b = (len >= 4) ? get_buf(u[0]) : NULL;
   switch (cmd) {
     case CMD_PING: {
+#ifdef TINYGRAD_HAS_APP_DESC
+      if (len) {  /* which firmware is this: the sha256 of its ELF, that is in the image too */
+        send_frame(cmd, 0, seq, esp_app_get_description()->app_elf_sha256, 32);
+        return;
+      }
+#endif
       uint32_t iram_used = 0;
       for (int i = 0; i < MAX_BUFS; i++) if (g_bufs[i].used && g_bufs[i].caps == CAP_EXEC) iram_used += g_bufs[i].size;
       uint32_t info[6] = {
@@ -217,8 +227,9 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
         send_err(cmd, seq, 5, "bad exec");
         return;
       }
-      uintptr_t kargs[MAX_ARGS];
+      uintptr_t kargs[MAX_ARGS + 1];
       if (u[2]) memcpy(kargs, p + 16, u[2] * 4);
+      kargs[u[2]] = (uintptr_t)_tg_run2;  /* a whole model is one call, and uses the second core only for some of its kernels */
       __asm__ volatile("isync; dsync" ::: "memory");
 #ifdef TINYGRAD_HAS_ESP_CACHE
       if (b->caps == CAP_EXEC) (void)esp_cache_msync(b->ptr, b->size, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);

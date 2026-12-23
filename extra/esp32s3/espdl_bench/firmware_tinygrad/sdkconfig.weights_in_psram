@@ -1,2 +1,0 @@
-# the other const data (tables of the kernels) is copied to PSRAM at the start
-CONFIG_SPIRAM_RODATA=y

@@ -2,30 +2,33 @@
 """Whole models on an ESP32-S3 N8R8: the C that export_esp32s3.py writes against Espressif's ESP-DL, for the .espdl models that ESP-DL ships.
 
   bench.py check [MODEL..]             after a change of the compiler, no board needed: exports the models, says what is different to the last build
-  bench.py build [MODEL..]             ESP-DL's firmware and one firmware for each model, flashes nothing
-  bench.py run --port PORT [MODEL..]   FLASHES them one after another and measures, this overwrites what is on the board
+  bench.py build [MODEL..]             ESP-DL's firmware, tinygrad's, and a program for each model, flashes nothing
+  bench.py run --port PORT [MODEL..]   FLASHES one firmware after the other and measures, this overwrites what is on the board
   bench.py report [MODEL..]            the table of what was measured
   bench.py usage                       how much the board was in use, by hour, and for what
 
 MODEL is a regex over the names. Both sides get the same model, input, board settings and memory (no tensor in internal SRAM), and run the whole
 model in one call that the chip times. build and run need the environment of ESP-IDF >= 5.4 (export.sh)."""
-import argparse, collections, concurrent.futures, contextlib, json, multiprocessing, os, pathlib, re, shutil, struct, subprocess, sys, time, zlib
-from collections.abc import Iterator
+import argparse, collections, concurrent.futures, contextlib, json, multiprocessing, os, pathlib, pickle, re, shutil, struct, subprocess, sys, time
+import zlib
+from collections.abc import Callable, Iterator
 import numpy as np
 from tinygrad import Context, Tensor
-from tinygrad.helpers import cache_dir, fetch
-from tinygrad.runtime.ops_esp32s3 import ESP32S3RPCClient, _open_serial, lock_name
+from tinygrad.dtype import AddrSpace, dtypes
+from tinygrad.helpers import Target, cache_dir, fetch
+from tinygrad.renderer import TinyELF
+from tinygrad.runtime import ops_esp32s3
+from tinygrad.runtime.ops_esp32s3 import CMD_PING, ESP32S3Compiler, ESP32S3RPCClient, _open_serial, lock_name
 from tinygrad.runtime.support.system import System
 from extra.bench_log import WallTimeEvent, bench_log
 from extra.esp32s3.espdl_bench.espdl_to_tinygrad import INT8, NP_DTYPE, Graph, Model
-from extra.esp32s3.export_esp32s3 import export_esp32s3_component
+from extra.esp32s3.export_esp32s3 import esp32s3_program, export_esp32s3_component
 
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE / "build"
 os.environ.setdefault("BENCHMARK_LOG_FILE", f"{cache_dir}/esp32s3_board.jsonl")  # one for all checkouts, usage reads it
-PSRAM_MB = 8.34  # there are 8.39 MB, the firmware itself takes 0.04
-CMD_LOAD, CMD_RUN, CMD_SET, CMD_GET, CMD_FLASH_CRC, CMD_FLASH_WRITE = range(0x50, 0x56)
-CMD_WEIGHTS = 0x54  # tinygrad's firmware
+PSRAM_MB = 8.34  # there are 8.39 MB, but the heap finds no place for a block that fits only just
+CMD_LOAD, CMD_RUN, CMD_SET, CMD_GET, CMD_FLASH_CRC, CMD_FLASH_WRITE = range(0x50, 0x56)  # firmware_espdl
 CHUNK = 4096
 
 VERSION = "3.3.17"  # of ESP-DL, also in firmware_espdl/main/idf_component.yml
@@ -75,17 +78,16 @@ def export(name:str, cores:int, sub:str) -> None:
   os.environ["ESP32S3_CORES"] = str(cores)
   m, dst = Model(model_file(name)), folder(name, cores) / sub
   graph, ins, outs = Graph(m), sorted(x.name for x in m.inputs), sorted(x.name for x in m.outputs)
+  # what a streaming model keeps for its next run goes in and out
   states = [np.zeros(x.dims, NP_DTYPE[x.dt]) for x in graph.states.values()]
   def forward(*xs:Tensor) -> tuple[Tensor, ...]:
     ret = graph(dict(zip([*ins, *graph.states], xs)))
     return tuple(ret[k] for k in [*outs, *graph.states])
   with Context(DEV="CPU", BEAM=0):  # there is no chip here on which BEAM could time anything
-    export_esp32s3_component(forward, *map(Tensor, make_inputs(m) + states), out_dir=dst, sram_budget=0)
-  sizes = [f"MODEL_{kind}{i}_BYTES" for kind, k in (("INPUT", len(ins)), ("OUTPUT", len(outs))) for i in range(k + len(states))]
-  (dst / "model_tensors.h").write_text(
-    f'#include "model.h"\n#define N_INPUTS {len(ins)}\n#define N_STATES {len(states)}\n#define N_OUTPUTS {len(outs)}\n'
-    f'#define TENSOR_BYTES {{{", ".join(sizes)}}}\n'
-    f"#define FORWARD(t) model_forward({', '.join(f't[{i}]' for i in range(len(sizes)))})\n")
+    stats = export_esp32s3_component(forward, *map(Tensor, make_inputs(m) + states), out_dir=dst, sram_budget=0)
+  if sub == "check": return
+  prg = esp32s3_program((dst / "model.h").read_text(), (dst / "model.c").read_text(), stats["signature"], weights=weights_in(name))
+  (folder(name, cores) / "program.pkl").write_bytes(pickle.dumps(prg))
 
 def exports(names:list[str], cores:int, sub:str, jobs:int) -> Iterator[tuple[str, BaseException|None]]:
   """Exports the models at the same time, gives each one when it is ready, with its error"""
@@ -93,50 +95,38 @@ def exports(names:list[str], cores:int, sub:str, jobs:int) -> Iterator[tuple[str
     fs = {pool.submit(export, n, cores, sub): n for n in names}
     for f in concurrent.futures.as_completed(fs): yield fs[f], f.exception()
 
-def idf_python(*args, **env:str) -> subprocess.CompletedProcess:  # ESP-IDF has a Python environment of its own
+def idf_python(*args) -> subprocess.CompletedProcess:  # ESP-IDF has a Python environment of its own
   python = pathlib.Path(os.environ["IDF_PYTHON_ENV_PATH"]) / "bin/python" if "IDF_PYTHON_ENV_PATH" in os.environ else "python3"
-  return subprocess.run([python, *args], env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"} | env, capture_output=True, text=True)
+  return subprocess.run([python, *args], env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"}, capture_output=True, text=True)
 
-def idf(project:str, build:pathlib.Path, dst:pathlib.Path, **env:str) -> None:
-  """Builds a project and writes its whole flash image to dst"""
+def idf(project:str, build:pathlib.Path, dst:pathlib.Path, *defaults:str) -> None:
+  """Builds a project and writes its whole flash image to dst. defaults: files with its settings, if it does not name them itself"""
   # ESP-IDF reads the defaults only if there is no sdkconfig: one from before a change of them would stay
   if (config:=build / "sdkconfig").exists() and \
      any(f.stat().st_mtime > config.stat().st_mtime for f in (*(HERE / project).glob("sdkconfig.*"), *HERE.glob("sdkconfig.*"))): config.unlink()
   r = idf_python(f"{os.environ['IDF_PATH']}/tools/idf.py", "-C", HERE / project, "-B", build, f"-DSDKCONFIG={build}/sdkconfig",
-                 "build", "merge-bin", **env)
+                 *([f"-DSDKCONFIG_DEFAULTS={';'.join(str(HERE / x) for x in defaults)}"] if defaults else []), "build", "merge-bin")
   if r.returncode:
     (build / "failed.txt").write_text(r.stdout + r.stderr)
     errors = [x for x in (r.stdout + r.stderr).splitlines() if re.search("error|overflow|too small", x, re.I)]
     raise RuntimeError(f"{errors[0] if errors else 'idf.py failed'} ({build}/failed.txt)")
   shutil.copyfile(build / "merged-binary.bin", dst)
 
-def build_export(name:str, cores:int) -> None:
-  # one build directory for all models, so that ESP-IDF itself is compiled once
-  build, component = OUT / f"firmware_tinygrad_{weights_in(name)}", OUT / f"firmware_tinygrad_{weights_in(name)}_component/model"
-  component.mkdir(parents=True, exist_ok=True)
-  # copyfile gives them a new time: with the older one of the export, ninja would keep the previous model
-  for f in (folder(name, cores) / "model").iterdir(): shutil.copyfile(f, component / f.name)
-  idf("firmware_tinygrad", build, folder(name, cores) / "flash.bin", MODEL_DIR=str(component), WEIGHTS=weights_in(name))
-  # the weights that are not in the image, as they are in memory: nothing else puts data in this section. It is empty if they are in flash
-  subprocess.run(["xtensa-esp32s3-elf-objcopy", "-O", "binary", "-j", ".ext_ram_noinit", build / "esp-idf/model/CMakeFiles/__idf_model.dir/model.c.obj",
-                  folder(name, cores) / "weights.bin"], check=True)
-
 def build(names:list[str], cores:int, engines:list[str], jobs:int) -> None:
   if "espdl" in engines:
     idf("firmware_espdl", OUT / "firmware_espdl", OUT / "espdl.bin")
     print("ESP-DL's firmware: ok", flush=True)
   if "tinygrad" not in engines: return
+  idf("../rpc_firmware", OUT / "rpc_firmware", OUT / "tinygrad.bin", "../rpc_firmware/sdkconfig.defaults", "sdkconfig.board", "sdkconfig.tinygrad")
+  print("tinygrad's firmware: ok", flush=True)
   for n in names:  # what was measured with ESP-DL stays
     shutil.rmtree(folder(n, cores) / "model", ignore_errors=True)
-    for old in ("flash.bin", "weights.bin", "tinygrad.npz", "tinygrad.txt"): (folder(n, cores) / old).unlink(missing_ok=True)
+    for old in ("program.pkl", "tinygrad.npz", "tinygrad.txt"): (folder(n, cores) / old).unlink(missing_ok=True)
   for name, error in exports(names, cores, "model", jobs):
-    try:
-      if error is not None: raise error
-      build_export(name, cores)
-      print(f"{name}: ok", flush=True)
-    except Exception as e: failed(name, cores, "tinygrad", e)
+    if error is not None: failed(name, cores, "tinygrad", error)
+    else: print(f"{name}: ok", flush=True)
 
-def failed(name:str, cores:int, engine:str, e:Exception) -> None:
+def failed(name:str, cores:int, engine:str, e:BaseException) -> None:
   msg = f"{type(e).__name__}: {e}".splitlines()[0]
   folder(name, cores).mkdir(parents=True, exist_ok=True)
   (folder(name, cores) / f"{engine}.txt").write_text(msg)
@@ -202,75 +192,104 @@ def flash(port:str, image:pathlib.Path) -> None:
     r = idf_python("-m", "esptool", "--chip", "esp32s3", "-p", port, "-b", "921600", "write_flash", "0", image)
   if r.returncode: raise RuntimeError(f"esptool: {(r.stdout + r.stderr).strip().splitlines()[-1]}")
 
-def connect(port:str) -> ESP32S3RPCClient:
-  end = time.time() + 30
-  while time.time() < end:  # the port is gone while the chip starts
-    time.sleep(1)
-    try: read, write, close = _open_serial(port, 921600, 1.0)
-    except OSError: continue
-    def brief_read(n:int) -> bytes:  # a chip that restarts again and again never stops printing
-      if time.time() > end: raise TimeoutError
-      return read(n)
-    def patient_read(n:int) -> bytes:  # a large model runs for longer than the timeout
-      for _ in range(600):
-        if (b:=read(n)): return b
-      return b""
-    try:
-      ESP32S3RPCClient(brief_read, write).ping()
-      return ESP32S3RPCClient(patient_read, write, close)
-    except (OSError, RuntimeError): close()
+Transport = tuple[Callable[[int], bytes], Callable[[bytes], None], Callable[[], None]]
+
+def connect(port:str, image:pathlib.Path) -> Transport:
+  """The port, with the firmware of image behind it: flashed if something else answers, or nothing"""
+  with image.open("rb") as f:  # the app is at 0x10000. The sha256 of its ELF is 144 bytes into its description, that comes after two headers
+    f.seek(0x10000 + 32 + 144)
+    sha = f.read(32)
+  for flashed in (False, True):
+    if flashed: flash(port, image)
+    end = time.time() + (30 if flashed else 2)
+    while time.time() < end:
+      if flashed: time.sleep(1)  # the port is gone while the chip starts
+      try: read, write, close = _open_serial(port, 921600, 1.0)
+      except OSError:
+        if not flashed: break
+        continue
+      def brief_read(n:int) -> bytes:  # a chip that restarts again and again never stops printing
+        if time.time() > end: raise TimeoutError
+        return read(n)
+      def patient_read(n:int) -> bytes:  # a large model runs for 5 s. A chip that has crashed says nothing, and keeps the board from the others
+        return next((b for _ in range(30) if (b:=read(n))), b"")
+      with contextlib.suppress(OSError, RuntimeError):
+        if ESP32S3RPCClient(brief_read, write).call(CMD_PING, b"sha") == sha: return patient_read, write, close
+        if not flashed: end = 0
+      close()
   raise RuntimeError("the firmware does not answer")
 
 def u32(b:bytes) -> int: return struct.unpack("<I", b)[0]
 
-def measure(rpc:ESP32S3RPCClient, name:str, cores:int, engine:str, iters:int) -> None:
-  file = model_file(name)
-  m, load = Model(file), b""
-  if engine == "espdl":
-    data = file.read_bytes()
+def measure_espdl(transport:Transport, name:str, m:Model, cores:int, iters:int) -> tuple[list[int], int, list[bytes]]:
+  rpc, data = ESP32S3RPCClient(*transport), model_file(name).read_bytes()
+  try:
     if u32(rpc.call(CMD_FLASH_CRC, struct.pack("<I", len(data)))) != zlib.crc32(data):
       for o in range(0, len(data), CHUNK): rpc.call(CMD_FLASH_WRITE, struct.pack("<I", o) + data[o:o+CHUNK])
-    load = struct.pack("<3I", len(data), 0, weights_in(name) == "psram")
-  else:
-    data = (folder(name, cores) / "weights.bin").read_bytes()
-    data += bytes(-len(data) % 4)  # like the linker
-    with WallTimeEvent("board_weights"):
-      for o in range(0, len(data), CHUNK): rpc.call(CMD_WEIGHTS, struct.pack("<I", o) + data[o:o+CHUNK])
-    load = struct.pack("<2I", len(data), zlib.crc32(data))
-  psram, us = u32(rpc.call(CMD_LOAD, load)), []
-  for _ in range(iters):
-    for i, a in enumerate(make_inputs(m) if engine == "espdl" or not us else []):  # only ESP-DL uses the memory of its inputs again
-      raw = a.tobytes()
-      for o in range(0, len(raw), CHUNK): rpc.call(CMD_SET, struct.pack("<2I", i, o) + raw[o:o+CHUNK])
-    us.append(u32(rpc.call(CMD_RUN, struct.pack("<I", cores))))
-  bench_log("board_model", sum(us) / 1e6)
-  outs = [np.frombuffer(b"".join(rpc.call(CMD_GET, struct.pack("<3I", i, o, min(CHUNK, x.nbytes - o))) for o in range(0, x.nbytes, CHUNK)),
-                        NP_DTYPE[x.dt]) for i, x in enumerate(sorted(m.outputs, key=lambda x: x.name))]
-  folder(name, cores).mkdir(parents=True, exist_ok=True)
-  np.savez(folder(name, cores) / f"{engine}.npz", us=us, psram=psram, out=np.concatenate(outs))
-  print(f"{name}: {engine} {best(us)/1e3:.1f} ms", flush=True)
+    psram, us = u32(rpc.call(CMD_LOAD, struct.pack("<3I", len(data), 0, weights_in(name) == "psram"))), []
+    for _ in range(iters):
+      for i, a in enumerate(make_inputs(m)):  # ESP-DL uses the memory of its inputs again
+        raw = a.tobytes()
+        for o in range(0, len(raw), CHUNK): rpc.call(CMD_SET, struct.pack("<2I", i, o) + raw[o:o+CHUNK])
+      us.append(u32(rpc.call(CMD_RUN, struct.pack("<I", cores))))
+    return us, psram, [b"".join(rpc.call(CMD_GET, struct.pack("<3I", i, o, min(CHUNK, x.nbytes - o))) for o in range(0, x.nbytes, CHUNK))
+                       for i, x in enumerate(sorted(m.outputs, key=lambda x: x.name))]
+  finally: rpc.close()
+
+# reads a buffer: the inputs are sent once, but each run finds them in the cache like new ones, as far as they fit. ESP-DL gets them before each run
+TOUCH = """__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int g) {
+  (void)g;
+  for (unsigned int o = 0; o < a[1]; o += 64) (void)*((volatile unsigned char *)a[0] + o);
+}"""
+
+def measure_tinygrad(transport:Transport, name:str, m:Model, cores:int, iters:int) -> tuple[list[int], int, list[bytes]]:
+  class BoardIface:  # the port that is open already, and locked since before the flash
+    count = 1
+    def __init__(self, dev, device_id:int): self.transport = transport
+  class ESP32S3Device(ops_esp32s3.ESP32S3Device): ifaces = [BoardIface]
+  dev, us = ESP32S3Device("ESP32S3"), []
+  try:
+    prg = pickle.loads((folder(name, cores) / "program.pkl").read_bytes())
+    touch = TinyELF(ESP32S3Compiler().compile_cached(TOUCH), "touch", Target("ESP32S3"),
+                    (("data", AddrSpace.GLOBAL, dtypes.uint8, (1,)), ("size", AddrSpace.ALU, dtypes.uint32, ())))
+    # the weights and the intermediates are one large block: it goes first, a heap that is almost full has no place for it after the others
+    model = dev.runtime(prg)
+    with WallTimeEvent("board_weights"): model._load()
+    size = [dt.itemsize * shape[0] for _, _, dt, shape in prg.signature]
+    bufs = [dev.allocator.alloc(n).buf for n in size]
+    n_in, n_out = len(m.inputs), len(m.outputs)
+    n_states = (len(bufs) - n_in - n_out) // 2
+    ins, states, outs, new_states = [[bufs.pop(0) for _ in range(n)] for n in (n_in, n_states, n_out, n_states)]
+    for buf, a in zip(ins + states, make_inputs(m) + [np.zeros(n, np.uint8) for n in size[n_in:n_in+n_states]]):
+      dev.allocator._copyin(buf, memoryview(a.tobytes()))
+    warm, psram = dev.runtime(touch), (8 << 20) - dev.rpc.ping()[2]
+    for _ in range(iters):
+      for buf, n in zip(ins, size): warm(buf, n, wait=True)
+      us.append(round(model(*ins, *states, *outs, *new_states, wait=True) * 1e6))
+      states, new_states = new_states, states
+    return us, psram, [dev.rpc.read(buf.ref, 0, n) for buf, n in zip(outs, size[n_in+n_states:])]
+  finally: dev.finalize()  # closes the port
 
 def best(us) -> int: return int(min(us[1:] if len(us) > 1 else us))  # the first run fills the caches
 
-def run_model(name:str, cores:int, engine:str, port:str, iters:int, image:pathlib.Path|None=None) -> None:
+def run_model(name:str, cores:int, engine:str, port:str, iters:int) -> None:
   for old in ("npz", "txt"): (folder(name, cores) / f"{engine}.{old}").unlink(missing_ok=True)
-  rpc = None
-  try:
-    if image is not None: flash(port, image)
-    measure(rpc:=connect(port), name, cores, engine, iters)
-  except (OSError, RuntimeError) as e: failed(name, cores, engine, e)
-  finally:
-    if rpc is not None: rpc.close()
+  m = Model(model_file(name))
+  try: us, psram, outs = (measure_espdl if engine == "espdl" else measure_tinygrad)(connect(port, OUT / f"{engine}.bin"), name, m, cores, iters)
+  except (OSError, RuntimeError, MemoryError) as e: return failed(name, cores, engine, e)
+  bench_log("board_model", sum(us) / 1e6)
+  folder(name, cores).mkdir(parents=True, exist_ok=True)
+  np.savez(folder(name, cores) / f"{engine}.npz", us=us, psram=psram,
+           out=np.concatenate([np.frombuffer(o, NP_DTYPE[x.dt]) for o, x in zip(outs, sorted(m.outputs, key=lambda x: x.name))]))
+  print(f"{name}: {engine} {best(us)/1e3:.1f} ms", flush=True)
 
 def run(names:list[str], cores:int, engines:list[str], port:str, iters:int) -> None:
-  if "espdl" in engines:
-    with board(port):  # one firmware for all models
-      flash(port, OUT / "espdl.bin")
-      for n in names: run_model(n, cores, "espdl", port, iters)
-  if "tinygrad" in engines:
+  # as in a firmware of its own: the code of a model runs from flash, and no tensor is in internal SRAM
+  os.environ.update(ESP32S3_FLASH="1", ESP32S3_PSRAM="1")
+  for engine in engines:
     for n in names:
-      if not (image:=folder(n, cores) / "flash.bin").exists(): continue  # report says why
-      with board(port): run_model(n, cores, "tinygrad", port, iters, image)  # others can use the board between two models
+      if engine == "tinygrad" and not (folder(n, cores) / "program.pkl").exists(): continue  # report says why
+      with board(port): run_model(n, cores, engine, port, iters)  # others can use the board between two models
 
 # *** report ***
 

@@ -1,0 +1,2 @@
+# rpc_firmware with sdkconfig.board
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_8mb.csv"

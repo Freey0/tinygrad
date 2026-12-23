@@ -9,7 +9,6 @@
 #include "esp_rom_crc.h"
 #include "esp_timer.h"
 
-// firmware_tinygrad has the same CMD_LOAD to CMD_GET
 enum { CMD_LOAD = 0x50, CMD_RUN, CMD_SET, CMD_GET, CMD_FLASH_CRC, CMD_FLASH_WRITE };
 
 // ESP-DL has a global constructor that computes a float table, before FreeRTOS turns the FPU on for a task

@@ -3,6 +3,6 @@
 idf_component_register(
     SRCS "../../../rpc_firmware/main/tinygrad_rpc.c" "espdl_commands.cpp"
     INCLUDE_DIRS "."
-    REQUIRES driver esp_timer esp_mm esp_rom esp_system esp_partition
+    REQUIRES driver esp_app_format esp_timer esp_mm esp_rom esp_system esp_partition
     WHOLE_ARCHIVE
 )
