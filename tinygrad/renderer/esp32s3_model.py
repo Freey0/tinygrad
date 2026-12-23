@@ -13,7 +13,7 @@ from tinygrad.device import Buffer
 from tinygrad.dtype import DType, _to_np_dtype, dtypes
 from tinygrad.helpers import ceildiv, partition, prod, unwrap
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_BITS, LANE_MAX, LANES, PIECE_MAX, _cval, _is_const_rng, _rlen, _strip, fits_lanes, \
-                                      index_step, lane_axes, lane_count, pm_lane_store, pm_narrow_gate, split_lane, value_bounds
+                                      index_step, lane_axes, lane_count, pm_narrow_gate, split_lane, value_bounds
 from tinygrad.tensor import Tensor
 from tinygrad.uop.ops import Ops, UOp, graph_rewrite
 from tinygrad.uop.render import syms
@@ -103,7 +103,8 @@ def lay_out(ren:ESP32S3Renderer, bounds:dict[Buffer, tuple[int, int]], c:UOp, co
   stored like that. Data that is read again and again, like in an attention, gets a kernel that stores it before: as it is, its values are far apart
   and leave the cache before they are read again"""
   body, factors = c.body, _factors(c.body)
-  for pm, lane, n in lane_axes(Scheduler(body, ren)):
+  for lane in lane_axes(Scheduler(body, ren)):
+    n = 0 if lane is None else lane_count(body)
     moved, data, args, before = dict[UOp, UOp](), dict[int, np.ndarray|None](), list(c.src[1:]), list[UOp]()
     for x in factors:
       if n and lane not in x.f.ranges: continue
@@ -122,8 +123,8 @@ def lay_out(ren:ESP32S3Renderer, bounds:dict[Buffer, tuple[int, int]], c:UOp, co
         if new is x.f: continue
         data[slot], moved[x.f] = (values:=np.zeros(size, _to_np_dtype(dt))), new
         values[unwrap(_reads(new, axes))[0][reads[1]]] = old[idx]
-      # if the whole kernel is one store of vectors, none of its values is read alone
-      elif pm is pm_lane_store and n == LANES and x.f.dtype == dtypes.int8 and x.reads >= PACK_READS and set(x.ks) & set(axes):
+      # if every output has a lane of its own, no value is read alone
+      elif lane in body.src[0].src[1:] and n == LANES and x.f.dtype == dtypes.int8 and x.reads >= PACK_READS and set(x.ks) & set(axes):
         if any(u.op is Ops.REDUCE for u in x.f.toposort()) or all(const(u.arg.slot) is not None for u in params): continue
         pos, size = _layout(x, lane, n)
         if x.f.op is Ops.INDEX and x.f.src[1] is (pos:=graph_rewrite(pos, sym)): continue
@@ -134,7 +135,7 @@ def lay_out(ren:ESP32S3Renderer, bounds:dict[Buffer, tuple[int, int]], c:UOp, co
         args.append(UOp.new_buffer(args[0].device, size, dtypes.int8))
         before.append(c.replace(src=(body.replace(src=(store,)), args[-1], *[args[u.arg.slot] for u in params])))
     new_body = state_bounds(bounds, body.substitute(moved, walk=True), args, lambda slot: data[slot] if slot in data else const(slot))
-    if split_lane(Scheduler(graph_rewrite(new_body, pm_narrow_gate), ren), pm, lane, n) is None: continue
+    if split_lane(Scheduler(graph_rewrite(new_body, pm_narrow_gate), ren), lane) is None: continue
     for slot, d in data.items(): args[slot] = _buffer(d, args[slot]) if d is not None else args[slot]
     return [*before, c.replace(src=(new_body, *args))]
   return [c.replace(src=(state_bounds(bounds, body, list(c.src[1:]), const), *c.src[1:]))]

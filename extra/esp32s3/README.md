@@ -22,7 +22,7 @@ There are five decisions, each in one place:
 - A sum of products is a chain of steps in the graph: `pm_join` joins the steps that are next to each other, and `pm_mac` selects the helper for every
   run of them. A new helper for sums is one more rule there. These sums are in QACC, that has a sum for each of the 16 values, but of only 20 bits:
   for results that are shifted and stored as `int8`.
-- An exact `int32` sum of products (`pm_dot`) is in ACCX, that has one sum of 40 bits. It needs no `Lanes`: a helper multiplies two rows that are
+- An exact `int32` sum of products (`_dot`) is in ACCX, that has one sum of 40 bits. It needs no `Lanes`: a helper multiplies two rows that are
   consecutive in memory, and the loops around it are tinygrad's. For a matmul that is not exported this is the case if the weights are transposed.
 - Every instruction sequence is a C helper (`Helper`), and a call takes its definition along.
 - What only an export needs is in `extra/esp32s3`: `export_esp32s3.py` places the buffers in SRAM and PSRAM and writes the C, `row_schedule.py` lets kernels

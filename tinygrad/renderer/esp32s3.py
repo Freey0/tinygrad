@@ -760,11 +760,6 @@ def _lane_value(ctx:LayoutCtx, u:UOp, lower:Callable[[Lanes, UOp], UOp]) -> UOp|
 _STORE = UPat(Ops.END, src=(UPat(Ops.STORE, src=(UPat(Ops.INDEX, (dtypes.int8, dtypes.uint8, dtypes.int16), name="o"), UPat.var("x"))),),
               allow_any_len=True, name="end")
 _SAT = UPat(Ops.SHR, (dtypes.int32, dtypes.int64)).maximum(UPat.cvar())
-pm_lane_store = PatternMatcher([(_STORE, _lane_store)])
-_SUM = UPat(Ops.REDUCE, dtypes.int32, arg=(Ops.ADD, 0), name="u")
-pm_lane_value = PatternMatcher([
-  (_SUM, lambda ctx,u: _lane_value(ctx, u, Lanes.total)),
-  ((UPat.cvar("hi") < _SAT).where(UPat.cvar("hi"), _SAT).named("u"), lambda ctx,u,hi: _lane_value(ctx, u, Lanes.clamped))])
 
 STORE_MAX = 2048  # bytes on the stack
 def _to_store(u:UOp) -> tuple[UOp, UOp, list[UOp]]|None:
@@ -807,7 +802,14 @@ def _dot(ctx:LayoutCtx, u:UOp) -> UOp|None:
   row = _once(ctx, ("row", a, *ks), tuple(map(_rlen, ks)), a.dtype, lambda *at: a.substitute(dict(zip(ks, at))))
   k, first = UOp.range(_size(ks), next(ctx.axis)), w.src[1].substitute({r: r.const_like(0) for r in ks})
   return u.replace(src=(_at(row, k).cast(u.dtype) * _at(w.src[0], first + k).cast(u.dtype), k))
-pm_dot = PatternMatcher([(_SUM, _dot)])
+
+# from the outside to the inside: a value in one of these can be another one
+_SUM = UPat(Ops.REDUCE, dtypes.int32, arg=(Ops.ADD, 0), name="u")
+pm_lanes = PatternMatcher([
+  (_STORE, _lane_store),
+  (_SUM, lambda ctx,u: _lane_value(ctx, u, Lanes.total)),
+  ((UPat.cvar("hi") < _SAT).where(UPat.cvar("hi"), _SAT).named("u"), lambda ctx,u,hi: _lane_value(ctx, u, Lanes.clamped)),
+  (_SUM, _dot)])
 
 def _layout_ctx(sink:UOp) -> LayoutCtx:
   return LayoutCtx({}, itertools.count(max((u.axis_id[0] for u in sink.toposort() if u.op is Ops.RANGE), default=-1) + 1))
@@ -821,8 +823,7 @@ def _estimates(sink:UOp) -> Estimates:
 
 def _lower_pie(sink:UOp) -> UOp|None:
   if sink.arg.estimates is not None: return None
-  # from the outside to the inside: a value in one of these can be another one
-  ret = graph_rewrite(sink, pm_lane_store + pm_lane_value + pm_dot, ctx=_layout_ctx(sink), bottom_up=True, name="lanes")
+  ret = graph_rewrite(sink, pm_lanes, ctx=_layout_ctx(sink), bottom_up=True, name="lanes")
   # what is in the calls can not be counted afterwards
   return graph_rewrite(ret.replace(arg=replace(sink.arg, estimates=_estimates(sink))) if ret is not sink else sink, pm_forget_fits, name="no lanes")
 
@@ -864,28 +865,27 @@ def _tile_dcache(k):
 
 def _out_step(k, r:UOp) -> int: return abs(index_step(k.ast.src[0].src[0].src[0].src[1].get_idx(), r) or 0)
 
-def lane_axes(k) -> list[tuple[PatternMatcher, UOp|None, int]]:
-  """The axes that can have the vectors, the best one first, as (rules, axis, steps): 16 steps at a time, or 8 with int16 values, for a kernel that is
-  one store, or for a sum in it. An exact sum of products has none"""
-  n, uops = lane_count(k.ast), k.ast.toposort()
-  def inner_first(*ops:Ops) -> list[UOp]:
-    return dedup([r for op in ops for u in uops if u.op is op and u.dtype in (dtypes.int32, dtypes.int64)
-                  for r in reversed(_const_rngs(AxisType.WEAK, u.ranges))])
-  axes: list[tuple[PatternMatcher, UOp|None, int]] = []
+def lane_axes(k) -> list[UOp|None]:
+  """The axes that can have the vectors, the best one first: that of the output if the kernel is one store, or those of a sum in it. An exact sum of
+  products has none"""
+  n, uops, axes = lane_count(k.ast), k.ast.toposort(), list[UOp|None]()
   if len(k.ast.src) == 1 and _STORE.match(k.ast.src[0], {}):
-    axes += [(pm_lane_store, r, n) for r in _const_rngs(AxisType.WEAK, k.ast.src[0].src[1:]) if _out_step(k, r) == 1 and _rlen(r) > n // 4]
-  axes += [(pm_lane_value, r, n) for r in inner_first(Ops.REDUCE, Ops.WHERE) if _rlen(r) % n == 0]
-  return axes + [(pm_dot, None, 0)]
+    axes += [r for r in _const_rngs(AxisType.WEAK, k.ast.src[0].src[1:]) if _out_step(k, r) == 1 and _rlen(r) > n // 4]
+  # the innermost ones first
+  for op in (Ops.REDUCE, Ops.WHERE):
+    axes += [r for u in uops if u.op is op and u.dtype in (dtypes.int32, dtypes.int64)
+             for r in reversed(_const_rngs(AxisType.WEAK, u.ranges)) if _rlen(r) % n == 0]
+  return dedup([*axes, None])
 
-def split_lane(k, pm:PatternMatcher, lane:UOp|None, m:int):
-  """k with the steps for a vector as an axis of their own, None if the rules lower nothing then"""
-  tk = k.copy()
+def split_lane(k, lane:UOp|None):
+  """k with the steps for a vector as an axis of their own, None if there is no vector code for it"""
+  tk, m = k.copy(), lane_count(k.ast)
   if lane is not None:
     i = k.rngs.index(lane)
     if _rlen(lane) % m != 0: tk.apply_opt(Opt(OptOps.PADTO, i, m))
     tk.apply_opt(Opt(OptOps.SPLIT, i, (m, AxisType.UPCAST)))
   tk.ast = graph_rewrite(tk.ast, sym, name="lanes")
-  return tk if any(pm.rewrite(x, ctx=_layout_ctx(tk.ast)) is not None for x in tk.ast.toposort()) else None
+  return tk if any(pm_lanes.rewrite(x, ctx=_layout_ctx(tk.ast)) is not None for x in tk.ast.toposort()) else None
 
 def _outermost(k, key:Callable[[UOp], int]):
   """the loops with the largest key are outermost"""
@@ -893,21 +893,19 @@ def _outermost(k, key:Callable[[UOp], int]):
     if (y:=max(loops[i:], key=lambda j: key(k.rngs[j]))) != x: k.apply_opt(Opt(OptOps.SWAP, x, y))
   return k
 
-def _order_loops(k, pm:PatternMatcher|None):
+def _order_loops(k, lane:UOp|None):
   """the output is written consecutively, but what _dot stores first is stored outside of the loops that do not change it"""
-  if pm is pm_dot:
-    stored = next((x[1] for u in k.ast.toposort() if u.op is Ops.REDUCE and (x:=_to_store(u)) is not None), None)
-    return k if stored is None else _outermost(k, lambda r: r in stored.ranges)
-  return k if pm is pm_lane_value else _outermost(k, functools.partial(_out_step, k))
+  if lane is not None: return _outermost(k, functools.partial(_out_step, k))
+  stored = next((x[1] for u in k.ast.toposort() if u.op is Ops.REDUCE and (x:=_to_store(u)) is not None), None)
+  return k if stored is None else _outermost(k, lambda r: r in stored.ranges)
 
 def _optimize_esp32s3(k):
   k = k.copy()
   k.ast = graph_rewrite(k.ast, pm_narrow_gate, name="narrow gates")
-  for pm, lane, m in lane_axes(k):
-    if (tk:=split_lane(k, pm, lane, m)) is None: continue
-    return _apply_multicore(_tile_dcache(_order_loops(tk, pm)))
+  for lane in lane_axes(k):
+    if (tk:=split_lane(k, lane)) is not None: return _apply_multicore(_tile_dcache(_order_loops(tk, lane)))
   k.ast = graph_rewrite(k.ast, pm_forget_fits, name="no lanes")
-  return _apply_multicore(hand_coded_optimizations(k if k.reduceops else _order_loops(k, None)))
+  return _apply_multicore(hand_coded_optimizations(k if k.reduceops else _outermost(k, functools.partial(_out_step, k))))
 
 # floor(x) and round(x), as they are after the symbolic rules: there are instructions for them
 _X = UOp.variable("x", dtypes.float32.min, dtypes.float32.max, dtypes.float32)
