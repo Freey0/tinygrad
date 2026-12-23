@@ -262,24 +262,38 @@ def _size(rngs:Iterable[UOp]) -> int: return prod(_rlen(r) for r in rngs)
 
 # ***** calls of the C helpers *****
 
-_TRUE = UOp.const(True)
+_TRUE, _FALSE = UOp.const(True), UOp.const(False)
 
-class Calls:
-  """Calls of helpers that are one statement of the kernel, in the order in which they are added. The accumulator belongs to one statement"""
-  def __init__(self): self.lines, self.args, self.helpers, self.ops = list[str](), list[UOp](), list[Helper](), 0
-  def call(self, helper:Helper|str, *args:UOp|int, gate:UOp=_TRUE, unless:UOp|None=None, ops:int=0) -> None:
-    def text(x:UOp|int) -> str:
-      if isinstance(x, int): return str(x)
-      self.args.append(x)
-      return f"{{{len(self.args)-1}}}"
-    self.helpers.append(h:=_HELPERS[helper] if isinstance(helper, str) else helper)
-    line = f"__esp32s3_{h.name}({', '.join(map(text, args))});"
+def _uops(args:Iterable[UOp|int]) -> list[UOp]: return [UOp.const(x, dtypes.weakint) if isinstance(x, int) else x for x in args]
+def _do(helper:Helper|str, *args:UOp|int, gate:UOp=_TRUE, unless:UOp=_FALSE, after:Sequence[UOp]=(), ops:int=0) -> UOp:
+  """The call of a helper, where gate and not unless. As an argument of another call it is the memory that it writes, its own first argument.
+  after: what has to be done before. These are the last sources, so nothing gets between the calls that share the accumulator"""
+  h = _HELPERS[helper] if isinstance(helper, str) else helper
+  return UOp.native(("do", h, len(args), ops)).call(gate, unless, *_uops(args), *after)
+def _is_do(u:UOp) -> bool: return u.op is Ops.CALL and u.src[0].op is Ops.NATIVE and u.src[0].arg.code[0] == "do"
+
+def _code(*calls:UOp) -> UOp:
+  """these calls and all that they need as one statement of the kernel"""
+  lines, args, todo = list[str](), list[UOp](), list(UOp.sink(*calls).toposort(gate=lambda u: u.op is Ops.SINK or _is_do(u)))[:-1]
+  def text(x:UOp) -> str:
+    while _is_do(x): x = x.src[3]
+    if x.op is Ops.CONST: return str(x.val)
+    args.append(x)
+    return f"{{{len(args)-1}}}"
+  for u in todo:
+    (_, h, n, _), (gate, unless, *srcs) = u.src[0].arg.code, u.src[1:]
+    line = f"__esp32s3_{h.name}({', '.join(map(text, srcs[:n]))});"
     if gate is not _TRUE: line = f"if ({text(gate)}) {line}"
     # a test of its own: the compiler jumps over all calls that have the same one
-    if unless is not None: line = f"if (!({text(unless)})) {line}"
-    self.lines.append(line)
-    self.ops += ops
-  def done(self) -> UOp: return _ncall("\n".join(self.lines), *self.args, helpers=self.helpers, ops=self.ops)
+    if unless is not _FALSE: line = f"if (!({text(unless)})) {line}"
+    lines.append(line)
+  return _ncall("\n".join(lines), *args, helpers=[u.src[0].arg.code[1] for u in todo], ops=sum(u.src[0].arg.code[3] for u in todo))
+
+def _when(gate:UOp, unless:UOp, calls:UOp, acc:UOp) -> UOp:
+  """a chain of calls after another one, where gate and not unless"""
+  for u in calls.toposort(gate=_is_do): acc = u.replace(src=(u.src[0], _and(gate, u.src[1]), unless, *u.src[3:-1], acc))
+  return acc
+def _is_code(code:str, *src:UPat, **kwargs) -> UPat: return UPat(Ops.CALL, src=(UPat.native(code), *src), **kwargs)
 
 # ***** values in memory *****
 
@@ -371,15 +385,6 @@ def value_bounds(u:UOp) -> tuple[int, int]:
 
 class NoLanes(Exception): pass
 
-class Run(NamedTuple):
-  gate: UOp
-  pad: int     # what a is where the gate is false
-  a: UOp       # pointers
-  w: UOp
-  n: int       # how many steps
-  step: int    # bytes of a from one step to the next
-  pos: int     # the number of the first step in the whole sum
-
 def _distance(p:UOp, q:UOp) -> int|None:
   """from one pointer to another one, None if that is not constant"""
   (root, off), (q_root, q_off) = _split_index(p.src[1]), _split_index(q.src[1])
@@ -390,14 +395,14 @@ def _simplify(x:UOp, at:dict[UOp, UOp]) -> UOp:
   # a load without a gate is left as it is: what fills its buffer can have gated loads
   return x if x.op is Ops.INDEX and x.src[1].get_valid() is _TRUE else graph_rewrite(x, pm_gate)
 
-class Lanes(Calls):
+class Lanes:
   """Lowers integer expressions to PIE calls for consecutive steps of an axis: 16 of them have int8 vectors, 8 have int16 vectors. Every value is a
-  vector in memory. Raises NoLanes if an expression has no lowering"""
+  vector in memory. pm_vec selects what calculates it, pm_put says where it goes and makes the calls, for a sum with pm_join and pm_mac, and _code
+  writes them down. Raises NoLanes if an expression has no lowering"""
   def __init__(self, ctx:LayoutCtx, lane:UOp):
-    super().__init__()
     self.ctx, self.lane, self.zero = ctx, lane, {lane: lane.const_like(0)}
     self.n, self.dt, self.kind, self.most = (8, dtypes.int16, "16", (1<<39)-1) if _rlen(lane) == 8 else (LANES, dtypes.int8, "", LANE_MAX)
-    self.lo, self.hi = int(self.dt.min), int(self.dt.max)
+    self.lo, self.hi, self.size, self.wide = int(self.dt.min), int(self.dt.max), self.dt.itemsize, self.n == 8
     self.count: UOp|None = None  # so many lanes are used, None if it is always all of them. The others can have any value
     self.values: dict[tuple[UOp, UOp], UOp] = {}
 
@@ -414,36 +419,17 @@ class Lanes(Calls):
     return v
 
   def value(self, v:UOp, gate:UOp) -> UOp:
-    """a pointer to a selected vector. Pointers and numbers are already what a call needs"""
+    """a selected vector in memory. Pointers and numbers are already what a call needs"""
     if v.op is not Ops.CALL: return v
-    if v.src[0].arg.code[0] == "splat": return self.splat(v.src[0].arg.code[1])
+    if v.src[0].arg.code == "splat": return self.splat(v.src[1].val)
     for g in (_TRUE, gate):
       if (v, g) in self.values: return self.values[(v, g)]
-    self.emit(v, t:=self.temp(), gate)
-    self.values[(v, gate)] = t
-    return t
+    self.values[(v, gate)] = ret = _put(self.temp(), v, gate)
+    return ret
 
-  def into(self, u:UOp, dst:UOp, gate:UOp=_TRUE) -> None: self.emit(self.select(u), dst, gate)
-  def emit(self, v:UOp, dst:UOp, gate:UOp) -> None:
-    """dst = v where gate"""
-    if gate.op is Ops.CONST and not gate.val: return
-    match (v.src[0].arg.code if v.op is Ops.CALL else ("splat",)), v.src[1:]:
-      case ("splat", *_), _: self.call("vcopy", dst, self.value(v, gate), gate=gate)
-      case ("if",), (cond, a, b):
-        self.emit(a, dst, _and(gate, cond))
-        self.emit(b, dst, _and(gate, cond.logical_not()))
-      case ("pool",), steps:
-        self.call("vcopy", dst, self.splat(self.lo), gate=gate)
-        for cond, x in zip(steps[::2], steps[1::2]):
-          if (g:=_and(gate, cond)).op is Ops.CONST and not g.val: continue
-          self.call(f"vmax{self.kind}", dst, dst, self.value(x, g), gate=g)
-      case ("muls", add, shift), factors:
-        muls = [self.value(x, gate) for x in factors]
-        self.call("qinit", self.packed([UOp.const(add, dtypes.int32)]), gate=gate)
-        for a, b in zip(muls[::2], muls[1::2]): self.call(_qtaps(1, self.n == 8), a, b, 0, gate=gate, ops=2*self.n)
-        self.call(f"qout{self.kind}", dst, shift, gate=gate)
-      case ("dot", shift, cuts), (r, *rest): self.dot(r, rest, shift, cuts, dst, gate)
-      case ("ins", name, *imm), args: self.call(name, dst, *[self.value(x, gate) for x in args], *imm, gate=gate)
+  def into(self, u:UOp, dst:UOp, gate:UOp=_TRUE) -> UOp:
+    """the calls for dst = sat(u) where gate"""
+    return graph_rewrite(_put(dst, self.select(u), gate), pm_put, ctx=self, bottom_up=True, name="place vectors")
 
   def fits(self, u:UOp) -> bool: return self.lo <= (l:=value_bounds(u))[0] and l[1] <= self.hi
   def limit(self, u:UOp) -> int: return min(self.most, int(u.dtype.max))  # what an exact sum with the dtype of u can be
@@ -452,10 +438,10 @@ class Lanes(Calls):
     """memory that a helper fills once per kernel, so many words for every step of the groups"""
     if (key:=("once", name, gate, *args)) not in self.ctx.cache:
       new = {r: UOp.range(_rlen(r), next(self.ctx.axis)) for r in groups}
-      table, fill = UOp.alloc((_size(groups)*size,), dtypes.uint32, addrspace=AddrSpace.REG), Calls()
+      table = UOp.alloc((_size(groups)*size,), dtypes.uint32, addrspace=AddrSpace.REG)
       args = tuple(graph_rewrite(x.substitute(self.zero | new), sym) if isinstance(x, UOp) else x for x in args)
-      fill.call(name, _at(table, _flat_index(list(new.values()))*size), *args, gate=graph_rewrite(gate.substitute(new), sym))
-      self.ctx.cache[key] = table.after(fill.done().end(*new.values()))
+      fill = _do(name, _at(table, _flat_index(list(new.values()))*size), *args, gate=graph_rewrite(gate.substitute(new), sym))
+      self.ctx.cache[key] = table.after(_code(fill).end(*new.values()))
     return _at(self.ctx.cache[key], _flat_index(groups)*size)
 
   def packed(self, rest:list[UOp], name:Helper|str="", size:int=12) -> UOp:
@@ -470,8 +456,14 @@ class Lanes(Calls):
 
   def used(self, size:int=1) -> UOp: return UOp.const(self.n*size, dtypes.int32) if self.count is None else self.count*size
 
-  def dot(self, r:UOp, rest:list[UOp], shift:int, cuts:tuple[int, ...]|None, dst:UOp, gate:UOp) -> None:
+  def start(self, dst:UOp, bias:UOp, gate:UOp, after:Sequence[UOp]=()) -> UOp:
+    """sets the accumulator. It is no source of a call that could tell two sums with the same bias apart, but where they go is"""
+    return _do("qinit", bias, gate=gate, after=[*after, dst])
+
+  def dot(self, dst:UOp, gate:UOp, shift:int, r:UOp, rest:list[UOp]) -> UOp:
     """(sum(a*w) + rest) >> shift, saturated: w has the values for consecutive lanes in one vector"""
+    cuts = None
+    if r.op is Ops.CALL: r, cuts = r.src[1], r.src[0].arg.code[1]
     if (mul:=_strip(r.src[0])).op is not Ops.MUL or not all(map(self.fits, mul.src)) or not all(map(_is_const_rng, ks:=list(r.src[1:]))):
       raise NoLanes("not a dot product")
     f0, f1 = [u if (u:=_strip(f)).dtype == self.dt else u.cast(self.dt) for f in mul.src]
@@ -493,44 +485,23 @@ class Lanes(Calls):
     if any(u.op is Ops.INDEX and not _implies(gate, u.src[1].get_valid()) for u in rest): raise NoLanes("the addend is not always valid")
     for a, w in ((f0, ungated(f1)), (f1, ungated(f0))):
       if w.op is not Ops.INDEX or not _implies(gate, w.src[1].get_valid()) or index_step(w.src[1].get_idx(), self.lane) != 1: continue
-      own = self.lane in a.ranges
-      try: runs = self.runs(a, w, ks, own)
-      except NoLanes: runs = self.runs(a:=self.computed(a, w, ks, own, gate), w, ks, own)
-      # where all of a padded window is inside, the gates do not cut its rows into pieces: most outputs are there
-      inside, merged = _TRUE.uand(*dict.fromkeys(x.gate for x in runs)), None
-      if sum(x.gate is not _TRUE for x in runs) > 1: merged = self.runs(a, w, ks, own, inside=True)
       start = self.packed(rest, *((_qstart(high), 12 + 4*high) if high else ()))
-      self.call("qinit", start, gate=gate)
-      pieces = (self.temp(LANES*max(len(cuts), 1)), self.once(_qwide(shift), 8)) if is_cut else None
-      if merged is not None: self.add(merged, own, cuts, pieces, _and(gate, inside))
-      self.add(runs, own, cuts, pieces, gate, None if merged is None else inside)
-      if pieces is None: return self.call(f"qout{self.kind}", dst, shift, gate=gate)
-      return self.call(_qjoin(shift, len(cuts), high), dst, pieces[0], start, pieces[1], gate=gate)
+      pieces, wide = (self.temp(LANES*max(len(cuts), 1)), self.once(_qwide(shift), 8)) if is_cut else (dst, dst)
+      splits, first = {c: (pieces, i*LANES, wide) for i, c in enumerate(cuts)}, list[UOp]()
+      try: steps = self.steps(a, w, ks, splits)
+      except NoLanes:
+        a, first = self.computed(a, w, ks, gate)
+        steps = self.steps(a, w, ks, splits)
+      def runs(pm:PatternMatcher) -> UOp:
+        return graph_rewrite(graph_rewrite(steps, pm, ctx=self.n, name="join steps"), pm_mac, ctx=self, name="select sums")
+      acc, calls, inside = self.start(dst, start, gate, first), runs(pm_join), _FALSE
+      # where all of a padded window is inside, the gates do not cut its rows into pieces: most outputs are there
+      if len(gates:=[u.src[1] for u in calls.toposort(gate=_is_do) if u.src[1] is not _TRUE]) > 1:
+        acc = _when(_and(gate, inside:=_TRUE.uand(*dedup(gates))), _FALSE, runs(pm_inside + pm_join), acc)
+      acc = _when(gate, inside, calls, acc)
+      if not is_cut: return _do(f"qout{self.kind}", dst, shift, gate=gate, after=[acc])
+      return _do(_qjoin(shift, len(cuts), high), dst, pieces, start, wide, gate=gate, after=[acc])
     raise NoLanes("no factor has consecutive values for the lanes")
-
-  def add(self, runs:list[Run], own:bool, cuts:tuple[int, ...], pieces:tuple[UOp, UOp]|None, gate:UOp, unless:UOp|None=None) -> None:
-    """adds the products of the runs to the accumulator, which is split at the cuts"""
-    if cuts:
-      runs = [Run(x.gate, 0, _at(x.a.src[0], x.a.src[1] + (i-x.pos)*x.step), _at(x.w.src[0], x.w.src[1] + (i-x.pos)*self.n), j-i, x.step, i)
-              for x in runs for i, j in itertools.pairwise([x.pos, *[c for c in cuts if x.pos < c < x.pos+x.n], x.pos+x.n])]
-    left = list(enumerate(cuts))
-    def split(pos:int) -> None:
-      while pieces is not None and left and left[0][1] <= pos:
-        self.call("qsplit", pieces[0], left.pop(0)[0]*LANES, pieces[1], gate=gate, unless=unless)
-    def grouped(g:int) -> bool: return all(x.n % g == 0 and x.step == 1 and x.a.src[1].divides(g) is not None for x in runs)
-    g = 1 if own else next(g for g in (self.n, self.n//2, 1) if g == 1 or grouped(g))
-    for x in runs:
-      split(x.pos)
-      by, wide, more = x.step * self.dt.itemsize, self.n == 8, tuple[UOp|int, ...]()
-      helper: Helper|str
-      if own and x.step % self.n == 0 and x.a.src[1].divides(self.n) is not None: helper, more = _qtaps(x.n, wide), (by,)
-      elif own: helper, more = f"qtapsu{self.kind}", (by, x.n, self.used(self.dt.itemsize))
-      elif x.step != 1: helper, more = f"qcol{self.kind}", (x.n, by)
-      elif g == 1 and 3 <= x.n <= 48: helper = _qrowu(x.n, wide)
-      elif g > 1 and x.n//g <= 2: helper = _qrow(g, x.n//g, wide)
-      else: helper, more = _qrow(g, None, wide), (x.n//g,)
-      self.call(helper, x.a, x.w, *more, gate=_and(gate, x.gate), unless=unless, ops=2*self.n*x.n)
-    if cuts: split(cuts[-1])
 
   def total(self, r:UOp) -> UOp:
     """a pointer to 16 int32 sums of int8 values"""
@@ -543,19 +514,18 @@ class Lanes(Calls):
                                 for vals in itertools.product(*(range(_rlen(k)) for k in ks[:-1]))]
     else:  # it is calculated, and that needs the accumulator too: all values are stored first
       if n > 128: raise NoLanes("too many values for the stack")
-      lanes, row, by = Lanes(self.ctx, self.lane), UOp.alloc((n*self.n,), self.dt, addrspace=AddrSpace.REG), self.n
-      lanes.into(x, _at(row, _flat_index(ks)*self.n))
-      rows = [_at(row.after(lanes.done().end(*ks)), UOp.const(0, dtypes.weakint))]
-    self.call("zero", t:=self.temp(LANES, dtypes.int32), 4)
-    self.call("qinit", self.packed([]))
-    for a in rows: self.call("qadd", a, self.splat(1), n, by, ops=2*self.n*n)
-    self.call("qflush", t)
-    return t.src[0].after(self.done()).index(self.lane)
+      row, by = UOp.alloc((n*self.n,), self.dt, addrspace=AddrSpace.REG), self.n
+      fill = _code(Lanes(self.ctx, self.lane).into(x, _at(row, _flat_index(ks)*self.n)))
+      rows = [_at(row.after(fill.end(*ks)), UOp.const(0, dtypes.weakint))]
+    zero = _do("zero", t:=self.temp(LANES, dtypes.int32), 4)
+    acc = _do("qinit", self.packed([]), after=[zero])
+    for a in rows: acc = _do("qadd", a, self.splat(1), n, by, after=[acc], ops=2*self.n*n)
+    return t.src[0].after(_code(_do("qflush", t, after=[acc]))).index(self.lane)
 
   def clamped(self, u:UOp) -> UOp:
     if _rlen(self.lane) != self.n or not self.fits(u): raise NoLanes("a vector saturates to its own type")
-    self.into(u, t:=self.temp())
-    return t.src[0].after(self.done()).index(self.lane)
+    fill = self.into(u, t:=self.temp())
+    return t.src[0].after(_code(fill)).index(self.lane)
 
   def exact(self, r:UOp) -> UOp:
     """int32 sums of products, for any number of lanes. Each one is a sum in ACCX, that has 40 bits: w has all values for a lane next to each other"""
@@ -581,11 +551,10 @@ class Lanes(Calls):
     axes = [*(groups if whole else []), *lanes]
     pos = _flat_index(axes)*row + _flat_index(ks)
     if (key:=("stored", x, *ks)) not in self.ctx.cache:
-      buf, fill = UOp.alloc((_size(axes)*row,), x.dtype, addrspace=AddrSpace.REG), Calls()
+      buf = UOp.alloc((_size(axes)*row,), x.dtype, addrspace=AddrSpace.REG)
       # the short axes of a window are unrolled if it is stored again and again
       new = {k: UOp.range(_rlen(k), next(self.ctx.axis), AxisType.UPCAST if not whole and _rlen(k) <= 4 else AxisType.WEAK) for k in [*axes, *ks]}
-      fill.call("zero", _at(buf, UOp.const(0, dtypes.weakint)), _size(axes)*row // vlen)
-      dst = buf if row == n else buf.after(fill.done())
+      dst = buf if row == n else buf.after(_code(_do("zero", _at(buf, UOp.const(0, dtypes.weakint)), _size(axes)*row // vlen)))
       self.ctx.cache[key] = buf.after(_at(dst, pos.substitute(new)).store(x.substitute(new)).end(*new.values()))
     return _at(self.ctx.cache[key], pos)
 
@@ -605,75 +574,129 @@ class Lanes(Calls):
       if n < _rlen(k): loops.append(loop)
     if not inner or (_size(inner) % vlen and (loops or not filled)): raise NoLanes("no whole vectors")
     a, w = _simplify(a, at), w.src[0].index(graph_rewrite(w_idx.substitute(at), sym))
-    runs = self.runs(a, w, inner, False, each=1)
-    if any(x.step != 1 or (x.n % vlen and not filled) or (x.a.src[1].divides(vlen) is None) for x in runs): raise NoLanes("a has no vectors")
+    steps = graph_rewrite(self.steps(a, w, inner, each=1), pm_join, ctx=1, name="join steps")
+    runs = [(*u.src[1:3], u.src[3].val, u.src[4].val, *u.src[5:7]) for u in steps.toposort(gate=lambda u: u.op is Ops.CALL)]
+    if any(by != 1 or (n % vlen and not filled) or a.src[1].divides(vlen) is None for a, _, n, by, *_ in runs): raise NoLanes("a has no vectors")
     first = sums = self.temp(round_up(2*m, 4), dtypes.int32)
     if loops or gate is not _TRUE:
-      zero = Calls()
-      zero.call("zero", _at(sums.src[0].after(*[x for x in r.ranges if x is not self.lane]), sums.src[1]), sums.src[0].max_numel() // 4)
-      first = _at(sums.src[0].after(zero.done(), *loops), sums.src[1])
-    vecs = [(x, i) for x in runs for i in range(0, x.n, vlen)]
+      zero = _do("zero", _at(sums.src[0].after(*[x for x in r.ranges if x is not self.lane]), sums.src[1]), sums.src[0].max_numel() // 4)
+      first = _at(sums.src[0].after(_code(zero), *loops), sums.src[1])
+    vecs, last = [(x, i) for x in runs for i in range(0, x[2], vlen)], list[UOp]()
     for c in range(cnt:=-(-len(vecs) // Q_HOLD_MAX)):
       chunk = vecs[len(vecs)*c//cnt:len(vecs)*(c+1)//cnt]
-      for _, same in itertools.groupby(enumerate(chunk), lambda v: v[1][0].pos):
-        q, (x, i) = (held:=list(same))[0]
-        p = _at(x.a.src[0], x.a.src[1] + i)
-        if x.gate is not _TRUE:
-          p = _ncall("{0} ? (const void*)({1}) : (const void*)({2})", x.gate.load() if x.gate.op is Ops.INDEX else x.gate, p,
-                     self.splat(x.pad, a.dtype, Q_HOLD_MAX*vlen), dtype=a.dtype, inline=True)
-        self.call(_qld(q, len(held)), p, gate=gate)
-      x, i = chunk[0]
-      self.call(_qdot(first is sums and c == 0, f"s{8*size}", len(chunk), m), first, _at(x.w.src[0], x.w.src[1] + i),
-                (by*size - SIMD_BYTES*(len(chunk)-1)) if m > 1 else 0, gate=gate, ops=2*len(chunk)*vlen*m)
-    return sums.src[0].after(self.done().end(*loops)).index(self.lane*2 if m > 1 else UOp.const(0, dtypes.weakint))
+      for (ap, _, _, _, x_gate, pad), same in itertools.groupby(enumerate(chunk), lambda v: v[1][0]):
+        q, (_, i) = (held:=list(same))[0]
+        p = _at(ap.src[0], ap.src[1] + i)
+        if x_gate is not _TRUE:
+          p = _ncall("{0} ? (const void*)({1}) : (const void*)({2})", x_gate.load() if x_gate.op is Ops.INDEX else x_gate, p,
+                     self.splat(int(pad.val), a.dtype, Q_HOLD_MAX*vlen), dtype=a.dtype, inline=True)
+        last = [_do(_qld(q, len(held)), p, gate=gate, after=last)]
+      (_, wp, *_), i = chunk[0]
+      last = [_do(_qdot(first is sums and c == 0, f"s{8*size}", len(chunk), m), first, _at(wp.src[0], wp.src[1] + i),
+                  (by*size - SIMD_BYTES*(len(chunk)-1)) if m > 1 else 0, gate=gate, after=last, ops=2*len(chunk)*vlen*m)]
+    return sums.src[0].after(_code(*last).end(*loops)).index(self.lane*2 if m > 1 else UOp.const(0, dtypes.weakint))
 
-  def computed(self, a:UOp, w:UOp, ks:list[UOp], own:bool, gate:UOp) -> UOp:
+  def computed(self, a:UOp, w:UOp, ks:list[UOp], gate:UOp) -> tuple[UOp, list[UOp]]:
     """a is not in memory as it is: the values that one output needs are stored first, in the order of w. All output channels share them, so without
-    own the loop over these is not around it"""
-    ks = sorted(ks, key=lambda r: -abs(index_step(w.src[1].get_idx(), r) or 0))
+    own the loop over these is not around it. With own the calls that store them belong to the statement with the sum"""
+    ks, own = sorted(ks, key=lambda r: -abs(index_step(w.src[1].get_idx(), r) or 0)), self.lane in a.ranges
     lanes, outer = (self, ks) if own else (Lanes(self.ctx, UOp.range(self.n, next(self.ctx.axis), AxisType.UPCAST)), ks[:-1])
     if not own and _rlen(ks[-1]) % self.n != 0: raise NoLanes("a is not in memory, its rows are no vectors")
     n = 1 if own else _rlen(ks[-1]) // self.n
-    row = UOp.alloc((_size(outer)*n*self.n,), self.dt, addrspace=AddrSpace.REG)
+    row, fill = UOp.alloc((_size(outer)*n*self.n,), self.dt, addrspace=AddrSpace.REG), list[UOp]()
     for i, vals in enumerate(itertools.product(*(range(_rlen(r)) for r in outer), range(n))):
       at = {r: r.const_like(v) for r, v in zip(outer, vals)} | ({} if own else {ks[-1]: lanes.lane + vals[-1]*self.n})
-      lanes.into(_simplify(a, at), _at(row, UOp.const(i*self.n, dtypes.weakint)), gate if own else _TRUE)
-    return row.index(_flat_index([*ks, self.lane])) if own else row.after(lanes.done()).index(_flat_index(ks))
+      fill.append(lanes.into(_simplify(a, at), _at(row, UOp.const(i*self.n, dtypes.weakint)), gate if own else _TRUE))
+    return (row.index(_flat_index([*ks, self.lane])), fill) if own else (row.after(_code(*fill)).index(_flat_index(ks)), [])
 
-  def runs(self, a:UOp, w:UOp, ks:list[UOp], own:bool, inside:bool=False, each:int|None=None) -> list[Run]:
-    """the sum as runs that read a with a constant step and w consecutively, so many for each step. inside: all gates of a are true"""
-    w_idx, each, vlen = w.src[1].get_idx(), each or self.n, SIMD_BYTES // w.dtype.itemsize
+  def steps(self, a:UOp, w:UOp, ks:list[UOp], cuts:dict[int, tuple[UOp, int, UOp]]|None=None, each:int|None=None) -> UOp:
+    """the sum as a chain, in which every step has the one before as its last source: `each` values of w times a vector of a, if that has the lanes,
+    or times one value of a. cuts: what qsplit needs after so many steps"""
+    w_idx, each, vlen, own, cuts = w.src[1].get_idx(), each or self.n, SIMD_BYTES // w.dtype.itemsize, self.lane in a.ranges, cuts or {}
     if any(index_step(w_idx, r) is None for r in ks): raise NoLanes("w")
-    ks = sorted(ks, key=lambda r: -abs(unwrap(index_step(w_idx, r))))
-    # the innermost axis of a row is not split into single steps if a is consecutive there
-    inner = ks[-1] if not own and index_step(w_idx, ks[-1]) == each else None
-    def steps(at:dict[UOp, UOp], pos:int, k:UOp|None=None) -> Run|None:
-      """the steps of the axis k, or one step. None if a is not in memory, or not consecutive along k. Only rows can have another pad value than 0"""
-      if (la:=_load_at(a, at)) is None or (la[1] and each != 1): return None
-      (gate, pad, p), n, by, first = la, 1 if k is None else _rlen(k), 0 if own else 1, self.zero if k is None else self.zero | {k: k.const_like(0)}
-      wp = _at(w.src[0], w_idx.substitute(at).substitute(first))
-      if p.op is not Ops.INDEX: return Run(gate, pad, wp, wp, n, by, pos)
-      if own and (self.lane in gate.ranges or index_step(p.src[1], self.lane) != 1): return None  # its values for the lanes are no vector
-      if k is not None and (k in gate.ranges or not (by:=index_step(p.src[1], k) or 0) > 0): return None
-      return Run(_TRUE if inside else gate, pad, _at(p.src[0], p.src[1].substitute(first)), wp, n, by, pos)
-    ret, pos = list[Run](), 0
-    for vals in itertools.product(*(range(_rlen(r)) for r in (ks if inner is None else ks[:-1]))):
-      at = {r: r.const_like(v) for r, v in zip(ks, vals)}
-      new = [steps(at if inner is None else at | {inner: inner}, pos, inner)]
-      if new[0] is None and inner is not None and _rlen(inner) % 8 == 0 and _rlen(inner) > 8:
-        # e.g. a concat along this axis: groups of 8 come from one of the buffers
-        k0 = inner.replace(src=(inner.src[0].const_like(8),))
-        new = [steps(at | {inner: k0 + v}, pos + v, k0) for v in range(0, _rlen(inner), 8)]
-      for x in new:
-        if x is None: raise NoLanes("a is not in memory")
-        pos += x.n
-        if x.gate.op is Ops.CONST and not x.gate.val and each != 1: continue
-        last = ret[-1] if ret and ret[-1][:2] == x[:2] and _distance(ret[-1].w, x.w) == ret[-1].n*each else None
-        if last is not None and (by:=_distance(last.a, x.a)) is not None and own and last.n == 1: ret[-1] = last._replace(n=2, step=by)
-        elif last is not None and by == last.n*last.step and (own or x.step == last.step): ret[-1] = last._replace(n=last.n + x.n)
-        else: ret.append(x)
-    if any(x.w.src[1].divides(vlen) is None for x in ret): raise NoLanes("w is not aligned")
-    return ret
+    *outer, k = sorted(ks, key=lambda r: -abs(unwrap(index_step(w_idx, r))))
+    def in_memory(at:dict[UOp, UOp], r:UOp, n:int) -> tuple[UOp, UOp|int, UOp|int, UOp, int]|None:
+      """(a, w, distance of the steps, gate, pad) for n steps, None if they are not one. Only rows can have another pad value than 0"""
+      if (n > 1 and index_step(w_idx, k) != each) or (la:=_load_at(a, at)) is None or (la[1] and each != 1): return None
+      (gate, pad, p), first = la, self.zero | ({r: r.const_like(0)} if n > 1 else {})
+      if (wp:=_at(w.src[0], w_idx.substitute(at).substitute(first))).src[1].divides(vlen) is None and each != 1: raise NoLanes("w is not aligned")
+      if p.op is not Ops.INDEX: return wp, wp, int(n > 1), gate, pad
+      by = 0 if n == 1 else index_step(p.src[1], r) or 0
+      if (n > 1 and (by <= 0 or r in gate.ranges)) or (own and (self.lane in gate.ranges or index_step(p.src[1], self.lane) != 1)): return None
+      return _at(p.src[0], p.src[1].substitute(first)), wp, by, gate, pad
+    def add(acc:UOp, at:dict[UOp, UOp], v:int, n:int, pos:int) -> UOp:
+      """n steps of the innermost axis from v on. If they are not one, both parts are added: they are joined again as far as that is possible"""
+      r = k.replace(src=(k.src[0].const_like(n),)) if n > 1 else k.const_like(0)
+      if (m:=next((c-pos for c in cuts if 0 < c-pos < n), None)) is None and (x:=in_memory(at | {k: r+v if v else r}, r, n)) is not None:
+        if pos in cuts: acc = _do("qsplit", *cuts[pos], after=[acc])
+        return UOp.native("vectors" if own else "values").call(*_uops([*x[:2], n, *x[2:]]), acc)
+      if n == 1: raise NoLanes("a is not in memory")
+      return add(add(acc, at, v, m:=m or n//2, pos), at, v+m, n-m, pos+m)
+    acc = UOp.sink()
+    for i, vals in enumerate(itertools.product(*(range(_rlen(r)) for r in outer))):
+      acc = add(acc, {r: r.const_like(v) for r, v in zip(outer, vals)}, 0, _rlen(k), i*_rlen(k))
+    return acc
+
+# ***** a sum: n steps with the same distance `by` are joined, then every run of them gets the fastest helper for it *****
+
+def _step(gate:UPat, acc:UPat, i:str="") -> UPat:
+  names = [UPat.var("a"+i), UPat.var("w"+i), UPat.cvar("n"+i), UPat.cvar("by"+i)]
+  return UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="kind"), *names, gate, UPat.cvar("pad"), acc), name="u"+i)
+def _join(ctx:int, u:UOp, a:UOp, w:UOp, n:UOp, by:UOp, a1:UOp, w1:UOp, n1:UOp, by1:UOp, **_) -> UOp|None:
+  """ctx: how many values of w belong to a step. A single step has no distance yet"""
+  if _distance(w, w1) != n.val*ctx or (d:=_distance(a, a1)) is None: return None
+  step = d if n.val == 1 else by.val
+  return u.replace(src=(*u.src[:3], *_uops((n.val + n1.val, step)), *u.src[5:])) if d == n.val*step and by1.val in (0, step) else None
+pm_join = PatternMatcher([
+  # nothing to add. For a row of vectors the padding is a vector too
+  (_step(UPat.const(False), UPat.var("acc")), lambda ctx,acc,**_: acc if ctx != 1 else None),
+  (_step(UPat.var("gate"), _step(UPat.var("gate"), UPat()), "1"), _join)])
+# all gates are true that can be
+pm_inside = PatternMatcher([(_step(UPat.var("gate"), UPat()), lambda u,gate,**_:
+  u.replace(src=(*u.src[:5], _TRUE, *u.src[6:])) if gate.op is not Ops.CONST else None)])
+
+def _mac(ctx:Lanes, u:UOp, helper:Helper|str, *more:UOp|int) -> UOp:
+  return _do(helper, *u.src[1:3], *more, gate=u.src[5], after=u.src[7:], ops=2*ctx.n*u.src[3].val)
+def _mac_groups(ctx:Lanes, u:UOp, a:UOp, n:int) -> UOp|None:
+  if (g:=next((g for g in (ctx.n, ctx.n//2) if n % g == 0 and a.src[1].divides(g) is not None), None)) is None: return None
+  return _mac(ctx, u, _qrow(g, n//g, ctx.wide)) if n//g <= 2 else _mac(ctx, u, _qrow(g, None, ctx.wide), n//g)
+def _run(kind:str) -> UPat: return _is_code(kind, UPat.var("a"), UPat(), UPat.cvar("n"), UPat.cvar("by"), allow_any_len=True, name="u")
+pm_mac = PatternMatcher([
+  # a vector of a for every step: all are aligned, or at any address
+  (_run("vectors"), lambda ctx,u,a,n,by: _mac(ctx, u, _qtaps(n.val, ctx.wide), by.val*ctx.size)
+   if by.val % ctx.n == 0 and a.src[1].divides(ctx.n) is not None else None),
+  (_run("vectors"), lambda ctx,u,a,n,by: _mac(ctx, u, "qtapsu"+ctx.kind, by.val*ctx.size, n, ctx.used(ctx.size))),
+  # a value of a for every step: they are apart, or next to each other in aligned groups, at any address or too many for that
+  (_run("values"), lambda ctx,u,a,n,by: _mac(ctx, u, "qcol"+ctx.kind, n, by.val*ctx.size) if n.val > 1 and by.val != 1 else None),
+  (_run("values"), lambda ctx,u,a,n,by: _mac_groups(ctx, u, a, n.val)),
+  (_run("values"), lambda ctx,u,a,n,by: _mac(ctx, u, _qrowu(n.val, ctx.wide)) if 3 <= n.val <= 48 else None),
+  (_run("values"), lambda ctx,u,a,n,by: _mac(ctx, u, _qrow(1, None, ctx.wide), n)),
+])
+
+# ***** where a selected vector goes: put(dst, v, gate) stands for dst = v where gate *****
+
+def _put(dst:UOp, v:UOp, gate:UOp) -> UOp: return UOp.native("put").call(dst, v, gate)
+def _put_pool(ctx:Lanes, dst:UOp, gate:UOp, *steps:UOp) -> UOp:
+  dst = _do("vcopy", dst, ctx.splat(ctx.lo), gate=gate)
+  for cond, x in zip(steps[::2], steps[1::2]):
+    if (g:=_and(gate, cond)) is not _FALSE: dst = _do("vmax"+ctx.kind, dst, dst, ctx.value(x, g), gate=g)
+  return dst
+def _put_muls(ctx:Lanes, dst:UOp, gate:UOp, add:UOp, shift:UOp, *factors:UOp) -> UOp:
+  acc, muls = ctx.start(dst, ctx.packed([add]), gate), [ctx.value(x, gate) for x in factors]
+  for a, b in zip(muls[::2], muls[1::2]): acc = _do(_qtaps(1, ctx.wide), a, b, 0, gate=gate, after=[acc], ops=2*ctx.n)
+  return _do("qout"+ctx.kind, dst, shift, gate=gate, after=[*muls, acc])
+def _is_put(v:UPat) -> UPat: return UPat(Ops.CALL, src=(UPat.native("put"), UPat.var("dst"), v, UPat.var("gate")))
+pm_put = PatternMatcher([
+  (UPat(Ops.CALL, src=(UPat.native("put"), UPat.var("dst"), UPat(), UPat.const(False))), lambda dst: dst),
+  (_is_put(_is_code("if", UPat.var("c"), UPat.var("a"), UPat.var("b"))), lambda dst,gate,c,a,b:
+   _put(_put(dst, a, _and(gate, c)), b, _and(gate, c.logical_not()))),
+  (_is_put(_is_code("pool", name="v", allow_any_len=True)), lambda ctx,dst,gate,v: _put_pool(ctx, dst, gate, *v.src[1:])),
+  (_is_put(_is_code("muls", name="v", allow_any_len=True)), lambda ctx,dst,gate,v: _put_muls(ctx, dst, gate, *v.src[1:])),
+  (_is_put(_is_code("dot", name="v", allow_any_len=True)), lambda ctx,dst,gate,v: ctx.dot(dst, gate, v.src[1].val, v.src[2], v.src[3:])),
+  # any other name is a helper
+  (_is_put(UPat.any(_is_code("splat", UPat()), UPat(Ops.INDEX)).named("v")), lambda ctx,dst,gate,v: _do("vcopy", dst, ctx.value(v, gate), gate=gate)),
+  (_is_put(UPat(Ops.CALL, name="v")), lambda ctx,dst,gate,v: _do(v.src[0].arg.code, dst, *[ctx.value(x, gate) for x in v.src[1:]], gate=gate)),
+])
 
 # ***** which instruction calculates a vector: vec(u) stands for the values of u for consecutive lanes, saturated. Every rule replaces it by an
 # instruction, and by the vec of what that needs. An expression has no vectors if a vec is left at the end *****
@@ -681,9 +704,9 @@ class Lanes(Calls):
 def _vec(u:UOp) -> UOp: return UOp.native("vec").call(u)
 def _is_vec(*src:UPat, op:Ops|tuple[Ops, ...]|None=None, dtype=None, name:str="u", **kwargs) -> UPat:
   return UPat(Ops.CALL, src=(UPat.native("vec"), UPat(op, dtype, src or None, name=name, **kwargs)))
-def _ins(name:str, *args:UOp, imm:tuple[int, ...]=()) -> UOp:
-  """a helper that writes one vector: its arguments are vectors, pointers and numbers"""
-  return UOp.native(("ins", name, *imm)).call(*args)
+def _sel(code:str, *args:UOp|int) -> UOp:
+  """a selected vector: a helper that writes it, or one of the other kinds that pm_put has. The arguments are vectors, pointers and numbers"""
+  return UOp.native(code).call(*_uops(args))
 
 def _strip(u:UOp) -> UOp:
   """without casts that change nothing: what is left is int8 or int16, or wider and saturated"""
@@ -693,17 +716,17 @@ def _strip(u:UOp) -> UOp:
 
 def _vec_const(ctx:Lanes, u:UOp) -> UOp|None:
   if (c:=_cval(u)) is None or (u.dtype == dtypes.uint8 and ctx.n != LANES): return None
-  return UOp.native(("splat", c - 256 if u.dtype == dtypes.uint8 and c > 127 else max(ctx.lo, min(ctx.hi, c)))).call()
+  return _sel("splat", c - 256 if u.dtype == dtypes.uint8 and c > 127 else max(ctx.lo, min(ctx.hi, c)))
 
 def _vec_load(ctx:Lanes, u:UOp) -> UOp|None:
   buf, idx, valid = u.src[0], u.src[1].get_idx(), u.src[1].get_valid()
   if valid is not _TRUE:
-    return None if ctx.lane in valid.ranges else UOp.native(("if",)).call(valid.logical_not(), _vec(u.const_like(0)), _vec(buf.index(idx)))
-  if ctx.lane not in idx.ranges: return _ins(f"vdup{ctx.kind}", u) if u.dtype == ctx.dt else None
+    return None if ctx.lane in valid.ranges else _sel("if", valid.logical_not(), _vec(u.const_like(0)), _vec(buf.index(idx)))
+  if ctx.lane not in idx.ranges: return _sel(f"vdup{ctx.kind}", u) if u.dtype == ctx.dt else None
   if index_step(idx, ctx.lane) != 1: return None
   p = _at(buf, idx.substitute(ctx.zero))
-  if u.dtype.itemsize != ctx.dt.itemsize: return _ins("vext" if u.dtype == dtypes.int8 else "vextu", p)
-  return p if p.src[1].divides(ctx.n) is not None else _ins("vget", p, ctx.used(ctx.dt.itemsize))
+  if u.dtype.itemsize != ctx.dt.itemsize: return _sel("vext" if u.dtype == dtypes.int8 else "vextu", p)
+  return p if p.src[1].divides(ctx.n) is not None else _sel("vget", p, ctx.used(ctx.dt.itemsize))
 
 def _vec_table(ctx:Lanes, buf:UOp, x:UOp) -> UOp|None:
   """buf[(x + add) >> shift]"""
@@ -714,12 +737,12 @@ def _vec_table(ctx:Lanes, buf:UOp, x:UOp) -> UOp|None:
     if x.op is not Ops.SHR and (c & (c-1) or value_bounds(x.src[0])[0] < 0): return None
     x, shift = x.src[0], c if x.op is Ops.SHR else c.bit_length() - 1
   if x.op is Ops.ADD and (c:=_cval(x.src[1])) is not None: x, add = x.src[0], c
-  return _ins("vlut16", _at(buf, UOp.const(0, dtypes.weakint)), _vec(x), imm=(add, shift)) if ctx.fits(x) else None
+  return _sel("vlut16", _at(buf, UOp.const(0, dtypes.weakint)), _vec(x), add, shift) if ctx.fits(x) else None
 
 def _vec_minmax(ctx:Lanes, op:str, a:UOp, b:UOp) -> UOp:
   if _cval(a) is not None: a, b = b, a
   if (c:=_cval(b)) is not None and (c <= ctx.lo if op == "vmax" else c >= ctx.hi): return _vec(a)  # saturated anyway
-  return _ins(op + ctx.kind, _vec(a), _vec(b))
+  return _sel(op + ctx.kind, _vec(a), _vec(b))
 
 def _vec_pool(ctx:Lanes, u:UOp) -> UOp|None:
   """the maximum of a window, step by step: the steps are pairs of a gate and a vector"""
@@ -730,17 +753,17 @@ def _vec_pool(ctx:Lanes, u:UOp) -> UOp|None:
     while x.op is Ops.WHERE and ctx.lane not in x.src[0].ranges and (c:=_cval(x.src[2])) is not None and c <= ctx.lo:
       x, g = x.src[1], _and(g, x.src[0])
     if (c:=_cval(x)) is None or c > ctx.lo: steps += [g, _vec(x)]
-  return UOp.native(("pool",)).call(*steps)
+  return _sel("pool", *steps)
 
 def _vec_sum(ctx:Lanes, u:UOp) -> UOp|None:
   """(a dot product + rest) >> shift, or (a*b + c*d + .. + add) >> shift"""
   if ctx.lane not in u.ranges or (u.dtype == dtypes.int64 and ctx.n == LANES): return None
   acc, shift = (u.src[0], _cval(u.src[1])) if u.op is Ops.SHR else (u, 0)
-  cuts = None
-  if acc.op is Ops.CALL and acc.src[0].arg.code[0] == "fits": acc, cuts = acc.src[1], acc.src[0].arg.code[1]
+  fits = None
+  if acc.op is Ops.CALL and acc.src[0].arg.code[0] == "fits": fits, acc = acc.src
   if shift is None or not 0 <= shift < (LANE_BITS if ctx.n == LANES else 32): return None
   sums, rest = partition(graph_rewrite(acc, sym).split_uop(Ops.ADD), lambda x: x.op is Ops.REDUCE)
-  if sums: return UOp.native(("dot", shift, cuts)).call(sums[0], *rest) if len(sums) == 1 else None
+  if sums: return _sel("dot", shift, sums[0] if fits is None else fits.call(sums[0]), *rest) if len(sums) == 1 else None
   consts, terms = partition(rest, lambda t: _cval(t) is not None)
   add, factors, most = sum(unwrap(_cval(c)) for c in consts), [], 0
   for t in terms:
@@ -753,7 +776,7 @@ def _vec_sum(ctx:Lanes, u:UOp) -> UOp|None:
     if n > 4 or (c is not None and not ctx.lo <= c <= ctx.hi): return None  # a large factor
     if not ctx.fits(a) or (c is None and not ctx.fits(b)): return None
     factors += [_vec(a), _vec(b if c is None else UOp.const(c, dtypes.int32))] * n
-  return UOp.native(("muls", add, shift)).call(*factors) if most + abs(add) <= ctx.limit(u) else None
+  return _sel("muls", add, shift, *factors) if most + abs(add) <= ctx.limit(u) else None
 
 _INT, _A, _B = (*dtypes.sints, dtypes.uint8), UPat.var("a"), UPat.var("b")
 pm_vec = PatternMatcher([
@@ -763,11 +786,11 @@ pm_vec = PatternMatcher([
   (_is_vec(op=(Ops.CONST, Ops.CAST)), _vec_const),
   # the same condition for all lanes
   (_is_vec(UPat.var("c"), _A, _B, op=Ops.WHERE, dtype=_INT), lambda ctx,u,c,a,b:
-   UOp.native(("if",)).call(c, _vec(a.cast(u.dtype)), _vec(b.cast(u.dtype))) if ctx.lane not in c.ranges else None),
+   _sel("if", c, _vec(a.cast(u.dtype)), _vec(b.cast(u.dtype))) if ctx.lane not in c.ranges else None),
   # memory
   (_is_vec(op=Ops.INDEX, dtype=(dtypes.int8, dtypes.uint8, dtypes.int16)), _vec_load),
   (_is_vec(UPat.var("buf"), UPat.var("x", dtypes.uint8).cast(), op=Ops.INDEX, dtype=(dtypes.int8, dtypes.uint8)), lambda ctx,u,buf,x:
-   _ins("vlut" if ctx.n == LANES else "vlutx", ctx.once("vwide", 256, _at(buf, UOp.const(0, dtypes.weakint))), _vec(x))
+   _sel("vlut" if ctx.n == LANES else "vlutx", ctx.once("vwide", 256, _at(buf, UOp.const(0, dtypes.weakint))), _vec(x))
    if (ctx.n == LANES or u.dtype == dtypes.int8) and buf.max_numel() == 256 else None),
   (_is_vec(UPat.var("buf"), UPat.var("x"), op=Ops.INDEX, dtype=dtypes.int16), lambda ctx,u,buf,x: _vec_table(ctx, buf, x)),
   # the vectors are signed: uint8 values are only copied and selected
@@ -776,22 +799,21 @@ pm_vec = PatternMatcher([
   (_is_vec(UPat((Ops.CMPEQ, Ops.CMPNE), src=(UPat.var("c", dtypes.bool), UPat.cvar("k").or_casted()), name="eq"), _A, _B, op=Ops.WHERE, dtype=_INT),
    lambda u,eq,c,k,a,b: _vec(c.where(b, a) if bool(k.val) is (eq.op is Ops.CMPNE) else c.where(a, b))),
   (_is_vec(UPat.var("x") < UPat.var("y"), _A, _B, op=Ops.WHERE, dtype=_INT), lambda ctx,u,x,y,a,b:
-   _ins(f"vsel{ctx.kind}", *[_vec(v) for v in (x, y, a.cast(u.dtype), b.cast(u.dtype))])
+   _sel(f"vsel{ctx.kind}", *[_vec(v) for v in (x, y, a.cast(u.dtype), b.cast(u.dtype))])
    if all((_cval(v) is not None or v.dtype in dtypes.ints) and ctx.fits(v) for v in (x, y)) else None),
   (_is_vec(op=Ops.REDUCE, dtype=dtypes.sints, arg=(Ops.MAX, 0)), _vec_pool),
   (_is_vec(op=(Ops.SHR, Ops.ADD, Ops.MUL, Ops.SHL, Ops.CALL), dtype=(dtypes.int32, dtypes.int64)), _vec_sum),
 ])
 
-def _vec_prelu(ctx:Lanes, u:UOp, x:UOp, zero:UOp, neg:UOp, pos:UOp) -> UOp|None:
+def _vec_prelu(ctx:Lanes, u:UOp, x:UOp, half:UOp, shift:UOp, a:UOp, b:UOp, pos:UOp) -> UOp|None:
   """x < 0 ? (x*a + half) >> shift : x, or 2*x"""
-  def code(v:UOp): return v.src[0].arg.code if v.op is Ops.CALL else ()
-  match code(zero), (code(neg), *neg.src[1:]), (code(pos), *pos.src[1:]):
-    case ("splat", 0), (("muls", half, shift), a, b), (more, *twice) if code(u) == ("ins", f"vsel{ctx.kind}") and x in (a, b):
-      if half != (1 << shift) >> 1 or -half < ctx.lo: return None
-      if pos is not x and (more != ("muls", 0, 0) or x not in twice or [("splat", 2)] != [code(v) for v in twice if v is not x]): return None
-      return _ins(f"vprelu{'2'*(pos is not x)}{ctx.kind}", x, b if a is x else a, UOp.native(("splat", -half)).call(), imm=(shift,))
-  return None
-pm_vec_fused = PatternMatcher([(UPat(Ops.CALL, src=(UPat(), *map(UPat.var, ("x", "zero", "neg", "pos"))), name="u"), _vec_prelu)])
+  if x not in (a, b) or half.val != (1 << shift.val) >> 1 or -half.val < ctx.lo: return None
+  if pos is not x and pos is not _sel("muls", 0, 0, x, _sel("splat", 2)): return None
+  return _sel(f"vprelu{'2'*(pos is not x)}{ctx.kind}", x, b if a is x else a, _sel("splat", -half.val), shift.val)
+pm_vec_fused = PatternMatcher([
+  (UPat(Ops.CALL, src=(UPat.any(UPat.native("vsel"), UPat.native("vsel16")), UPat.var("x"), _is_code("splat", UPat.const(0)),
+                       _is_code("muls", *map(UPat.cvar, ("half", "shift")), *map(UPat.var, ("a", "b"))), UPat.var("pos")), name="u"), _vec_prelu),
+])
 
 def _load_at(x:UOp, at:dict[UOp, UOp]) -> tuple[UOp, int, UOp]|None:
   """x with some axes fixed, as (gate, pad, pointer): it is the pad value where the gate is false. None if it is anything else"""
@@ -821,10 +843,10 @@ def _lane_store(ctx:LayoutCtx, end:UOp, o:UOp, x:UOp) -> UOp|None:
   if o.dtype == dtypes.uint8 and x.op is Ops.BITCAST: x = x.src[0]  # only the bits are stored
   gate, dst, same = graph_rewrite(_TRUE.uand(*rest), sym), _at(o.src[0], idx.substitute(lanes.zero)), o.dtype.itemsize == lanes.dt.itemsize
   whole = lanes.count is None and same and dst.src[1].divides(lanes.n) is not None
-  try: lanes.into(x, t:=dst if whole else lanes.temp(), gate)
+  try: fill = lanes.into(x, t:=dst if whole else lanes.temp(), gate)
   except NoLanes: return None
-  if not whole: lanes.call("vput" if same else "vnarrow", dst, t, lanes.used(o.dtype.itemsize), gate=gate)
-  return lanes.done().end(*[r for r in end.src[1:] if r is not lane]) if lanes.lines else None
+  if not whole: fill = _do("vput" if same else "vnarrow", dst, t, lanes.used(o.dtype.itemsize), gate=gate, after=[fill])
+  return _code(fill).end(*[r for r in end.src[1:] if r is not lane]) if _is_do(fill) else None
 
 def _lane_value(ctx:LayoutCtx, u:UOp, lower:Callable[[Lanes, UOp], UOp]) -> UOp|None:
   """a value in any other kernel"""
