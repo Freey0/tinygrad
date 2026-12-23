@@ -1,16 +1,16 @@
-import functools, itertools, sys
+import functools, itertools
 from typing import Callable, Iterable, Iterator, NamedTuple, Sequence
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.helpers import Target, dedup, getenv, partition, prod, round_up, unwrap
+from tinygrad.helpers import Target, dedup, getenv, partition, prod, unwrap
 from tinygrad.renderer import Compiler, Renderer
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, pm_narrow_uint
 from tinygrad.uop.ops import AxisType, GroupOp, Ops, PatternMatcher, UOp, UPat, graph_rewrite
 from tinygrad.uop.symbolic import invalid_gate, sym, uop_given_valid
 
 # ESP32-S3 Xtensa LX7 + 128-bit PIE SIMD hardware parameters
-SIMD_BYTES, Q_HOLD_MAX, VEC_TILE, DCACHE_BYTES, TURN_MAX, PACK_MAX_BYTES, MULTICORE_MIN_WORK = 16, 6, 24, 32768, 4096, 2048, 65536
+SIMD_BYTES, DCACHE_BYTES, TURN_MAX, MULTICORE_MIN_WORK = 16, 32768, 4096, 65536
 
 # ***** the C helpers. A call takes the definitions of the helpers in it along *****
 
@@ -25,9 +25,12 @@ def _helper(kind:str, params:str, body:str, *args:int|str, wide:bool=False, ret:
   return Helper(kind, name, f"#ifndef TINYGRAD_ESP32S3_{name}\n#define TINYGRAD_ESP32S3_{name}\n"
                 f"static {'__attribute__((noinline))' if once else 'inline'} {ret} __esp32s3_{name}({params}) {{\n  {body}\n}}\n#endif")
 
-def _asm(kind:str, params:str, lines:list[str], outs:str, ins:str="", *args:int|str, wide:bool=False, decl:str="", once:bool=False) -> Helper:
+def _asm(kind:str, params:str, lines:list[str], outs:str, ins:str="", *args:int|str, wide:bool=False, decl:str="", ret:str="void",
+         once:bool=False) -> Helper:
+  """with ret, decl defines r, which is returned"""
   code = "\\n".join(lines).replace(".s8", ".s16" if wide else ".s8")
-  return _helper(kind, params, f'{decl}__asm__ volatile("{code}" : {outs} : {ins} : "memory");', *args, wide=wide, once=once)
+  return _helper(kind, params, f'{decl}__asm__ volatile("{code}" : {outs} : {ins} : "memory");' + " return r;"*(ret != "void"), *args,
+                 wide=wide, ret=ret, once=once)
 
 # QACC has 16 sums of 20 bits, one for each lane of an int8 vector, or 8 of 40 bits for int16: the names of these helpers end with 16
 def _lane_helpers(wide:bool) -> list[Helper]:
@@ -62,13 +65,19 @@ def _lane_helpers(wide:bool) -> list[Helper]:
     _asm("qadd", "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,0", "ee.vld.128.xp q0,%0,%3", "loopgtz %2,1f",
          "ee.vmulas.s8.qacc.ld.xp q0,%0,%3,q0,q1", "1:", "ee.vmulas.s8.qacc q0,q1"], '"+r"(a)', f'"r"(w), {n1}', wide=wide)]
 
-def _qtaps(n:int, wide:bool) -> Helper:
-  """n vectors of a, s bytes apart, each times its own vector of w"""
-  lines = [x for i in range(min(n, 2)) for x in (f"ee.vld.128.xp q{i},%0,%2", f"ee.vld.128.ip q{2+i},%1,16")]
+def _taps(n:int, acc:str, step:str, by:str) -> list[str]:
+  """n vectors of a, each times its own vector of w. step and by say how far apart the vectors of a are"""
+  lines = [x for i in range(min(n, 2)) for x in (f"ee.vld.128.{step} q{i},%0,{by}", f"ee.vld.128.ip q{2+i},%1,16")]
   for i in range(n):
-    if i + 2 < n: lines += [f"ee.vmulas.s8.qacc.ld.xp q{i%2},%0,%2,q{i%2},q{2+i%2}", f"ee.vld.128.ip q{2+i%2},%1,16"]
-    else: lines.append(f"ee.vmulas.s8.qacc q{i%2},q{2+i%2}")
-  return _asm("qtaps", "const void *a, const void *w, int s", lines, '"+r"(a), "+r"(w)', '"r"(s)', n, wide=wide)
+    if i + 2 < n: lines += [f"ee.vmulas.s8.{acc}.ld.{step} q{i%2},%0,{by},q{i%2},q{2+i%2}", f"ee.vld.128.ip q{2+i%2},%1,16"]
+    else: lines.append(f"ee.vmulas.s8.{acc} q{i%2},q{2+i%2}")
+  return lines
+def _qtaps(n:int, wide:bool) -> Helper:
+  return _asm("qtaps", "const void *a, const void *w, int s", _taps(n, "qacc", "xp", "%2"), '"+r"(a), "+r"(w)', '"r"(s)', n, wide=wide)
+def _qdot(n:int, wide:bool) -> Helper:
+  """the sum of all products of n vectors. ACCX has only one sum, but that has 40 bits"""
+  return _asm("qdot", "const void *a, const void *w", ["ee.zero.accx", *_taps(n, "accx", "ip", "16"), "rur.accx_0 %2"],
+              '"+r"(a), "+r"(w), "=r"(r)', "", n, wide=wide, decl="int r;\n  ", ret="int")
 
 def _qcol(odd:bool, wide:bool) -> Helper:
   """2*n + 2 values of a, or one less, s bytes apart, each times its own vector of w. A value is not used right after it is loaded, that would take a
@@ -119,33 +128,6 @@ def _qjoin(shift:int, cuts:int, high:int) -> Helper:
   return _asm("qjoin", "void *o, const void *h, const unsigned *b, const unsigned *c", ["ee.srcmb.s8.qacc q1,%4,0", "ee.vld.128.ip q2,%3,0", *adds,
     "ee.srcmb.s8.qacc q0,%5,0", "ee.vst.128.ip q0,%2,0"], '"+r"(h), "+r"(b)', f'"r"(o), "r"(c), "r"({low}), "r"({shift-low})', shift, cuts, high,
     decl="b += 12; c += 4;\n  ")
-
-def _qld(i:int, n:int) -> Helper:
-  ld = "\\n".join(f"ee.vld.128.ip q{2+i+j},%[a],16" for j in range(n))
-  return _helper("qld", "const void *a", f'__asm__ volatile("{ld}" : [a]"+r"(a) : "m"(*(const char (*)[{16*n}])a));', i, n)
-
-def _qdot(first:bool, dt:str, n:int, m:int) -> Helper:
-  """adds the products of the n vectors that qld has loaded with those of b, for m sums. first: the sums start with 0"""
-  # 64-bit ACCX slots: ee.ld/st.accx.ip take 1 cycle
-  kind, init, store = ("qdotz", "ee.zero.accx", "ee.st.accx.ip %[s],8") if first else ("qdot", "ee.ld.accx.ip %[s],0", "ee.st.accx.ip %[s],8")
-  params = "int *s, const void *b, int skip"
-  if n == 1 and m == 1:
-    return _asm(kind, params, ["ee.vld.128.ip q0,%[b],0", init, f"ee.vmulas.{dt}.accx q0,q2", store], '[s]"+r"(s)', '[b]"r"(b)', dt, n, m,
-                decl="(void)skip; ")
-  def step(e:int) -> str:
-    return f"{'ip' if e % n != n - 1 else 'xp'} q{e%2},%[b],{'16' if e % n != n - 1 else '%[skip]'}"
-  per = 1 + n % 2
-  # Keep tail * n >= 2 so the 2-vector preload never reads past b's last vector
-  tail = 3 if (n == 1 and m % 2 == 1) else (m - 1) % per + 1
-  lines = [f"ee.vld.128.{step(0)}", f"ee.vld.128.{step(1)}", "loopgtz %[n],1f"]
-  for cnt, is_tail in ((per, False), (tail, True)):
-    if is_tail: lines.append("1:")
-    for e in range(cnt * n):
-      if e % n == 0: lines.append(init)
-      if is_tail and e >= cnt * n - 2: lines.append(f"ee.vmulas.{dt}.accx q{e%2},q{2+e%n}")
-      else: lines.append(f"ee.vmulas.{dt}.accx.ld.{step(e+2)},q{e%2},q{2+e%n}")
-      if e % n == n - 1: lines.append(store)
-  return _asm(kind, params, lines, '[s]"+r"(s), [b]"+r"(b)', '[skip]"r"(skip), [n]"r"(n)', dt, n, m, decl=f"int n = {(m-tail)//per}; ")
 
 def _to_int(kind:str, dt:DType, lo:int, hi:int) -> Helper:
   """a float rounded by rint or floor, + c and clamped"""
@@ -241,14 +223,11 @@ _HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
     '  } else for (int i = 0; i < n; i++) ((char*)o)[i] = ((const char*)v)[i];'),
   _asm("zero", "void *s, int n", ["ee.zero.q q0", "loopgtz %1, 1f", "ee.vst.128.ip q0, %0, 16", "1:"], '"+r"(s)', '"r"(n)')]}
 
-# what QEMU 9.2.2 needs instead, because two instructions are not like on the chip
+# what QEMU 9.2.2 needs instead, because one instruction is not like on the chip
 _QEMU: dict[str, list[tuple[str, str]]] = {
   # ee.ldxq.32 loads the word before
   **dict.fromkeys(("vlut", "vlutx"), [('"r"(t)', '"a"(t)'), ('volatile("', 'volatile("addi.n %1,%1,4\\n'),
-                                      ("ee.vst.128.ip q2,%0,0", "ee.vst.128.ip q2,%0,0\\naddi.n %1,%1,-4")]),
-  # ee.ld.accx.ip does not sign-extend bit 7 of accx_1, nor does wur.accx_1 (0x00ff instead of -1 saturates): what was there is added afterwards
-  "qdot": [("ee.ld.accx.ip %[s],0", "ee.zero.accx"), (': "memory"', ': "a14", "a15", "memory"'),
-           ("ee.st.accx.ip %[s],8", "rur.accx_0 a14\\nl32i a15,%[s],0\\nadd a14,a14,a15\\ns32i a14,%[s],0\\naddi %[s],%[s],8")]}
+                                      ("ee.vst.128.ip q2,%0,0", "ee.vst.128.ip q2,%0,0\\naddi.n %1,%1,-4")])}
 def qemu_code(h:Helper) -> str: return functools.reduce(lambda code, r: code.replace(*r), _QEMU.get(h.kind, []), h.code)
 
 def called_helpers(uops:Iterable[UOp]) -> list[Helper]:
@@ -349,6 +328,9 @@ def _once(ctx:LayoutCtx, key:tuple, shape:tuple[int, ...], dt:DType, value:Calla
     ctx.cache[key] = buf.after(_at(buf, _flat_index(rngs)).store(value(*rngs)).end(*rngs))
   return ctx.cache[key]
 
+def _splat(ctx:LayoutCtx, dt:DType, val:int, n:int) -> UOp:
+  return _at(_once(ctx, ("splat", dt, val, n), (n,), dt, lambda i: UOp.const(val, dt)), UOp.const(0, dtypes.weakint))
+
 def index_terms(u:UOp, by:int=1) -> list[tuple[UOp, int]]:
   """u*by as a sum of terms that are multiplied by constants"""
   if u.op is Ops.ADD: return [t for s in u.src for t in index_terms(s, by)]
@@ -425,9 +407,7 @@ class Lanes:
 
   def temp(self, n:int|None=None, dtype:DType|None=None) -> UOp:
     return _at(UOp.alloc((n or self.n,), dtype or self.dt, addrspace=AddrSpace.REG), UOp.const(0, dtypes.weakint))
-  def splat(self, val:int, dtype:DType|None=None, n:int|None=None) -> UOp:
-    dt, n = dtype or self.dt, n or (self.n if dtype is None else LANES)
-    return _at(_once(self.ctx, ("splat", dt, val, n), (n,), dt, lambda i: UOp.const(val, dt)), UOp.const(0, dtypes.weakint))
+  def splat(self, val:int, dtype:DType|None=None) -> UOp: return _splat(self.ctx, dtype or self.dt, val, self.n if dtype is None else LANES)
 
   def select(self, u:UOp) -> UOp:
     """the vector sat(u) as instructions"""
@@ -510,7 +490,7 @@ class Lanes:
         a, first = self.computed(a, w, ks, gate)
         steps = self.steps(a, w, ks, splits)
       def runs(pm:PatternMatcher) -> UOp:
-        return graph_rewrite(graph_rewrite(steps, pm, ctx=self.n, name="join steps"), pm_mac, ctx=self, name="select sums")
+        return graph_rewrite(graph_rewrite(steps, pm, ctx=self, name="join steps"), pm_mac, ctx=self, name="select sums")
       acc, calls, inside = self.start(dst, start, gate, first), runs(pm_join), _FALSE
       # where all of a padded window is inside, the gates do not cut its rows into pieces: most outputs are there
       if len(gates:=[u.src[1] for u in calls.toposort(gate=_is_do) if u.src[1] is not _TRUE]) > 1:
@@ -544,75 +524,6 @@ class Lanes:
     fill = self.into(u, t:=self.temp())
     return t.src[0].after(_code(fill)).index(self.lane)
 
-  def exact(self, r:UOp) -> UOp:
-    """int32 sums of products, for any number of lanes. Each one is a sum in ACCX, that has 40 bits: w has all values for a lane next to each other"""
-    ks, mul = list(r.src[1:]), _strip(r.src[0])
-    if mul.op is not Ops.MUL or r.dtype != dtypes.int32 or not all(map(_is_const_rng, ks)) or self.lane in ks: raise NoLanes("not a dot product")
-    # w is the factor that has the lanes. If there is only one lane, it is the one without padding
-    a, w = sorted(map(_strip, mul.src), key=lambda f: (self.lane in f.ranges, f.op is Ops.INDEX))
-    if a.dtype != w.dtype or a.dtype not in _I_OP or self.lane in a.ranges: raise NoLanes("no vectors for the factors")
-    # what is not in memory like that is stored first, with the steps of the sum in the order that the other factor has
-    for store_a, store_w in ((False, False), (True, False), (False, True), (True, True)):
-      order = next((f.src[1].get_idx() for f in ((a, w) if store_w else (w, a)) if f.op is Ops.INDEX), r)
-      ks = sorted(ks, key=lambda k: -abs(index_step(order, k) or 0))
-      try: return self.rows(r, self.stored(a, ks) if store_a else a, self.stored(w, ks, [self.lane]) if store_w else w, ks, store_w)
-      except NoLanes: pass
-    raise NoLanes("no factor has consecutive values")
-
-  def stored(self, x:UOp, ks:list[UOp], lanes:Sequence[UOp]=()) -> UOp:
-    """x stored first, with zeros up to a whole vector: once per kernel for all loops around it if that is small, or for the lanes sharing it"""
-    n, vlen, groups = _size(ks), SIMD_BYTES // x.dtype.itemsize, [r for r in x.ranges if r not in (*ks, *lanes)]
-    row, most = round_up(n, vlen), PACK_MAX_BYTES // x.dtype.itemsize
-    whole = all(map(_is_const_rng, groups)) and _size([*groups, *lanes])*row <= most
-    if not whole and (row > most or lanes or _rlen(self.lane) == 1): raise NoLanes("to store the values costs as much as the sum")
-    axes = [*(groups if whole else []), *lanes]
-    pos = _flat_index(axes)*row + _flat_index(ks)
-    if (key:=("stored", x, *ks)) not in self.ctx.cache:
-      buf = UOp.alloc((_size(axes)*row,), x.dtype, addrspace=AddrSpace.REG)
-      # the short axes of a window are unrolled if it is stored again and again
-      new = {k: UOp.range(_rlen(k), next(self.ctx.axis), AxisType.UPCAST if not whole and _rlen(k) <= 4 else AxisType.WEAK) for k in [*axes, *ks]}
-      dst = buf if row == n else buf.after(_code(_do("zero", _at(buf, UOp.const(0, dtypes.weakint)), _size(axes)*row // vlen)))
-      self.ctx.cache[key] = buf.after(_at(dst, pos.substitute(new)).store(x.substitute(new)).end(*new.values()))
-    return _at(self.ctx.cache[key], pos)
-
-  def rows(self, r:UOp, a:UOp, w:UOp, ks:list[UOp], filled:bool) -> UOp:
-    """up to 6 vectors of a are held in registers and multiplied with those of w for every lane. filled: w has zeros up to a whole vector"""
-    if w.op is not Ops.INDEX or any((gate:=w.src[1].get_valid()) is not _TRUE and k in gate.ranges for k in [self.lane, *ks]): raise NoLanes("w")
-    w_idx, vlen, m, size = w.src[1].get_idx(), SIMD_BYTES // w.dtype.itemsize, _rlen(self.lane), w.dtype.itemsize
-    if (by:=index_step(w_idx, self.lane)) is None or by % vlen or any(index_step(w_idx, k) is None for k in ks): raise NoLanes("w has no rows")
-    # the innermost axes are unrolled, up to so many vectors. The others are loops, and so are those that w does not have
-    at, loops, inner, most, ids = dict[UOp, UOp](), list[UOp](), list[UOp](), VEC_TILE*vlen, [next(self.ctx.axis) for _ in range(2*len(ks))]
-    for k in sorted(ks, key=lambda k: abs(unwrap(index_step(w_idx, k))) or sys.maxsize):
-      part = vlen if not inner and _rlen(k) % vlen == 0 else 1
-      n = _factor(_rlen(k) // part, most // part)*part if index_step(w_idx, k) else 1
-      i, loop = [UOp.range(x, ids.pop()) for x in (n, _rlen(k) // n)]
-      at[k], most = loop*n + i, most // n
-      if n > 1: inner.append(i)
-      if n < _rlen(k): loops.append(loop)
-    if not inner or (_size(inner) % vlen and (loops or not filled)): raise NoLanes("no whole vectors")
-    a, w = _simplify(a, at), w.src[0].index(graph_rewrite(w_idx.substitute(at), sym))
-    steps = graph_rewrite(self.steps(a, w, inner, each=1), pm_join, ctx=1, name="join steps")
-    runs = [(*u.src[1:3], u.src[3].val, u.src[4].val, *u.src[5:7]) for u in steps.toposort(gate=lambda u: u.op is Ops.CALL)]
-    if any(by != 1 or (n % vlen and not filled) or a.src[1].divides(vlen) is None for a, _, n, by, *_ in runs): raise NoLanes("a has no vectors")
-    first = sums = self.temp(round_up(2*m, 4), dtypes.int32)
-    if loops or gate is not _TRUE:
-      zero = _do("zero", _at(sums.src[0].after(*[x for x in r.ranges if x is not self.lane]), sums.src[1]), sums.src[0].max_numel() // 4)
-      first = _at(sums.src[0].after(_code(zero), *loops), sums.src[1])
-    vecs, last = [(x, i) for x in runs for i in range(0, x[2], vlen)], list[UOp]()
-    for c in range(cnt:=-(-len(vecs) // Q_HOLD_MAX)):
-      chunk = vecs[len(vecs)*c//cnt:len(vecs)*(c+1)//cnt]
-      for (ap, _, _, _, x_gate, pad), same in itertools.groupby(enumerate(chunk), lambda v: v[1][0]):
-        q, (_, i) = (held:=list(same))[0]
-        p = _at(ap.src[0], ap.src[1] + i)
-        if x_gate is not _TRUE:
-          p = _ncall("{0} ? (const void*)({1}) : (const void*)({2})", x_gate.load() if x_gate.op is Ops.INDEX else x_gate, p,
-                     self.splat(int(pad.val), a.dtype, Q_HOLD_MAX*vlen), dtype=a.dtype, inline=True)
-        last = [_do(_qld(q, len(held)), p, gate=gate, after=last)]
-      (_, wp, *_), i = chunk[0]
-      last = [_do(_qdot(first is sums and c == 0, f"s{8*size}", len(chunk), m), first, _at(wp.src[0], wp.src[1] + i),
-                  (by*size - SIMD_BYTES*(len(chunk)-1)) if m > 1 else 0, gate=gate, after=last, ops=2*len(chunk)*vlen*m)]
-    return sums.src[0].after(_code(*last).end(*loops)).index(self.lane*2 if m > 1 else UOp.const(0, dtypes.weakint))
-
   def computed(self, a:UOp, w:UOp, ks:list[UOp], gate:UOp) -> tuple[UOp, list[UOp]]:
     """a is not in memory as it is: the values that one output needs are stored first, in the order of w. All output channels share them, so without
     own the loop over these is not around it. With own the calls that store them belong to the statement with the sum"""
@@ -626,21 +537,21 @@ class Lanes:
       fill.append(lanes.into(_simplify(a, at), _at(row, UOp.const(i*self.n, dtypes.weakint)), gate if own else _TRUE))
     return (row.index(_flat_index([*ks, self.lane])), fill) if own else (row.after(_code(*fill)).index(_flat_index(ks)), [])
 
-  def steps(self, a:UOp, w:UOp, ks:list[UOp], cuts:dict[int, tuple[UOp, int, UOp]]|None=None, each:int|None=None) -> UOp:
-    """the sum as a chain, in which every step has the one before as its last source: `each` values of w times a vector of a, if that has the lanes,
-    or times one value of a. cuts: what qsplit needs after so many steps"""
-    w_idx, each, vlen, own, cuts = w.src[1].get_idx(), each or self.n, SIMD_BYTES // w.dtype.itemsize, self.lane in a.ranges, cuts or {}
+  def steps(self, a:UOp, w:UOp, ks:list[UOp], cuts:dict[int, tuple[UOp, int, UOp]]) -> UOp:
+    """the sum as a chain, in which every step has the one before as its last source: a vector of w times a vector of a, if that has the lanes, or
+    times one value of a. cuts: what qsplit needs after so many steps"""
+    w_idx, own = w.src[1].get_idx(), self.lane in a.ranges
     if any(index_step(w_idx, r) is None for r in ks): raise NoLanes("w")
     *outer, k = sorted(ks, key=lambda r: -abs(unwrap(index_step(w_idx, r))))
-    def in_memory(at:dict[UOp, UOp], r:UOp, n:int) -> tuple[UOp, UOp|int, UOp|int, UOp, int]|None:
-      """(a, w, distance of the steps, gate, pad) for n steps, None if they are not one. Only rows can have another pad value than 0"""
-      if (n > 1 and index_step(w_idx, k) != each) or (la:=_load_at(a, at)) is None or (la[1] and each != 1): return None
-      (gate, pad, p), first = la, self.zero | ({r: r.const_like(0)} if n > 1 else {})
-      if (wp:=_at(w.src[0], w_idx.substitute(at).substitute(first))).src[1].divides(vlen) is None and each != 1: raise NoLanes("w is not aligned")
-      if p.op is not Ops.INDEX: return wp, wp, int(n > 1), gate, pad
+    def in_memory(at:dict[UOp, UOp], r:UOp, n:int) -> tuple[UOp, UOp, int, UOp]|None:
+      """(a, w, distance of the steps, gate) for n steps, None if they are not one"""
+      if (n > 1 and index_step(w_idx, k) != self.n) or (la:=_load_at(a, at)) is None or la[1] != 0: return None
+      (gate, _, p), first = la, self.zero | ({r: r.const_like(0)} if n > 1 else {})
+      if (wp:=_at(w.src[0], w_idx.substitute(at).substitute(first))).src[1].divides(self.n) is None: raise NoLanes("w is not aligned")
+      if p.op is not Ops.INDEX: return wp, wp, int(n > 1), gate
       by = 0 if n == 1 else index_step(p.src[1], r) or 0
       if (n > 1 and (by <= 0 or r in gate.ranges)) or (own and (self.lane in gate.ranges or index_step(p.src[1], self.lane) != 1)): return None
-      return _at(p.src[0], p.src[1].substitute(first)), wp, by, gate, pad
+      return _at(p.src[0], p.src[1].substitute(first)), wp, by, gate
     def add(acc:UOp, at:dict[UOp, UOp], v:int, n:int, pos:int) -> UOp:
       """n steps of the innermost axis from v on. If they are not one, both parts are added: they are joined again as far as that is possible"""
       r = k.replace(src=(k.src[0].const_like(n),)) if n > 1 else k.const_like(0)
@@ -658,22 +569,22 @@ class Lanes:
 
 def _step(gate:UPat, acc:UPat, i:str="") -> UPat:
   names = [UPat.var("a"+i), UPat.var("w"+i), UPat.cvar("n"+i), UPat.cvar("by"+i)]
-  return UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="kind"), *names, gate, UPat.cvar("pad"), acc), name="u"+i)
-def _join(ctx:int, u:UOp, a:UOp, w:UOp, n:UOp, by:UOp, a1:UOp, w1:UOp, n1:UOp, by1:UOp, **_) -> UOp|None:
-  """ctx: how many values of w belong to a step. A single step has no distance yet"""
-  if _distance(w, w1) != n.val*ctx or (d:=_distance(a, a1)) is None: return None
+  return UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="kind"), *names, gate, acc), name="u"+i)
+def _join(ctx:Lanes, u:UOp, a:UOp, w:UOp, n:UOp, by:UOp, a1:UOp, w1:UOp, n1:UOp, by1:UOp, **_) -> UOp|None:
+  """a single step has no distance yet"""
+  if _distance(w, w1) != n.val*ctx.n or (d:=_distance(a, a1)) is None: return None
   step = d if n.val == 1 else by.val
   return u.replace(src=(*u.src[:3], *_uops((n.val + n1.val, step)), *u.src[5:])) if d == n.val*step and by1.val in (0, step) else None
 pm_join = PatternMatcher([
-  # nothing to add. For a row of vectors the padding is a vector too
-  (_step(UPat.const(False), UPat.var("acc")), lambda ctx,acc,**_: acc if ctx != 1 else None),
+  # nothing to add
+  (_step(UPat.const(False), UPat.var("acc")), lambda acc,**_: acc),
   (_step(UPat.var("gate"), _step(UPat.var("gate"), UPat()), "1"), _join)])
 # all gates are true that can be
 pm_inside = PatternMatcher([(_step(UPat.var("gate"), UPat()), lambda u,gate,**_:
-  u.replace(src=(*u.src[:5], _TRUE, *u.src[6:])) if gate.op is not Ops.CONST else None)])
+  u.replace(src=(*u.src[:5], _TRUE, u.src[6])) if gate.op is not Ops.CONST else None)])
 
 def _mac(ctx:Lanes, u:UOp, helper:Helper|str, *more:UOp|int) -> UOp:
-  return _do(helper, *u.src[1:3], *more, gate=u.src[5], after=u.src[7:], ops=2*ctx.n*u.src[3].val)
+  return _do(helper, *u.src[1:3], *more, gate=u.src[5], after=u.src[6:], ops=2*ctx.n*u.src[3].val)
 def _mac_groups(ctx:Lanes, u:UOp, a:UOp, n:int) -> UOp|None:
   if (g:=next((g for g in (ctx.n, ctx.n//2) if n % g == 0 and a.src[1].divides(g) is not None), None)) is None: return None
   return _mac(ctx, u, _qrow(g, n//g, ctx.wide)) if n//g <= 2 else _mac(ctx, u, _qrow(g, None, ctx.wide), n//g)
@@ -879,7 +790,32 @@ _SUM = UPat(Ops.REDUCE, dtypes.int32, arg=(Ops.ADD, 0), name="u")
 pm_lane_value = PatternMatcher([
   (_SUM, lambda ctx,u: _lane_value(ctx, u, Lanes.total)),
   ((UPat.cvar("hi") < _SAT).where(UPat.cvar("hi"), _SAT).named("u"), lambda ctx,u,hi: _lane_value(ctx, u, Lanes.clamped))])
-pm_lane_exact = PatternMatcher([(_SUM, lambda ctx,u: _lane_value(ctx, u, Lanes.exact))])
+
+DOT_VECTORS = 8  # so many vectors are one call, more are a loop
+def _dot(ctx:LayoutCtx, u:UOp) -> UOp|None:
+  """an exact sum of products of two factors that are consecutive in memory along the same axis: a helper adds the products of two rows"""
+  if (mul:=_strip(u.src[0])).op is not Ops.MUL or any(r.axis_type is AxisType.UPCAST for r in (*u.ranges, *u.src[1:])): return None
+  loads = [x for f in mul.src if (x:=_load_at(_strip(f), {})) is not None]
+  if len(loads) != 2 or len(dts:=dedup(p.dtype for _, _, p in loads)) != 1: return None
+  vlen = SIMD_BYTES // dts[0].itemsize
+  for k in filter(_is_const_rng, u.src[1:]):
+    if _rlen(k) % vlen or any(p.op is Ops.CONST or k in gate.ranges or index_step(p.src[1], k) != 1 for gate, _, p in loads): continue
+    n = _factor(_rlen(k) // vlen, DOT_VECTORS)
+    rest, rows = k.replace(src=(k.src[0].const_like(_rlen(k) // (n*vlen)),)), list[UOp]()
+    for gate, pad, p in loads:
+      if (p:=_at(p.src[0], p.src[1].substitute({k: rest*(n*vlen)}))).src[1].divides(vlen) is None: return None
+      if gate is not _TRUE:
+        p = _ncall("({0} ? {1} : {2})", gate.load() if gate.op is Ops.INDEX else gate, p, _splat(ctx, p.dtype, pad, n*vlen),
+                   dtype=p.dtype, inline=True)
+      rows.append(p)
+    h = _qdot(n, vlen == 8)
+    row = _ncall(f"__esp32s3_{h.name}({{0}}, {{1}})", *rows, helpers=[h], dtype=dtypes.int32, ops=2*n*vlen)
+    axes = [r for x in u.src[1:] if (r:=rest if x is k else x).vmax > 0]
+    if axes and _is_const_rng(r:=axes[-1]) and _rlen(r) <= DOT_VECTORS:  # a short loop is unrolled: that is one check for the padding less
+      axes, row = axes[:-1], functools.reduce(UOp.add, [row.substitute({r: r.const_like(i)}) for i in range(_rlen(r))])
+    return u.replace(src=(row, *axes)) if axes else row
+  return None
+pm_dot = PatternMatcher([(_SUM, _dot)])
 
 def _layout_ctx(sink:UOp) -> LayoutCtx:
   return LayoutCtx({}, itertools.count(max((u.axis_id[0] for u in sink.toposort() if u.op is Ops.RANGE), default=-1) + 1))
@@ -887,7 +823,7 @@ def _layout_ctx(sink:UOp) -> LayoutCtx:
 def _lower_pie(sink:UOp) -> UOp:
   ctx = _layout_ctx(sink)
   # from the outside to the inside: a value in one of these can be another one
-  sink = graph_rewrite(sink, pm_lane_store + pm_lane_value + pm_lane_exact, ctx=ctx, bottom_up=True, name="lanes")
+  sink = graph_rewrite(sink, pm_lane_store + pm_lane_value + pm_dot, ctx=ctx, bottom_up=True, name="lanes")
   return graph_rewrite(sink, pm_forget_fits, name="no lanes")
 
 # ***** Scheduler policy (owned by ESP32S3Renderer, zero leakage into core heuristic.py) *****
@@ -945,7 +881,7 @@ def _out_step(k, r:UOp) -> int: return abs(index_step(k.ast.src[0].src[0].src[0]
 
 def lane_axes(k) -> list[tuple[PatternMatcher, UOp|None, int]]:
   """The axes that can have the vectors, the best one first, as (rules, axis, steps): 16 steps at a time, or 8 with int16 values, for a kernel that is
-  one store, or for a sum in it. An exact sum of products can have any number of them, also only one"""
+  one store, or for a sum in it. An exact sum of products has none"""
   n, uops = lane_count(k.ast), k.ast.toposort()
   def inner_first(*ops:Ops) -> list[UOp]:
     return dedup([r for op in ops for u in uops if u.op is op and u.dtype in (dtypes.int32, dtypes.int64)
@@ -954,7 +890,7 @@ def lane_axes(k) -> list[tuple[PatternMatcher, UOp|None, int]]:
   if len(k.ast.src) == 1 and _STORE.match(k.ast.src[0], {}):
     axes += [(pm_lane_store, r, n) for r in _const_rngs(AxisType.WEAK, k.ast.src[0].src[1:]) if _out_step(k, r) == 1 and _rlen(r) > n // 4]
   axes += [(pm_lane_value, r, n) for r in inner_first(Ops.REDUCE, Ops.WHERE) if _rlen(r) % n == 0]
-  return axes + [(pm_lane_exact, r, m) for r in inner_first(Ops.REDUCE) if (m:=_factor(_rlen(r), LANES)) > 1] + [(pm_lane_exact, None, 1)]
+  return axes + [(pm_dot, None, 0)]
 
 def split_lane(k, pm:PatternMatcher, lane:UOp|None, m:int):
   """k with the steps for a vector as an axis of their own, None if the rules lower nothing then"""

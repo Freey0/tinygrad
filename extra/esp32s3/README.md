@@ -20,8 +20,10 @@ There are five decisions, each in one place:
 - `Lanes` lowers an expression for 16 `int8` values at a time, or 8 with `int16`: the rules `pm_vec` select an instruction for every operation, and
   `pm_put` says where its result goes and turns it into calls (`_do`), that `_code` writes down in the order in which they need each other.
 - A sum of products is a chain of steps in the graph: `pm_join` joins the steps that are next to each other, and `pm_mac` selects the helper for every
-  run of them. A new helper for sums is one more rule there. Sums use one of two accumulators. QACC has a sum for each of the 16 values, but of only 20 bits: for results that are shifted and stored as `int8`.
-  ACCX has one sum of 40 bits: for exact `int32` results.
+  run of them. A new helper for sums is one more rule there. These sums are in QACC, that has a sum for each of the 16 values, but of only 20 bits:
+  for results that are shifted and stored as `int8`.
+- An exact `int32` sum of products (`pm_dot`) is in ACCX, that has one sum of 40 bits. It needs no `Lanes`: a helper multiplies two rows that are
+  consecutive in memory, and the loops around it are tinygrad's. For a matmul that is not exported this is the case if the weights are transposed.
 - Every instruction sequence is a C helper (`Helper`), and a call takes its definition along.
 - What only an export needs is in `extra/esp32s3`: `export_esp32s3.py` places the buffers in SRAM and PSRAM and writes the C, `row_schedule.py` lets kernels
   that follow each other take turns to do one row each.
@@ -30,7 +32,7 @@ There are five decisions, each in one place:
 
 ```bash
 # Inspect generated C + Xtensa PIE assembly without running
-DEV=NULL:ESP32S3 DEBUG=4 python3 -c "from tinygrad import Tensor, dtypes; Tensor.empty(8, 32, dtype=dtypes.int8).matmul(Tensor.empty(32, 8, dtype=dtypes.int8), dtype=dtypes.int32).schedule_linear()"
+DEV=NULL:ESP32S3 DEBUG=4 python3 -c "from tinygrad import Tensor, dtypes; Tensor.empty(8, 32, dtype=dtypes.int8).matmul(Tensor.empty(8, 32, dtype=dtypes.int8).T, dtype=dtypes.int32).realize()"
 ```
 
 ### Run the real Xtensa code in QEMU

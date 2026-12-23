@@ -125,7 +125,7 @@ class TestESP32S3(unittest.TestCase):
     with Context(DEV="NULL:ESP32S3"):
       ren = Device["NULL"].renderer
       t = E(1, 12, 20, 16).permute(0, 3, 1, 2).pad(((0, 0), (0, 0), (1, 1), (1, 1)), value=-110)
-      ast = t.conv2d(E(8, 16, 3, 3), dtype=dtypes.int32).schedule_linear().src[0].body
+      ast = t.conv2d(E(8, 3, 3, 16).permute(0, 3, 1, 2), dtype=dtypes.int32).schedule_linear().src[0].body
       oast = ren.optimize(Scheduler(ast, ren)).get_optimized_ast(name_override="test")
       sampled, factor = _sample_outer_loop(oast, 65536)
       reduced = {r.arg for u in oast.toposort() if u.op is Ops.REDUCE for r in u.src[1:]}
@@ -165,33 +165,27 @@ class TestESP32S3(unittest.TestCase):
 
   def test_codegen_pie_freestanding_and_gcc(self):
     with Context(DEV="NULL:ESP32S3"):
-      s_i8 = self._render(E(8, 32).matmul(E(32, 12), dtype=dtypes.int32))
+      s_i8 = self._render(E(8, 32).matmul(E(12, 32).T, dtype=dtypes.int32))
       s_gemv = self._render(E(512).matmul(E(128, 512).T, dtype=dtypes.int32))
       s_fc32 = self._render(E(1, 32).matmul(E(12, 32).T, dtype=dtypes.int32))
       s_dot = self._render(E(1024).matmul(E(1024), dtype=dtypes.int32))
       # Fused multi-reduce PW2 + GAP: inner reduceop[1] should match PIE TC
       s_pw_gap = self._render(E(64, 32).matmul(E(32, 32).T, dtype=dtypes.int32).sum(axis=0))
-      s_i16 = self._render(E(6, 24, dt=dtypes.int16).matmul(E(24, 10, dt=dtypes.int16), dtype=dtypes.int32))
+      s_i16 = self._render(E(6, 24, dt=dtypes.int16).matmul(E(10, 24, dt=dtypes.int16).T, dtype=dtypes.int32))
       x = E(16, dt=dtypes.float)
       s_f32 = self._render(x.exp2() + x.log2() + x.sin() + x.sqrt() + x.trunc())
       s_round, s_floor = self._render(x.round()), self._render(x.add(0.5).floor().clip(-128, 127).cast(dtypes.int8))
-      # 3x3 int8 conv padded with the input zero point (NHWC): the pad value becomes the gated 16B load's alt value, no per-lane select
-      s_pad = self._render(conv(E(1, 10, 10, 32), E(8, 32, 3, 3)).contiguous())
+      # 3x3 int8 conv padded with the input zero point (NHWC): with OHWI weights the channels of a tap are consecutive in both operands
+      s_chain = self._render(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous())
       # the same when the cast to int32 comes before the pad, as in conv(x.int(), padding=1), and between two convs in a row
       def layer(x, co): return conv(x.int(), E(co, 3, 3, x.shape[3]).permute(0, 3, 1, 2), 0).rshift(8).clamp(-128, 127).cast(dtypes.int8)
       s_pad_int, s_two = self._render(layer(E(1, 10, 10, 32), 16)), self._render(layer(layer(E(1, 10, 10, 32), 16), 32))
-      # with OHWI weights each window tap's K chunks are contiguous in both operands: an output's whole window is one asm chain per tap
-      # (each MAC loads the next vector) adding into its accumulator in ACCX
-      s_chain = self._render(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous())
-      # a 3x3 window over 3 channels is 27 values: packed into 2 vectors, as the filters are, once
-      s_first = self._render(conv(E(1, 10, 10, 3), E(32, 3, 3, 3).permute(0, 3, 1, 2)).contiguous())
       s_half = self._render(E(16, dt=dtypes.half) * 2.0 + 1.0)
       s_i64 = self._render(E(8, dt=dtypes.int64) + E(8, dt=dtypes.int64))
       s_add = self._render(E(16, dt=dtypes.float) + E(16, dt=dtypes.float))
-      # Regressions: bool-buffer gate loads memory; n=1 odd m emits exact loads; symbolic K & inf/nan clamp don't crash
+      # Regressions: bool-buffer gate loads memory; symbolic K & inf/nan clamp don't crash
       s_mask = self._render(E(4, 1, dt=dtypes.bool).where(E(4, 32), 0).matmul(E(8, 32).T, dtype=dtypes.int32))
-      s_odd1 = self._render(E(16).matmul(E(16), dtype=dtypes.int32))
-      s_odd3 = self._render(E(4, 16).matmul(E(3, 16).T, dtype=dtypes.int32))
+      s_one = self._render(E(16).matmul(E(16), dtype=dtypes.int32))
       s_symk = self._render(E(4, 32)[:, :Variable("k", 1, 32).bind(16)].matmul(E(32, 8)[:Variable("k", 1, 32).bind(16), :], dtype=dtypes.int32))
       s_inf = self._render(x.round().add(float("inf")).clip(-128.0, 127.0).cast(dtypes.int8))
       s_nan = self._render(x.round().clip(float("nan"), 127.0).cast(dtypes.int8))
@@ -203,51 +197,33 @@ class TestESP32S3(unittest.TestCase):
     # large convs split across both cores via gidx0
     self.assertIn("int __gidx0", s_chain)
     self.assertIn("int gidx0 = __gidx0;", s_chain)
-    b_i8, b_i16, b_f32, b_round, b_pad, b_chain = map(kernel_body, (s_i8, s_i16, s_f32, s_round, s_pad, s_chain))
-    # the columns of a matmul are stored once, consecutively. After that they are rows as any others
-    for b, tok in ((b_i8, "__esp32s3_qdotz_s8_2_12("), (b_i16, "__esp32s3_qdotz_s16_3_10(")):
-      self.assertIn(tok, b)
-      self.assertLess(b.index("*(data2_"), b.index("< 8;" if b is b_i8 else "< 6;"))
-    # a GEMV's 16 outputs share the vector: at most 6 of its 16-byte vectors are held in q registers for 16 rows of the matrix, whose sums stay in
-    # 64-bit ACCX slots over the K loop, or for PW+GAP over the K and spatial loops. A single dot product is one row
-    for tok in ("__esp32s3_zero((buf0+0), 8);", "__esp32s3_qld_0_6(", "__esp32s3_qdot_s8_6_16((buf0+0), "): self.assertIn(tok, kernel_body(s_gemv))
-    self.assertIn("__esp32s3_qdotz_s8_2_12(", kernel_body(s_fc32))
-    self.assertIn("__esp32s3_qdot_s8_2_16((buf0+0), ", kernel_body(s_pw_gap))
-    for tok in ("__esp32s3_zero((buf0+0), 1);", "__esp32s3_qdot_s8_6_1((buf0+0), "): self.assertIn(tok, kernel_body(s_dot))
+    b_f32, b_round, b_chain = map(kernel_body, (s_f32, s_round, s_chain))
+    # an exact sum of products is a call for up to 8 vectors that are consecutive in both operands. More of them are a loop
+    for b, tok in ((s_i8, "qdot_2("), (s_i16, "qdot16_3("), (s_gemv, "qdot_8("), (s_fc32, "qdot_2("), (s_dot, "qdot_8("), (s_pw_gap, "qdot_2("),
+                   (s_chain, "qdot_2("), (s_mask, "qdot_2("), (s_one, "qdot_1("), (s_odd_smp, "qdot_8(")):
+      self.assertEqual(set(re.findall(r"__esp32s3_(\w+\()", kernel_body(b))), {tok})
     # trunc() is decomposed in UOp IR (no C prelude helper, no libm)
     self.assertNotIn("__esp32s3_truncf", s_f32)
     # round() is recognized as a whole and lowered to the FPU (if Tensor.round's decomposition changes, update _RINT)
     self.assertIn("__esp32s3_rintf(", b_round)
     self.assertIn("__esp32s3_floor_s8_m128_127(", kernel_body(s_floor))
-    # with OIHW weights no window is consecutive in both operands: it is stored in the order of the weights, for all 8 outputs
-    self.assertIn("__esp32s3_qdot_s8_6_8(", b_pad)
+    # a row of taps is unrolled
     for b, n in ((kernel_body(s_pad_int), 1), (kernel_body(s_two), 2)):
-      self.assertEqual((len(re.findall(r"\w+\(signed char\* restrict data0_", b)), b.count("__esp32s3_qdotz_s8_")), (n, n))
+      self.assertEqual([len(re.findall(x, b)) for x in (r"\w+\(signed char\* restrict data0_", r"__esp32s3_qdot_\d\(")], [n, 3*n])
     # every padded tap (the edge rows and columns too) is a pointer to the input or to a block of the pad value, never a per-lane select
     self.assertNotIn("((signed char)(-110)):", b_chain)
-    self.assertRegex(b_chain, r"< 96; (\w+)\+\+\) \{\n *\*\((buf\d+)\+\1\) = \(\(signed char\)\(-110\)\);[^$]* : \(const void\*\)\(\(\2\+0\)\)\);")
-    self.assertIn("ee.vmulas.s8.accx.ld.ip", s_chain)
-    self.assertEqual((b_chain.count("__esp32s3_qdotz_s8_6_8("), b_chain.count("__esp32s3_qdot_s8_6_8("), b_chain.count("__esp32s3_qld_")), (1, 2, 9))
-    self.assertEqual(kernel_body(s_first).count("*(data2_864+"), 1)
-    self.assertIn("__esp32s3_qdotz_s8_2_16(", kernel_body(s_first))
+    self.assertRegex(b_chain, r"< 32; (\w+)\+\+\) \{\n *\*\((buf\d+)\+\1\) = \(\(signed char\)\(-110\)\);[^$]* \? \(data1_\w+\+[^?:]* : \(\2\+0\)\)")
     # bool-buffer gate loads from memory instead of testing pointer truthiness
     self.assertRegex(kernel_body(s_mask), r"\*\(data\d+_\d+\+[^)]+\)")
-    # n=1 m=1 uses single load without q1 preload; n=1 m=3 uses tail=3 (0 loop iters + 2 preloads + 1 tail load = 3 exact loads, zero OOB)
-    self.assertIn("__esp32s3_qdotz_s8_1_1(", s_odd1)
-    self.assertNotIn("q1,", s_odd1)
-    self.assertIn("__esp32s3_qdotz_s8_1_3(", s_odd3)
-    self.assertIn("int n = 0;", s_odd3)
-    self.assertEqual(s_odd3.split("1:", 1)[1].count(".ld."), 1)
     self.assertNotIn("__esp32s3_rint_", s_inf + s_nan)
     self.assertIn("int __gidx0", s_odd_smp)
-    self.assertIn("ee.vmulas.s8.accx", s_odd_smp)
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
       self.assertNotIn(bad, s_i8 + s_f32)
     # Compile every rendered kernel with xtensa-esp32s3-elf-gcc when available
     if (cc:=_xtensa_gcc()) is not None:
       with tempfile.TemporaryDirectory() as td:
-        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_first, s_i16, s_f32, s_round, s_pad, s_pad_int, s_two, s_half, s_i64,
-                                 s_add, s_mask, s_odd1, s_odd3, s_symk, s_inf, s_nan, s_odd_smp)):
+        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_i16, s_f32, s_round, s_pad_int, s_two, s_half, s_i64, s_add,
+                                 s_mask, s_one, s_symk, s_inf, s_nan, s_odd_smp)):
           p = subprocess.run([cc, "-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-", "-o", f"{td}/k{i}.o"],
                              input=src.encode(), capture_output=True)
           self.assertEqual(p.returncode, 0, f"{cc} failed:\n{p.stderr.decode()}")
@@ -258,9 +234,10 @@ class TestESP32S3(unittest.TestCase):
 
   def test_helpers_do_not_move_the_stack_pointer(self):
     """the compiler can give any pointer that is only an input in the stack pointer. If the helper moves it, an interrupt overwrites the stack"""
-    from tinygrad.renderer.esp32s3 import _HELPERS, _qcol, _qjoin, _qrow, _qrowu, _qstart, _qtaps, _qwide, qemu_code
-    made = [h(*args, wide) for wide in (False, True) for h, args in [(_qtaps, (1,)), (_qtaps, (5,)), (_qrowu, (3,)), (_qrowu, (99,)),
-                                                                     (_qcol, (True,)), (_qrow, (8, None)), (_qrow, (8, 2))]]
+    from tinygrad.renderer.esp32s3 import _HELPERS, _qcol, _qdot, _qjoin, _qrow, _qrowu, _qstart, _qtaps, _qwide, qemu_code
+    made = [h(*args, wide) for wide in (False, True) for h, args in [(_qtaps, (1,)), (_qtaps, (5,)), (_qdot, (1,)), (_qdot, (8,)),
+                                                                     (_qrowu, (3,)), (_qrowu, (99,)), (_qcol, (True,)), (_qrow, (8, None)),
+                                                                     (_qrow, (8, 2))]]
     found = 0
     for h in [*_HELPERS.values(), *made, _qjoin(7, 2, 0), _qjoin(9, 3, 1), _qstart(1), _qwide(9)]:
       for code in (h.code, qemu_code(h)):
@@ -555,7 +532,7 @@ class TestESP32S3(unittest.TestCase):
       w = Tensor(np.random.default_rng(7).integers(-32, 32, (1, 32, 5, 5), dtype=np.int8)).realize()
       def f(x:Tensor): return x.int().permute(0, 3, 1, 2).conv2d(w, padding=2)
       _, src, _ = export_esp32s3(f, Tensor(np.zeros((1, 16, 16, 32), dtype=np.int8)))
-    self.assertIn("? (const void*)", src)
+    self.assertRegex(src, r"__esp32s3_qdot_2\(\(.*\) \? \(data1_\w+\+.* : \(buf\d+\+0\)\)")
     self.assertNotIn("?*(data1", src)
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
@@ -737,7 +714,7 @@ class TestESP32S3(unittest.TestCase):
         ("esp_rows", i8rows, rng.integers(-128, 128, (1, 12, 10, 16), dtype=np.int8), np.int8, "switch (order[i])"),
         ("esp_u8", u8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.uint8, "esp_u8_forward("),
         ("esp_wrap", i8wrap, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.vmulas.s8.accx"),
-        ("esp_conv", i8conv, rng.integers(-64, 64, (1, 6, 5, 16), dtype=np.int8), np.int32, "__esp32s3_qdotz_s8_4_16("),
+        ("esp_conv", i8conv, rng.integers(-64, 64, (1, 6, 5, 16), dtype=np.int8), np.int32, "__esp32s3_qdot_1("),
         ("esp_mlp", mlp, rng.standard_normal((2, 16)).astype(np.float32), np.float32, "esp_mlp_arena"),
         ("esp_i8", i8net, rng.integers(-64, 64, (4, 32), dtype=np.int8), np.int32, "ee.vmulas.s8.accx"),
         ("esp_smp", i8smp, rng.integers(-64, 64, (64, 64), dtype=np.int8), np.int32, "xTaskCreateStaticPinnedToCore"),
@@ -945,7 +922,7 @@ class TestESP32S3(unittest.TestCase):
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_board_pie_asm_smoke(self):
-    # Exercises the real Xtensa inline assembly primitives on hardware or QEMU (qld/qdot/qdotz, zero, round.s/clamps, trunc)
+    # Exercises the real Xtensa inline assembly primitives on hardware or QEMU (qdot, round.s/clamps, trunc)
     rng = np.random.default_rng(42)
     with open_esp32s3(_target_dev()):
       check_wmma_operands()

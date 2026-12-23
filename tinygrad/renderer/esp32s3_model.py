@@ -12,7 +12,7 @@ from tinygrad.device import Buffer
 from tinygrad.dtype import DType, _to_np_dtype, dtypes
 from tinygrad.helpers import partition, prod, unwrap
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_BITS, LANE_MAX, LANES, PIECE_MAX, _cval, _is_const_rng, _rlen, _strip, fits_lanes, \
-                                      index_step, lane_axes, lane_count, pm_lane_exact, pm_lane_store, pm_narrow_gate, split_lane, value_bounds
+                                      index_step, lane_axes, lane_count, pm_lane_store, pm_narrow_gate, split_lane, value_bounds
 from tinygrad.tensor import Tensor
 from tinygrad.uop.ops import Ops, UOp, graph_rewrite
 from tinygrad.uop.symbolic import sym
@@ -128,8 +128,8 @@ def lay_out(ren:ESP32S3Renderer, bounds:dict[Buffer, tuple[int, int]], c:UOp, co
   stored like that. Data that is read again and again, like in an attention, gets a kernel that stores it before: as it is, its values are far apart
   and leave the cache before they are read again"""
   body, factors = c.body, _factors(c.body)
-  for pm, lane, m in lane_axes(Scheduler(body, ren)):
-    n, moved, data, args, before = 0 if pm is pm_lane_exact else m, dict[UOp, UOp](), dict[int, np.ndarray|None](), list(c.src[1:]), list[UOp]()
+  for pm, lane, n in lane_axes(Scheduler(body, ren)):
+    moved, data, args, before = dict[UOp, UOp](), dict[int, np.ndarray|None](), list(c.src[1:]), list[UOp]()
     for x in factors:
       if n and lane not in x.f.ranges: continue
       params, axes = [u for u in x.f.toposort() if u.op is Ops.PARAM], list(x.f.ranges)
@@ -160,7 +160,7 @@ def lay_out(ren:ESP32S3Renderer, bounds:dict[Buffer, tuple[int, int]], c:UOp, co
         args.append(UOp.new_buffer(args[0].device, size, dtypes.int8))
         before.append(c.replace(src=(body.replace(src=(store,)), args[-1], *[args[u.arg.slot] for u in params])))
     new_body = state_bounds(bounds, body.substitute(moved, walk=True), args, lambda slot: data[slot] if slot in data else const(slot))
-    if split_lane(Scheduler(graph_rewrite(new_body, pm_narrow_gate), ren), pm, lane, m) is None: continue
+    if split_lane(Scheduler(graph_rewrite(new_body, pm_narrow_gate), ren), pm, lane, n) is None: continue
     for slot, d in data.items(): args[slot] = _buffer(d, args[slot]) if d is not None else args[slot]
     return [*before, c.replace(src=(new_body, *args))]
   return [c.replace(src=(state_bounds(bounds, body, list(c.src[1:]), const), *c.src[1:]))]
