@@ -361,6 +361,18 @@ class TestESP32S3(unittest.TestCase):
       with open_esp32s3(_target_dev()): np.testing.assert_array_equal(conv(Tensor(x), Tensor(w)).numpy(), want)
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  def test_cores_share_an_odd_loop(self):
+    # one core does 23 rows and the other one 22: no step has a condition, that would be slow
+    a, b = [np.random.default_rng(i).integers(-2000, 2000, (n, 256), dtype=np.int16) for i, n in enumerate((45, 16))]
+    def mul(a:Tensor, b:Tensor) -> Tensor: return ((a.int() @ b.int().T + 16384) >> 15).clip(-32768, 32767).cast(dtypes.int16)
+    with Context(DEV="NULL:ESP32S3"): src = self._render(mul(E(*a.shape, dt=dtypes.int16), E(*b.shape, dt=dtypes.int16)))
+    self.assertIn("void r_2_23_16_256(", src)
+    self.assertIn("__esp32s3_qdot16_", kernel_body(src))
+    self.assertNotIn("if (", kernel_body(src))
+    want = ((a.astype(np.int64) @ b.T.astype(np.int64) + 16384) >> 15).clip(-32768, 32767)
+    with open_esp32s3(_target_dev()): np.testing.assert_array_equal(mul(Tensor(a), Tensor(b)).numpy(), want)
+
+  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_conv_without_prune(self):
     # the weights are not laid out again: the window is stored in their order, once for all output channels
     rng = np.random.default_rng(3)

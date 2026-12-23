@@ -419,7 +419,7 @@ class Lanes:
   def once(self, name:Helper|str, size:int, *args:UOp|int, groups:Sequence[UOp]=(), gate:UOp=_TRUE) -> UOp:
     """memory that a helper fills once per kernel, so many words for every step of the groups"""
     if (key:=("once", name, gate, *args)) not in self.ctx.cache:
-      new = {r: UOp.range(_rlen(r), next(self.ctx.axis)) for r in groups}
+      new = {r: r.replace(arg=(AxisType.WEAK, next(self.ctx.axis))) for r in groups}
       table = UOp.alloc((_size(groups)*size,), dtypes.uint32, addrspace=AddrSpace.REG)
       args = tuple(graph_rewrite(x.substitute(self.zero | new), sym) if isinstance(x, UOp) else x for x in args)
       fill = _do(name, _at(table, _flat_index(list(new.values()))*size), *args, gate=graph_rewrite(gate.substitute(new), sym))
@@ -431,9 +431,11 @@ class Lanes:
     loads, consts = partition([u.src[0] if u.op is Ops.CAST and u.dtype == dtypes.int64 else u for u in rest], lambda u: _cval(u) is None)
     name, add = name or "qbias"+self.kind, sum(unwrap(_cval(c)) for c in consts)
     if not loads: return self.once(name, size, self.splat(0, dtypes.int32), add)
-    groups = [r for r in loads[0].ranges if r is not self.lane]
+    # a core only does its own ones
+    groups = [r for r in loads[0].ranges if r is not self.lane and r.axis_type is not AxisType.GLOBAL]
     if len(loads) > 1 or (load:=loads[0]).op is not Ops.INDEX or load.dtype != dtypes.int32 or index_step(load.src[1].get_idx(), self.lane) != 1 or \
-       not all(map(_is_const_rng, groups)) or (self.count is not None and load.src[0].max_numel() % self.n != 0): raise NoLanes("addend")
+       any(x in groups for r in groups for x in r.src[0].ranges) or \
+       (self.count is not None and load.src[0].max_numel() % self.n != 0): raise NoLanes("addend")
     return self.once(name, size, load.src[0].index(load.src[1].get_idx()), add, groups=groups, gate=load.src[1].get_valid())
 
   def used(self, size:int=1) -> UOp: return UOp.const(self.n*size, dtypes.int32) if self.count is None else self.count*size
@@ -843,10 +845,7 @@ def _apply_multicore(k):
   """the cores share the outermost loop, but not one with 3 steps: one core would do 2 of them. It takes 20 us to start the second core"""
   axis = next((i for i in k.upcastable_dims() if k.full_shape[i] not in (1, 3) and all(k.rngs[i] in s.src[1:] for s in k.ast.src)), None)
   if (nc:=k.ren.global_max[0]) == 1 or axis is None or prod(s for s in k.full_shape if isinstance(s, int)) < MULTICORE_MIN_WORK: return k
-  try:
-    if k.full_shape[axis] % nc: k.apply_opt(Opt(OptOps.PADTO, axis, nc))
-    k.apply_opt(Opt(OptOps.SPLIT, axis, (nc, AxisType.GLOBAL, True)))
-  except KernelOptError: pass
+  k.apply_opt(Opt(OptOps.SPLIT, axis, (nc, AxisType.GLOBAL, True)))
   return k
 
 def _nbytes(x:UOp) -> int: return x.src[0].max_numel() * x.src[0].dtype.itemsize

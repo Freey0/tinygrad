@@ -4,7 +4,7 @@ from dataclasses import replace
 from typing import cast
 from tinygrad.uop.ops import Ops, GroupOp, UOp, KernelInfo, graph_rewrite, AxisType, ssimplify, identity_element, axis_colors
 from tinygrad.dtype import dtypes
-from tinygrad.helpers import colored, getenv, DEBUG, NOOPT, round_up, prod, get_single_element, ALLOW_TF32, count, Context
+from tinygrad.helpers import ceildiv, colored, getenv, DEBUG, NOOPT, round_up, prod, get_single_element, ALLOW_TF32, count, Context
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError, check
 from tinygrad.codegen.simplify import pm_flatten_range
 from tinygrad.renderer import Renderer
@@ -44,7 +44,8 @@ class Scheduler:
       k_type = "r" if self.reduceop is not None else "E"
       special_uops = sorted([x for x in self.ast.backward_slice if x.op is Ops.SPECIAL], key=lambda x: x.arg)
       special_ops = [colored(str(x.vmax+1), "blue" if x.arg[0] == "g" else "cyan") for x in special_uops]
-      name = k_type + colored('_', 'BLACK').join(['']+special_ops+[colored(x.src[0].render(), color) for x,color in zip(self.rngs, self.colors())])
+      name = k_type + colored('_', 'BLACK').join(['']+special_ops+[colored(str(x.vmax+1) if x.src[0].ranges else x.src[0].render(), color)
+                                                                for x,color in zip(self.rngs, self.colors())])
     return self.ast.replace(arg=KernelInfo(name=name, applied_opts=self.applied_opts, optimized=True))
 
   def convert_weak_to_global(self) -> None:
@@ -62,10 +63,12 @@ class Scheduler:
 
   def shift_to(self, rng:UOp, amount:int, new_type:AxisType, top:bool=False, input_new_rng:UOp|None=None):
     check(rng.axis_type in split_targets[new_type], f"{new_type} is from {split_targets[new_type]}, not {rng.axis_type}")
-    if (old_sz:=rng.src[0].divides(amount)) is None:
-      raise KernelOptError(f"{amount} can't divide {rng.src[0]} in {self.colored_shape()}")
+    if uneven:=(old_sz:=rng.src[0].divides(amount)) is None:
+      check(new_type is AxisType.GLOBAL and top and rng.src[0].op is Ops.CONST, f"{amount} can't divide {rng.src[0]} in {self.colored_shape()}")
+      old_sz = rng.src[0].const_like(ceildiv(rng.src[0].val, amount))
     new_rng = UOp.range(amount, next(self.opt_range), new_type, dtype=rng.dtype) if input_new_rng is None else input_new_rng
-    replaced_rng = rng.replace(src=(old_sz,))
+    # the last core does fewer steps
+    replaced_rng = rng.replace(src=((rng.src[0] - new_rng * old_sz).minimum(old_sz) if uneven else old_sz,))
     sub_axis = (new_rng * old_sz + replaced_rng) if top else (replaced_rng * amount + new_rng)
     self.ast = self.ast.substitute({rng:sub_axis}, extra_pm=pm_flatten_range, name=f"shift {rng.axis_id} {amount} {new_type.name.lower()}")
     return replaced_rng, new_rng
