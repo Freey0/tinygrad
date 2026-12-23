@@ -1,4 +1,4 @@
-import time, atexit, uuid
+import atexit, json, os, time, uuid
 from collections import defaultdict
 from enum import Enum
 
@@ -14,7 +14,10 @@ class BenchEvent(Enum):
 
 _events: dict[str, list[float]] = defaultdict(list)
 
-def bench_log(field: str, value: float): _events[field].append(value)
+def bench_log(field: str, value: float):
+  _events[field].append(value)
+  if path := os.environ.get("BENCHMARK_LOG_FILE"):  # one line per event, of all processes. it is there at once, also if this one is killed later
+    with open(path, "a") as f: f.write(json.dumps({"time": time.time(), "field": field, "value": value, "pid": os.getpid(), "cwd": os.getcwd()}) + "\n")
 
 class WallTimeEvent:
   def __init__(self, event: str | BenchEvent):

@@ -84,17 +84,20 @@ prepares the kernels in the same way as for an export (`tinygrad/renderer/esp32s
 read. The kernels are the same, only what needs all calls in one function is left to the export: where the buffers are in SRAM and PSRAM, and kernels that
 take turns to do a row each. Do not change a weight after the second call, the kernels may read a copy of it.
 
-**Sharing the board.** A program with `ESP32S3_PORT` has the board for itself until it ends, `espdl_bench/bench.py run` for one model at a time. Others
-wait and say who uses it. The lock is `/tmp/esp32s3-board.lock`, it is free when its process ends, also after a crash. Other programs that use the
-board have to be started with it:
+**Sharing the board.** A program with `ESP32S3_PORT` has the board for itself until it ends. If somebody else uses the board it fails at once, as with a
+GPU. `espdl_bench/bench.py run` waits for its turn instead, for one model at a time and for half an hour at most. Each port has its own lock, it is free
+when its process ends, also after a crash.
 
 ```bash
-lockf -k /tmp/esp32s3-board.lock idf.py flash   # macOS, on Linux: flock /tmp/esp32s3-board.lock ..
+python3 extra/hcq/hcq_smi.py esp32s3 pids                                     # who uses the board
+python3 extra/esp32s3/espdl_bench/bench.py usage                              # how much it was in use, by hour
+lockf -k "$TMPDIR/esp32s3_usbmodem101.lock" idf.py flash                      # other programs, macOS. Linux: flock /tmp/esp32s3_ttyACM0.lock ..
+lockf -k "$TMPDIR/esp32s3_usbmodem101.lock" true && DEV=SERIAL+ESP32S3 ..     # start when the board is free
 ```
 
-The lock does not remember which firmware is on the board: flash yours again if somebody else has used it in the meantime.
-
-Do not put `lockf` around `bench.py run` or a program with `ESP32S3_PORT`: these take the lock themselves and would wait for it forever.
+Do not put `lockf` around a program that takes the lock itself: it fails, and `bench.py run` waits for half an hour before it does. In Python, use
+`with board(port):` of `bench.py` from the flash to the last answer. The lock does not remember which firmware is on the board: flash yours again if
+somebody else has used it in the meantime. `usage` knows what used `board()`, not what opened the port itself or was started with `lockf`.
 
 To keep every board buffer in PSRAM (instead of internal SRAM first), set `ESP32S3_PSRAM=1`. To keep only the buffers over N bytes there, set
 `ESP32S3_SRAM_MAX=N`.

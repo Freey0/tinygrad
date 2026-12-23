@@ -53,11 +53,12 @@ def cmd_reset_devices(args):
     time.sleep(0.2)
 
 def cmd_show_pids(args):
-  devs = scan_devs_based_on_lock(prefix:={"amd":"am", "nv":"nv"}[args.backend], args)
+  devs = scan_devs_based_on_lock(prefix:={"amd":"am", "nv":"nv"}.get(args.backend, args.backend), args)
+  sudo = [] if args.backend == "esp32s3" else ['sudo']  # a serial port needs no root
 
   for dev in devs:
     try:
-      pid = subprocess.check_output(['sudo', 'lsof', temp(f'{prefix}_{dev}.lock')]).decode('utf-8').strip().split('\n')[1].split()[1]
+      pid = subprocess.check_output([*sudo, 'lsof', temp(f'{prefix}_{dev}.lock')]).decode('utf-8').strip().split('\n')[1].split()[1]
       print(f"{dev}: {pid}")
     except subprocess.CalledProcessError: print(f"{dev}: No processes found using this device")
 
@@ -109,7 +110,7 @@ def add_common_commands(parent_subparsers):
 
 if __name__ == "__main__":
   parser = argparse.ArgumentParser()
-  backend_subparsers = parser.add_subparsers(dest="backend", required=True, metavar="{nv,amd}", help="Hardware backend to target")
+  backend_subparsers = parser.add_subparsers(dest="backend", required=True, metavar="{nv,amd,esp32s3}", help="Hardware backend to target")
 
   nv_parser = backend_subparsers.add_parser("nv", aliases=["NV"], help="NVIDIA GPUs")
   nv_parser.set_defaults(backend="nv")
@@ -120,6 +121,11 @@ if __name__ == "__main__":
   amd_parser.set_defaults(backend="amd")
   amd_commands = amd_parser.add_subparsers(dest="command", required=True)
   add_common_commands(amd_commands)
+
+  esp_parser = backend_subparsers.add_parser("esp32s3", aliases=["ESP32S3"], help="ESP32-S3 boards")
+  esp_parser.set_defaults(backend="esp32s3")
+  esp_commands = esp_parser.add_subparsers(dest="command", required=True)
+  esp_commands.add_parser("pids", help="Show pids of processes using the board").set_defaults(func=cmd_show_pids)
 
   args = parser.parse_args()
   if args.command is None:

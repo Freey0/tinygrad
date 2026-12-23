@@ -1,4 +1,5 @@
-import unittest, time
+import json, os, pathlib, tempfile, time, unittest
+from unittest.mock import patch
 
 from extra.bench_log import BenchEvent, WallTimeEvent, bench_log, _events
 
@@ -31,6 +32,14 @@ class TestBenchLog(unittest.TestCase):
     self.assertEqual(_events["prefill_tok_s"], [1234.5])
     self.assertEqual(_events["decode_tok_s"], [56.7])
     self.assertEqual(_events["custom_wall"], [wte.time])
+
+  def test_file(self):
+    with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"BENCHMARK_LOG_FILE": f"{td}/log"}):
+      bench_log("a", 1.5)
+      with WallTimeEvent("b") as wte: pass
+      a, b = map(json.loads, pathlib.Path(td, "log").read_text().splitlines())
+      self.assertEqual((a["field"], a["value"], b["field"], b["value"]), ("a", 1.5, "b", wte.time))
+      self.assertLessEqual(a["time"], b["time"])
 
 if __name__ == '__main__':
   unittest.main()

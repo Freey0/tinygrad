@@ -5,20 +5,24 @@
   bench.py build [MODEL..]             ESP-DL's firmware and one firmware for each model, flashes nothing
   bench.py run --port PORT [MODEL..]   FLASHES them one after another and measures, this overwrites what is on the board
   bench.py report [MODEL..]            the table of what was measured
+  bench.py usage                       how much the board was in use, by hour, and for what
 
 MODEL is a regex over the names. Both sides get the same model, input, board settings and memory (no tensor in internal SRAM), and run the whole
 model in one call that the chip times. build and run need the environment of ESP-IDF >= 5.4 (export.sh)."""
-import argparse, concurrent.futures, multiprocessing, os, pathlib, re, shutil, struct, subprocess, sys, time, zlib
+import argparse, collections, concurrent.futures, contextlib, json, multiprocessing, os, pathlib, re, shutil, struct, subprocess, sys, time, zlib
 from collections.abc import Iterator
 import numpy as np
 from tinygrad import Context, Tensor
-from tinygrad.helpers import fetch
-from tinygrad.runtime.ops_esp32s3 import ESP32S3RPCClient, _open_serial, board_lock
+from tinygrad.helpers import cache_dir, fetch
+from tinygrad.runtime.ops_esp32s3 import ESP32S3RPCClient, _open_serial, lock_name
+from tinygrad.runtime.support.system import System
+from extra.bench_log import WallTimeEvent, bench_log
 from extra.esp32s3.espdl_bench.espdl_to_tinygrad import INT8, NP_DTYPE, Graph, Model
 from extra.esp32s3.export_esp32s3 import export_esp32s3_component
 
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE / "build"
+os.environ.setdefault("BENCHMARK_LOG_FILE", f"{cache_dir}/esp32s3_board.jsonl")  # one for all checkouts, usage reads it
 PSRAM_MB = 8.34  # there are 8.39 MB, the firmware itself takes 0.04
 CMD_LOAD, CMD_RUN, CMD_SET, CMD_GET, CMD_FLASH_CRC, CMD_FLASH_WRITE = range(0x50, 0x56)
 CHUNK = 4096
@@ -166,8 +170,29 @@ def check(names:list[str], cores:int, jobs:int) -> None:
 
 # *** run ***
 
+@contextlib.contextmanager
+def board(port:str, limit:float=1800) -> Iterator[None]:
+  """The board, from the flash to the last answer: nothing would notice that somebody else has flashed it in between. This waits for its turn. A
+  program that opens the port itself (DEV=SERIAL+ESP32S3) does not wait, it fails, also inside of this"""
+  with WallTimeEvent("board_wait"):
+    end, said = time.time() + limit, False
+    while True:
+      try: fd = System.flock_acquire(lock_name(port))
+      except RuntimeError as e:
+        if time.time() > end: raise
+        if not said: print(f"waiting for the board. {e}", file=sys.stderr, flush=True)
+        said = True
+        time.sleep(0.1)
+      else: break
+  try:
+    with WallTimeEvent("board"): yield
+  finally:
+    os.close(fd)
+    time.sleep(0.3)  # who waits looks every 0.1 s: without this, a run of many models would never let anybody in
+
 def flash(port:str, image:pathlib.Path) -> None:
-  r = idf_python("-m", "esptool", "--chip", "esp32s3", "-p", port, "-b", "921600", "write_flash", "0", image)
+  with WallTimeEvent("board_flash"):
+    r = idf_python("-m", "esptool", "--chip", "esp32s3", "-p", port, "-b", "921600", "write_flash", "0", image)
   if r.returncode: raise RuntimeError(f"esptool: {(r.stdout + r.stderr).strip().splitlines()[-1]}")
 
 def connect(port:str) -> ESP32S3RPCClient:
@@ -205,6 +230,7 @@ def measure(rpc:ESP32S3RPCClient, name:str, cores:int, engine:str, iters:int) ->
       raw = a.tobytes()
       for o in range(0, len(raw), CHUNK): rpc.call(CMD_SET, struct.pack("<2I", i, o) + raw[o:o+CHUNK])
     us.append(u32(rpc.call(CMD_RUN, struct.pack("<I", cores))))
+  bench_log("board_model", sum(us) / 1e6)
   outs = [np.frombuffer(b"".join(rpc.call(CMD_GET, struct.pack("<3I", i, o, min(CHUNK, x.nbytes - o))) for o in range(0, x.nbytes, CHUNK)),
                         NP_DTYPE[x.dt]) for i, x in enumerate(sorted(m.outputs, key=lambda x: x.name))]
   folder(name, cores).mkdir(parents=True, exist_ok=True)
@@ -224,15 +250,14 @@ def run_model(name:str, cores:int, engine:str, port:str, iters:int, image:pathli
     if rpc is not None: rpc.close()
 
 def run(names:list[str], cores:int, engines:list[str], port:str, iters:int) -> None:
-  # the lock is kept from the flash to the last answer: nothing here would notice that somebody else has flashed the board in between
   if "espdl" in engines:
-    with board_lock():  # one firmware for all models
+    with board(port):  # one firmware for all models
       flash(port, OUT / "espdl.bin")
       for n in names: run_model(n, cores, "espdl", port, iters)
   if "tinygrad" in engines:
     for n in names:
       if not (image:=folder(n, cores) / "flash.bin").exists(): continue  # report says why
-      with board_lock(): run_model(n, cores, "tinygrad", port, iters, image)  # others can use the board between two models
+      with board(port): run_model(n, cores, "tinygrad", port, iters, image)  # others can use the board between two models
 
 # *** report ***
 
@@ -251,9 +276,22 @@ def report(names:list[str], cores:int) -> None:
     else: row += ["-"]*3
     print(f"| {' | '.join(row)} |")
 
+def usage() -> None:
+  hours:dict[str, dict[str, float]] = collections.defaultdict(lambda: collections.defaultdict(float))
+  log = pathlib.Path(os.environ["BENCHMARK_LOG_FILE"])
+  for x in map(json.loads, log.read_text().splitlines() if log.exists() else []):
+    end, left = x["time"], x["value"]
+    while left > 0:  # a long use counts for each hour that it was in
+      part = min(left, end % 3600 or 3600)
+      hours[time.strftime("%m-%d %H:00", time.localtime(end - part))][x["field"]] += part
+      end, left = end - part, left - part
+  print("| hour | board in use | flash | model runs | programs waited, min |\n|---|---|---|---|---|")
+  for h, t in sorted(hours.items()):
+    print(f"| {h} | {' | '.join(f'{t[k]/36:.0f}%' for k in ('board', 'board_flash', 'board_model'))} | {t['board_wait']/60:.1f} |")
+
 if __name__ == "__main__":
   p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-  p.add_argument("what", choices=("check", "build", "run", "report"))
+  p.add_argument("what", choices=("check", "build", "run", "report", "usage"))
   p.add_argument("models", nargs="*", metavar="MODEL")
   p.add_argument("--cores", type=int, choices=(1, 2), default=1, help="for both sides, each has its own firmwares and results")
   p.add_argument("--only", choices=("espdl", "tinygrad"), help="build and run: one side. The results of the other side stay")
@@ -267,5 +305,6 @@ if __name__ == "__main__":
   if args.what == "check": check(names, args.cores, args.jobs)
   elif args.what == "build": build(names, args.cores, engines, args.jobs)
   elif args.what == "report": report(names, args.cores)
+  elif args.what == "usage": usage()
   elif not args.port: sys.exit("run needs --port")
   else: run(names, args.cores, engines, args.port, args.iters)

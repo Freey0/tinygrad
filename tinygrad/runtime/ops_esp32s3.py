@@ -1,4 +1,4 @@
-import contextlib, functools, os, pathlib, select, shutil, socket, struct, subprocess, sys, tempfile, threading, zlib
+import contextlib, functools, os, pathlib, select, shutil, socket, struct, subprocess, tempfile, threading, zlib
 from typing import Callable, NamedTuple
 from tinygrad.device import Allocator, BufferSpec, BufferStorage, Compiled, Program
 from tinygrad.dtype import AddrSpace
@@ -31,25 +31,8 @@ def rpc_read(read_fn:Callable[[int], bytes]) -> tuple[int, int, int, bytes]:
   if zlib.crc32(hdr + payload) != struct.unpack("<I", rd(4))[0]: raise RuntimeError("ESP32S3 RPC CRC mismatch")
   return cmd, flags, seq, payload
 
-# the same file for all programs and checkouts: $TMPDIR can be different for each of them. lockf(1) can take this lock too
-BOARD_LOCK = "/tmp/esp32s3-board.lock"
-
-@contextlib.contextmanager
-def board_lock():
-  """One process at a time uses the board, from flashing it to the last answer. The others wait. The lock is gone with the process"""
-  import fcntl
-  fd = os.open(BOARD_LOCK, os.O_RDWR | os.O_CREAT, 0o666)
-  try:
-    try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-      user = os.pread(fd, 1000, 0).decode(errors="replace") or "another program"
-      print(f"waiting for the board, it is used by {user}", file=sys.stderr, flush=True)
-      fcntl.flock(fd, fcntl.LOCK_EX)
-    os.ftruncate(fd, 0)
-    os.pwrite(fd, f"pid {os.getpid()}: {' '.join(sys.argv)} (in {os.getcwd()})".encode()[:1000], 0)
-    try: yield
-    finally: os.ftruncate(fd, 0)
-  finally: os.close(fd)
+# macOS has two names for one port: cu.usbmodem101 and tty.usbmodem101
+def lock_name(port:str) -> str: return f"esp32s3_{pathlib.Path(port).name.split('.')[-1]}.lock"
 
 def _open_serial(port:str, baud:int, timeout:float=10.0):
   import termios as T
@@ -228,8 +211,9 @@ class SERIALIface:
     if not (port or addr): raise RuntimeError("ESP32S3 requires DEV=MOCK+ESP32S3 (QEMU) or ESP32S3_PORT=/dev/... / ESP32S3_ADDR=host:port")
     if not port: self.transport = _open_tcp(addr)
     else:
+      from tinygrad.runtime.support.system import System  # not at the top: there is no fcntl on Windows
       with contextlib.ExitStack() as stack:
-        stack.enter_context(board_lock())
+        stack.callback(os.close, System.flock_acquire(lock_name(port)))
         read, write, close = _open_serial(port, 921600)
         stack.callback(close)
         self.transport = read, write, stack.pop_all().close  # the lock is kept until the port is closed

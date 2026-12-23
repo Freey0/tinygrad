@@ -1,4 +1,4 @@
-import ctypes, io, itertools, os, pathlib, re, socket, struct, subprocess, tempfile, threading, time, unittest
+import ctypes, io, itertools, json, os, pathlib, re, socket, struct, subprocess, tempfile, threading, time, unittest
 from contextlib import ExitStack, contextmanager, suppress
 from unittest.mock import patch
 import numpy as np
@@ -8,7 +8,7 @@ from tinygrad.engine.realize import runtime_cache
 from tinygrad.helpers import DEV, getenv, round_up
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.ops_esp32s3 import (CAP_DATA, CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE,
-                                          ESP32S3RPCClient, SERIALIface, _xtensa_gcc, board_lock, rpc_pack, rpc_read)
+                                          ESP32S3RPCClient, SERIALIface, _xtensa_gcc, rpc_pack, rpc_read)
 
 class MockBoard:
   """the RPC firmware's (extra/esp32s3/rpc_firmware) buffers, served by a thread over a socket pair: everything but running kernels"""
@@ -870,26 +870,39 @@ class TestESP32S3(unittest.TestCase):
     finally: board.stop()
 
   def test_board_lock(self):
-    """who opens the serial port has the board until it is closed, others wait"""
-    mod, order = "tinygrad.runtime.ops_esp32s3", []
-    def other() -> threading.Thread:
-      def use():
-        with board_lock(): order.append("other")
-      (t:=threading.Thread(target=use, daemon=True)).start()
-      return t
-    with tempfile.TemporaryDirectory() as td, patch(f"{mod}.BOARD_LOCK", f"{td}/lock"), patch.dict(os.environ, {"ESP32S3_PORT": "port"}), \
-         patch("sys.stderr", new_callable=io.StringIO) as err:
-      with patch(f"{mod}._open_serial", return_value=(None, None, lambda: order.append("closed"))): iface = SERIALIface(None, 0)
-      (t:=other()).join(0.3)
-      self.assertEqual(order, [])
-      self.assertIn(f"used by pid {os.getpid()}", err.getvalue())
-      iface.transport[2]()
-      t.join(10)
-      self.assertEqual(order, ["closed", "other"])
+    """who opens the serial port has the board until it is closed. Another one fails at once, it does not wait"""
+    def use(port:str) -> SERIALIface:
+      with patch.dict(os.environ, {"ESP32S3_PORT": port}): return SERIALIface(None, 0)
+    with tempfile.TemporaryDirectory() as td, patch("tempfile.tempdir", td):
+      with patch(f"{(mod:='tinygrad.runtime.ops_esp32s3')}._open_serial", side_effect=lambda *_: (None, None, lambda: None)):
+        iface = use("/dev/cu.usbmodem101")
+        with self.assertRaisesRegex(RuntimeError, "Failed to acquire lock file esp32s3_usbmodem101"): use("/dev/tty.usbmodem101")
+        use("/dev/cu.usbmodem102").transport[2]()  # another board is free
+        iface.transport[2]()
+        use("/dev/cu.usbmodem101").transport[2]()
       # a port that does not open does not keep the lock
-      with patch(f"{mod}._open_serial", side_effect=OSError), self.assertRaises(OSError): SERIALIface(None, 0)
-      other().join(10)
-      self.assertEqual(order, ["closed", "other", "other"])
+      with patch(f"{mod}._open_serial", side_effect=OSError), self.assertRaises(OSError): use("/dev/cu.usbmodem101")
+      with patch(f"{mod}._open_serial", return_value=(None, None, lambda: None)): use("/dev/cu.usbmodem101").transport[2]()
+
+  def test_board_queue(self):
+    """bench.py waits for its turn, not without end, and writes down how long the board was in use"""
+    with tempfile.TemporaryDirectory() as td, patch("tempfile.tempdir", td), patch("sys.stderr", new_callable=io.StringIO) as err, \
+         patch.dict(os.environ, {"BENCHMARK_LOG_FILE": f"{td}/log"}):
+      from extra.esp32s3.espdl_bench.bench import board
+      order = []
+      def other():
+        with board("port"): order.append("other")
+      with board("port"):
+        with self.assertRaisesRegex(RuntimeError, "Failed to acquire"), board("port", limit=0.2): pass
+        (t:=threading.Thread(target=other, daemon=True)).start()
+        t.join(0.5)
+        self.assertEqual(order, [])
+      t.join(10)
+      self.assertEqual(order, ["other"])
+      self.assertIn("waiting for the board", err.getvalue())
+      log = [json.loads(x) for x in pathlib.Path(td, "log").read_text().splitlines()]
+      self.assertEqual([x["field"] for x in log], ["board_wait", "board_wait", "board", "board_wait", "board"])
+      self.assertGreater(log[2]["value"], 0.5)  # the first one had it while the others waited
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_board_pie_asm_smoke(self):
