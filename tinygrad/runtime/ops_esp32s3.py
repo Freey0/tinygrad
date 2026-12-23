@@ -8,7 +8,8 @@ from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 
 RPC_HDR = struct.Struct("<2sBBHI")
 CMD_PING, CMD_ALLOC, CMD_FREE, CMD_WRITE, CMD_READ, CMD_EXEC, CMD_RESET = range(1, 8)
-CAP_DATA, CAP_EXEC, CAP_PSRAM = 0, 1, 2
+CAP_DATA, CAP_EXEC, CAP_PSRAM, CAP_FLASH = 0, 1, 2, 3
+SECTOR = 4096
 ESP32S3Buf = NamedTuple("ESP32S3Buf", [("ref", int), ("addr", int), ("offset", int)])
 
 def rpc_pack(cmd:int, payload:bytes=b"", flags:int=0, seq:int=0) -> bytes:
@@ -98,7 +99,10 @@ def _run(cmd:list[str], src:str|None=None) -> bytes:
   if p.returncode: raise CompileError(f"ESP32S3 {pathlib.Path(cmd[0]).name} failed:\n{p.stderr.decode()}")
   return pathlib.Path(cmd[-1]).read_bytes()
 
-_LINK_TEXT_BASE, _LINK_DATA_BASE = 0x40000000, 0x3F000000
+# where the sections of a program are linked, far from each other. A kernel has .text, that is loaded to IRAM, and .data. A whole model
+# (extra/esp32s3/export_esp32s3.py) says that its weights are in .flash or .psram, its buffers in .noinit: PSRAM too, but there is nothing to write
+_SECTIONS = {".text": 0x40000000, ".flash": 0x3C000000, ".data": 0x3F000000, ".psram": 0x3D000000, ".noinit": 0x3E000000}
+_FLASH_DATA = 0x3C000000 - 0x42000000  # flash is mapped twice: for instructions, and this far away for data
 
 def _elf32_shs(elf:bytes) -> tuple[int, list[tuple[int, ...]], dict[str, int]]:
   e_entry, _, e_shoff = struct.unpack_from("<III", elf, 24)
@@ -108,27 +112,21 @@ def _elf32_shs(elf:bytes) -> tuple[int, list[tuple[int, ...]], dict[str, int]]:
   names = {elf[strtab + sh[0]:elf.index(b"\0", strtab + sh[0])].decode(): i for i, sh in enumerate(shs) if sh[0]}
   return e_entry, shs, names
 
-def _elf32_sizes(elf:bytes) -> tuple[int, int]:
+def _elf32_sizes(elf:bytes) -> dict[str, int]:
   _, shs, names = _elf32_shs(elf)
-  return (shs[names[".text"]][5] if ".text" in names else 0), (shs[names[".data"]][5] if ".data" in names else 0)
+  return {n: shs[names[n]][5] if n in names else 0 for n in _SECTIONS}
 
-def xtensa_relocate(elf:bytes, text_addr:int, data_addr:int=0) -> tuple[bytes, int, bytes]:
-  """Relocate a pre-linked --emit-relocs Xtensa ELF to (text_addr, data_addr) in pure Python (zero subprocesses)."""
-  assert text_addr % 4 == 0 and data_addr % 4 == 0, f"Xtensa sections must be 4-byte aligned: {text_addr:#x}, {data_addr:#x}"
+def xtensa_relocate(elf:bytes, addrs:dict[str, int]) -> tuple[int, dict[str, bytes]]:
+  """Relocate a pre-linked --emit-relocs Xtensa ELF to addrs in pure Python (zero subprocesses): the offset of the entry in .text, and the sections"""
+  assert all(a % 4 == 0 for a in addrs.values()), f"Xtensa sections must be 4-byte aligned: {addrs}"
   e_entry, shs, names = _elf32_shs(elf)
-  text_i, data_i = names.get(".text"), names.get(".data")
-  assert text_i is not None, "ESP32S3 ELF missing .text section"
-  text_vaddr, text_off, text_sz = shs[text_i][3], shs[text_i][4], shs[text_i][5]
-  text = bytearray(elf[text_off:text_off + text_sz])
-  if data_i is not None and shs[data_i][5]:
-    data_type, data_vaddr, data_off, data_sz = shs[data_i][1], shs[data_i][3], shs[data_i][4], shs[data_i][5]
-    data = bytearray(elf[data_off:data_off + data_sz] if data_type == 1 else b"\0" * data_sz)
-  else:
-    data_i, data_vaddr, data = None, 0, bytearray()
-  delta_text, delta_data = text_addr - text_vaddr, (data_addr - data_vaddr) if data_i is not None else 0
+  assert ".text" in names, "ESP32S3 ELF missing .text section"
+  out = {names[n]: bytearray(elf[shs[names[n]][4]:shs[names[n]][4] + shs[names[n]][5]] if shs[names[n]][1] == 1 else b"")
+         for n in addrs if n in names}
+  delta = {i: addrs[n] - shs[i][3] for n, i in names.items() if i in out}
   for _, sh_type, _, _, sh_off, sh_size, sh_link, sh_info, _, sh_entsize in shs:
-    if sh_type != 4 or sh_info not in (text_i, data_i): continue  # SHT_RELA targeting .text or .data
-    buf, base = (text, text_vaddr) if sh_info == text_i else (data, data_vaddr)
+    if sh_type != 4 or sh_info not in out: continue  # SHT_RELA
+    buf, base = out[sh_info], shs[sh_info][3]
     sym_off, sym_ent = shs[sh_link][4], shs[sh_link][9] or 16
     for pos in range(sh_off, sh_off + sh_size, sh_entsize or 12):
       r_offset, r_info, _ = struct.unpack_from("<IIi", elf, pos)
@@ -138,26 +136,26 @@ def xtensa_relocate(elf:bytes, text_addr:int, data_addr:int=0) -> tuple[bytes, i
       if r_type in (17, 18, 19, 20):  # R_XTENSA_DIFF8/16/32 and PC-relative R_XTENSA_SLOT0_OP (l32r/call/j/br)
         if st_shndx != sh_info: raise RuntimeError(f"ESP32S3 cross-section PC-rel reloc type={r_type} ({st_shndx} != {sh_info})")
       elif r_type in (1, 64):  # R_XTENSA_32 / R_XTENSA_32_ABS
-        delta = delta_text if st_shndx == text_i else delta_data if st_shndx == data_i else None
-        if delta is None: raise RuntimeError(f"ESP32S3 reloc target in unexpected section {st_shndx}")
+        if st_shndx not in delta: raise RuntimeError(f"ESP32S3 reloc target in unexpected section {st_shndx}")
         off = r_offset - base
-        struct.pack_into("<I", buf, off, (struct.unpack_from("<I", buf, off)[0] + delta) & 0xFFFFFFFF)
+        struct.pack_into("<I", buf, off, (struct.unpack_from("<I", buf, off)[0] + delta[st_shndx]) & 0xFFFFFFFF)
       else:
         raise RuntimeError(f"ESP32S3 unsupported Xtensa relocation type {r_type}")
-  return bytes(text), e_entry - text_vaddr, bytes(data)
+  return e_entry - shs[names[".text"]][3], {n: bytes(out[names[n]]) if n in names else b"" for n in addrs}
 
 class ESP32S3Compiler(Compiler):
-  def __init__(self): super().__init__("compile_esp32s3_xtensa_elf")
+  def __init__(self): super().__init__("compile_esp32s3_xtensa_elf_sections")
 
   def compile(self, src:str) -> bytes:
     if (cc:=_xtensa_gcc()) is None: raise CompileError("xtensa-esp32s3-elf-gcc not found")
+    inputs = {".text": "*(.literal*) *(.text.entry) *(.text*)", ".data": "*(.rodata*) *(.data*) *(.bss*) *(COMMON)"}
     with tempfile.TemporaryDirectory() as td:
-      pathlib.Path(f"{td}/k.ld").write_text(
-        f"ENTRY(__tiny_entry)\nSECTIONS {{ . = 0x{_LINK_TEXT_BASE:08x}; .text : {{ *(.literal*) *(.text.entry) *(.text*) }} "
-        f". = 0x{_LINK_DATA_BASE:08x}; .data : {{ *(.rodata*) *(.data*) *(.bss*) *(COMMON) }} "
-        f"/DISCARD/ : {{ *(.comment) *(.xtensa.info) *(.xt.*) }} }}\n")
-      return _run([cc, "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-DTINYGRAD_ESP32S3_ENTRY",
-                   f"-T{td}/k.ld", "-Wl,--gc-sections,--emit-relocs", "-", "-x", "none", "-lgcc", "-o", f"{td}/k.elf"], src)
+      pathlib.Path(f"{td}/k.ld").write_text("ENTRY(__tiny_entry)\nSECTIONS { " + " ".join(
+        f". = 0x{at:08x}; {n} {'(NOLOAD) ' if n == '.noinit' else ''}: {{ {inputs.get(n, f'*({n})')} }}" for n, at in _SECTIONS.items()) +
+        " /DISCARD/ : { *(.comment) *(.xtensa.info) *(.xt.*) } }\n")
+      # without the limit of growth for the whole file, or in a large model the inner loops call the helpers
+      return _run([cc, "-x", "c", "-O2", "--param=inline-unit-growth=1000", "-ffreestanding", "-nostdlib", "-mlongcalls", "-DTINYGRAD_ESP32S3_ENTRY",
+                   f"-T{td}/k.ld", "-Wl,--gc-sections,--emit-relocs", "-", "-x", "none", "-lgcc", "-lc", "-o", f"{td}/k.elf"], src)
 
 class ESP32S3RPCAllocator(Allocator['ESP32S3Device']):
   def _alloc(self, sz:int, options:BufferSpec):
@@ -172,26 +170,38 @@ class ESP32S3RPCAllocator(Allocator['ESP32S3Device']):
 class ESP32S3RPCProgram(Program['ESP32S3Device']):
   def __init__(self, dev:'ESP32S3Device', obj:TinyELF, links:dict[str, Program['ESP32S3Device']]):
     self.dev, self.signature, self.lib = dev, obj.signature, obj.lib
-    self.entry_off = 0
+    self.mem, self.entry_off = 0, 0
 
   def _load(self):
-    rpc, loaded = unwrap(self.dev.rpc), self.dev.loaded
-    text_sz, data_sz = _elf32_sizes(self.lib)
-    need = max(round_up(text_sz, 16), 16)
-    while (off:=self.dev._iram_gap(need)[0]) is None:
-      if not loaded: raise RuntimeError(f"ESP32S3 kernel too large for {self.dev.iram_size} B IRAM pool")
-      _, _, old_ro = loaded.pop(next(iter(loaded)))
-      if old_ro is not None: rpc.free(old_ro)
-    ro_id, ro_addr = rpc.alloc(max(round_up(data_sz, 16), 16), CAP_DATA) if data_sz else (None, 0)
+    dev, rpc, loaded, sz = self.dev, unwrap(self.dev.rpc), self.dev.loaded, _elf32_sizes(self.lib)
+    # flash is slower, but large, and the only place for constants that are to stay there
+    cap = CAP_FLASH if sz[".flash"] or sz[".text"] > dev.iram_size or getenv("ESP32S3_FLASH", 0) else CAP_EXEC
+    self.mem, base, size = dev.code_memory(cap)
+    flash_off = round_up(sz[".text"], 64)
+    need = round_up(max(flash_off + sz[".flash"], 1), SECTOR) if cap == CAP_FLASH else max(round_up(sz[".text"], 16), 16)
+    while (off:=dev._code_gap(cap, need, size)[0]) is None:
+      if (old:=next((p for p, x in loaded.items() if x[0] == cap), None)) is None:
+        raise RuntimeError(f"ESP32S3 program of {need} B is too large for {size} B of {'flash' if cap == CAP_FLASH else 'IRAM'}")
+      for bid in loaded.pop(old)[3]: rpc.free(bid)
+    ids:list[int] = []
+    def alloc(size:int, caps:int) -> int:
+      if not size: return 0
+      bid, addr = rpc.alloc(round_up(size, 16), caps)
+      ids.append(bid)
+      return addr
     try:
-      text, entry_off, data = xtensa_relocate(self.lib, self.dev.iram_base + off, ro_addr)
-      if data: rpc.write(unwrap(ro_id), 0, data)
-      rpc.write(self.dev.iram_id, off, text)
-      self.entry_off = off + entry_off
-      loaded[self] = (off, need, ro_id)
+      psram = alloc(round_up(sz[".psram"], 64) + sz[".noinit"], CAP_PSRAM)
+      data = alloc(sz[".data"], CAP_DATA if cap == CAP_EXEC else dev.data_caps)
+      self.entry_off, secs = xtensa_relocate(self.lib, {".text": base + off, ".flash": base + off + flash_off + _FLASH_DATA, ".data": data,
+                                                        ".psram": psram, ".noinit": psram + round_up(sz[".psram"], 64)})
+      self.entry_off += off
+      if secs[".psram"]: rpc.write(ids[0], 0, secs[".psram"])
+      if sz[".data"]: rpc.write(ids[-1], 0, secs[".data"].ljust(sz[".data"], b"\0"))
+      rpc.write(self.mem, off, secs[".text"].ljust(flash_off, b"\0") + secs[".flash"] if secs[".flash"] else secs[".text"])
+      loaded[self] = (cap, off, need, ids)
     except BaseException:
-      if ro_id is not None:
-        with contextlib.suppress(Exception): rpc.free(ro_id)
+      for bid in ids:
+        with contextlib.suppress(Exception): rpc.free(bid)
       raise
 
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), wait:bool=False, **kw) -> float|None:
@@ -199,7 +209,7 @@ class ESP32S3RPCProgram(Program['ESP32S3Device']):
     else: self.dev.loaded[self] = entry
     kargs = [struct.unpack("<I", struct.pack(f"<{unwrap(dt.fmt)}", x).ljust(4, b"\0")[:4])[0] if a is AddrSpace.ALU else x.addr
              for x, (_, a, dt, _) in zip(args, self.signature)]
-    resp = unwrap(self.dev.rpc).call(CMD_EXEC, struct.pack(f"<4I{len(kargs)}I", self.dev.iram_id, self.entry_off, len(kargs), global_size[0], *kargs))
+    resp = unwrap(self.dev.rpc).call(CMD_EXEC, struct.pack(f"<4I{len(kargs)}I", self.mem, self.entry_off, len(kargs), global_size[0], *kargs))
     st, us = struct.unpack("<iQ", resp)
     if st != 0: raise RuntimeError(f"ESP32S3 kernel exec failed: {st}")
     return (us / 1e6) if wait else None
@@ -244,18 +254,28 @@ class ESP32S3Device(Compiled):
       self.rpc.close()
       self.rpc = None
       raise
-    self.loaded: dict[ESP32S3RPCProgram, tuple[int, int, int|None]] = {}
+    self.flash: tuple[int, int, int]|None = None
+    self.loaded: dict[ESP32S3RPCProgram, tuple[int, int, int, list[int]]] = {}  # the memory that it runs from, offset, size, buffers for its data
     self.data_caps = CAP_PSRAM if getenv("ESP32S3_PSRAM", 0) else CAP_DATA
     self.sram_max = getenv("ESP32S3_SRAM_MAX", 0)
     t = DEV.target("ESP32S3")
     cores = max(1, min(2, t.get("cores", getenv("ESP32S3_CORES", 2))))
     super().__init__(device, ESP32S3RPCAllocator(self), ESP32S3RPCProgram, arch="xtensa-lx7-pie" if cores == 2 else f"xtensa-lx7-pie,{cores}c")
 
-  def _iram_gap(self, need:int) -> tuple[int|None, int]:
-    """First-fit free interval [off, off+gap) in the host-managed IRAM pool with gap >= need."""
-    occ = sorted((off, off + sz) for off, sz, _ in self.loaded.values())
+  def code_memory(self, cap:int) -> tuple[int, int, int]:
+    """The buffer that programs run from: id, address, size"""
+    if cap == CAP_EXEC: return self.iram_id, self.iram_base, self.iram_size
+    if self.flash is None:
+      if len(ret:=unwrap(self.rpc).call(CMD_ALLOC, struct.pack("<2I", 0, CAP_FLASH))) != 12:
+        raise RuntimeError("the firmware on the board can not run programs from flash: flash extra/esp32s3/rpc_firmware again")
+      self.flash = struct.unpack("<3I", ret)
+    return self.flash
+
+  def _code_gap(self, cap:int, need:int, size:int) -> tuple[int|None, int]:
+    """First-fit free interval [off, off+gap) in the host-managed memory for programs with gap >= need."""
+    occ = sorted((off, off + sz) for c, off, sz, _ in self.loaded.values() if c == cap)
     cur = 0
-    for lo, hi in [*occ, (self.iram_size, self.iram_size)]:
+    for lo, hi in [*occ, (size, size)]:
       if lo - cur >= need: return cur, lo - cur
       cur = max(cur, hi)
     return None, 0

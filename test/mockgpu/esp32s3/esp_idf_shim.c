@@ -47,11 +47,12 @@ static uint32_t esp_rom_crc32_le(uint32_t crc, const uint8_t *p, uint32_t n) {
 /* esp_heap_caps.h: first fit in the internal RAM left over by the firmware, or in the PSRAM */
 enum { MALLOC_CAP_INTERNAL = 1, MALLOC_CAP_SPIRAM = 2, MALLOC_CAP_8BIT = 4, MAX_BLOCKS = 512 };
 #define PSRAM_BASE 0x3C000000u
+#define FLASH_SIZE 0x100000u /* the end of the PSRAM, see below */
 extern char _heap_start[], _heap_end[];
 static struct { uint32_t at, size; } g_blocks[MAX_BLOCKS];
 static void pool(uint32_t caps, uint32_t *lo, uint32_t *hi) {
   *lo = caps & MALLOC_CAP_SPIRAM ? PSRAM_BASE : (uint32_t)_heap_start;
-  *hi = caps & MALLOC_CAP_SPIRAM ? PSRAM_BASE + PSRAM_SIZE : (uint32_t)_heap_end;
+  *hi = caps & MALLOC_CAP_SPIRAM ? PSRAM_BASE + PSRAM_SIZE - FLASH_SIZE : (uint32_t)_heap_end;
 }
 static size_t heap_caps_get_free_size(uint32_t caps) {
   uint32_t lo, hi, n;
@@ -75,6 +76,32 @@ static void *heap_caps_aligned_alloc(size_t align, size_t size, uint32_t caps) {
   return NULL;
 }
 static void heap_caps_free(void *p) { for (int i = 0; i < MAX_BLOCKS; i++) if (g_blocks[i].size && g_blocks[i].at == (uint32_t)p) g_blocks[i].size = 0; }
+
+/* esp_partition.h, esp_cache.h, soc/ext_mem_defs.h: the flash is a part of the PSRAM. QEMU has that at a second address for instructions, like the chip */
+#define SOC_DRAM0_CACHE_ADDRESS_LOW PSRAM_BASE
+#define SOC_IRAM0_CACHE_ADDRESS_LOW 0x42000000u
+#define FLASH_AT (PSRAM_BASE + PSRAM_SIZE - FLASH_SIZE)
+enum { ESP_OK, ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, ESP_PARTITION_MMAP_INST };
+enum { ESP_CACHE_MSYNC_FLAG_DIR_M2C, ESP_CACHE_MSYNC_FLAG_TYPE_INST, ESP_CACHE_MSYNC_FLAG_TYPE_DATA };
+typedef struct { uint32_t size; } esp_partition_t;
+typedef int esp_partition_mmap_handle_t;
+static const esp_partition_t *esp_partition_find_first(int type, int subtype, const char *name) {
+  static const esp_partition_t code = { FLASH_SIZE };
+  return &code;
+}
+static int esp_partition_mmap(const esp_partition_t *p, uint32_t off, uint32_t size, int bus, const void **ptr, esp_partition_mmap_handle_t *map) {
+  *ptr = (const void *)(FLASH_AT + off - SOC_DRAM0_CACHE_ADDRESS_LOW + SOC_IRAM0_CACHE_ADDRESS_LOW);
+  return ESP_OK;
+}
+static int esp_partition_erase_range(const esp_partition_t *p, uint32_t off, uint32_t size) {
+  for (uint32_t i = 0; i < size; i++) ((volatile uint8_t *)FLASH_AT)[off + i] = 0xFF;
+  return ESP_OK;
+}
+static int esp_partition_write(const esp_partition_t *p, uint32_t off, const void *src, uint32_t size) {  /* flash can only clear bits */
+  for (uint32_t i = 0; i < size; i++) ((volatile uint8_t *)FLASH_AT)[off + i] &= ((const uint8_t *)src)[i];
+  return ESP_OK;
+}
+static int esp_cache_msync(void *p, size_t size, int flags) { return ESP_OK; }
 
 /* driver/uart.h: polled. The CPU sleeps for 50 us between polls: QEMU would keep a host CPU busy, and it refills the 128 byte FIFO when a timer fires */
 #define TINYGRAD_USE_UART0 1

@@ -4,6 +4,7 @@ from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, TinyJit, Variable, dtypes
 from tinygrad.codegen import to_program
+from tinygrad.device import Buffer
 from tinygrad.engine.realize import runtime_cache
 from tinygrad.helpers import DEV, getenv, round_up
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
@@ -592,7 +593,7 @@ class TestESP32S3(unittest.TestCase):
         np.testing.assert_array_equal(g(Tensor(x).realize()).numpy(), ref * 2)
 
   def test_aot_export_compile_and_run(self):
-    from extra.esp32s3.export_esp32s3 import export_esp32s3_component
+    from extra.esp32s3.export_esp32s3 import esp32s3_program, export_esp32s3_component
     rng = np.random.default_rng(123)
     is_mock, has_target, target_dev = _is_mock(), _has_target(), _target_dev()  # not in the Context: it has another DEV
     with Context(DEV="CPU"):
@@ -807,36 +808,21 @@ class TestESP32S3(unittest.TestCase):
                                   capture_output=True)
               self.assertEqual(ps.returncode, 0, ps.stderr.decode())
           if has_target and (xt:=_xtensa_gcc()) is not None:
-            # Compile once & relocate in pure Python (.text in IRAM, .rodata/.bss in DRAM) and run on QEMU or board
+            # the whole export as one program of the runtime, on QEMU or the board
             from tinygrad.renderer.esp32s3 import _HELPERS, qemu_code
-            from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, _elf32_sizes, xtensa_relocate
-            inc = f'#include "{name}.h"'
-            src_aot = (f'{src_txt.replace(inc, info["header"].read_text())}\n'
-                       f'__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) '
-                       f'{{ (void)gidx0; {name}_forward((const void*)(unsigned int)a[0], (void*)(unsigned int)a[1]); }}\n')
-            for h in (_HELPERS["vlut"], _HELPERS["vlut16"]) if is_mock else (): src_aot = src_aot.replace(h.code, qemu_code(h))  # a bug of QEMU
-            elf = ESP32S3Compiler().compile(src_aot)
-            _, data_sz = _elf32_sizes(elf)
+            for h in (_HELPERS["vlut"], _HELPERS["vlut16"]) if is_mock else (): src_txt = src_txt.replace(h.code, qemu_code(h))  # a bug of QEMU
             with open_esp32s3(target_dev):
-              dev = Device["ESP32S3"]
-              rpc = dev.rpc
-              assert rpc is not None
-              dev.loaded.clear()
-              did, daddr = rpc.alloc(max(round_up(data_sz, 16), 16), CAP_DATA) if data_sz else (None, 0)
-              tbin, entry_off, dbin = xtensa_relocate(elf, dev.iram_base, daddr)
-              rpc.write(dev.iram_id, 0, tbin)
-              if dbin and did is not None: rpc.write(did, 0, dbin)
-              xin_id, xin_addr = rpc.alloc(max(round_up(x_test.nbytes, 16), 16), CAP_DATA)
-              yout_id, yout_addr = rpc.alloc(max(round_up(y_ref.nbytes, 16), 16), CAP_DATA)
-              rpc.write(xin_id, 0, x_test.tobytes())
-              st, _ = struct.unpack("<iQ", rpc.call(CMD_EXEC, struct.pack("<6I", dev.iram_id, entry_off, 2, 0, xin_addr, yout_addr)))
-              self.assertEqual(st, 0)
-              y_out = np.frombuffer(rpc.read(yout_id, 0, y_ref.nbytes), dtype=out_dt).reshape(y_ref.shape)
-              np.testing.assert_allclose(y_out, y_ref, rtol=1e-4, atol=1e-4)
+              xin, yout = [Buffer("ESP32S3", dt.itemsize * shape[0]).allocate() for _, _, dt, shape in info["signature"]]
+              xin.copy_from(Buffer("NPY", x_test.nbytes, opaque=memoryview(bytearray(x_test.tobytes()))))
+              for weights in ("psram", "flash"):  # with the weights in flash, the code is there too
+                prg = Device["ESP32S3"].runtime(esp32s3_program(info["header"].read_text(), src_txt, info["signature"], name, weights))
+                yout.copy_from(Buffer("NPY", y_ref.nbytes, opaque=memoryview(bytearray(y_ref.nbytes))))
+                prg(xin._buf, yout._buf)
+                y_out = np.frombuffer(yout.as_memoryview(), dtype=out_dt).reshape(y_ref.shape)
+                np.testing.assert_allclose(y_out, y_ref, rtol=1e-4, atol=1e-4)
               if x_test.dtype == np.int8 and is_mock:
                 # Unaligned int8 pointer must trap inside real Xtensa QEMU (exit code 81/82)
-                with self.assertRaisesRegex(RuntimeError, "QEMU ended with code"):
-                  rpc.call(CMD_EXEC, struct.pack("<6I", dev.iram_id, entry_off, 2, 0, xin_addr + 4, yout_addr))
+                with self.assertRaisesRegex(RuntimeError, "QEMU ended with code"): prg(xin._buf._replace(addr=xin._buf.addr + 4), yout._buf)
 
       # Identity and unused-input AOT exports must not raise KeyError and must compile cleanly
       with tempfile.TemporaryDirectory() as td:
@@ -887,8 +873,9 @@ class TestESP32S3(unittest.TestCase):
         'static int bss_acc[8];\n'
         '__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int g) {\n'
         '  ((int*)(unsigned int)a[0])[0] = tbl[g & 15] + bss_acc[g & 7]; bss_acc[g & 7]++;\n}\n')
-      t1, eo1, d1 = xtensa_relocate(elf, 0x40380000, 0x3FC80000)
-      t2, eo2, d2 = xtensa_relocate(elf, 0x40381230, 0x3FC90000)
+      eo1, s1 = xtensa_relocate(elf, {".text": 0x40380000, ".data": 0x3FC80000})
+      eo2, s2 = xtensa_relocate(elf, {".text": 0x40381230, ".data": 0x3FC90000})
+      t1, d1, t2, d2 = s1[".text"], s1[".data"], s2[".text"], s2[".data"]
       self.assertEqual((len(t1), eo1, len(d1)), (len(t2), eo2, len(d2)))
       self.assertTrue(len(t1) > 0 and len(d1) >= 48 and t1 != t2)
       if _has_target():
@@ -899,10 +886,10 @@ class TestESP32S3(unittest.TestCase):
           dev.loaded.clear()
           did, daddr = rpc.alloc(max(round_up(len(d1), 16), 16), CAP_DATA)
           oid, oaddr = rpc.alloc(16, CAP_DATA)
-          tb, eo, db = xtensa_relocate(elf, dev.iram_base + 0x100, daddr)
-          rpc.write(dev.iram_id, 0x100, tb)
+          eo, secs = xtensa_relocate(elf, {".text": dev.iram_base + 0x100, ".data": daddr})
+          rpc.write(dev.iram_id, 0x100, secs[".text"])
           # Run twice at g=0: first gives tbl[0]+0=1, second gives tbl[0]+1=2 (verifies .rodata read + .bss write!)
-          rpc.write(did, 0, db)
+          rpc.write(did, 0, secs[".data"])
           got_vals = []
           for _ in range(2):
             st, _ = struct.unpack("<iQ", rpc.call(CMD_EXEC, struct.pack("<5I", dev.iram_id, 0x100 + eo, 1, 0, oaddr)))

@@ -5,9 +5,10 @@ from dataclasses import replace
 from typing import Any
 from tinygrad import Context, Tensor, dtypes
 from tinygrad.codegen import create_linear, to_program
-from tinygrad.dtype import DType
+from tinygrad.dtype import AddrSpace, DType
 from tinygrad.engine.realize import link_linear
 from tinygrad.helpers import Target, dedup, round_up, unwrap
+from tinygrad.renderer import TinyELF
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer, called_helpers
 from tinygrad.uop.ops import Ops, UOp
 from extra.esp32s3.row_schedule import CACHE, interleave_rows
@@ -182,7 +183,23 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
       f"{{\n{_hexdump(bytes(b.as_memoryview()))}\n}};" for k, b in weights.items()),
     *arenas, *wrappers.values(), f"{fwd} {{\n{check}" + "".join(calls) + "}\n"])
   return header, source, {"flash_weight_bytes": flash_bytes, "sram_arena_bytes": sram_bytes, "psram_arena_bytes": psram_bytes,
-                          "num_kernels": num_kernels}
+                          "num_kernels": num_kernels,
+                          "signature": (*((n, AddrSpace.GLOBAL, io_info[n][1], (io_info[n][0] // io_info[n][1].itemsize,)) for n in ins),
+                                        *((n, AddrSpace.ALU, dt, ()) for n, dt in syms.items()),
+                                        *((n, AddrSpace.GLOBAL, io_info[n][1], (io_info[n][0] // io_info[n][1].itemsize,)) for n in outs_n))}
+
+def esp32s3_program(header:str, source:str, signature:tuple, model_name:str="model", weights:str="flash") -> TinyELF:
+  """An export as one program for the board, without ESP-IDF: Device["ESP32S3"].runtime(program)(*buffers, wait=True) runs it and gives the seconds.
+  weights: flash, as in a firmware, or psram"""
+  from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler
+  assert weights in ("flash", "psram")
+  pfx, include = model_name.upper(), f'#include "{model_name}.h"\n'
+  assert source.startswith(include)
+  args = ", ".join(f"*(const {ctype(dt)}*)&a[{i}]" if space is AddrSpace.ALU else f"(void*)a[{i}]" for i, (_, space, dt, _) in enumerate(signature))
+  src = (f'#define {pfx}_WEIGHT_ATTR __attribute__((section(".{weights}")))\n#define {pfx}_PSRAM_ATTR __attribute__((section(".noinit")))\n'
+         + ("#define CONFIG_SPIRAM_RODATA 1\n" if weights == "psram" else "") + header + source.removeprefix(include) +
+         f'__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int g) {{ (void)g; {model_name}_forward({args}); }}\n')
+  return TinyELF(ESP32S3Compiler().compile_cached(src), model_name, Target("ESP32S3"), signature)
 
 def export_esp32s3_component(model:Any, *inputs:Tensor, out_dir:str|pathlib.Path, model_name:str="model", sram_budget:int=196608) -> dict[str, Any]:
   header, source, stats = export_esp32s3(model, *inputs, model_name=model_name, sram_budget=sram_budget)
