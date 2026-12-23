@@ -275,9 +275,29 @@ def plan_pie(r:UOp, a:UOp, b:UOp) -> PIEPlan|None:
 
 pm_plan = PatternMatcher([(_INT_DOT, plan_pie)])
 
+# ***** calls of the C helpers *****
+
+_TRUE = UOp.const(True)
+
+class Calls:
+  """Calls of helpers that are one statement of the kernel, in the order in which they are added. The accumulator belongs to one statement"""
+  def __init__(self): self.lines, self.args, self.ops = list[str](), list[UOp](), 0
+  def call(self, name:str, *args:UOp|int, gate:UOp=_TRUE, unless:UOp|None=None, ops:int=0) -> None:
+    def text(x:UOp|int) -> str:
+      if isinstance(x, int): return str(x)
+      self.args.append(x)
+      return f"{{{len(self.args)-1}}}"
+    line = f"__esp32s3_{name}({', '.join(map(text, args))});"
+    if gate is not _TRUE: line = f"if ({text(gate)}) {line}"
+    # a test of its own: the compiler jumps over all calls that have the same one
+    if unless is not None: line = f"if (!({text(unless)})) {line}"
+    self.lines.append(line)
+    self.ops += ops
+  def done(self) -> UOp: return _ncall("\n".join(self.lines), *self.args, ops=self.ops)
+
 # ***** layout: both operands become whole 16-byte aligned vectors in memory, no instructions here *****
 
-_TRUE, _PAD, _LOAD = UOp.const(True), UPat.cvar("pad").or_casted(), UPat.var("buf").index(UPat.var("idx"), dtype=_I_OP)
+_PAD, _LOAD = UPat.cvar("pad").or_casted(), UPat.var("buf").index(UPat.var("idx"), dtype=_I_OP)
 
 # conv(x.int(), padding=1) pads after the cast. The cast goes outside the gate if the pad value fits: then _INT_DOT finds a narrow operand
 _WIDE = UPat.var("x", _I_OP).cast(dtypes.int32)
@@ -431,7 +451,7 @@ def _lower_dot(r:UOp, a:UOp, b:UOp) -> UOp|None:
   cur_slots = slots.after(*[u for u in a.ranges | b.ranges if u not in loops and u.axis_type is not AxisType.UPCAST])
   if loops: cur_slots = slots.after(_ncall(f"__esp32s3_zero({{0}}, {n_slots // 4});", cur_slots), *loops)
 
-  last_call: UOp|None = None
+  calls = Calls()
   for t_idx, vals in enumerate(itertools.product(*(range(_rlen(u)) for u in tiles))):
     tile = {u: u.const_like(v) for u, v in zip(tiles, vals)}
     va, vb = unwrap(_vectors(a, ks, [], tile)), unwrap(_vectors(b, ks, rows, tile))
@@ -444,12 +464,10 @@ def _lower_dot(r:UOp, a:UOp, b:UOp) -> UOp|None:
       for ci, chunk in enumerate([run[len(run)*i//cnt:len(run)*(i+1)//cnt] for run, cnt in runs for i in range(cnt)]):
         qlds = _runs(chunk, va.__getitem__)
         op, skip = ("qdot" if loops or ci > 0 else "qdotz"), ((stride - SIMD_BYTES * (len(chunk) - 1)) if cnt_m > 1 else 0)
-        s_base = cur_slots if last_call is None else cur_slots.after(last_call)
-        code = [f"__esp32s3_qld_{chunk.index(q[0])}_{len(q)}({{{i}}});" for i, q in enumerate(qlds, 2)]
-        last_call = _ncall("\n".join([*code, f"__esp32s3_{op}_{dt_s}_{len(chunk)}_{cnt_m}({{0}}, {{1}}, {skip});"]),
-                           s_base.index(UOp.const(2 * (t_idx * n_rows + row), dtypes.weakint)), vb[row*per+chunk[0]].ptr,
-                           *[va[q[0]].ptr for q in qlds], ops=2 * len(chunk) * vlen * cnt_m)
-  return slots.after(unwrap(last_call).end(*loops)).index(2 * (_flat_index(tiles) * n_rows + _flat_index(rows)))
+        for q in qlds: calls.call(f"qld_{chunk.index(q[0])}_{len(q)}", va[q[0]].ptr)
+        calls.call(f"{op}_{dt_s}_{len(chunk)}_{cnt_m}", cur_slots.index(UOp.const(2 * (t_idx * n_rows + row), dtypes.weakint)),
+                   vb[row*per+chunk[0]].ptr, skip, ops=2 * len(chunk) * vlen * cnt_m)
+  return slots.after(calls.done().end(*loops)).index(2 * (_flat_index(tiles) * n_rows + _flat_index(rows)))
 
 pm_pie = PatternMatcher([(_INT_DOT, _lower_dot)])
 
@@ -498,22 +516,6 @@ def _distance(p:UOp, q:UOp) -> int|None:
   return q_off - off if p.src[0] is q.src[0] and root is q_root else None
 def _and(a:UOp, b:UOp) -> UOp: return graph_rewrite(a & b, sym)
 def _simplify(x:UOp, at:dict[UOp, UOp]) -> UOp: return graph_rewrite(graph_rewrite(x.substitute(at), sym), pm_gate)
-
-class Calls:
-  """Calls of helpers that are one statement of the kernel, in the order in which they are added. The accumulator belongs to one statement"""
-  def __init__(self): self.lines, self.args, self.ops = list[str](), list[UOp](), 0
-  def call(self, name:str, *args:UOp|int, gate:UOp=_TRUE, unless:UOp|None=None, ops:int=0) -> None:
-    def text(x:UOp|int) -> str:
-      if isinstance(x, int): return str(x)
-      self.args.append(x)
-      return f"{{{len(self.args)-1}}}"
-    line = f"__esp32s3_{name}({', '.join(map(text, args))});"
-    if gate is not _TRUE: line = f"if ({text(gate)}) {line}"
-    # a test of its own: the compiler jumps over all calls that have the same one
-    if unless is not None: line = f"if (!({text(unless)})) {line}"
-    self.lines.append(line)
-    self.ops += ops
-  def done(self) -> UOp: return _ncall("\n".join(self.lines), *self.args, ops=self.ops)
 
 class Lanes(Calls):
   """Lowers integer expressions to PIE calls for consecutive steps of an axis: 16 of them have int8 vectors, 8 have int16 vectors. Every value is a
