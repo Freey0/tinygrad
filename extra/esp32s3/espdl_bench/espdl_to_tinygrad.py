@@ -9,6 +9,7 @@ import math, pathlib, struct
 from dataclasses import dataclass, field
 from typing import Any
 import numpy as np
+from collections import Counter
 from tinygrad import Tensor, dtypes, nn
 from tinygrad.dtype import _from_np_dtype
 
@@ -120,6 +121,7 @@ def _filters(w:Value, groups:int) -> np.ndarray:
     out.append(part.reshape(h, wd, c, k) if k == lanes or groups > 1 else part.reshape(k, h, wd, c).transpose(1, 2, 3, 0))
   return np.concatenate(out, 3).transpose(3, 2, 0, 1)  # OIHW
 
+VIEWS = ("Reshape", "Transpose", "Slice", "Split", "Concat", "Flatten", "Squeeze", "Unsqueeze", "Resize", "StreamingCache")
 class Graph:
   """Call it with the inputs by name, it returns the outputs by name. A streaming model also keeps something for its next run: that is in `states`,
   zeros at first, and comes in with the inputs and leaves with the outputs."""
@@ -132,12 +134,15 @@ class Graph:
       self.states[n.name + ".state"] = Value(n.name + ".state", dims, x.dt, x.exps)
 
   def __call__(self, inputs:dict[str, Tensor]) -> dict[str, Tensor]:
-    vals = dict(inputs)
+    # the slices of a value are different parts of it, that is like one reader
+    vals, readers = dict(inputs), Counter(i for i, _ in {(i, n.op if n.op == "Slice" else n.name) for n in self.m.nodes for i in n.inputs})
     for n in self.m.nodes:
       if (fxn:=getattr(self, "op_" + n.op, None)) is None: raise NotImplementedError(f"ESP-DL operator {n.op}")
       # an input that is not computed here is a constant, the operator gets its name
       ret = fxn(n, *[vals.get(i, i) for i in n.inputs], *([vals[n.name + ".state"]] if n.name + ".state" in self.states else []))
-      vals.update(zip([*n.outputs, n.name + ".state"], ret if isinstance(ret, list) else [ret]))
+      # what more than one operator reads is stored
+      vals.update((o, r.contiguous() if readers[o] > 1 and n.op not in VIEWS else r)
+                  for o, r in zip([*n.outputs, n.name + ".state"], ret if isinstance(ret, list) else [ret]))
     for o in [*self.m.outputs, *self.states.values()]: assert vals[o.name].shape == o.dims, f"{o.name}: {vals[o.name].shape} is not {o.dims}"
     return {o.name: vals[o.name] for o in [*self.m.outputs, *self.states.values()]}
 
@@ -190,7 +195,7 @@ class Graph:
       y, full, parts = y.reshape(-1, k*c), c - c % lanes, []
       if full: parts.append(y[:, :k*full].reshape(-1, full//lanes, k, lanes).permute(0, 2, 1, 3).reshape(-1, k, full))
       if c > full: parts.append(y[:, k*full:].reshape(-1, c - full, k).transpose(1, 2))
-      y = parts[0].cat(*parts[1:], dim=2).reshape(*batch, k, c)
+      y = parts[0].cat(*parts[1:], dim=2).reshape(*batch, k, c).contiguous()
     acc = dtypes.int32 if self.m.values[n.inputs[0]].dims[-1] << (8*(x.dtype.itemsize + y.dtype.itemsize) - 2) < 2**31 else dtypes.int64
     return self.rescale(n, x.cast(dtypes.int32).dot(y, dtype=acc), self.exp(n.inputs[0]) + self.exp(n.inputs[1]))
   def op_Mul(self, n:Node, a:Tensor|str, b:Tensor|str) -> Tensor:
@@ -214,7 +219,7 @@ class Graph:
   def op_RequantizeLinear(self, n:Node, x:Tensor, *_) -> Tensor:
     src, dst = self.m.values[n.inputs[0]], self.m.values[n.outputs[0]]
     if dst.dt == FLOAT: return x.float() * 2.0**src.exp
-    if src.dt != FLOAT: return self.rescale(n, x.cast(dtypes.int32), src.exp)
+    if src.dt != FLOAT: y = self.rescale(n, x.cast(dtypes.int32), src.exp); return y.contiguous() if y.dtype.itemsize < x.dtype.itemsize else y
     lim = 1 << (dst.bits - 1)
     return (x * 2.0**-dst.exp + 0.5).floor().clamp(-lim, lim - 1).cast(_from_np_dtype(np.dtype(NP_DTYPE[dst.dt])))
   op_QuantizeLinear = op_DequantizeLinear = op_RequantizeLinear
@@ -300,9 +305,9 @@ class Graph:
   def op_MaxPool(self, n:Node, x:Tensor) -> Tensor:
     self.moves(n, n.inputs[:1])
     a, (top, left, bottom, right) = n.attrs, n.attrs["pads"]
-    y = x.permute(0, 3, 1, 2).max_pool2d(tuple(a["kernel_shape"]), a["strides"], a["dilations"], (left, right, top, bottom))
+    y = x.contiguous().permute(0, 3, 1, 2).max_pool2d(tuple(a["kernel_shape"]), a["strides"], a["dilations"], (left, right, top, bottom))
     assert isinstance(y, Tensor)
-    return y.permute(0, 2, 3, 1)
+    return y.permute(0, 2, 3, 1).contiguous()
 
   # *** movement ***
 
@@ -310,7 +315,7 @@ class Graph:
     (_, h, w, c), (sb, sc, sh, sw) = x.shape, self.ints(scales)
     assert sb == sc == 1 and n.attrs["mode"] == "nearest"
     if self.exp(n.inputs[0]) != self.exp(n.outputs[0]): x = self.rescale(n, x.cast(dtypes.int32), self.exp(n.inputs[0]))
-    return x.reshape(1, h, 1, w, 1, c).expand(1, h, sh, w, sw, c).reshape(1, h*sh, w*sw, c)
+    return x.contiguous().reshape(1, h, 1, w, 1, c).expand(1, h, sh, w, sw, c).reshape(1, h*sh, w*sw, c)
   def op_InsertZeros(self, n:Node, x:Tensor) -> Tensor:
     self.moves(n, n.inputs[:1])
     (_, h, w, c), (sh, sw), (oh, ow) = x.shape, n.attrs["stride"], n.attrs["output_padding"]
@@ -336,7 +341,8 @@ class Graph:
     return x.reshape(math.prod(x.shape[:n.attrs["axis"]]), -1)
   def op_Transpose(self, n:Node, x:Tensor) -> Tensor:
     self.moves(n, n.inputs[:1])
-    return x.permute(*[i % x.ndim for i in n.attrs["perm"]])
+    y = x.permute(*(perm:=tuple(i % x.ndim for i in n.attrs["perm"])))
+    return y.contiguous() if perm == (0, 2, 3, 1) else y  # to the order that a convolution reads
   def op_Slice(self, n:Node, x:Tensor, starts:str, ends:str, axes:str, steps:str) -> Tensor:
     self.moves(n, n.inputs[:1])
     idx = [slice(None)] * x.ndim

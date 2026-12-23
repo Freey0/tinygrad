@@ -90,9 +90,7 @@ def count_uses(tsink:UOp) -> dict[UOp, UOp]:
   stages: dict[UOp, UOp] = {}
   for x in reversed(tsink.toposort()):
     if (use:=uses[x]) is SENTINEL and is_storage(x) and not x.is_virtual:
-      keep = x.op in GroupOp.Elementwise and (dev:=x.device or tsink.device) is not None and \
-        any(ren.slow_to_repeat(x) for d in to_tuple(dev) for ren in Device.get_class(d).renderers[:1])
-      stages.setdefault(x, x.stage(arg=StageOpts(device=x.device or tsink.device, removable=not keep)))
+      stages.setdefault(x, x.stage(arg=StageOpts(device=x.device or tsink.device, removable=True)))
     # A kernel, a movement op, or a REDUCE are all distinct uses. If a uop receives >1 distinct use, it gets staged.
     # A concat is not a use of its own, so its parts are staged too.
     if x in stages and x.op is not Ops.PERMUTE or kernel_boundary(x) or x.op is Ops.CALL or \
@@ -224,59 +222,6 @@ pm_fuse_lookup = PatternMatcher([
   (UPat(Ops.STORE, src=(UPat(Ops.INDEX), UPat.var("x")), name="t"), fuse_lookup),
 ])
 
-def stage_reads(ctx:dict[UOp, tuple], st:UOp) -> tuple[list[UOp], list[dict[UOp, tuple[int, int, int]]]]:
-  # the reduced axes in the value of a STAGE, and for every buffer it reads the dimension, the largest and the smallest stride of the axes.
-  # A STAGE without REDUCE is likely to be removed, so this looks through it
-  if (ret:=ctx.get(st)) is not None: return ret
-  uops = st.src[0].toposort(gate=lambda u: u.op is not Ops.STAGE and not kernel_boundary(u))
-  reduced = [r for u in uops if u.op is Ops.REDUCE for r in u.src[1:] if r.op is Ops.RANGE]
-  rngs, reads = [r for r in st.src[1:] if r.op is Ops.RANGE] + reduced, []
-  for ind in uops:
-    if ind.op is not Ops.INDEX: continue
-    through:list[dict] = [{}]
-    if (src:=ind.src[0]).op is Ops.STAGE and src.arg is not None and src.arg.removable and not (inner:=stage_reads(ctx, src))[0]: through = inner[1]
-    terms = [(i, *t.pop_const(Ops.MUL)) for i,s in enumerate(ind.src[1:]) for t in s.get_idx().split_uop(Ops.ADD)]
-    for at in through:
-      read: dict[UOp, tuple[int, int, int]] = {}
-      for i,t,c in terms:
-        if at and src.src[1+i] not in at: continue
-        dim, most, least = at[src.src[1+i]] if at else (i, 1, 1)
-        for r in rngs:
-          if r not in t.ranges: continue
-          d, x, y = read.get(r, (dim, 0, sys.maxsize))
-          if d == dim: read[r] = (d, max(x, abs(int(c))*most), min(y, abs(int(c))*least))
-      if read not in reads: reads.append(read)
-  return ctx.setdefault(st, (reduced, reads))
-
-def stage_in_read_order(ctx:dict[UOp, tuple], ind:UOp, st:UOp, x:UOp) -> UOp|None:
-  # a removable STAGE is not visible outside, so its axes get the order they have in what it reads
-  if st.arg is None or not st.arg.removable: return None
-  rngs, reads = [r for r in st.src[1:] if r.op is Ops.RANGE], []
-  reduced, positions = stage_reads(ctx, st)
-  for pos in positions:
-    # a sum of products replaces one axis with another: the output channels of a convolution take the place of the input channels.
-    # Those are the reduced axis that does not overlap with others, a window does
-    def overlap(r:UOp, q:UOp) -> bool:
-      return pos[q][0] == pos[r][0] and pos[q][1] <= pos[r][1]*int(r.vmax) and pos[r][1] <= pos[q][1]*int(q.vmax)
-    new, free = [r for r in rngs if r not in pos], [r for r in reduced if r in pos and not any(q in pos and overlap(r, q) for q in rngs)]
-    place = {**pos, new[0]: pos[free[0]]} if len(new) == 1 and len(free) == 1 else pos
-    reads.append(sorted([r for r in rngs if r in place], key=lambda r: (place[r][0], -place[r][1])))
-  if not (orders:=[o for o in reads if len(o) == len(rngs) > 0]): return None
-  order = orders[0]
-  if any(read != [r for r in order if r in read] for read in reads):
-    # the reads do not agree: the axis that most of them read consecutively is innermost
-    inner = {o[-1]: sum(pos[o[-1]][2] == 1 for pos in positions if o[-1] in pos) for o in orders}
-    if list(inner.values()).count(max(inner.values())) != 1: return None
-    order = next(o for o in orders if inner[o[-1]] == max(inner.values()))
-  if order == rngs: return None
-  it = iter(order)
-  perm = [st.src.index(next(it)) if r.op is Ops.RANGE else i for i,r in enumerate(st.src[1:], 1)]
-  return x.stage(*[st.src[i] for i in perm], arg=st.arg).index(*[ind.src[i] for i in perm])
-
-pm_stage_storage = PatternMatcher([
-  (UPat.var("x").stage(name="st", allow_any_len=True).index(name="ind", allow_any_len=True), stage_in_read_order),
-])
-
 pm_simplify_graph = PatternMatcher([
   (UPat.var("x").stage(name="st", allow_any_len=True).index(name="ind", allow_any_len=True), remove_invariant_axes),
   (UPat(Ops.RESHAPE, src=(UPat(GroupOp.Defines, name="x"), UPat(Ops.STACK, src=()))), lambda x: x),
@@ -295,7 +240,6 @@ def get_kernel_graph(tsink:UOp) -> UOp:
 
   reads = Counter(u.src[0].src[1:] for u in tsink.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.STAGE)
   tsink = graph_rewrite(tsink, pm_fuse_lookup, ctx=reads, name="fuse lookups")
-  tsink = graph_rewrite(tsink, pm_stage_storage, ctx={}, name="stage storage")
   tsink = graph_rewrite(tsink, pm_count_buffers, ctx={}, walk=True, name="count buffers")
   tsink = graph_rewrite(tsink, pm_stage_to_store+pm_views+pm_push_ranges, ctx=next(UOp.unique_num), bottom_up=True, name="stage to store")
   tsink = graph_rewrite(tsink, pm_split_kernels, bottom_up=True, name="split kernels")
