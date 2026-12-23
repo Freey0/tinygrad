@@ -325,6 +325,10 @@ def _stride(idx:UOp, r:UOp) -> int|None:
   terms = [t.pop_const(Ops.MUL) for t in idx.split_uop(Ops.ADD) if r in t.ranges]
   return sum(int(c) for _, c in terms) if all(x is r for x, _ in terms) else None
 
+def _split_index(idx:UOp) -> tuple[UOp|None, int]:
+  root, off = (None, idx.val) if idx.op is Ops.CONST else idx.pop_const()
+  return root, int(off)
+
 def _dense_tail(idx:UOp, rngs:Sequence[UOp], blocked:Iterable[UOp]=()) -> tuple[int, int]:
   """rngs[n:] walk size consecutive elements of idx: return (n, size)"""
   n, size = len(rngs), 1
@@ -380,14 +384,14 @@ def _vectors(x:UOp, ks:list[UOp], rows:list[UOp], tile:dict[UOp, UOp]) -> list[V
     at = first | {r: r.const_like(v) for r, v in zip(outer, vals)}
     base, g = [graph_rewrite(u.substitute(at), sym) for u in (idx, gate)]
     if base.divides(vlen) is None: return None
-    root, off = (None, base.val) if base.op is Ops.CONST else base.pop_const()
+    root, off = _split_index(base)
     for o in range(0, size, vlen):
       ptr = _at(buf, base + o)
       # an INDEX is a pointer in a call's args, src[0] of the pad value is its block
       if g is not _TRUE:
         ptr = _ncall("{0} ? (const void*)({1}) : (const void*)({2})", g.load() if g.op is Ops.INDEX else g, ptr, unwrap(pad).src[0],
                      dtype=x.dtype, inline=True)
-      vecs.append(Vec((buf, root, g, pad), (int(off) + o) * x.dtype.itemsize, ptr))
+      vecs.append(Vec((buf, root, g, pad), (off + o) * x.dtype.itemsize, ptr))
   return vecs
 
 def _pads_in_memory(ctx:LayoutCtx, x:UOp) -> UOp:
@@ -488,6 +492,10 @@ class Run(NamedTuple):
   step: int    # bytes of a from one step to the next
   pos: int     # the number of the first step in the whole sum
 
+def _distance(p:UOp, q:UOp) -> int|None:
+  """from one pointer to another one, None if that is not constant"""
+  (root, off), (q_root, q_off) = _split_index(p.src[1]), _split_index(q.src[1])
+  return q_off - off if p.src[0] is q.src[0] and root is q_root else None
 def _and(a:UOp, b:UOp) -> UOp: return graph_rewrite(a & b, sym)
 def _simplify(x:UOp, at:dict[UOp, UOp]) -> UOp: return graph_rewrite(graph_rewrite(x.substitute(at), sym), pm_gate)
 
@@ -586,19 +594,13 @@ class Lanes(Calls):
     return self.once(name, size, load.src[0].index(load.src[1].get_idx()), add, groups=groups, gate=load.src[1].get_valid())
 
   def used(self, size:int=1) -> UOp: return UOp.const(self.n*size, dtypes.int32) if self.count is None else self.count*size
+
   def dot(self, r:UOp, rest:list[UOp], shift:int, steps:int|None, dst:UOp, gate:UOp) -> None:
     """(sum(a*w) + rest) >> shift, saturated: w has the values for consecutive lanes in one vector"""
-    if self.n == 8:
-      if (mul:=_strip(r.src[0])).op is not Ops.MUL or not all(map(self.fits, mul.src)): raise NoLanes("not a dot product of int16")
-      m = {k: u if (u:=_strip(f)).dtype == dtypes.int16 else u.cast(dtypes.int16) for k, f in zip("ab", mul.src)}
-    elif not (m:=next(iter(_INT_DOT.match(r, {})), {})):
-      # a factor is a value in the range of int8, for example a sum that is clamped, but its cast to int8 is gone
-      if r.src[0].op is not Ops.MUL or r.dtype != dtypes.int32: raise NoLanes("not a dot product")
-      m = {k: u.src[0] if u.op is Ops.CAST and u.src[0].dtype == dtypes.int8 else u.cast(dtypes.int8) for k, u in zip("ab", r.src[0].src)}
-      if not all(map(self.fits, r.src[0].src)): raise NoLanes("not a dot product of int8")
-    if m["a"].dtype != self.dt or m["b"].dtype != self.dt: raise NoLanes("not a dot product of int8")
-    if not all(map(_is_const_rng, ks:=list(r.src[1:]))): raise NoLanes("a sum of variable size")
-    prods = [i*j for i in value_bounds(m["a"], {}) for j in value_bounds(m["b"], {})]
+    if (mul:=_strip(r.src[0])).op is not Ops.MUL or not all(map(self.fits, mul.src)) or not all(map(_is_const_rng, ks:=list(r.src[1:]))):
+      raise NoLanes("not a dot product")
+    f0, f1 = [u if (u:=_strip(f)).dtype == self.dt else u.cast(self.dt) for f in mul.src]
+    prods = [i*j for i in value_bounds(f0, {}) for j in value_bounds(f1, {})]
     lo, hi = [sum(int(x) for x in v) + _size(ks)*f(0, *prods) for f, v in ((min, [u.vmin for u in rest]), (max, [u.vmax for u in rest]))]
     # so many steps fit with any values, that is at least 31
     if steps is None: steps = 0 if -(most:=self.limit(r)) <= lo and hi <= most else PIECE_MAX // max(map(abs, prods)) // LANES * LANES
@@ -608,7 +610,7 @@ class Lanes(Calls):
       return u
     rest = [ungated(u) for u in rest]
     if any(u.op is Ops.INDEX and not _implies(gate, u.src[1].get_valid()) for u in rest): raise NoLanes("the addend is not always valid")
-    for a, w in ((m["a"], ungated(m["b"])), (m["b"], ungated(m["a"]))):
+    for a, w in ((f0, ungated(f1)), (f1, ungated(f0))):
       if w.op is not Ops.INDEX or not _implies(gate, w.src[1].get_valid()) or _stride(w.src[1].get_idx(), self.lane) != 1: continue
       own = self.lane in a.ranges
       try: runs = self.runs(a, w, ks, own)
@@ -689,39 +691,33 @@ class Lanes(Calls):
     ks = sorted(ks, key=lambda r: -abs(unwrap(_stride(w_idx, r))))
     # the innermost axis of a row is not split into single steps if a is consecutive there
     inner = ks[-1] if not own and _stride(w_idx, ks[-1]) == self.n else None
-    ret: list[Run] = []
-    key: tuple = ()
-    pos = first = 0
-    def visit(at:dict[UOp, UOp], n:int, k0:UOp|None) -> bool:
-      nonlocal key, pos, first
-      at = at | self.zero
-      if (la:=_load_at(a, at)) is None: return False
-      (gate, buf, idx), by = la, 0 if own else 1
-      if gate.op is not Ops.CONST or gate.val:
-        if inside: gate = _TRUE
-        if k0 is not None:
-          if k0 in gate.ranges or not (by:=_stride(idx, k0) or 0) > 0: return False
-          at, idx = at | {k0: k0.const_like(0)}, graph_rewrite(idx.substitute({k0: k0.const_like(0)}), sym)
-        wi = graph_rewrite(w_idx.substitute(at).substitute(at), sym)
-        if wi.divides(self.n) is None: raise NoLanes("w is not aligned")
-        (root, off), (w_root, w_off) = [(None, int(x.val)) if x.op is Ops.CONST else (x.pop_const()[0], int(x.pop_const()[1])) for x in (idx, wi)]
-        step = int(off) - first
-        if ret and key == (gate, buf, root, w_root, w_off - ret[-1].n*self.n) and \
-           ((step == ret[-1].n*ret[-1].step and (own or by == ret[-1].step)) or (own and ret[-1].n == 1)):
-          ret[-1] = ret[-1]._replace(n=ret[-1].n + n, step=step if own and ret[-1].n == 1 else ret[-1].step)
-        else:
-          ret.append(Run(gate, buf.index(idx), w.src[0].index(wi), n, by, pos))
-          key, first = (gate, buf, root, w_root, w_off), int(off)
-      pos += n
-      return True
+    def steps(at:dict[UOp, UOp], pos:int, k:UOp|None=None) -> Run|None:
+      """the steps of the axis k, or one step. None if a is not in memory, or not consecutive along k"""
+      if (la:=_load_at(a, at:=at | self.zero)) is None: return None
+      (gate, buf, idx), n, by = la, 1 if k is None else _rlen(k), 0 if own else 1
+      if gate.op is Ops.CONST and not gate.val: return Run(gate, a, w, n, by, pos)
+      if inside: gate = _TRUE
+      if k is not None:
+        if k in gate.ranges or not (by:=_stride(idx, k) or 0) > 0: return None
+        at, idx = at | {k: k.const_like(0)}, graph_rewrite(idx.substitute({k: k.const_like(0)}), sym)
+      if (wi:=graph_rewrite(w_idx.substitute(at).substitute(at), sym)).divides(self.n) is None: raise NoLanes("w is not aligned")
+      return Run(gate, buf.index(idx), w.src[0].index(wi), n, by, pos)
+    ret, pos = list[Run](), 0
     for vals in itertools.product(*(range(_rlen(r)) for r in (ks if inner is None else ks[:-1]))):
       at = {r: r.const_like(v) for r, v in zip(ks, vals)}
-      if inner is None: ok = visit(at, 1, None)
-      elif not (ok:=visit(at, _rlen(inner), inner)) and _rlen(inner) % 8 == 0:
+      new = [steps(at if inner is None else at | {inner: inner}, pos, inner)]
+      if new[0] is None and inner is not None and _rlen(inner) % 8 == 0:
         # e.g. a concat along this axis: groups of 8 come from one of the buffers
         k0 = inner.replace(src=(inner.src[0].const_like(8),))
-        ok = all(visit(at | {inner: k0 + v}, 8, k0) for v in range(0, _rlen(inner), 8))
-      if not ok: raise NoLanes("a is not in memory")
+        new = [steps(at | {inner: k0 + v}, pos + v, k0) for v in range(0, _rlen(inner), 8)]
+      for x in new:
+        if x is None: raise NoLanes("a is not in memory")
+        pos += x.n
+        if x.gate.op is Ops.CONST and not x.gate.val: continue
+        last = ret[-1] if ret and ret[-1].gate is x.gate and _distance(ret[-1].w, x.w) == ret[-1].n*self.n else None
+        if last is not None and (by:=_distance(last.a, x.a)) is not None and own and last.n == 1: ret[-1] = last._replace(n=2, step=by)
+        elif last is not None and by == last.n*last.step and (own or x.step == last.step): ret[-1] = last._replace(n=last.n + x.n)
+        else: ret.append(x)
     return ret
 
 # ***** which instruction calculates a vector: vec(u) stands for the values of u for consecutive lanes, saturated. Every rule replaces it by an
