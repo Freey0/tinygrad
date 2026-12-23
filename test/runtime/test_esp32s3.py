@@ -249,7 +249,7 @@ class TestESP32S3(unittest.TestCase):
     from tinygrad.codegen.opt.search import get_kernel_actions
     with Context(DEV="NULL:ESP32S3"):
       ren = Device["NULL"].renderer
-      k = Scheduler((E(32, 32).matmul(E(32, 32), dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8).schedule_linear().src[0].body, ren)
+      k = Scheduler((E(8, 16).matmul(E(16, 32), dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8).schedule_linear().src[0].body, ren)
       srcs = [to_program(x.get_optimized_ast(), ren).src[2].arg for x in (ren.optimize(k), *get_kernel_actions(k).values())]
       k = Scheduler(E(64, 256).matmul(E(64, 256).T, dtype=dtypes.int32).schedule_linear().src[0].body, ren)
       cores = [to_program(x.get_optimized_ast(), ren).src[2].arg for x in (ren.optimize(k), *get_kernel_actions(k).values())]

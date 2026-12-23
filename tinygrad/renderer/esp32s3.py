@@ -11,7 +11,7 @@ from tinygrad.uop.ops import AxisType, GroupOp, Ops, PatternMatcher, UOp, UPat, 
 from tinygrad.uop.symbolic import invalid_gate, sym, uop_given_valid
 
 # ESP32-S3 Xtensa LX7 + 128-bit PIE SIMD hardware parameters
-SIMD_BYTES, DCACHE_BYTES, TURN_MAX, MULTICORE_MIN_WORK = 16, 32768, 4096, 65536
+SIMD_BYTES, DCACHE_BYTES, TURN_MAX, MULTICORE_MIN_WORK = 16, 32768, 4096, 8192
 
 # ***** the C helpers. A call takes the definitions of the helpers in it along *****
 
@@ -840,25 +840,13 @@ def _lower_pie(sink:UOp) -> UOp|None:
 # ***** Scheduler policy (owned by ESP32S3Renderer, zero leakage into core heuristic.py) *****
 
 def _apply_multicore(k):
-  if (nc:=k.ren.global_max[0]) <= 1: return k
-  if prod(s for s in k.full_shape if isinstance(s, int)) < MULTICORE_MIN_WORK: return k
-  if not k.ast.src or not all(s.op is Ops.END for s in k.ast.src): return k
-  ends = [s.src[1:] for s in k.ast.src]
-  shared = [i for i in k.upcastable_dims() if all(k.rngs[i] in e for e in ends)]
-  even = [i for i in shared if k.full_shape[i] % nc == 0]
-  if even:
-    axis = min(even, key=lambda i: (any(k.rngs[i] in b.src[1].ranges and not any(k.rngs[j] in b.src[1].ranges for j in even if j != i)
-                                        for b in k.bufs[1:]), i))
+  """the cores share the outermost loop, but not one with 3 steps: one core would do 2 of them. It takes 20 us to start the second core"""
+  axis = next((i for i in k.upcastable_dims() if k.full_shape[i] not in (1, 3) and all(k.rngs[i] in s.src[1:] for s in k.ast.src)), None)
+  if (nc:=k.ren.global_max[0]) == 1 or axis is None or prod(s for s in k.full_shape if isinstance(s, int)) < MULTICORE_MIN_WORK: return k
+  try:
+    if k.full_shape[axis] % nc: k.apply_opt(Opt(OptOps.PADTO, axis, nc))
     k.apply_opt(Opt(OptOps.SPLIT, axis, (nc, AxisType.GLOBAL, True)))
-  elif (odd:=[i for i in shared if k.full_shape[i] >= 3]):
-    # Pad the largest shared odd outer axis up to a multiple of nc so odd shapes still split across both cores
-    axis = max(odd, key=lambda i: (k.full_shape[i], -i))
-    tk = k.copy()
-    try:
-      tk.apply_opt(Opt(OptOps.PADTO, axis, nc))
-      tk.apply_opt(Opt(OptOps.SPLIT, axis, (nc, AxisType.GLOBAL, True)))
-      return tk
-    except KernelOptError: pass
+  except KernelOptError: pass
   return k
 
 def _nbytes(x:UOp) -> int: return x.src[0].max_numel() * x.src[0].dtype.itemsize
