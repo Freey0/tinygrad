@@ -11,8 +11,8 @@ from tinygrad.codegen.simplify import pm_flatten_range, pm_split_ranges
 from tinygrad.device import Buffer
 from tinygrad.dtype import DType, _to_np_dtype, dtypes
 from tinygrad.helpers import partition, prod, round_up, unwrap
-from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_MAX, LANES, PIECE_MAX, _is_const_rng, _rlen, _strip, fits_lanes, lane_axes, \
-                                      lane_count, pm_lane_exact, pm_lane_store, pm_narrow_gate, split_lane, value_bounds
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_BITS, LANE_MAX, LANES, PIECE_MAX, _cval, _is_const_rng, _rlen, _strip, fits_lanes, \
+                                      lane_axes, lane_count, pm_lane_exact, pm_lane_store, pm_narrow_gate, split_lane, value_bounds
 from tinygrad.tensor import Tensor
 from tinygrad.uop.ops import Ops, UOp, graph_rewrite
 from tinygrad.uop.symbolic import sym
@@ -194,7 +194,10 @@ def _fitting_steps(shr:UOp, const:ConstData, known:dict[UOp, tuple[int, int]], l
   neg, pos = [np.cumsum(np.concatenate([f(b, 0), x], axis=1), axis=1) for f, x in ((np.minimum, prods.min(axis=0)), (np.maximum, prods.max(axis=0)))]
   # for int16 the lanes have 40 bits, but an int32 sum wraps around before
   if lanes == 8: return 0 if max(-neg.min(), pos.max()) <= min((1 << 39) - 1, int(shr.dtype.max)) else None
-  if -neg.min() <= LANE_MAX and pos.max() <= LANE_MAX: return 0
+  # a sum that reaches the limit of its lane stays there. If the steps after that cannot bring it back into the range of int8, the result is the same
+  back = LANE_MAX - (127 << (_cval(shr.src[1]) or LANE_BITS))
+  if np.abs(b).max() <= LANE_MAX and not ((pos > LANE_MAX) & (neg - neg[:, -1:] > back)).any() and \
+     not ((-neg > LANE_MAX) & (pos[:, -1:] - pos >= back)).any(): return 0
   total = neg.shape[1] - 1
   for parts in range(2, 17):
     n = round_up(-(-total // parts), 16 if total % 16 == 0 else 1)

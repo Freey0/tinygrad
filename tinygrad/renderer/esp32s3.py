@@ -332,8 +332,9 @@ LANE_MAX = (1 << LANE_BITS-1) - 1
 PIECE_MAX = LANE_MAX - (1 << LOW_BITS) + 1  # the rest of the pieces before is in the lanes too
 
 def fits_lanes(acc:UOp, steps:int=0) -> UOp:
-  """The identity, with a statement from who knows the constants, like the exporter: no partial sum of acc leaves LANE_BITS. With steps: this is so
-  for every piece of that many steps, counted in the order in which the constant factor has them in memory, and without what is added to the sum"""
+  """The identity, with a statement from who knows the constants, like the exporter: lanes of LANE_BITS are enough for acc, as they saturate at every
+  step, if acc is shifted and saturated to int8 afterwards. With steps: no partial sum leaves them in any piece of that many steps, without what is
+  added to the sum. The steps are counted in the order in which the constant factor has them in memory"""
   return UOp.native(("fits", steps), dtype=acc.dtype, read_only=True).call(acc)
 pm_forget_fits = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="how"), UPat.var("acc"))), lambda how,acc: acc if how.arg.code[0] == "fits" else None)])
@@ -461,9 +462,11 @@ class Lanes(Calls):
       raise NoLanes("not a dot product")
     f0, f1 = [u if (u:=_strip(f)).dtype == self.dt else u.cast(self.dt) for f in mul.src]
     prods = [i*j for i in value_bounds(f0, {}) for j in value_bounds(f1, {})]
-    lo, hi = [sum(int(x) for x in v) + _size(ks)*f(0, *prods) for f, v in ((min, [u.vmin for u in rest]), (max, [u.vmax for u in rest]))]
+    one, add, most = max(1, *map(abs, prods)), sum(max(abs(int(u.vmin)), abs(int(u.vmax))) for u in rest), self.limit(r)
+    # see fits_lanes: after a sum has reached its limit, so little is left that it does not come back
+    if self.n == LANES and add <= most: most = max(most, 2*LANE_MAX - (127 << shift))
     # so many steps fit with any values, that is at least 31
-    if steps is None: steps = 0 if -(most:=self.limit(r)) <= lo and hi <= most else max(PIECE_MAX // max(map(abs, prods)) // LANES, 1) * LANES
+    if steps is None: steps = 0 if _size(ks)*one + add <= most else max(PIECE_MAX // one // LANES, 1) * LANES
     if steps and (self.n == 8 or not 6 <= shift <= 18 or _size(ks) > 64*steps): raise NoLanes("the sum can leave the lanes")
     def ungated(u:UOp) -> UOp:
       while u.op is Ops.WHERE and _implies(gate, u.src[0]): u = u.src[1]
