@@ -121,9 +121,9 @@ static int uart_read_bytes(int port, void *buf, uint32_t n, int ticks) {
   if (got) { idle = 0; last = esp_timer_get_time(); }
   else if (++idle > 10) {
     if (esp_timer_get_time() - last > 600000000) __asm__ volatile("movi a2, 1\n movi a3, 0\n simcall" ::: "a2", "a3");  /* its process was killed */
-    /* the interrupt stays masked until waiti: taken before it, nothing would end the sleep. on a busy host the time can be over before
-       the timer is set, which then waits for ccount to wrap around: no sleep in that case */
-    __asm__ volatile("rsil %0, 15\n wsr.ccompare2 %1\n wsr.intenable %2\n rsr.ccount %0\n sub %0, %1, %0\n bltz %0, 1f\n waiti 0\n1: rsil %0, 0"
+    /* the interrupt stays masked until waiti: taken before it, nothing would end the sleep. on a busy host the time can be over when
+       the timer is set, or just then. It would wait for ccount to wrap around, 107 s: no sleep in that case */
+    __asm__ volatile("rsil %0, 15\n wsr.ccompare2 %1\n wsr.intenable %2\n rsr.ccount %0\n sub %0, %1, %0\n blti %0, 1, 1f\n waiti 0\n1: rsil %0, 0"
                      : "=&r"(old) : "r"(ccount() + 12000), "r"(1 << 16));
   }
   return got;
