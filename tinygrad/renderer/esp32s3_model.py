@@ -11,7 +11,7 @@ from tinygrad.codegen import simplify_axes
 from tinygrad.codegen.simplify import pm_flatten_range
 from tinygrad.device import Buffer
 from tinygrad.dtype import DType, _to_np_dtype, dtypes
-from tinygrad.helpers import partition, prod, unwrap
+from tinygrad.helpers import ceildiv, partition, prod, unwrap
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_BITS, LANE_MAX, LANES, PIECE_MAX, _cval, _is_const_rng, _rlen, _strip, fits_lanes, \
                                       index_step, lane_axes, lane_count, pm_lane_store, pm_narrow_gate, split_lane, value_bounds
 from tinygrad.tensor import Tensor
@@ -62,13 +62,6 @@ def _resized(load:UOp, idx:UOp, size:int, dtype:DType|None=None) -> UOp:
   p = load.src[0]
   return p.replace(src=(p.src[0].const_like(size), *p.src[1:]), arg=replace(p.arg, dtype=dtype or p.dtype)).index(idx)
 
-Part = tuple[UOp, Callable[[Any], Any], int]  # an axis, what is taken of it, and how many steps that has
-def _position(parts:list[Part], at:dict[UOp, Any]) -> Any:
-  """where a value is in a layout, the outermost part first: for the axes as UOps, or for arrays with their steps"""
-  ret: Any = 0
-  for r, f, size in parts: ret = ret * size + f(at[r])
-  return ret
-
 class Factor(NamedTuple):
   f: UOp
   ks: Sequence[UOp]  # the axes of the sum
@@ -85,18 +78,22 @@ def _factors(body:UOp) -> list[Factor]:
   ret += [Factor(u, (), u, 1) for u in _loads(body) if len(u.src[1].get_idx().ranges) == 1]
   return [x for i, x in enumerate(ret) if all(map(_is_const_rng, x.f.ranges)) and x.f not in [y.f for y in ret[:i]]]
 
-def _layout(x:Factor, lane:UOp|None, n:int, lo:int=0, hi:int|None=None) -> list[Part]:
-  """The order in which a factor is read consecutively: first the axes that are loops around the sum, as they are, then those of the sum, in the order
-  that the other factor has in memory. With n the values for n steps of the lane are next to each other. Only the steps from lo to hi are read"""
+def _layout(x:Factor, lane:UOp|None, n:int, lo:int=0, hi:int|None=None) -> tuple[UOp, int]:
+  """Where a value is if the factor is read consecutively, and how many values there are. First come the axes that are loops around the sum, as they
+  are, then those of the sum, in the order that the other factor has in memory. With n the values for n steps of the lane are next to each other.
+  Only the steps from lo to hi are read"""
   idxs = [[u.src[1].get_idx() for u in v.toposort() if u.op is Ops.INDEX] for v in (x.f, x.other)]
   # 0 is outermost: it is an axis that decides which of two buffers is read, like in a concat
   def ordered(axes:Iterable[UOp], idxs:list[UOp]) -> list[UOp]:
     return sorted(axes, key=lambda r: (-(max([abs(index_step(i, r) or 0) for i in idxs], default=0) or sys.maxsize), r.arg))
-  def whole(r:UOp) -> Part: return (r, lambda at: at - lo, hi - lo) if r is lane and hi is not None else (r, lambda at: at, _rlen(r))
-  outer = [whole(r) for r in ordered(x.f.ranges, idxs[0]) if r not in x.ks and (r is not lane or not n)]
+  def whole(r:UOp) -> tuple[UOp, int]: return (r - lo, hi - lo) if r is lane and hi is not None else (r, _rlen(r))
+  # the outermost part first, each with its number of steps
+  parts = [whole(r) for r in ordered(x.f.ranges, idxs[0]) if r not in x.ks and (r is not lane or not n)]
   inner = [whole(r) for r in ordered(x.f.ranges, idxs[1]) if r in x.ks]
-  if not n or lane is None: return outer + inner
-  return [*outer, (lane, lambda at: at // n - lo // n, -(-whole(lane)[2] // n)), *inner, (lane, lambda at: at % n, n)]
+  parts += inner if not n or lane is None else [(lane // n - lo // n, ceildiv(whole(lane)[1], n)), *inner, (lane % n, n)]
+  pos = UOp.const(0, dtypes.weakint)
+  for u, size in parts: pos = pos * size + u
+  return pos, prod(size for _, size in parts)
 
 PACK_READS = 8  # storing a factor is worth it if every value is read more often than this
 
@@ -115,22 +112,21 @@ def lay_out(ren:ESP32S3Renderer, bounds:dict[Buffer, tuple[int, int]], c:UOp, co
         if len(_loads(body, slot)) != 1 or (reads:=_reads(x.f, axes)) is None: continue
         # every value is read once
         if not np.array_equal(np.sort(idx:=reads[0][reads[1]]), np.arange(old.size)): continue
-        steps = dict(zip(axes, np.nonzero(reads[1])))
-        lo, hi = (int(steps[lane].min()), int(steps[lane].max()) + 1) if lane in steps else (0, None)
+        lo, hi = 0, None
+        if lane in axes: lo, hi = int((at:=np.nonzero(reads[1])[axes.index(lane)]).min()), int(at.max()) + 1
         if n and lo % n != 0: continue
-        parts = _layout(x, lane, n, lo, hi)
+        pos, size = _layout(x, lane, n, lo, hi)
         # int8 weights of int16 data are stored as int16
-        size, dt = prod(size for _, _, size in parts), dtypes.int16 if n == 8 and x.f.dtype == dtypes.int8 and x.ks else x.f.dtype
-        new = _resized(x.f, graph_rewrite(_position(parts, {r: r for r in axes}).valid(x.f.src[1].get_valid()), sym), size, dt)
+        dt = dtypes.int16 if n == 8 and x.f.dtype == dtypes.int8 and x.ks else x.f.dtype
+        new = _resized(x.f, graph_rewrite(pos.valid(x.f.src[1].get_valid()), sym), size, dt)
         if new is x.f: continue
         data[slot], moved[x.f] = (values:=np.zeros(size, _to_np_dtype(dt))), new
-        values[_position(parts, steps)] = old[idx]
+        values[unwrap(_reads(new, axes))[0][reads[1]]] = old[idx]
       # if the whole kernel is one store of vectors, none of its values is read alone
       elif pm is pm_lane_store and n == LANES and x.f.dtype == dtypes.int8 and x.reads >= PACK_READS and set(x.ks) & set(axes):
         if any(u.op is Ops.REDUCE for u in x.f.toposort()) or all(const(u.arg.slot) is not None for u in params): continue
-        parts = _layout(x, lane, n)
-        size, pos = prod(size for _, _, size in parts), graph_rewrite(_position(parts, {r: r for r in axes}), sym)
-        if x.f.op is Ops.INDEX and x.f.src[1] is pos: continue
+        pos, size = _layout(x, lane, n)
+        if x.f.op is Ops.INDEX and x.f.src[1] is (pos:=graph_rewrite(pos, sym)): continue
         p = params[0].replace(src=(params[0].src[0].const_like(size), *params[0].src[1:]), arg=replace(params[0].arg, dtype=dtypes.int8))
         moved[x.f], data[len(args)] = p.replace(arg=replace(p.arg, slot=len(args))).index(pos), None
         value = x.f.substitute({u: u.replace(arg=replace(u.arg, slot=i+1)) for i, u in enumerate(params)}, walk=True)
