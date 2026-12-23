@@ -148,6 +148,7 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | the pieces of a sum that leaves the lanes keep one int8 vector each instead of int16 sums, and are as long as the weights allow | **3.4** | **44.0** | **66.1** | **533.0** | 23 |
 | a float that is looked up by a small integer is looked up again instead of stored (softmax) | **3.4** | **44.0** | **66.1** | **531.2** | 23 |
 | a kernel without a sum writes its output in the order of memory, also if it has no vector code | **3.4** | **44.0** | **66.1** | **531.3** | 23 |
+| tables of int8 values in int16 kernels, and int16 values that become int8, have vector code | **3.4** | **44.0** | **66.1** | **531.3** | 23 |
 
 ## tinygrad after these steps, one core, BEAM=0 (2026-12-23)
 
@@ -175,6 +176,6 @@ The fastest of 5 runs after the first, of 2 for the models that a later step cha
 | coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 2450.2 | 0.56x | 4.18 / 5.08 | same |
 | coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 2450.2 | 0.55x | 4.18 / 5.08 | same |
 | coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 2883.7 | 0.58x | 6.02 / 7.56 | same |
-| yolo26n_512_s8_s3 | 2336.6 | 1519.0 | 0.65x | 5.58 / 6.35 | same |
-| yolo26n_640_s8_s3 | 3777.2 | 2446.1 | 0.65x | 7.06 / 8.34 | same |
+| yolo26n_512_s8_s3 | 2336.6 | 1501.7 | 0.64x | 5.58 / 6.35 | same |
+| yolo26n_640_s8_s3 | 3777.2 | 2418.4 | 0.64x | 7.06 / 8.34 | same |
 | doanet_int16_no_stft_streaming_mf1536 | 358.6 | 241.4 | 0.67x | 4.28 / 4.15 | 138 of 3240 differ, by at most 3 (float) |

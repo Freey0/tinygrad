@@ -265,6 +265,15 @@ class TestESP32S3(unittest.TestCase):
       xt, at, bt, tt = [Tensor(v).realize() for v in (x, a, b, table)]
       np.testing.assert_array_equal((xt.bitcast(dtypes.uint8) < 100).where(at, bt).numpy(), np.where(x.view(np.uint8) < 100, a, b))
       np.testing.assert_array_equal(tt[xt.bitcast(dtypes.uint8)].numpy(), table[x.view(np.uint8)])
+      # an int8 table in a kernel with int16 vectors, and uint8 values that are numbers there
+      ut, small = xt.bitcast(dtypes.uint8).contiguous().realize(), rng.integers(-128, 128, (256,), dtype=np.int8)
+      out = xt.int().lshift(8).cast(dtypes.int16).cat(Tensor(small).realize()[ut].int().lshift(8).cast(dtypes.int16), (ut < 200).where(at, bt), dim=1)
+      u, wide = x.view(np.uint8), x.astype(np.int16)
+      np.testing.assert_array_equal(out.numpy(), np.concatenate([wide * 256, small.astype(np.int16)[u] * 256, np.where(u < 200, a, b)], 1))
+      with Context(DEV="NULL:ESP32S3"):
+        found = E(256)[E(4, 16).bitcast(dtypes.uint8).contiguous()]
+        src = self._render(E(4, 16).int().cat(found.int(), dim=1).lshift(8).cast(dtypes.int16))
+        for name in ("vlutx", "vext", "vextu"): self.assertIn(f" __esp32s3_{name}((", src)
       for c in (-128, -129, -200, 200):
         out = ((xt.int() * c) >> 8).clip(-128, 127).cast(dtypes.int8)
         np.testing.assert_array_equal(out.numpy(), np.clip((x.astype(int) * c) >> 8, -128, 127), err_msg=f"factor {c}")

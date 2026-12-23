@@ -209,15 +209,23 @@ _HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
   _asm("vlut", "void *o, const void *t, const void *a", ["ee.vld.128.ip q0,%2,0", "ee.zero.q q1", "ee.vzip.8 q0,q1",
     *[f"ee.ldxq.32 q{2+i//4},q{i//8},%1,{i%4},{i%8}" for i in range(16)], "ee.vunzip.16 q2,q3", "ee.vunzip.16 q4,q5", "ee.vunzip.8 q2,q4",
     "ee.vst.128.ip q2,%0,0"], '"+r"(o), "+r"(t), "+r"(a)'),
-  # int16 values from a table that has one for every (a + add) >> shift, 8 int8 values as int16, and n int16 values as bytes
+  # the same for 8 int16 values: what is looked up is int8 too
+  _asm("vlutx", "void *o, const void *t, const void *a", ["ee.vld.128.ip q0,%2,0", *[f"ee.ldxq.32 q{2+i//4},q0,%1,{i%4},{i}" for i in range(8)],
+    "ee.vunzip.16 q2,q3", "ee.vunzip.8 q2,q3", "ee.zero.q q1", "ee.vcmp.lt.s8 q3,q2,q1", "ee.vzip.8 q2,q3", "ee.vst.128.ip q2,%0,0"],
+    '"+r"(o), "+r"(t), "+r"(a)'),
+  # int16 values from a table that has one for every (a + add) >> shift, 8 int8 or uint8 values as int16, and n int16 values as bytes
   _helper("vlut", "void *o, const void *t, const void *a, int add, int shift",
     "for (int i = 0; i < 8; i++) ((short*)o)[i] = ((const short*)t)[(((const short*)a)[i] + add) >> shift];", wide=True),
-  _helper("vext", "void *o, const void *a",
+  *[_helper(name, "void *o, const void *a",
     'if (((unsigned)a & 7) == 0)\n'
-    '    __asm__ volatile("ee.vld.l.64.ip q0,%1,0\\nee.zero.q q2\\nee.vcmp.lt.s8 q1,q0,q2\\nee.vzip.8 q0,q1\\nee.vst.128.ip q0,%0,0"\n'
+    f'    __asm__ volatile("ee.vld.l.64.ip q0,%1,0\\n{high}\\nee.vzip.8 q0,q1\\nee.vst.128.ip q0,%0,0"\n'
     '                     : "+r"(o), "+r"(a) : : "memory");\n'
-    '  else for (int i = 0; i < 8; i++) ((short*)o)[i] = ((const signed char*)a)[i];'),
-  _helper("vnarrow", "void *o, const void *v, int n", "for (int i = 0; i < n; i++) ((signed char*)o)[i] = (signed char)((const short*)v)[i];"),
+    f'  else for (int i = 0; i < 8; i++) ((short*)o)[i] = ((const {t} char*)a)[i];')
+    for name, high, t in (("vext", "ee.zero.q q2\\nee.vcmp.lt.s8 q1,q0,q2", "signed"), ("vextu", "ee.zero.q q1", "unsigned"))],
+  _helper("vnarrow", "void *o, const void *v, int n",
+    'if (n == 8 && ((unsigned)o & 7) == 0)\n'
+    '    __asm__ volatile("ee.vld.128.ip q0,%1,0\\nee.vunzip.8 q0,q1\\nee.vst.l.64.ip q0,%0,0" : "+r"(o), "+r"(v) : : "memory");\n'
+    '  else for (int i = 0; i < n; i++) ((signed char*)o)[i] = (signed char)((const short*)v)[i];'),
   # the first n bytes of a vector to any address
   _helper("vput", "void *o, const void *v, int n",
     'if ((((unsigned)o | (unsigned)n) & 7) == 0) {\n'
@@ -229,7 +237,7 @@ _HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
 # what QEMU 9.2.2 needs instead, because two instructions are not like on the chip
 _QEMU: dict[str, list[tuple[str, str]]] = {
   # ee.ldxq.32 loads the word before
-  "vlut": [("ee.vld.128.ip q0,%2,0", "addi.n %1,%1,4\\nee.vld.128.ip q0,%2,0")],
+  **dict.fromkeys(("vlut", "vlutx"), [("ee.vld.128.ip q0,%2,0", "addi.n %1,%1,4\\nee.vld.128.ip q0,%2,0")]),
   # ee.ld.accx.ip does not sign-extend bit 7 of accx_1, nor does wur.accx_1 (0x00ff instead of -1 saturates): what was there is added afterwards
   "qdot": [("ee.ld.accx.ip %[s],0", "ee.zero.accx"), (': "memory"', ': "a14", "a15", "memory"'),
            ("ee.st.accx.ip %[s],8", "rur.accx_0 a14\\nl32i a15,%[s],0\\nadd a14,a14,a15\\ns32i a14,%[s],0\\naddi %[s],%[s],8")]}
@@ -693,7 +701,7 @@ def _vec_load(ctx:Lanes, u:UOp) -> UOp|None:
   if ctx.lane not in idx.ranges: return _ins(f"vdup{ctx.kind}", u) if u.dtype == ctx.dt else None
   if index_step(idx, ctx.lane) != 1: return None
   p = _at(buf, idx.substitute(ctx.zero))
-  if u.dtype.itemsize != ctx.dt.itemsize: return _ins("vext", p) if u.dtype == dtypes.int8 else None
+  if u.dtype.itemsize != ctx.dt.itemsize: return _ins("vext" if u.dtype == dtypes.int8 else "vextu", p)
   return p if p.src[1].divides(ctx.n) is not None else _ins("vget", p, ctx.used(ctx.dt.itemsize))
 
 def _vec_table(ctx:Lanes, buf:UOp, x:UOp) -> UOp|None:
@@ -758,7 +766,8 @@ pm_vec = PatternMatcher([
   # memory
   (_is_vec(op=Ops.INDEX, dtype=(dtypes.int8, dtypes.uint8, dtypes.int16)), _vec_load),
   (_is_vec(UPat.var("buf"), UPat.var("x", dtypes.uint8).cast(), op=Ops.INDEX, dtype=(dtypes.int8, dtypes.uint8)), lambda ctx,u,buf,x:
-   _ins("vlut", ctx.once("vwide", 256, _at(buf, UOp.const(0, dtypes.weakint))), _vec(x)) if ctx.n == LANES and buf.max_numel() == 256 else None),
+   _ins("vlut" if ctx.n == LANES else "vlutx", ctx.once("vwide", 256, _at(buf, UOp.const(0, dtypes.weakint))), _vec(x))
+   if (ctx.n == LANES or u.dtype == dtypes.int8) and buf.max_numel() == 256 else None),
   (_is_vec(UPat.var("buf"), UPat.var("x"), op=Ops.INDEX, dtype=dtypes.int16), lambda ctx,u,buf,x: _vec_table(ctx, buf, x)),
   # the vectors are signed: uint8 values are only copied and selected
   (_is_vec(_A, _B, op=Ops.MAX, dtype=dtypes.sints), lambda ctx,u,a,b: _vec_minmax(ctx, "vmax", a, b)),
