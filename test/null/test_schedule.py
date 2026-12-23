@@ -1397,13 +1397,6 @@ class TestSchedule(unittest.TestCase):
     strides = {t.pop_const(Ops.MUL)[1]:t.pop_const(Ops.MUL)[0].vmax+1 for t in idx.split_uop(Ops.ADD)}
     self.assertEqual((strides[1], strides[8]), (8, 4))
 
-  def test_stage_in_read_order(self):
-    # a padded maxpool of an NHWC conv: the output channels are stored where the input channels were, not outermost
-    x = Tensor.empty(1, 16, 16, 3).permute(0, 3, 1, 2).conv2d(Tensor.empty(8, 3, 3, 3), padding=1)
-    linear, _ = check_schedule(x.max_pool2d((3, 3), 2, 1, 1).permute(0, 2, 3, 1), 2)
-    idx = next(u for u in linear.src[0].body.toposort() if u.op is Ops.STORE).src[0].src[1]
-    self.assertEqual(sorted(t.pop_const(Ops.MUL)[1] for t in idx.split_uop(Ops.ADD) if t.pop_const(Ops.MUL)[0].op is Ops.RANGE)[:2], [1, 8])
-
   def test_stage_dilated(self):
     # the input of a transposed conv is stored as it is, not with the zeros between its values
     x = Tensor.empty(3, 4, 8, 8, dtype=dtypes.int8).sum(0, dtype=dtypes.int8, keepdim=True)

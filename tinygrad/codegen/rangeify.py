@@ -6,7 +6,6 @@ from tinygrad.uop.ops import AxisType, rewrite_group, SENTINEL, StageOpts
 from tinygrad.uop.symbolic import symbolic, invalid_pat
 from tinygrad.uop.spec import type_verify, spec_kernel_graph
 from tinygrad.codegen.simplify import pm_reduce_simplify, reduce_load_collapse
-from tinygrad.device import Device
 from tinygrad.dtype import can_lossless_cast, dtypes
 from tinygrad.helpers import dedup, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
 from tinygrad.codegen.prepare import pm_views

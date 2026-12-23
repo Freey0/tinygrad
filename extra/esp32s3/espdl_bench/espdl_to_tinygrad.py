@@ -2,8 +2,8 @@
 tinygrad.nn where it has them.
 
 The translation only says what the operators mean: the same weights and the same integer arithmetic as ESP-DL (power-of-two scales, round half up,
-NHWC), so the outputs are equal byte for byte, except where a model calculates in float. It is not written to suit a backend: how this gets fast is
-the compiler's work."""
+NHWC), so the outputs are equal byte for byte, except where a model calculates in float. `.contiguous()` says which values are stored between the
+operators, and in which order. All else about speed is the compiler's work."""
 from __future__ import annotations
 import math, pathlib, struct
 from dataclasses import dataclass, field
@@ -182,20 +182,23 @@ class Graph:
     if not dtypes.is_float(x.dtype): raise NotImplementedError("LayerNormalization of integers")
     norm = nn.LayerNorm(self.m.values[n.outputs[0]].dims[n.attrs["axis"]:], n.attrs["epsilon"])
     norm.weight, norm.bias = self.tensor(scale), self.tensor(bias)
-    return norm(x)
+    return norm(x.contiguous())
 
   # *** products and sums ***
 
   def op_MatMul(self, n:Node, x:Tensor, y:Tensor|str) -> Tensor:
+    x = x.contiguous()
     if isinstance(y, str): return self.op_Gemm(n, x, y)
+    *batch, k, c = y.shape
+    lanes = 16 // y.dtype.itemsize
     # ESP-DL multiplies with its convolution: "packed" says that y is laid out like the filters
     if n.attrs.get("input1_layout", "packed") == "packed":
-      *batch, k, c = y.shape
-      lanes = 16 // y.dtype.itemsize
       y, full, parts = y.reshape(-1, k*c), c - c % lanes, []
       if full: parts.append(y[:, :k*full].reshape(-1, full//lanes, k, lanes).permute(0, 2, 1, 3).reshape(-1, k, full))
       if c > full: parts.append(y[:, k*full:].reshape(-1, c - full, k).transpose(1, 2))
-      y = parts[0].cat(*parts[1:], dim=2).reshape(*batch, k, c).contiguous()
+      y = parts[0].cat(*parts[1:], dim=2).reshape(*batch, k, c)
+    # a product reads the rows of x and the columns of y, or 8 or 16 columns at a time if they are shorter than that
+    y = y.transpose(-1, -2).contiguous().transpose(-1, -2) if k >= lanes else y.contiguous()
     acc = dtypes.int32 if self.m.values[n.inputs[0]].dims[-1] << (8*(x.dtype.itemsize + y.dtype.itemsize) - 2) < 2**31 else dtypes.int64
     return self.rescale(n, x.cast(dtypes.int32).dot(y, dtype=acc), self.exp(n.inputs[0]) + self.exp(n.inputs[1]))
   def op_Mul(self, n:Node, a:Tensor|str, b:Tensor|str) -> Tensor:
@@ -249,7 +252,7 @@ class Graph:
       p = t[(wide.max(axis, keepdim=True) - wide).cast(dtypes.uint8)]
     else:
       real = x if dtypes.is_float(x.dtype) else x.float() * 2.0**self.exp(n.inputs[0])
-      p = (real - real.max(axis, keepdim=True)).exp()
+      p = (real - real.max(axis, keepdim=True)).exp().contiguous()
     return p * (1 / p.sum(axis, keepdim=True))
 
   # *** streaming: the last argument is the state, the last result is the next one ***

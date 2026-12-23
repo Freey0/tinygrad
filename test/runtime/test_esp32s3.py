@@ -634,9 +634,10 @@ class TestESP32S3(unittest.TestCase):
       def i8wrap(x:Tensor): return (x.int().permute(0, 3, 1, 2).conv2d(wg) >> 3).cast(dtypes.int8).permute(0, 2, 3, 1)
       # 7) the int8 operations between the convs, 16 values at a time: concat, sum, max pool, table, and a cast that must not wrap
       table = Tensor(rng.integers(-128, 128, 256, dtype=np.int8)).realize()
+      def channels_last(y:Tensor) -> Tensor: return y.permute(0, 2, 3, 1).contiguous().permute(0, 3, 1, 2)  # how a conv reads what is stored
       def i8ops(x:Tensor):
-        a, b = ((x.int().permute(0, 3, 1, 2).conv2d(wg, bias) + 16) >> 5).clip(-128, 127).cast(dtypes.int8).split(16, dim=1)
-        pool = b.max_pool2d((3, 3), 1, 1, 1)
+        a, b = channels_last(((x.int().permute(0, 3, 1, 2).conv2d(wg, bias) + 16) >> 5).clip(-128, 127).cast(dtypes.int8)).split(16, dim=1)
+        pool = channels_last(b.max_pool2d((3, 3), 1, 1, 1))
         both = (a.int() + pool).clip(-128, 127).cast(dtypes.int8)
         return a.cat(table[both.bitcast(dtypes.uint8)], pool, dim=1).permute(0, 2, 3, 1)
       # the vectors are signed: uint8 values above 127 are not compared with them
@@ -646,16 +647,16 @@ class TestESP32S3(unittest.TestCase):
         return pool.cat(y.maximum(200), (x < 0).where(y, 200).cast(dtypes.uint8), dim=3)
       # 8) convs whose input or output is calculated in the same kernel: a scale per channel, one part of a concat, a quantized softmax in a matmul
       def i8fuse(x:Tensor):
-        y = ((x.int().permute(0, 3, 1, 2).conv2d(wg, bias) + 16) >> 5).clip(-128, 127).cast(dtypes.int8)
+        y = channels_last(((x.int().permute(0, 3, 1, 2).conv2d(wg, bias) + 16) >> 5).clip(-128, 127).cast(dtypes.int8))
         z = (((y.int() * sl.int() + 8) >> 4).clip(-128, 127).int().conv2d(wk, bias[:16]) + 64) >> 7
-        u = z.clip(-128, 127).cast(dtypes.int8).relu().cat(y, dim=1).permute(0, 2, 3, 1).reshape(40, 48)
+        u = z.clip(-128, 127).cast(dtypes.int8).relu().cat(y, dim=1).permute(0, 2, 3, 1).reshape(40, 48).contiguous()
         attn = (y.permute(0, 2, 3, 1).reshape(40, 32).float() * 0.05).softmax(1).mul(127).round().clip(-128, 127).cast(dtypes.int8)
         return ((attn.int().T.matmul(u.int()) + 32) >> 6).clip(-128, 127).cast(dtypes.int8)
       # 9) channels that are no multiple of 16: vectors at any address, the last one is written in part, and a concat is cut where its parts start
       odd = [Tensor(rng.integers(-32, 32, s, dtype=np.int8)).realize() for s in ((24, 16, 1, 1), (24, 1, 3, 3), (19, 24, 3, 3), (9, 59, 1, 1))]
       obias = [Tensor(rng.integers(-500, 500, (n,), dtype=np.int32)).realize() for n in (24, 24, 19, 9)]
       def i8odd(x:Tensor):
-        def req(y:Tensor) -> Tensor: return ((y + 32) >> 6).clip(-128, 127).cast(dtypes.int8)
+        def req(y:Tensor) -> Tensor: return channels_last(((y + 32) >> 6).clip(-128, 127).cast(dtypes.int8))
         a = req(x.int().permute(0, 3, 1, 2).conv2d(odd[0], obias[0]))
         b = req(a.int().conv2d(odd[1], obias[1], groups=24, padding=1))
         c = req(b.int().conv2d(odd[2], obias[2], padding=1))
@@ -703,7 +704,7 @@ class TestESP32S3(unittest.TestCase):
       # a concat, a table, and the residual that is used later
       rw = [Tensor(rng.integers(-32, 32, s, dtype=np.int8)).realize() for s in ((48, 16, 1, 1), (48, 1, 3, 3), (16, 48, 1, 1), (32, 32, 3, 3))]
       def i8rows(x:Tensor):
-        def req(y:Tensor, n:int) -> Tensor: return ((y + (1 << (n-1))) >> n).clip(-128, 127).cast(dtypes.int8)
+        def req(y:Tensor, n:int) -> Tensor: return channels_last(((y + (1 << (n-1))) >> n).clip(-128, 127).cast(dtypes.int8))
         a = req(x.int().permute(0, 3, 1, 2).conv2d(rw[0]), 5)
         b = table[req(a.int().conv2d(rw[1], groups=48, padding=1), 6).bitcast(dtypes.uint8)]
         c = req(b.int().conv2d(rw[2]), 6)

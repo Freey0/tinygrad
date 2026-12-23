@@ -128,9 +128,6 @@ class Renderer:
 
   def __init__(self, target:Target): self.target = target
   def __reduce__(self): return self.__class__, (self.target,)
-  # a value that a kernel reads more than once is stored if its calculation reads many buffers or has a sum. Other reasons to store it:
-  @staticmethod
-  def slow_to_repeat(x:UOp) -> bool: return False
   # the kernels of a whole model, linked to their buffers, that will only run with other inputs
   def prepare_model(self, linear:UOp, inputs:Container[UOp]) -> UOp: return linear
   def optimize(self, k): return None

@@ -9,7 +9,7 @@ There are five decisions, each in one place:
 
 | decision | where | made from |
 |---|---|---|
-| 1. which values are stored, and as which type | tinygrad's scheduler, `slow_to_repeat` | the graph |
+| 1. which values are stored, and as which type | tinygrad's scheduler, `.contiguous()` in the model | the graph |
 | 2. which axis has the vectors | `lane_axes`, `split_lane` in `tinygrad/renderer/esp32s3.py` | the order of the output and of both factors in memory |
 | 3. the layout of the weights, and how many products fit in a sum | `lay_out`, `state_bounds` in `tinygrad/renderer/esp32s3_model.py` | the axis of 2, the values of the weights |
 | 4. the order of the loops, tiles, two cores | `_optimize_esp32s3` in the renderer | the axis of 2, the size of the cache |

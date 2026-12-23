@@ -6,7 +6,7 @@ from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.helpers import Target, dedup, getenv, partition, prod, unwrap
 from tinygrad.renderer import Compiler, Renderer
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, pm_narrow_uint
-from tinygrad.uop.ops import AxisType, GroupOp, Ops, PatternMatcher, UOp, UPat, graph_rewrite
+from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, UOp, UPat, graph_rewrite
 from tinygrad.uop.symbolic import invalid_gate, sym, uop_given_valid
 
 # ESP32-S3 Xtensa LX7 + 128-bit PIE SIMD hardware parameters
@@ -987,12 +987,6 @@ class ESP32S3Renderer(ClangRenderer):
     if target.get("aot", 0): self.kernel_typedef = "static __attribute__((noinline)) void"
     self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler()
 
-  @staticmethod
-  def slow_to_repeat(x):
-    # float code takes much longer than a load, and with int8 values from int16 ones a kernel would have half the lanes
-    uops = x.toposort(gate=lambda u: u.op in GroupOp.Elementwise|GroupOp.Movement)
-    return x.dtype == dtypes.int8 and any(s.dtype == dtypes.int16 for u in uops for s in u.src) or \
-      any(u.op in GroupOp.ALU and u.dtype in dtypes.floats and not u.is_virtual for u in uops)
   def prepare_model(self, linear, inputs):
     from tinygrad.renderer.esp32s3_model import prepare_model  # needs numpy
     return prepare_model(self, linear, inputs)
