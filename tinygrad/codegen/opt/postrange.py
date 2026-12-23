@@ -63,7 +63,7 @@ class Scheduler:
 
   def shift_to(self, rng:UOp, amount:int, new_type:AxisType, top:bool=False, input_new_rng:UOp|None=None):
     check(rng.axis_type in split_targets[new_type], f"{new_type} is from {split_targets[new_type]}, not {rng.axis_type}")
-    check(not any(rng in r.src[0].ranges for r in self.rngs), "the size of another loop depends on this one")
+    check(new_type is not AxisType.UPCAST or not any(rng in r.src[0].ranges for r in self.rngs), "all lanes have the same loops")
     if uneven:=(old_sz:=rng.src[0].divides(amount)) is None:
       check(new_type is AxisType.GLOBAL and top and rng.src[0].op is Ops.CONST, f"{amount} can't divide {rng.src[0]} in {self.colored_shape()}")
       old_sz = rng.src[0].const_like(ceildiv(rng.src[0].val, amount))
