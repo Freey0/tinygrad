@@ -34,20 +34,25 @@ def _asm(kind:str, params:str, lines:list[str], outs:str, ins:str="", *args:int|
                  wide=wide, ret=ret, once=once)
 
 # QACC has 16 sums of 20 bits, one for each lane of an int8 vector, or 8 of 40 bits for int16: the names of these helpers end with 16
+def _vec_op(kind:str, n:int, *lines:str, more:Sequence[str]=(), out:int=0, wide:bool=False) -> list[Helper]:
+  """o = op(a, ..) for n vectors in memory, that lines has in q0 to q3. The one with a q before its name takes the first of them from the accumulator
+  instead: the 16 or 8 sums there, shifted right by a and saturated"""
+  def helper(q:str, a:str, load:str) -> Helper:
+    params = ["void *o", a, *[f"const void *{x}" for x in "bcd"[:n-1]], *more]
+    return _asm(q+kind, ", ".join(params), [load, *[f"ee.vld.128.ip q{i},%{i+1},0" for i in range(1, n)], *lines, f"ee.vst.128.ip q{out},%0,0"],
+                "", ", ".join(f'"r"({x.replace("*", "").split()[-1]})' for x in params), wide=wide)
+  return [helper("", "const void *a", "ee.vld.128.ip q0,%1,0"), helper("q", "int a", "ee.srcmb.s8.qacc q0,%1,0")]
+
 def _lane_helpers(wide:bool) -> list[Helper]:
-  size, n1 = 1 + wide, '"r"(n - 1), "r"(s)'
-  def op(kind:str, n:int, *lines:str, shift:bool=False) -> Helper:  # o = op(a, ..), vectors in memory
-    return _asm(kind, "void *o" + "".join(f", const void *{x}" for x in "abcd"[:n]) + ", int s"*shift, [
-      *(f"ee.vld.128.ip q{i},%{i+1},0" for i in range(n)), *lines, "ee.vst.128.ip q0,%0,0"],
-      "", ", ".join(f'"r"({x})' for x in "oabcd"[:n+1] + "s"*shift), wide=wide)
+  size, n1, op = 1 + wide, '"r"(n - 1), "r"(s)', functools.partial(_vec_op, wide=wide)
   return [
-    op("vcopy", 1), *[op(x, 2, f"ee.{x}.s8 q0,q0,q1") for x in ("vmax", "vmin")],
+    *op("vcopy", 1), *[h for x in ("vmax", "vmin") for h in op(x, 2, f"ee.{x}.s8 q0,q0,q1")],
     # a < b ? c : d
-    op("vsel", 4, "ee.vcmp.lt.s8 q0,q0,q1", "ee.andq q2,q2,q0", "ee.notq q0,q0", "ee.andq q0,q0,q3", "ee.orq q0,q0,q2"),
+    *op("vsel", 4, "ee.vcmp.lt.s8 q0,q0,q1", "ee.andq q2,q2,q0", "ee.notq q0,q0", "ee.andq q0,q0,q3", "ee.orq q0,q0,q2"),
     # a < 0 ? (a*b - c) >> s : a, or 2*a. The sum of a lane that is not negative is 0
-    *[op(kind, 3, "ee.zero.q q3", "ee.vcmp.lt.s8 q4,q0,q3", "ee.vmin.s8 q5,q0,q3", "ee.vmax.s8 q0,q0,q3", "ee.zero.qacc", "ee.vmulas.s8.qacc q5,q1",
-         "ee.vmulas.s8.qacc q4,q2", *twice, "ee.srcmb.s8.qacc q1,%4,0", "ee.orq q0,q0,q1", shift=True)
-      for kind, twice in (("vprelu", []), ("vprelu2", ["ee.vadds.s8 q0,q0,q0"]))],
+    *[h for kind, twice in (("vprelu", []), ("vprelu2", ["ee.vadds.s8 q0,q0,q0"])) for h in op(
+      kind, 3, "ee.zero.q q3", "ee.vcmp.lt.s8 q4,q0,q3", "ee.vmin.s8 q5,q0,q3", "ee.vmax.s8 q0,q0,q3", "ee.zero.qacc", "ee.vmulas.s8.qacc q5,q1",
+      "ee.vmulas.s8.qacc q4,q2", *twice, "ee.srcmb.s8.qacc q1,%4,0", "ee.orq q0,q0,q1", more=("int s",))],
     _asm("vdup", "void *o, const void *a", [f"ee.vldbc.{8*size}.ip q0,%1,0", "ee.vst.128.ip q0,%0,0"], "", '"r"(o), "r"(a)', wide=wide),
     # n bytes at any address: the vector from the two aligned ones that they are in, of which the second is the one with the last byte
     _asm("vget", "void *o, const void *a, int n", ["add %0,%1,%0", "ee.ld.128.usar.ip q0,%1,0", "ee.vld.128.ip q1,%0,0", "ee.src.q q0,q0,q1",
@@ -56,8 +61,6 @@ def _lane_helpers(wide:bool) -> list[Helper]:
     # that must not move, because an interrupt saves registers below it
     _asm("qinit", "const void *b", ["ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,16", "ee.ld.qacc_l.h.32.ip %0,4",
          "ee.ld.qacc_h.h.32.ip %0,-36"], "", '"a"(b)', wide=wide),
-    # shift right, saturate to int8
-    _asm("qout", "void *o, int s", ["ee.srcmb.s8.qacc q0,%1,0", "ee.vst.128.ip q0,%0,0"], "", '"r"(o), "r"(s)', wide=wide),
     # like qtaps for any address of a, of whose vectors e bytes are used
     _asm("qtapsu", "const void *a, const void *w, int s, int n, int e", ["loopgtz %2,1f", "add %3,%0,%5", "ee.ld.128.usar.xp q0,%0,%4",
          "ee.vld.128.ip q1,%3,0", "ee.vld.128.ip q2,%1,16", "ee.src.q q0,q0,q1", "ee.vmulas.s8.qacc q0,q2", "1:"],
@@ -182,19 +185,16 @@ _HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
   _asm("vwide", "void *o, const void *t", ["loopgtz %2,1f", "ee.vld.128.ip q0,%1,16", *[f"ee.zero.q q{i}" for i in (1, 2, 3)],
     "ee.vzip.8 q0,q1", "ee.vzip.16 q0,q2", "ee.vzip.16 q1,q3", *[f"ee.vst.128.ip q{i},%0,16" for i in (0, 2, 1, 3)], "1:"],
     '"+r"(o), "+r"(t), "+r"(n)', decl="int n = 16;\n  ", once=True),
-  _asm("vlut", "void *o, const void *t, const void *a", ["ee.vld.128.ip q0,%2,0", "ee.zero.q q1", "ee.vzip.8 q0,q1",
-    *[f"ee.ldxq.32 q{2+i//4},q{i//8},%1,{i%4},{i%8}" for i in range(16)], "ee.vunzip.16 q2,q3", "ee.vunzip.16 q4,q5", "ee.vunzip.8 q2,q4",
-    "ee.vst.128.ip q2,%0,0"], "", '"r"(o), "r"(t), "r"(a)'),
+  *_vec_op("vlut", 1, "ee.zero.q q1", "ee.vzip.8 q0,q1", *[f"ee.ldxq.32 q{2+i//4},q{i//8},%2,{i%4},{i%8}" for i in range(16)], "ee.vunzip.16 q2,q3",
+    "ee.vunzip.16 q4,q5", "ee.vunzip.8 q2,q4", more=("const void *t",), out=2),
   # the same for 8 int16 values: what is looked up is int8 too
-  _asm("vlutx", "void *o, const void *t, const void *a", ["ee.vld.128.ip q0,%2,0", *[f"ee.ldxq.32 q{2+i//4},q0,%1,{i%4},{i}" for i in range(8)],
+  _asm("vlutx", "void *o, const void *a, const void *t", ["ee.vld.128.ip q0,%1,0", *[f"ee.ldxq.32 q{2+i//4},q0,%2,{i%4},{i}" for i in range(8)],
     "ee.vunzip.16 q2,q3", "ee.vunzip.8 q2,q3", "ee.zero.q q1", "ee.vcmp.lt.s8 q3,q2,q1", "ee.vzip.8 q2,q3", "ee.vst.128.ip q2,%0,0"],
-    "", '"r"(o), "r"(t), "r"(a)'),
-  # int16 values from a table that has one for every ((a >> s) + b) >> 1. It is loaded in pairs, the last bit of the index selects one of them
-  _asm("vlut", "void *o, const void *t, const void *a, const void *b, const void *one, int s", ["ee.vld.128.ip q0,%2,0", "ee.vld.128.ip q1,%4,0",
-    "ee.vld.128.ip q2,%3,0", "ssr %5", "ee.vmul.s16 q0,q0,q1", "ee.vadds.s16 q5,q1,q1", "ee.vadds.s16 q0,q0,q2", "ssai 2", "ee.vmul.s16 q4,q0,q1",
-    "ee.andq q0,q0,q5", "ee.vcmp.eq.s16 q0,q0,q5", *[f"ee.ldxq.32 q{2+i//4},q4,%1,{i%4},{i}" for i in range(8)], "ee.vunzip.16 q2,q3",
-    "ee.xorq q3,q3,q2", "ee.andq q3,q3,q0", "ee.xorq q2,q2,q3", "ee.vst.128.ip q2,%0,0"],
-    "", '"r"(o), "r"(t), "r"(a), "r"(b), "r"(one), "r"(s)', wide=True),
+    "", '"r"(o), "r"(a), "r"(t)'),
+  # int16 values from a table that has one for every ((a >> s) + c) >> 1, b is 1. It is loaded in pairs, the last bit of the index selects one of them
+  *_vec_op("vlut", 3, "ssr %5", "ee.vmul.s16 q0,q0,q1", "ee.vadds.s16 q5,q1,q1", "ee.vadds.s16 q0,q0,q2", "ssai 2", "ee.vmul.s16 q4,q0,q1",
+    "ee.andq q0,q0,q5", "ee.vcmp.eq.s16 q0,q0,q5", *[f"ee.ldxq.32 q{2+i//4},q4,%4,{i%4},{i}" for i in range(8)], "ee.vunzip.16 q2,q3",
+    "ee.xorq q3,q3,q2", "ee.andq q3,q3,q0", "ee.xorq q2,q2,q3", more=("const void *t", "int s"), out=2, wide=True),
   # 8 int8 or uint8 values as int16, and n int16 values as bytes
   *[_helper(name, "void *o, const void *a",
     'if (((unsigned)a & 7) == 0)\n'
@@ -244,12 +244,10 @@ def _do(helper:Helper|str, *args:UOp|int, gate:UOp=_TRUE, unless:UOp=_FALSE, aft
 def _is_do(u:UOp) -> bool: return u.op is Ops.CALL and u.src[0].op is Ops.NATIVE and u.src[0].arg.code[0] == "do"
 
 def _from_sum(u:UOp, v:UOp) -> UOp|None:
-  """u writes a sum that only v needs, as its argument a: then v takes it from the accumulator instead of memory, and a is the shift"""
-  (_, out, _), (_, h, n), i = u.src[0].arg.code, v.src[0].arg.code, v.src.index(u) - 3 if u in v.src else 0
-  if out.kind != "qout" or u.src[1:3] != v.src[1:3] or not 0 < i < n or (load:=f"ee.vld.128.ip q0,%{i},0") not in h.code: return None
-  code = h.code.replace(load, f"ee.srcmb.{'s16' if out.name == 'qout16' else 's8'}.qacc q0,%{i},0").replace("const void *a", "int a")
-  h = h._replace(name="q"+h.name, code=code.replace("_"+h.name, "_q"+h.name))
-  return v.replace(src=(UOp.native(("do", h, n)), *[u.src[4] if x is u else x for x in v.src[1:]], *u.src[5:]))
+  """u stores a sum that only v needs, as its first vector: then v takes it from the accumulator"""
+  (_, out, _), (_, h, n) = u.src[0].arg.code, v.src[0].arg.code
+  if out.name != "qvcopy"+h.name[len(h.kind):] or u.src[1:3] != v.src[1:3] or v.src[4] is not u or (q:=_HELPERS.get("q"+h.name)) is None: return None
+  return v.replace(src=(UOp.native(("do", q, n)), *v.src[1:4], u.src[4], *v.src[5:], *u.src[5:]))
 
 def _code(*calls:UOp) -> UOp:
   """these calls and all that they need as one statement of the kernel"""
@@ -483,7 +481,7 @@ class Lanes:
       if len(gates:=[u.src[1] for u in calls.toposort(gate=_is_do) if u.src[1] is not _TRUE]) > 1:
         acc = _when(_and(gate, inside:=_TRUE.uand(*dedup(gates))), _FALSE, runs(pm_inside + pm_join), acc)
       acc = _when(gate, inside, calls, acc)
-      if not is_cut: return _do(f"qout{self.kind}", dst, shift, gate=gate, after=[acc])
+      if not is_cut: return _do(f"qvcopy{self.kind}", dst, shift, gate=gate, after=[acc])
       return _do(_qjoin(shift, len(cuts), high), dst, pieces, start, wide, gate=gate, after=[acc])
     raise NoLanes("no factor has consecutive values for the lanes")
 
@@ -598,7 +596,7 @@ def _put_pool(ctx:Lanes, dst:UOp, gate:UOp, *steps:UOp) -> UOp:
 def _put_muls(ctx:Lanes, dst:UOp, gate:UOp, add:UOp, shift:UOp, *factors:UOp) -> UOp:
   acc, muls = ctx.start(dst, ctx.packed([add]), gate), [ctx.value(x, gate) for x in factors]
   for a, b in zip(muls[::2], muls[1::2]): acc = _do(_qtaps(1, ctx.wide), a, b, 0, gate=gate, after=[acc])
-  return _do("qout"+ctx.kind, dst, shift, gate=gate, after=[*muls, acc])
+  return _do("qvcopy"+ctx.kind, dst, shift, gate=gate, after=[*muls, acc])
 def _is_put(v:UPat) -> UPat: return UPat(Ops.CALL, src=(UPat.native("put"), UPat.var("dst"), v, UPat.var("gate")))
 pm_put = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat.native("put"), UPat.var("dst"), UPat(), UPat.const(False))), lambda dst: dst),
@@ -653,7 +651,7 @@ def _vec_table(ctx:Lanes, buf:UOp, x:UOp) -> UOp|None:
     x, shift = x.src[0], c if x.op is Ops.SHR else c.bit_length() - 1
   if x.op is Ops.ADD and (c:=_cval(x.src[1])) is not None: x, add = x.src[0], c
   if shift == 0 or add % (half:=1 << (shift-1)) != 0 or buf.max_numel() > 1 << 14 or not ctx.fits(x): return None
-  return _sel("vlut16", _at(buf, UOp.const(0, dtypes.weakint)), _vec(x), _sel("splat", add // half), _sel("splat", 1), shift-1)
+  return _sel("vlut16", _vec(x), _sel("splat", 1), _sel("splat", add // half), _at(buf, UOp.const(0, dtypes.weakint)), shift-1)
 
 def _vec_minmax(ctx:Lanes, op:str, a:UOp, b:UOp) -> UOp:
   if _cval(a) is not None: a, b = b, a
@@ -706,7 +704,7 @@ pm_vec = PatternMatcher([
   # memory
   (_is_vec(op=Ops.INDEX, dtype=(dtypes.int8, dtypes.uint8, dtypes.int16)), _vec_load),
   (_is_vec(UPat.var("buf"), UPat.var("x", dtypes.uint8).or_casted(), op=Ops.INDEX, dtype=(dtypes.int8, dtypes.uint8)), lambda ctx,u,buf,x:
-   _sel("vlut" if ctx.n == LANES else "vlutx", ctx.once("vwide", 256, _at(buf, UOp.const(0, dtypes.weakint))), _vec(x))
+   _sel("vlut" if ctx.n == LANES else "vlutx", _vec(x), ctx.once("vwide", 256, _at(buf, UOp.const(0, dtypes.weakint))))
    if (ctx.n == LANES or u.dtype == dtypes.int8) and buf.max_numel() == 256 else None),
   (_is_vec(UPat.var("buf"), UPat.var("x"), op=Ops.INDEX, dtype=dtypes.int16), lambda ctx,u,buf,x: _vec_table(ctx, buf, x)),
   # the vectors are signed: uint8 values are only copied and selected

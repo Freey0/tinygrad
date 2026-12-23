@@ -788,7 +788,7 @@ class TestESP32S3(unittest.TestCase):
           self.assertEqual("  _tg_copy(" in src_txt, name in ("esp_rows", "esp_rows_smp", "esp_pieces"))
           self.assertEqual("ee.srcmb.s8" in src_txt, name in lanes)
           self.assertEqual("ee.srcmb.s16" in src_txt, name in ("esp_int16", "esp_first"))
-          if name == "esp_first": self.assertEqual(len(re.findall(r"^ +__esp32s3_qout16", src_txt, re.M)), 2)
+          if name == "esp_first": self.assertEqual(len(re.findall(r"^ +__esp32s3_qvcopy16", src_txt, re.M)), 2)
           if name == "esp_attn":
             self.assertEqual(len(re.findall(r"^ +__esp32s3_vdup\(", src_txt, re.M)), 1)
             self.assertGreater(src_txt.count("static int __turn[2];"), 1)

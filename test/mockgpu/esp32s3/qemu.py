@@ -21,13 +21,14 @@ SECTIONS {
 def qemu_code(src:str) -> str:
   """ee.ldxq.32 loads the word before in QEMU 9.2.2: the helpers that look up a table get the address of its second word"""
   def later(m:re.Match) -> str:
-    return m[0].replace('"r"(t)', '"a"(t)').replace('volatile("', 'volatile("addi.n %1,%1,4\\n') \
-               .replace("ee.vst.128.ip q2,%0,0", "ee.vst.128.ip q2,%0,0\\naddi.n %1,%1,-4")
+    t = unwrap(re.search(r"ee\.ldxq\.32 q\d,q\d,(%\d)", m[0]))[1]
+    return m[0].replace('"r"(t)', '"a"(t)').replace('volatile("', f'volatile("addi.n {t},{t},4\\n') \
+               .replace("ee.vst.128.ip q2,%0,0", f"ee.vst.128.ip q2,%0,0\\naddi.n {t},{t},-4")
   return re.sub(r"(?s)#ifndef TINYGRAD_ESP32S3_q?vlut.*?#endif", later, src)
 
 class QEMUCompiler(ops_esp32s3.ESP32S3Compiler):
   def __init__(self): Compiler.__init__(self, "compile_esp32s3_qemu")
-  def compile(self, src:str) -> bytes: return super().compile(qemu_code(src))
+  def compile_cached(self, src:str) -> bytes: return super().compile_cached(qemu_code(src))
 
 @functools.cache
 def qemu() -> str|None:
