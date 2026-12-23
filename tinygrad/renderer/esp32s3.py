@@ -129,12 +129,12 @@ def _qjoin(shift:int, cuts:int, high:int) -> Helper:
     "ee.srcmb.s8.qacc q0,%5,0", "ee.vst.128.ip q0,%2,0"], '"+r"(h), "+r"(b)', f'"r"(o), "r"(c), "r"({low}), "r"({shift-low})', shift, cuts, high,
     decl="b += 12; c += 4;\n  ")
 
-def _to_int(kind:str, dt:DType, lo:int, hi:int) -> Helper:
-  """a float rounded by rint or floor, + c and clamped"""
+def _floor(dt:DType, lo:int, hi:int) -> Helper:
+  """floor(x), clamped"""
   ctype, bits = "signed char" if dt == dtypes.int8 else "short", {(-128, 127): 7, (-32768, 32767): 15}.get((lo, hi))
   clamp = f'__asm__("clamps %0, %0, {bits}" : "+r"(r));' if bits else f"if (r < {lo}) r = {lo}; if (r > {hi}) r = {hi};"
-  return _helper(kind, "float x, int c", f'int r;\n  __asm__("{dict(rint="round", floor="floor")[kind]}.s %0, %1, 0" : "=r"(r) : "f"(x));\n'
-                 f'  __asm__("clamps %0, %0, 22" : "+r"(r));\n  r += c;\n  {clamp}\n  return ({ctype})r;', f"s{8*dt.itemsize}", lo, hi, ret=ctype)
+  return _helper("floor", "float x", f'int r;\n  __asm__("floor.s %0, %1, 0" : "=r"(r) : "f"(x));\n  {clamp}\n  return ({ctype})r;',
+                 f"s{8*dt.itemsize}", lo, hi, ret=ctype)
 
 _QBIAS = _helper("qbias", "unsigned *o, const int *a, int add",
   "for (int h = 0; h < 2; h++, a += 8) {\n"
@@ -150,17 +150,8 @@ def _qstart(high:int) -> Helper:
     "  __esp32s3_qbias(o, l, 0);", high, once=True)
   return h._replace(code=f"{_QBIAS.code}\n{h.code}")
 
-# those that are not made for certain numbers, by name. No libm and no libc: volatile keeps GCC from folding rintf
+# those that are not made for certain numbers, by name
 _HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
-  _helper("rintf", "float x",
-    "if (!(__builtin_fabsf(x) < 8388608.0f)) return x;\n"
-    "  float t = __builtin_copysignf(8388608.0f, x);\n"
-    "  volatile float y = x + t;\n"
-    "  return __builtin_copysignf(y - t, x);", ret="float"),
-  _helper("floorf", "float x",
-    "if (!(__builtin_fabsf(x) < 8388608.0f)) return x;\n"
-    '  int r;\n  __asm__("floor.s %0, %1, 0" : "=r"(r) : "f"(x));\n'
-    "  return __builtin_copysignf((float)r, x);", ret="float"),
   # 16 sums of a and add in the format that qinit loads: 8 lanes of 20 bits are 16 and 4 bytes
   _QBIAS,
   # the same for 8 sums: 4 lanes of 40 bits
@@ -917,37 +908,13 @@ def _optimize_esp32s3(k):
   k.ast = graph_rewrite(k.ast, pm_forget_fits, name="no lanes")
   return _apply_multicore(hand_coded_optimizations(k if k.reduceops else _in_output_order(k)))
 
-# Programmatically derive _RINT and _FLOOR from UOp.round() and floor() (single source of truth, tracks elementwise.py automatically)
-def _uop_to_upat(u:UOp, vmap:dict[UOp, UPat]) -> UPat:
-  if u in vmap: return vmap[u]
-  if u.op is Ops.CONST: return UPat.const(u.arg, u.dtype)
-  return UPat(u.op, u.dtype, src=tuple(_uop_to_upat(s, vmap) for s in u.src), arg=u.arg)
-
-_VX = UOp.variable("_esp_rx", -1e9, 1e9, dtypes.float32)
-_RINT, _FLOOR = [_uop_to_upat(graph_rewrite(u, sym), {_VX: UPat.var("x", dtypes.float32)}) for u in (_VX.round(), _VX.floor())]
-_RINT_GATE = UPat(_RINT.op, dtypes.float32, src=tuple(UPat(s.op) for s in unwrap(_RINT.src)[0]), name="w")
-def _float_call(name:str, x:UOp) -> UOp: return _ncall(f"__esp32s3_{name}({{0}})", x, helpers=[_HELPERS[name]], dtype=dtypes.float32)
-def _rounded(kind:str) -> UOp: return _float_call(f"{kind}f", _VX)
-def _clamped(kind:str) -> UPat:
-  """a value that is rounded to an integer by a helper, clamped, and cast to int8 or int16: there are instructions for this"""
-  call = UPat(Ops.CALL, src=(UPat(Ops.NATIVE, arg=_rounded(kind).body.arg), UPat.var("x")), name="call")
-  least = (UPat.any(call, call + UPat.cvar("c")).named("v") < UPat.cvar("lo")).where(UPat.cvar("lo"), UPat.var("v"))
-  return (UPat.cvar("hi") < least).where(UPat.cvar("hi"), least).cast(_I_OP, name="out")
-
-def _round_clamp(call:UOp, x:UOp, lo:UOp, hi:UOp, v:UOp, out:UOp, c:UOp|None=None) -> UOp|None:
-  if not all(float(u.arg).is_integer() for u in (lo, hi, c) if u is not None): return None
-  lo_i, hi_i, c_i = int(lo.arg), int(hi.arg), 0 if c is None else int(c.arg)
-  if not out.dtype.min <= lo_i <= hi_i <= out.dtype.max or abs(c_i) >= 1<<21: return None
-  h = _to_int("rint" if call.body.arg == _rounded("rint").body.arg else "floor", out.dtype, lo_i, hi_i)
-  return _ncall(f"__esp32s3_{h.name}({{0}}, {c_i})", x, helpers=[h], dtype=out.dtype)
-
-pm_floor = PatternMatcher([(_FLOOR, lambda x: _float_call("floorf", x)), (_clamped("floor"), _round_clamp)])
-def _trunc(x:UOp) -> UOp:
-  """to an int and back, with the sign of x also for 0. From 2**23 on (the bits 0x4b000000) every float is an integer, or inf or nan"""
-  u, sign = x.bitcast(dtypes.uint32), UOp.cconst(1 << 31, dtypes.uint32)
-  whole = x.cast(dtypes.int32).cast(dtypes.float32).bitcast(dtypes.uint32) | (u & sign)
-  return ((u & UOp.cconst((1 << 31) - 1, dtypes.uint32)) < UOp.cconst(0x4b000000, dtypes.uint32)).where(whole.bitcast(dtypes.float32), x)
-pm_trunc = PatternMatcher([(UPat(Ops.TRUNC, src=(UPat.var("x"),)), _trunc)])
+# floor(x) that is clamped and cast to int8 or int16: there are instructions for this
+_T = UPat(Ops.TRUNC, src=(_X:=UPat.var("x", dtypes.float32),))
+_AT_LEAST = ((v:=(_X < _T).where(_T + -1.0, _T)) < UPat.cvar("lo")).where(UPat.cvar("lo"), v)
+def _floor_clamp(x:UOp, lo:UOp, hi:UOp, out:UOp) -> UOp|None:
+  if not (float(lo.arg).is_integer() and float(hi.arg).is_integer() and out.dtype.min <= lo.arg <= hi.arg <= out.dtype.max): return None
+  h = _floor(out.dtype, int(lo.arg), int(hi.arg))
+  return _ncall(f"__esp32s3_{h.name}({{0}})", x, helpers=[h], dtype=out.dtype)
 
 def _turns(uops:list[UOp]) -> list[UOp]:
   """The loops that start where the last one of them stopped, in this kernel or in the one before: what was used last is still in the data cache.
@@ -972,7 +939,9 @@ def _turns(uops:list[UOp]) -> list[UOp]:
 class ESP32S3Renderer(ClangRenderer):
   has_shared, packed_args, supports_float4, view_align = False, False, False, SIMD_BYTES
   code_for_workitem = {"g": lambda x: f"__gidx{x}"}
-  code_for_op = {k: v for k, v in ClangRenderer.code_for_op.items() if k not in (Ops.SQRT, Ops.TRUNC)}
+  # no libm. From 2**23 on every float is an integer, or inf or nan
+  code_for_op = {**{k: v for k, v in ClangRenderer.code_for_op.items() if k is not Ops.SQRT}, Ops.TRUNC: lambda x,dtype:
+    f"({{ float _x = {x}; __builtin_fabsf(_x) < 8388608.0f ? __builtin_copysignf((float)(int)_x, _x) : _x; }})"}
   string_rewrite = PatternMatcher([(UPat(Ops.RANGE, name="x"), lambda ctx,x: None if x not in ctx.turns else
     f"for (int {ctx[x]}_by = (__turn ^= 1) ? 1 : -1, {ctx[x]} = {ctx[x]}_by > 0 ? 0 : {_rlen(x)-1}; (unsigned){ctx[x]} < {_rlen(x)}; "
     f"{ctx[x]} += {ctx[x]}_by) {{")]) + TCCRenderer.string_rewrite
@@ -982,10 +951,7 @@ class ESP32S3Renderer(ClangRenderer):
     (UPat(Ops.SINK, name="sink"), _lower_pie),
   ])
   extra_matcher = pm_narrow_uint + PatternMatcher([
-    (_RINT_GATE, lambda w: next((_float_call("rintf", m["x"]) for m in _RINT.match(w, {})), None)),
-    (_clamped("rint"), _round_clamp),
-    # after the rules above: round() is made of floor() and trunc()
-    (UPat(Ops.SINK, name="sink"), lambda sink: graph_rewrite(graph_rewrite(sink, pm_floor), pm_trunc)),
+    ((UPat.cvar("hi") < _AT_LEAST).where(UPat.cvar("hi"), _AT_LEAST).cast(_I_OP, name="out"), _floor_clamp),
   ])
 
   def __init__(self, target:Target):

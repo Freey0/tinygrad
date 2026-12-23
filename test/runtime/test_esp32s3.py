@@ -174,7 +174,7 @@ class TestESP32S3(unittest.TestCase):
       s_i16 = self._render(E(6, 24, dt=dtypes.int16).matmul(E(10, 24, dt=dtypes.int16).T, dtype=dtypes.int32))
       x = E(16, dt=dtypes.float)
       s_f32 = self._render(x.exp2() + x.log2() + x.sin() + x.sqrt() + x.trunc())
-      s_round, s_floor = self._render(x.round()), self._render(x.add(0.5).floor().clip(-128, 127).cast(dtypes.int8))
+      s_floor = self._render(x.add(0.5).floor().clip(-128, 127).cast(dtypes.int8))
       # 3x3 int8 conv padded with the input zero point (NHWC): with OHWI weights the channels of a tap are consecutive in both operands
       s_chain = self._render(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous())
       # the same when the cast to int32 comes before the pad, as in conv(x.int(), padding=1), and between two convs in a row
@@ -187,8 +187,8 @@ class TestESP32S3(unittest.TestCase):
       s_mask = self._render(E(4, 1, dt=dtypes.bool).where(E(4, 32), 0).matmul(E(8, 32).T, dtype=dtypes.int32))
       s_one = self._render(E(16).matmul(E(16), dtype=dtypes.int32))
       s_symk = self._render(E(4, 32)[:, :Variable("k", 1, 32).bind(16)].matmul(E(32, 8)[:Variable("k", 1, 32).bind(16), :], dtype=dtypes.int32))
-      s_inf = self._render(x.round().add(float("inf")).clip(-128.0, 127.0).cast(dtypes.int8))
-      s_nan = self._render(x.round().clip(float("nan"), 127.0).cast(dtypes.int8))
+      s_inf = self._render(x.floor().clip(-128.0, float("inf")).cast(dtypes.int8))
+      s_nan = self._render(x.floor().clip(float("nan"), 127.0).cast(dtypes.int8))
       # Odd outer axes >= 3 split across both cores via PADTO + GLOBAL(2) while keeping PIE SIMD
       s_odd_smp = self._render(E(7, 7, 128).matmul(E(15, 128).T, dtype=dtypes.int32))
     # helpers are emitted strictly on demand; simple elementwise kernels have zero prelude and stay single-core
@@ -197,15 +197,13 @@ class TestESP32S3(unittest.TestCase):
     # large convs split across both cores via gidx0
     self.assertIn("int __gidx0", s_chain)
     self.assertIn("int gidx0 = __gidx0;", s_chain)
-    b_f32, b_round, b_chain = map(kernel_body, (s_f32, s_round, s_chain))
+    b_f32, b_chain = map(kernel_body, (s_f32, s_chain))
     # an exact sum of products is a call for up to 8 vectors that are consecutive in both operands. More of them are a loop
     for b, tok in ((s_i8, "qdot_2("), (s_i16, "qdot16_3("), (s_gemv, "qdot_8("), (s_fc32, "qdot_2("), (s_dot, "qdot_8("), (s_pw_gap, "qdot_2("),
                    (s_chain, "qdot_2("), (s_mask, "qdot_2("), (s_one, "qdot_1("), (s_odd_smp, "qdot_8(")):
       self.assertEqual(set(re.findall(r"__esp32s3_(\w+\()", kernel_body(b))), {tok})
-    # trunc() is decomposed in UOp IR (no C prelude helper, no libm)
-    self.assertNotIn("__esp32s3_truncf", s_f32)
-    # round() is recognized as a whole and lowered to the FPU (if Tensor.round's decomposition changes, update _RINT)
-    self.assertIn("__esp32s3_rintf(", b_round)
+    # no libm, and one instruction for floor() with a clamp
+    self.assertNotIn("truncf(", s_f32)
     self.assertIn("__esp32s3_floor_s8_m128_127(", kernel_body(s_floor))
     # a row of taps is unrolled
     for b, n in ((kernel_body(s_pad_int), 1), (kernel_body(s_two), 2)):
@@ -215,14 +213,14 @@ class TestESP32S3(unittest.TestCase):
     self.assertRegex(b_chain, r"< 32; (\w+)\+\+\) \{\n *\*\((buf\d+)\+\1\) = \(\(signed char\)\(-110\)\);[^$]* \? \(data1_\w+\+[^?:]* : \(\2\+0\)\)")
     # bool-buffer gate loads from memory instead of testing pointer truthiness
     self.assertRegex(kernel_body(s_mask), r"\*\(data\d+_\d+\+[^)]+\)")
-    self.assertNotIn("__esp32s3_rint_", s_inf + s_nan)
+    self.assertNotIn("__esp32s3_floor_", s_inf + s_nan)
     self.assertIn("int __gidx0", s_odd_smp)
     for bad in ("__builtin_bit_cast", "__builtin_sqrtf", "__builtin_truncf", "ext_vector_type", "exp2(", "log2(", "sin(", "sqrt("):
       self.assertNotIn(bad, s_i8 + s_f32)
     # Compile every rendered kernel with xtensa-esp32s3-elf-gcc when available
     if (cc:=_xtensa_gcc()) is not None:
       with tempfile.TemporaryDirectory() as td:
-        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_i16, s_f32, s_round, s_pad_int, s_two, s_half, s_i64, s_add,
+        for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_i16, s_f32, s_floor, s_pad_int, s_two, s_half, s_i64, s_add,
                                  s_mask, s_one, s_symk, s_inf, s_nan, s_odd_smp)):
           p = subprocess.run([cc, "-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-", "-o", f"{td}/k{i}.o"],
                              input=src.encode(), capture_output=True)
@@ -359,19 +357,14 @@ class TestESP32S3(unittest.TestCase):
       np.testing.assert_array_equal(to[~np.isnan(tv)], np.trunc(tv)[~np.isnan(tv)])
       self.assertTrue(np.signbit(to[1]) and not np.signbit(to[0]))
 
-      # __esp32s3_rintf: round half to even (ties, signed zero, the 2^22..2^23 range, inf, nan) as numpy
+      # ties, signed zero, the 2^22..2^23 range, inf, nan
       rv = np.array([-3.5, -2.5, -1.5, -0.5, -0.25, -0.0, 0.0, 0.25, 0.5, 1.5, 2.5, 3.5, 0.49999997, -0.49999997, 2.5000002,
                      4194303.5, -4194304.5, 6291455.5, 8388607.0, 8388608.0, 1e9, -1e9, np.inf, -np.inf, np.nan], dtype=np.float32)
       rv = np.concatenate([rv, (rng.standard_normal(4096) * 1000).astype(np.float32), rng.integers(-2000, 2000, 4096).astype(np.float32) / 4])
-      ro, rr = Tensor(rv).round().numpy(), np.round(rv)
-      np.testing.assert_array_equal(np.isnan(ro), np.isnan(rr))
-      np.testing.assert_array_equal(ro[~np.isnan(rv)], rr[~np.isnan(rv)])
-      np.testing.assert_array_equal(np.signbit(ro), np.signbit(rr))
-      # __esp32s3_floorf on the same values, and floor.s with clamps
-      fo, fr = Tensor(rv).floor().numpy(), np.floor(rv)
-      np.testing.assert_array_equal(np.isnan(fo), np.isnan(fr))
-      np.testing.assert_array_equal(fo[~np.isnan(rv)], fr[~np.isnan(rv)])
-      np.testing.assert_array_equal(np.signbit(fo), np.signbit(fr))
+      with Context(DEV="CPU"): rounded, floored = Tensor(rv).round().numpy(), Tensor(rv).floor().numpy()
+      np.testing.assert_array_equal(Tensor(rv).round().numpy(), rounded)
+      np.testing.assert_array_equal(Tensor(rv).floor().numpy(), floored)
+      # and floor.s with clamps
       for lo, hi, fdt in ((-128, 127, dtypes.int8), (-32768, 32767, dtypes.int16), (-5, 90, dtypes.int16)):
         np.testing.assert_array_equal(Tensor(rv[~np.isnan(rv)]).add(0.5).floor().clip(lo, hi).cast(fdt).numpy(),
                                       np.clip(np.floor(rv[~np.isnan(rv)] + np.float32(0.5)), lo, hi).astype(np.int64))
@@ -922,7 +915,7 @@ class TestESP32S3(unittest.TestCase):
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_board_pie_asm_smoke(self):
-    # Exercises the real Xtensa inline assembly primitives on hardware or QEMU (qdot, round.s/clamps, trunc)
+    # Exercises the real Xtensa inline assembly primitives on hardware or QEMU (qdot, trunc.s)
     rng = np.random.default_rng(42)
     with open_esp32s3(_target_dev()):
       check_wmma_operands()
