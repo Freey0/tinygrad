@@ -48,9 +48,10 @@ def _lane_helpers(wide:bool) -> list[Helper]:
     # n bytes at any address: the vector from the two aligned ones that they are in, of which the second is the one with the last byte
     _asm("vget", "void *o, const void *a, int n", ["add %0,%1,%0", "ee.ld.128.usar.ip q0,%1,0", "ee.vld.128.ip q1,%0,0", "ee.src.q q0,q0,q1",
          "ee.vst.128.ip q0,%2,0"], '"+r"(e)', '"r"(a), "r"(o)', wide=wide, decl="int e = n - 1;\n  "),
-    # the lanes that qbias has packed. b is again what it was, so the compiler does not need a copy of it
+    # the lanes that qbias has packed. b is again what it was, so the compiler does not need a copy of it. "a" is any register but the stack pointer:
+    # that must not move, because an interrupt saves registers below it
     _asm("qinit", "const void *b", ["ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,16", "ee.ld.qacc_l.h.32.ip %0,4",
-         "ee.ld.qacc_h.h.32.ip %0,-36"], "", '"r"(b)', wide=wide),
+         "ee.ld.qacc_h.h.32.ip %0,-36"], "", '"a"(b)', wide=wide),
     # shift right, saturate to int8
     _asm("qout", "void *o, int s", ["ee.srcmb.s8.qacc q0,%1,0", "ee.vst.128.ip q0,%0,0"], "", '"r"(o), "r"(s)', wide=wide),
     # like qtaps for any address of a, of whose vectors e bytes are used
@@ -240,7 +241,7 @@ _HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
 # what QEMU 9.2.2 needs instead, because two instructions are not like on the chip
 _QEMU: dict[str, list[tuple[str, str]]] = {
   # ee.ldxq.32 loads the word before
-  **dict.fromkeys(("vlut", "vlutx"), [("ee.vld.128.ip q0,%2,0", "addi.n %1,%1,4\\nee.vld.128.ip q0,%2,0"),
+  **dict.fromkeys(("vlut", "vlutx"), [('"r"(t)', '"a"(t)'), ("ee.vld.128.ip q0,%2,0", "addi.n %1,%1,4\\nee.vld.128.ip q0,%2,0"),
                                       ("ee.vst.128.ip q2,%0,0", "ee.vst.128.ip q2,%0,0\\naddi.n %1,%1,-4")]),
   # ee.ld.accx.ip does not sign-extend bit 7 of accx_1, nor does wur.accx_1 (0x00ff instead of -1 saturates): what was there is added afterwards
   "qdot": [("ee.ld.accx.ip %[s],0", "ee.zero.accx"), (': "memory"', ': "a14", "a15", "memory"'),

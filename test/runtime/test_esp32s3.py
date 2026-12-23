@@ -255,6 +255,25 @@ class TestESP32S3(unittest.TestCase):
   def test_wmma_operands(self):
     with open_esp32s3(_target_dev()): check_wmma_operands()
 
+  def test_helpers_do_not_move_the_stack_pointer(self):
+    """the compiler can give any pointer that is only an input in the stack pointer. If the helper moves it, an interrupt overwrites the stack"""
+    from tinygrad.renderer.esp32s3 import _HELPERS, _qjoin, _qrow, _qrowu, _qstart, _qtaps, _qwide, qemu_code
+    made = [h(*args, wide) for wide in (False, True) for h, args in [(_qtaps, (1,)), (_qtaps, (5,)), (_qrowu, (3,)), (_qrowu, (40,)),
+                                                                     (_qrow, (8, None)), (_qrow, (8, 2))]]
+    found = 0
+    for h in [*_HELPERS.values(), *made, _qjoin(7, 2, 0), _qjoin(9, 3, 1), _qstart(1), _qwide(9)]:
+      for code in (h.code, qemu_code(h)):
+        for lines, operands in re.findall(r'volatile\("(.*?)"\s*(:.*?): "memory"\)', code, re.S):
+          kinds = re.findall(r'"([^"]+)"\s*\(', operands)
+          for line in lines.split("\\n"):
+            op, *args = re.split(r"[ ,]+", line)
+            moved = [a for a in args if a[0] == "%"][:1] if op.startswith("addi") or op.endswith((".xp", ".incp")) or \
+                    (op.endswith(".ip") and args[-1] != "0") else []
+            for a in moved:
+              self.assertRegex(kinds[int(a[1:])] if a[1:].isdigit() else "+", r"[+=a]", f"{h.name}: {line}")
+              found += 1
+    self.assertGreater(found, 100)
+
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_vector_values(self):
     """the values that a vector can not have: uint8 between int16 values, and factors that are not int8"""
