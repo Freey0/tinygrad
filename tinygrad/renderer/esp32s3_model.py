@@ -16,6 +16,7 @@ from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_BITS, LANE_MAX, LANE
                                       index_step, lane_axes, lane_count, pm_lane_store, pm_narrow_gate, split_lane, value_bounds
 from tinygrad.tensor import Tensor
 from tinygrad.uop.ops import Ops, UOp, graph_rewrite
+from tinygrad.uop.render import syms
 from tinygrad.uop.symbolic import sym
 
 _SMALL = (dtypes.int8, dtypes.uint8, dtypes.int16)
@@ -29,22 +30,13 @@ def _loads(u:UOp, slot:int|None=None) -> list[UOp]:
   """what is read from the buffers, or from one of them"""
   return [x for x in u.toposort() if x.op is Ops.INDEX and x.src[0].op is Ops.PARAM and slot in (None, x.src[0].arg.slot)]
 
-_ALU: dict[Ops, Callable] = {
-  Ops.ADD: np.add, Ops.MUL: np.multiply, Ops.SUB: np.subtract, Ops.MAX: np.maximum, Ops.MOD: np.mod, Ops.DIV: np.floor_divide, Ops.TRUNCMOD: np.fmod,
-  Ops.TRUNCDIV: lambda a, b: np.trunc(a / b).astype(np.int64), Ops.CMPLT: np.less, Ops.CMPEQ: np.equal, Ops.CMPNE: np.not_equal,
-  Ops.AND: np.bitwise_and, Ops.OR: np.bitwise_or, Ops.XOR: np.bitwise_xor, Ops.SHL: np.left_shift, Ops.SHR: np.right_shift, Ops.WHERE: np.where}
-
 def evaluate(u:UOp, at:dict[UOp, np.ndarray]) -> np.ndarray|None:
-  """an index or a condition for all values of its axes"""
-  done: dict[UOp, np.ndarray] = {}
-  for x in u.toposort():
-    if x in at: done[x] = at[x]
-    elif x.is_invalid: return None
-    elif x.op is Ops.CONST: done[x] = np.asarray(x.val)
-    elif x.op is Ops.CAST: done[x] = done[x.src[0]]
-    elif x.op in _ALU and all(s in done for s in x.src): done[x] = _ALU[x.op](*[done[s] for s in x.src])
-    elif x.op is not Ops.RANGE: return None
-  return done.get(u)
+  """an index or a condition for all values of its axes. None if it depends on anything else"""
+  if not {*u.ranges} <= {*at} or any(x.is_invalid or x.op not in {Ops.CONST, Ops.RANGE, *syms} for x in u.toposort()): return None
+  # sym_infer is made for numbers, but the operators in syms do the same with arrays
+  axes = {r: UOp.variable(f"i{i}", 0, int(r.vmax)) for i, r in enumerate(at)}
+  steps: dict[str, Any] = {v.expr: at[r] for r, v in axes.items()}
+  return np.asarray(u.substitute(axes).sym_infer(steps))
 
 def _reads(load:UOp, axes:Sequence[UOp]) -> tuple[np.ndarray, np.ndarray]|None:
   """the index of a load for all steps of the axes, and if it is valid. None if it depends on anything else"""
