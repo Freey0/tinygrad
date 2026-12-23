@@ -1381,17 +1381,18 @@ class TestSchedule(unittest.TestCase):
       linear, _ = check_schedule((y.reshape(8, 1) * Tensor.empty(8, 32, dtype=dtypes.int32)).sum(1), 2)
       self.assertEqual(linear.src[0].src[1].dtype, stored)
 
-  def test_stage_storage(self):
+  def test_stage_concat(self):
     # four NHWC buffers are concatenated and read as NCHW int32: what is stored between is int8 in the order of the buffers
     xs = [Tensor.empty(4, 6, 8, dtype=dtypes.int8) for _ in range(4)]
     y = Tensor.cat(*xs, dim=2).permute(2, 0, 1).unsqueeze(0).int().conv2d(Tensor.empty(4, 32, 1, 1, dtype=dtypes.int8))
     linear, _ = check_schedule(y, 2)
     self.assertEqual(linear.src[0].src[1].dtype, dtypes.int8)
-    store = next(u for u in linear.src[0].body.toposort() if u.op is Ops.STORE)
-    # the channels are the innermost axis: the index is ..+channel
-    self.assertEqual([int(t.src[0].val) for t in store.src[0].src[1].split_uop(Ops.ADD) if t.op is Ops.RANGE], [8*4])
+    idx = next(u for u in linear.src[0].body.toposort() if u.op is Ops.STORE).src[0].src[1]
+    # the 8 channels of a buffer are the innermost axis, the 4 buffers are next to it
+    strides = {t.pop_const(Ops.MUL)[1]:t.pop_const(Ops.MUL)[0].vmax+1 for t in idx.split_uop(Ops.ADD)}
+    self.assertEqual((strides[1], strides[8]), (8, 4))
 
-  def test_stage_storage_conv(self):
+  def test_stage_in_read_order(self):
     # a padded maxpool of an NHWC conv: the output channels are stored where the input channels were, not outermost
     x = Tensor.empty(1, 16, 16, 3).permute(0, 3, 1, 2).conv2d(Tensor.empty(8, 3, 3, 3), padding=1)
     linear, _ = check_schedule(x.max_pool2d((3, 3), 2, 1, 1).permute(0, 2, 3, 1), 2)

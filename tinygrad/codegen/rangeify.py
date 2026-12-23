@@ -74,24 +74,29 @@ def call_arg(x:UOp) -> bool:
   if x.op is Ops.RANGE: return x.axis_type is AxisType.DEVICE
   return kernel_boundary(x) or ((p:=x.without_after).op in {Ops.PARAM,Ops.EXTERN} and p.arg.addrspace is AddrSpace.ALU)
 
-def is_dilated(x:UOp) -> bool:
-  # a dilation pads and then shrinks, so the value that this is a view of is smaller
-  s = x
-  while s.op in GroupOp.Movement: s = s.src[0]
-  return s.max_numel() < x.max_numel()
+def is_storage(x:UOp) -> bool:
+  # where a value can be staged. A view is staged instead of what it is a view of if that is larger
+  if x.op is Ops.SHRINK:
+    s = x
+    while s.op in GroupOp.Movement: s = s.src[0]
+    return s.max_numel() > x.max_numel()
+  # a concat is a STACK with its axis moved to the right place
+  if x.op is Ops.PERMUTE: return x.src[0].op is Ops.STACK
+  # a cast that keeps every value is not staged, its source is: that has the smaller dtype, and it is cast again where it is read
+  return x.op in GroupOp.Elementwise|{Ops.REDUCE} and not (x.op is Ops.CAST and can_lossless_cast(x.src[0].dtype, x.dtype))
 
 def count_uses(tsink:UOp) -> dict[UOp, UOp]:
   uses: dict[UOp, UOp] = {tsink:tsink}
   stages: dict[UOp, UOp] = {}
   for x in reversed(tsink.toposort()):
-    # a cast that keeps every value is not staged, its source is: that has the smaller dtype, and it is cast again where it is read
-    if (use:=uses[x]) is SENTINEL and x.op in GroupOp.Elementwise|{Ops.REDUCE,Ops.SHRINK} and not x.is_virtual and \
-       not (x.op is Ops.CAST and can_lossless_cast(x.src[0].dtype, x.dtype)) and not (x.op is Ops.SHRINK and is_dilated(x)):
+    if (use:=uses[x]) is SENTINEL and is_storage(x) and not x.is_virtual:
       keep = x.op in GroupOp.Elementwise and (dev:=x.device or tsink.device) is not None and \
         any(ren.slow_to_repeat(x) for ren in Device.renderer_types(dev))
       stages.setdefault(x, x.stage(arg=StageOpts(device=x.device or tsink.device, removable=not keep)))
     # A kernel, a movement op, or a REDUCE are all distinct uses. If a uop receives >1 distinct use, it gets staged.
-    if x in stages or kernel_boundary(x) or x.op is Ops.CALL or x.op in GroupOp.Movement|{Ops.REDUCE} and use is not SENTINEL: use = x
+    # A concat is not a use of its own, so its parts are staged too.
+    if x in stages and x.op is not Ops.PERMUTE or kernel_boundary(x) or x.op is Ops.CALL or \
+       x.op in GroupOp.Movement|{Ops.REDUCE} and use is not SENTINEL: use = x
     for s in x.src:
       src_use = SENTINEL if x.op in GroupOp.Broadcastable|{Ops.EXPAND} and x.max_numel() >= 2*s.max_numel() else use
       if uses.setdefault(s, src_use) is not src_use: uses[s] = SENTINEL
@@ -218,12 +223,6 @@ pm_fuse_lookup = PatternMatcher([
   (UPat(Ops.STORE, src=(UPat(Ops.INDEX), UPat.var("x")), name="t"), fuse_lookup),
 ])
 
-# a removable STAGE is not visible outside, so its dtype and the order of its axes are free
-
-def stage_narrow(ind:UOp, st:UOp, c:UOp, x:UOp) -> UOp|None:
-  if st.arg is None or not st.arg.removable or not can_lossless_cast(x.dtype, c.dtype): return None
-  return x.stage(*st.src[1:], arg=st.arg).index(*ind.src[1:]).cast(c.dtype)
-
 def stage_reads(ctx:dict[UOp, tuple], st:UOp) -> tuple[list[UOp], list[dict[UOp, tuple[int, int, int]]]]:
   # the reduced axes in the value of a STAGE, and for every buffer it reads the dimension, the largest and the smallest stride of the axes.
   # A STAGE without REDUCE is likely to be removed, so this looks through it
@@ -249,7 +248,7 @@ def stage_reads(ctx:dict[UOp, tuple], st:UOp) -> tuple[list[UOp], list[dict[UOp,
   return ctx.setdefault(st, (reduced, reads))
 
 def stage_in_read_order(ctx:dict[UOp, tuple], ind:UOp, st:UOp, x:UOp) -> UOp|None:
-  # the axes get the order they have in what the STAGE reads
+  # a removable STAGE is not visible outside, so its axes get the order they have in what it reads
   if st.arg is None or not st.arg.removable: return None
   rngs, reads = [r for r in st.src[1:] if r.op is Ops.RANGE], []
   reduced, positions = stage_reads(ctx, st)
@@ -274,7 +273,6 @@ def stage_in_read_order(ctx:dict[UOp, tuple], ind:UOp, st:UOp, x:UOp) -> UOp|Non
   return x.stage(*[st.src[i] for i in perm], arg=st.arg).index(*[ind.src[i] for i in perm])
 
 pm_stage_storage = PatternMatcher([
-  (UPat.var("x").cast(name="c").stage(name="st", allow_any_len=True).index(name="ind", allow_any_len=True), stage_narrow),
   (UPat.var("x").stage(name="st", allow_any_len=True).index(name="ind", allow_any_len=True), stage_in_read_order),
 ])
 
