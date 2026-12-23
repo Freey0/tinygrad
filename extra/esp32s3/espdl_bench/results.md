@@ -97,7 +97,7 @@ and person_reid.
 | coco_seg_yolo11n_seg_s8_v1 | 4980.2 | does not fit | - | 6.02 / 23.72 | 8 of 87 | - |
 | yolo26n_512_s8_s3 | 2336.6 | does not fit | - | 5.58 / 9.89 | 11 of 86 | - |
 | yolo26n_640_s8_s3 | 3777.2 | does not fit | - | 7.06 / 13.86 | 11 of 86 | - |
-| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 3489.6 | 9.7x | 4.28 / 4.25 | 0 of 52 | 138 of 3240 differ, by at most 3 (float) |
+| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 3489.6 | 9.7x | 4.28 / 4.25 | 0 of 52 | 91 of 3240 differ, by at most 3 (float) |
 
 Most convolutions do not use the vector instructions. The backend finds int8 products after a cast to int32, but not when the padding is between the cast
 and the product, and not when the result of the layer before was stored as int32. That also takes 4 times the memory.
