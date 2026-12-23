@@ -278,6 +278,20 @@ pm_implicit_barriers = PatternMatcher([
   (UPat((Ops.END, Ops.BACKEDGE), name="end"), add_war_barrier),
 ])
 
+def simplify_axes(sink:UOp) -> UOp:
+  """what is done with the axes and the indices of a kernel before it is optimized"""
+  # collapse loads reduce (indexing by a tensor)
+  sink = graph_rewrite(sink, pm_load_collapse, name="load collapse")
+
+  # split ranges
+  sink = graph_rewrite(sink, pm_split_ranges+pm_flatten_range, init_ctx=dict, name="split ranges")
+
+  # symbolic (NOTE: this is a requirement for pm_simplify_ranges to be correct)
+  sink = graph_rewrite(sink, sym+pm_flatten_range, name="initial symbolic")
+
+  # optimize (schedule) the AST
+  return graph_rewrite(sink, pm_flatten_range+pm_simplify_ranges, init_ctx=dict, name="simplify ranges")
+
 def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   if DEBUG >= 5: print(render_uir(ast))
   if SPEC: type_verify(ast, spec_tensor)
@@ -290,17 +304,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
 
   # first we optimize
   if optimize:
-    # collapse loads reduce (indexing by a tensor)
-    sink = graph_rewrite(sink, pm_load_collapse, name="load collapse")
-
-    # split ranges
-    sink = graph_rewrite(sink, pm_split_ranges+pm_flatten_range, init_ctx=dict, name="split ranges")
-
-    # symbolic (NOTE: this is a requirement for pm_simplify_ranges to be correct)
-    sink = graph_rewrite(sink, sym+pm_flatten_range, name="initial symbolic")
-
-    # optimize (schedule) the AST
-    sink = graph_rewrite(sink, pm_flatten_range+pm_simplify_ranges, init_ctx=dict, name="simplify ranges")
+    sink = simplify_axes(sink)
 
     # do postrange optimization, BEAM or hand_coded_optimizations
     sink = apply_opts(sink, ren, beam=ast.arg.beam)

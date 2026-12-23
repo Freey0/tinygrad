@@ -7,7 +7,7 @@ from functools import partial
 from typing import Any, Callable, Container, Iterable, NamedTuple, Sequence, cast
 import numpy as np
 from tinygrad.codegen.opt.postrange import Scheduler
-from tinygrad.codegen.simplify import pm_flatten_range, pm_split_ranges
+from tinygrad.codegen import simplify_axes
 from tinygrad.device import Buffer
 from tinygrad.dtype import DType, _to_np_dtype, dtypes
 from tinygrad.helpers import partition, prod, round_up, unwrap
@@ -207,11 +207,6 @@ def _fitting_steps(shr:UOp, const:ConstData, lanes:int) -> int|None:
     if all(max(-(neg[:, j] - neg[:, i]).min(), (pos[:, j] - pos[:, i]).max()) <= PIECE_MAX for i, j in zip(at, at[1:])): return n
   return None
 
-def split_axes(c:UOp, const:ConstData) -> list[UOp]:
-  """what to_program starts with, because the next step looks at the axes and the indices: an axis that is used with % is two axes"""
-  body = graph_rewrite(c.body, pm_split_ranges+pm_flatten_range, init_ctx=dict, name="split axes")
-  return [c.replace(src=(graph_rewrite(body, sym+pm_flatten_range, name="simplify split axes"), *c.src[1:]))]
-
 def narrow_constants(c:UOp, const:ConstData) -> list[UOp]:
   """int64 constants, like the biases of int16 convolutions, are stored as int32 if all their values fit"""
   subs, args = {}, list(c.src[1:])
@@ -261,5 +256,6 @@ def prepare_model(ren:ESP32S3Renderer, linear:UOp, inputs:Container[UOp]) -> UOp
       return read[a]
     return linear.replace(src=tuple(y for c in linear.src for y in step(c, partial(const, c.src[1:]))))
   linear = split_concats(each_kernel(linear, narrow_constants))
-  linear = each_kernel(each_kernel(linear, split_axes), partial(lay_out, ren, {}))
+  linear = linear.replace(src=tuple(c.replace(src=(simplify_axes(c.body), *c.src[1:])) for c in linear.src))
+  linear = each_kernel(linear, partial(lay_out, ren, {}))
   return each_kernel(linear, partial(share_constants, {}))
