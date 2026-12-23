@@ -27,10 +27,10 @@ _HELPERS: dict[str, tuple[str, str]] = {
   # 16 sums of a and add in the format that qinit loads: 8 lanes of 20 bits are 16 and 4 bytes
   "qbias": ("void __esp32s3_qbias(unsigned *o, const int *a, int add)",
     "for (int h = 0; h < 2; h++, a += 8) {\n"
-    "    unsigned v[8];\n"
-    "    for (int i = 0; i < 8; i++) v[i] = (unsigned)(a[i] + add) & 0xfffffu;\n"
-    "    o[4*h] = v[0] | v[1] << 20; o[4*h+1] = v[1] >> 12 | v[2] << 8 | v[3] << 28;\n"
-    "    o[4*h+2] = v[3] >> 4 | v[4] << 16; o[4*h+3] = v[4] >> 16 | v[5] << 4 | v[6] << 24; o[8+h] = v[6] >> 8 | v[7] << 12;\n  }"),
+    "    unsigned " + ", ".join(f"v{i} = a[{i}] + add" for i in range(8)) + ";\n"
+    "    o[4*h] = (v0 & 0xfffffu) | v1 << 20; o[4*h+1] = (v1 >> 12 & 0xffu) | (v2 & 0xfffffu) << 8 | v3 << 28;\n"
+    "    o[4*h+2] = (v3 >> 4 & 0xffffu) | v4 << 16; o[4*h+3] = (v4 >> 16 & 0xfu) | (v5 & 0xfffffu) << 4 | v6 << 24;\n"
+    "    o[8+h] = (v6 >> 8 & 0xfffu) | v7 << 12;\n  }"),
   # the same for 8 sums: 4 lanes of 40 bits
   "qbias16": ("void __esp32s3_qbias16(unsigned *o, const int *a, int add)",
     "for (int h = 0; h < 2; h++, a += 4) {\n"
@@ -192,8 +192,11 @@ def _pie_lanes(kind:str, args:list[str]) -> str:
   else:
     ld = f"ee.vld.{'128' if g*size == 16 else 'l.64'}.ip q0,%0,{g*size}"
     mac = [f"ee.vsmulas.s8.qacc.ld.incp q{1+i%2},%1,q{1+i%2},q0,{i}" for i in range(g)]
-    lines = ["ee.vld.128.ip q1,%1,16", "ee.vld.128.ip q2,%1,16", "loopgtz %2,1f", ld, *mac, "1:", ld, *mac[:-2],
+    # a number of groups in the name: they are not a loop
+    loop = [ld, *mac]*(int(args[1])-1) if len(args) > 1 else ["loopgtz %2,1f", ld, *mac, "1:"]
+    lines = ["ee.vld.128.ip q1,%1,16", "ee.vld.128.ip q2,%1,16", *loop, ld, *mac[:-2],
              *[f"ee.vsmulas.s8.qacc q{1+i%2},q0,{i}" for i in (g-2, g-1)]]
+    if len(args) > 1: return asm(f"qrow{s16}_{g}_{args[1]}", "const void *a, const void *w", lines, '"+r"(a), "+r"(w)')
   return asm(f"qrow{s16}_{g}", "const void *a, const void *w, int n", lines, '"+r"(a), "+r"(w)', '"r"(n - 1)')
 
 def _is_const_rng(u:UOp) -> bool: return u.op is Ops.RANGE and u.src[0].op is Ops.CONST
@@ -690,7 +693,7 @@ class Lanes:
       except NoLanes: runs = self.runs(a:=self.computed(a, w, ks, own, gate), w, ks, own)
       # where all of a padded window is inside, the gates do not cut its rows into pieces: most outputs are there
       inside, merged = _TRUE.uand(*dict.fromkeys(x.gate for x in runs)), None
-      if inside is not _TRUE and len(merged:=self.runs(a, w, ks, own, inside=True)) >= len(runs): merged = None
+      if sum(x.gate is not _TRUE for x in runs) > 1: merged = self.runs(a, w, ks, own, inside=True)
       if steps:
         total, load_add = self.temp(LANES, dtypes.int32), self.addend(rest)
         self.call("__esp32s3_zero({1}, 4);", total, gate=gate)
@@ -714,6 +717,7 @@ class Lanes:
     for i, x in enumerate(runs):
       by = x.step * self.dt.itemsize
       if not own and x.step == 1 and g == 1 and 3 <= x.n <= 48: code = f"__esp32s3_qrowu{self.kind}_{x.n}({{1}}, {{2}});"
+      elif not own and x.step == 1 and g > 1 and x.n//g <= 2: code = f"__esp32s3_qrow{self.kind}_{g}_{x.n//g}({{1}}, {{2}});"
       elif not own and x.step == 1: code = f"__esp32s3_qrow{self.kind}_{g}({{1}}, {{2}}, {x.n//g});"
       elif not own: code = f"__esp32s3_qcol{self.kind}({{1}}, {{2}}, {x.n}, {by});"
       elif x.step % self.n == 0 and x.a.src[1].divides(self.n) is not None: code = f"__esp32s3_qtaps{self.kind}_{x.n}({{1}}, {{2}}, {by});"

@@ -130,6 +130,7 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | sums of int8 vectors use the vector lanes (global average pools): gesture 49.8 (65.2), imagenet 412.8 (426.0) | **3.9** | **73.6** | **90.9** | **747.4** | 23 |
 | rows from any address are loaded 16 bytes at a time (3 input channels): imagenet 409.1 (426.0), mfn 229.5 (246.1), mbf 411.9 (457.8) | **3.7** | **69.3** | **89.3** | **742.9** | 23 |
 | a table of 256 bytes is read 16 values at a time | **3.7** | **69.4** | **89.3** | **653.2** | 23 |
+| short rows are not a loop, a bias is packed without loops | **3.7** | **68.8** | **88.8** | **648.0** | 23 |
 
 ## tinygrad after these steps, one core, BEAM=0 (2026-12-23)
 
@@ -137,26 +138,26 @@ The fastest of 5 runs after the first, of 2 for the models that a later step cha
 
 | model | ESP-DL ms | tinygrad ms | tinygrad / ESP-DL | PSRAM MB | outputs |
 |---|---|---|---|---|---|
-| human_face_detect_msr_s8_v1 | 30.9 | 15.5 | 0.50x | 0.24 / 0.28 | same |
+| human_face_detect_msr_s8_v1 | 30.9 | 15.4 | 0.50x | 0.24 / 0.28 | same |
 | human_face_detect_mnp_s8_v1 | 5.2 | 3.7 | 0.71x | 0.17 / 0.20 | same |
-| person_reid_feat_osn_s8_v1 | 94.7 | 69.4 | 0.73x | 0.45 / 0.47 | same |
-| pedestrian_detect_pico_s8_v1 | 107.6 | 91.0 | 0.85x | 0.93 / 0.97 | same |
-| espdet_pico_224_224_face | 123.8 | 96.7 | 0.78x | 0.74 / 0.84 | same |
-| espdet_pico_416_416_face | 415.5 | 314.8 | 0.76x | 1.62 / 1.98 | same |
-| espdet_pico_224_224_cat | 115.0 | 89.3 | 0.78x | 0.76 / 0.87 | same |
-| espdet_pico_416_416_cat | 411.7 | 313.0 | 0.76x | 1.62 / 1.98 | same |
-| espdet_pico_224_224_dog | 115.7 | 89.5 | 0.77x | 0.76 / 0.87 | same |
-| espdet_pico_416_416_dog | 415.9 | 312.4 | 0.75x | 1.62 / 1.98 | same |
-| espdet_pico_224_224_hand | 114.7 | 89.7 | 0.78x | 0.76 / 0.87 | same |
-| mobilenetv2_0_5_128_128_gesture | 65.2 | 49.2 | 0.75x | 1.02 / 1.06 | same |
-| human_face_feat_mfn_s8_v1 | 246.1 | 229.5 | 0.93x | 2.10 / 1.90 | same |
-| human_face_feat_mbf_s8_v1 | 457.8 | 411.9 | 0.90x | 4.31 / 4.31 | same |
-| imagenet_cls_mobilenetv2_s8_v1 | 426.0 | 409.1 | 0.96x | 5.27 / 5.25 | same |
-| coco_detect_yolo11n_320_s8_v1 | 951.2 | 653.2 | 0.69x | 1.10 / 1.33 | same |
-| coco_detect_yolo11n_s8_v1 | 3890.4 | 2667.7 | 0.69x | 4.37 / 5.31 | same |
-| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 3161.4 | 0.72x | 4.18 / 5.07 | same |
-| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 3161.5 | 0.72x | 4.18 / 5.07 | same |
-| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 4054.0 | 0.81x | 6.02 / 7.63 | same |
-| yolo26n_512_s8_s3 | 2336.6 | 1819.6 | 0.78x | 5.58 / 6.35 | same |
-| yolo26n_640_s8_s3 | 3777.2 | 3024.2 | 0.80x | 7.06 / 8.33 | same |
-| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 299.8 | 0.84x | 4.28 / 4.14 | 91 of 3240 differ, by at most 3 (float) |
+| person_reid_feat_osn_s8_v1 | 94.7 | 68.8 | 0.73x | 0.45 / 0.47 | same |
+| pedestrian_detect_pico_s8_v1 | 107.6 | 90.8 | 0.84x | 0.93 / 0.97 | same |
+| espdet_pico_224_224_face | 123.8 | 96.3 | 0.78x | 0.74 / 0.84 | same |
+| espdet_pico_416_416_face | 415.5 | 313.9 | 0.76x | 1.62 / 1.98 | same |
+| espdet_pico_224_224_cat | 115.0 | 88.8 | 0.77x | 0.76 / 0.87 | same |
+| espdet_pico_416_416_cat | 411.7 | 312.1 | 0.76x | 1.62 / 1.98 | same |
+| espdet_pico_224_224_dog | 115.7 | 89.0 | 0.77x | 0.76 / 0.87 | same |
+| espdet_pico_416_416_dog | 415.9 | 312.0 | 0.75x | 1.62 / 1.98 | same |
+| espdet_pico_224_224_hand | 114.7 | 89.2 | 0.78x | 0.76 / 0.87 | same |
+| mobilenetv2_0_5_128_128_gesture | 65.2 | 48.7 | 0.75x | 1.02 / 1.06 | same |
+| human_face_feat_mfn_s8_v1 | 246.1 | 228.4 | 0.93x | 2.10 / 1.90 | same |
+| human_face_feat_mbf_s8_v1 | 457.8 | 411.0 | 0.90x | 4.31 / 4.31 | same |
+| imagenet_cls_mobilenetv2_s8_v1 | 426.0 | 408.3 | 0.96x | 5.27 / 5.25 | same |
+| coco_detect_yolo11n_320_s8_v1 | 951.2 | 648.0 | 0.68x | 1.10 / 1.33 | same |
+| coco_detect_yolo11n_s8_v1 | 3890.4 | 2651.5 | 0.68x | 4.37 / 5.31 | same |
+| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 3143.7 | 0.72x | 4.18 / 5.07 | same |
+| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 3141.8 | 0.71x | 4.18 / 5.07 | same |
+| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 4027.0 | 0.81x | 6.02 / 7.63 | same |
+| yolo26n_512_s8_s3 | 2336.6 | 1804.9 | 0.77x | 5.58 / 6.35 | same |
+| yolo26n_640_s8_s3 | 3777.2 | 3004.3 | 0.80x | 7.06 / 8.33 | same |
+| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 299.0 | 0.83x | 4.28 / 4.14 | 91 of 3240 differ, by at most 3 (float) |
