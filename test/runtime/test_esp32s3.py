@@ -440,6 +440,7 @@ class TestESP32S3(unittest.TestCase):
   def test_aot_export_compile_and_run(self):
     from extra.esp32s3.export_esp32s3 import export_esp32s3_component
     rng = np.random.default_rng(123)
+    is_mock, has_target, target_dev = _is_mock(), _has_target(), _target_dev()  # not in the Context: it has another DEV
     with Context(DEV="CPU"):
       # 1) Multi-layer float32 MLP (Flash weights + arena reuse + same-shape ReLU/linear kernel-name collision)
       ws = [Tensor(rng.standard_normal(s).astype(np.float32) * 0.25).realize() for s in ((16, 16), (16,), (16, 16), (16,), (16, 16))]
@@ -546,7 +547,7 @@ class TestESP32S3(unittest.TestCase):
         ("esp_table", i8table, rng.integers(-128, 128, (1, 4, 16, 16), dtype=np.int8), np.int8, "__esp32s3_vlut("),
         ("esp_attn", i8attn, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qcol("),
         ("esp_int16", i16conv, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vlut16("),
-        ("esp_first", i16first, rng.integers(-128, 128, (9, 16), dtype=np.int8), np.int32, "__esp32s3_qcol16("),
+        ("esp_first", i16first, rng.integers(-128, 128, (9, 16), dtype=np.int8), np.int64, "__esp32s3_qcol16("),
         ("esp_u8", u8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.uint8, "esp_u8_forward("),
         ("esp_wrap", i8wrap, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.vmulas.s8.accx"),
         ("esp_conv", i8conv, rng.integers(-64, 64, (1, 6, 5, 16), dtype=np.int8), np.int32, "__esp32s3_qdotz_s8_4_16("),
@@ -605,7 +606,7 @@ class TestESP32S3(unittest.TestCase):
                                    "-Wno-unused-variable", "-I", td, str(info["source"]), "-o", str(pathlib.Path(td) / f"{name}_idf.o")],
                                   capture_output=True)
               self.assertEqual(ps.returncode, 0, ps.stderr.decode())
-          if _has_target() and (xt:=_xtensa_gcc()) is not None:
+          if has_target and (xt:=_xtensa_gcc()) is not None:
             # Compile once & relocate in pure Python (.text in IRAM, .rodata/.bss in DRAM) and run on QEMU or board
             from tinygrad.renderer.esp32s3 import _helper_def
             from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, _elf32_sizes, xtensa_relocate
@@ -613,10 +614,10 @@ class TestESP32S3(unittest.TestCase):
             src_aot = (f'{src_txt.replace(inc, info["header"].read_text())}\n'
                        f'__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) '
                        f'{{ (void)gidx0; {name}_forward((const void*)(unsigned int)a[0], (void*)(unsigned int)a[1]); }}\n')
-            if _is_mock(): src_aot = src_aot.replace(_helper_def("vlut", False), _helper_def("vlut", True))  # a bug of QEMU
+            if is_mock: src_aot = src_aot.replace(_helper_def("vlut", False), _helper_def("vlut", True))  # a bug of QEMU
             elf = ESP32S3Compiler().compile(src_aot)
             _, data_sz = _elf32_sizes(elf)
-            with open_esp32s3(_target_dev()):
+            with open_esp32s3(target_dev):
               dev = Device["ESP32S3"]
               rpc = dev.rpc
               assert rpc is not None
@@ -632,7 +633,7 @@ class TestESP32S3(unittest.TestCase):
               self.assertEqual(st, 0)
               y_out = np.frombuffer(rpc.read(yout_id, 0, y_ref.nbytes), dtype=out_dt).reshape(y_ref.shape)
               np.testing.assert_allclose(y_out, y_ref, rtol=1e-4, atol=1e-4)
-              if x_test.dtype == np.int8 and _is_mock():
+              if x_test.dtype == np.int8 and is_mock:
                 # Unaligned int8 pointer must trap inside real Xtensa QEMU (exit code 81/82)
                 with self.assertRaisesRegex(RuntimeError, "QEMU ended with code"):
                   rpc.call(CMD_EXEC, struct.pack("<6I", dev.iram_id, entry_off, 2, 0, xin_addr + 4, yout_addr))
