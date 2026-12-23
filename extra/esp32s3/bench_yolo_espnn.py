@@ -2,9 +2,11 @@
 """YOLOv8 int8 convolutions on ESP32-S3: tinygrad kernels vs esp-nn (esp_nn_conv_s8)."""
 import argparse, gc, json, os, pathlib, re, struct, sys, time
 from collections import Counter
+from dataclasses import replace
 import numpy as np
 from tinygrad import Context, Device, GlobalCounters, Tensor, dtypes
 from tinygrad.engine.realize import run_linear, runtime_cache
+from tinygrad.helpers import DEV
 from tinygrad.nn import Conv2d
 
 CMD_NN_INFO, CMD_NN_CONV = 0x40, 0x41
@@ -106,7 +108,7 @@ def main():
     kw: dict = {"action": "store_true"} if d is False else {"default": d, "type": type(d)} | choices
     ap.add_argument(f"--{k.replace('_', '-')}", **kw)
   args, dev = ap.parse_args(), Device.DEFAULT
-  os.environ["ESP32S3_CORES"] = "2" if args.dual_core else "1"
+  if not args.dual_core: DEV.value = replace(DEV.value[0], arch="xtensa-lx7-pie,1c")
   if not dev.startswith("ESP32S3"): sys.exit("run: DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodemXXXX")
   rpc = Device[dev].iface
   Device[dev].psram = args.mem == "psram"

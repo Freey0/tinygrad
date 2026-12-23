@@ -3,7 +3,7 @@ import contextlib, functools, os, pathlib, select, shutil, socket, struct, subpr
 from typing import Callable
 from tinygrad.device import Allocator, BufferSpec, BufferStorage, Compiled, Program
 from tinygrad.dtype import AddrSpace
-from tinygrad.helpers import DEV, getenv, round_up, suppress_finalizing, unwrap
+from tinygrad.helpers import getenv, round_up, suppress_finalizing, unwrap
 from tinygrad.renderer import CompileError, Compiler, TinyELF
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.autogen import libc
@@ -224,9 +224,7 @@ class ESP32S3Device(Compiled):
       raise
     self.loaded: dict[ESP32S3Program, tuple[TLSFAllocator, int, list[int]]] = {}  # the memory of the code, its address, buffers for the data
     self.psram, self.sram_max = bool(getenv("ESP32S3_PSRAM", 0)), getenv("ESP32S3_SRAM_MAX", 0)
-    t = DEV.target("ESP32S3")
-    cores = max(1, min(2, t.get("cores", getenv("ESP32S3_CORES", 2))))
-    super().__init__(device, ESP32S3Allocator(self), ESP32S3Program, arch="xtensa-lx7-pie" if cores == 2 else f"xtensa-lx7-pie,{cores}c")
+    super().__init__(device, ESP32S3Allocator(self), ESP32S3Program, arch="xtensa-lx7-pie")
 
   def unload(self, prg:ESP32S3Program):
     code, at, bufs = self.loaded.pop(prg)

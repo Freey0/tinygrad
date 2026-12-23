@@ -4,7 +4,7 @@ from typing import Callable, Iterable, Iterator, NamedTuple, Sequence
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.helpers import Target, dedup, getenv, partition, prod, unwrap
+from tinygrad.helpers import Target, dedup, partition, prod, unwrap
 from tinygrad.renderer import Compiler, Estimates, Renderer
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, pm_narrow_uint
 from tinygrad.uop.ops import AxisType, GroupOp, Ops, PatternMatcher, UOp, UPat, graph_rewrite
@@ -980,8 +980,7 @@ class ESP32S3Renderer(ClangRenderer):
   def __init__(self, target:Target):
     from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler
     self.target = target
-    cores = target.get("cores", 1 if ",1c" in target.arch else getenv("ESP32S3_CORES", 2))
-    self.global_max = (max(1, min(2, cores)), 0, 0)
+    self.global_max = (1 if "1c" in target.arch.split(",") else 2, 0, 0)
     self.suffix = f"{'MOCK_' if target.interface == 'MOCK' else ''}{self.global_max[0]}c"
     if target.get("aot", 0): self.kernel_typedef = "static __attribute__((noinline)) void"
     self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler()

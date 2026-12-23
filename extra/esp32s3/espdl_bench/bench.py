@@ -75,7 +75,6 @@ def make_inputs(m:Model) -> list[np.ndarray]:
 # *** build ***
 
 def export(name:str, cores:int, sub:str) -> None:
-  os.environ["ESP32S3_CORES"] = str(cores)
   m, dst = Model(model_file(name)), folder(name, cores) / sub
   graph, ins, outs = Graph(m), sorted(x.name for x in m.inputs), sorted(x.name for x in m.outputs)
   # what a streaming model keeps for its next run goes in and out
@@ -84,7 +83,7 @@ def export(name:str, cores:int, sub:str) -> None:
     ret = graph(dict(zip([*ins, *graph.states], xs)))
     return tuple(ret[k] for k in [*outs, *graph.states])
   with Context(DEV="CPU", BEAM=0):  # there is no chip here on which BEAM could time anything
-    stats = export_esp32s3_component(forward, *map(Tensor, make_inputs(m) + states), out_dir=dst, sram_budget=0)
+    stats = export_esp32s3_component(forward, *map(Tensor, make_inputs(m) + states), out_dir=dst, sram_budget=0, cores=cores)
   if sub == "check": return
   prg = esp32s3_program((dst / "model.h").read_text(), (dst / "model.c").read_text(), stats["signature"], weights=weights_in(name))
   (folder(name, cores) / "program.pkl").write_bytes(pickle.dumps(prg))

@@ -76,7 +76,7 @@ def _in_turns(calls:list[tuple[str, list[str]]]) -> str:
           + (f"    int row[{len(kernels)}] = {{0}};\n" if numbered else "")
           + f"    for (int i = 0; i < {len(order)}; i++) switch (order[i]) {{\n{cases}    }}\n  }}\n")
 
-def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budget:int=196608) -> tuple[str, str, dict[str, Any]]:
+def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budget:int=196608, cores:int=2) -> tuple[str, str, dict[str, Any]]:
   """The model as C (header, source, stats): Flash weights, 16B-aligned SRAM/PSRAM arenas (sram_budget=0 spills all to PSRAM, <0 unlimited),
   and zero-malloc dual-core dispatch."""
   in_ts = [x.contiguous().realize() for x in inputs]
@@ -88,13 +88,14 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
   # no device is opened if DEV has the arch, and the weights stay readable on the host
   fn_esp = fn.substitute({u: u.replace(arg=replace(u.arg, device="ESP32S3")) for u in fn.toposort()
                           if hasattr(u.arg, "device") and u.arg.device is not None})
-  with Context(DEV="ESP32S3::xtensa-lx7-pie", NO_MEMORY_PLANNER=1):
+  arch = "xtensa-lx7-pie,1c" if cores == 1 else "xtensa-lx7-pie"
+  with Context(DEV=f"ESP32S3::{arch}", NO_MEMORY_PLANNER=1):
     linear = create_linear(fn_esp)
     # what is only used inside gets its memory below, NULL does not allocate any
     linear = linear.substitute({u: u.replace(arg=replace(u.arg, device=repl[u.arg.slot].device if u.op is Ops.EXTERN else "NULL"))
                                 for u in linear.toposort() if u.op is Ops.ALLOC or u.op is Ops.EXTERN and u.arg.name is None})
     linked = link_linear(linear, repl)
-  ren, out_bufs = ESP32S3Renderer(Target("NULL", "ESP32S3", "xtensa-lx7-pie", props="aot=1")), [o.uop.base.buffer for o in outs]
+  ren, out_bufs = ESP32S3Renderer(Target("NULL", "ESP32S3", arch, props="aot=1")), [o.uop.base.buffer for o in outs]
   linked, turns = ren.prepare_model(linked, ()), []
   num_kernels = len(linked.src)
   def helpers(body:UOp) -> set[str]: return {h.kind for h in called_helpers(to_program(body, ren).src[1].src)}
@@ -205,8 +206,9 @@ def esp32s3_program(header:str, source:str, signature:tuple, model_name:str="mod
          + (f"_tg_run2 = (void*)a[{len(signature)}]; " if smp else "") + f"{model_name}_forward({args}); }}\n")
   return TinyELF(ESP32S3Compiler().compile_cached(src), model_name, Target("ESP32S3"), signature)
 
-def export_esp32s3_component(model:Any, *inputs:Tensor, out_dir:str|pathlib.Path, model_name:str="model", sram_budget:int=196608) -> dict[str, Any]:
-  header, source, stats = export_esp32s3(model, *inputs, model_name=model_name, sram_budget=sram_budget)
+def export_esp32s3_component(model:Any, *inputs:Tensor, out_dir:str|pathlib.Path, model_name:str="model", sram_budget:int=196608,
+                             cores:int=2) -> dict[str, Any]:
+  header, source, stats = export_esp32s3(model, *inputs, model_name=model_name, sram_budget=sram_budget, cores=cores)
   (out:=pathlib.Path(out_dir)).mkdir(parents=True, exist_ok=True)
   (h:=out / f"{model_name}.h").write_text(header)
   (c:=out / f"{model_name}.c").write_text(source)

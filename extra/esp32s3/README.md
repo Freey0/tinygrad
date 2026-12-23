@@ -82,6 +82,8 @@ idf.py build flash
 DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodem1101 python3 your_script.py
 # Or over TCP (Wi-Fi bridge / socat / mock RPC server):
 DEV=TCP+ESP32S3 ESP32S3_ADDR=127.0.0.1:8323 python3 your_script.py
+# Kernels use both cores. On one core:
+DEV=SERIAL+ESP32S3::xtensa-lx7-pie,1c ESP32S3_PORT=/dev/cu.usbmodem1101 python3 your_script.py
 ```
 
 To run a whole model as fast as its export, use `TinyJit(f, prune=True)`. With it, tinygrad knows that everything except the inputs stays as it is, and
@@ -113,7 +115,7 @@ A whole model from section 1 runs that way too, without an ESP-IDF project of it
 
 ```python
 from extra.esp32s3.export_esp32s3 import export_esp32s3, esp32s3_program
-header, source, stats = export_esp32s3(model, *inputs)
+header, source, stats = export_esp32s3(model, *inputs)  # cores=1 for one core
 run = Device["ESP32S3"].runtime(esp32s3_program(header, source, stats["signature"], weights="psram"))  # or "flash"
 seconds = run(*[buf._buf for buf in buffers], wait=True)  # inputs, then outputs
 ```
@@ -142,7 +144,7 @@ idf.py build flash
 ```bash
 PYTHONPATH=. DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodem101 python3 extra/esp32s3/bench_yolo_espnn.py --imgsz 320
 #   --mem auto          tensors in internal SRAM when they fit (default: all in PSRAM, like a deployed YOLO)
-#   --dual-core         split work over both cores for both tinygrad (ESP32S3_CORES=2) and esp-nn
+#   --dual-core         split work over both cores for both tinygrad and esp-nn
 #   --beam 2            BEAM-search the tinygrad kernels on the board
 #   --only "k3 s2"      regex over the layer names, to run a subset
 #   --json out.json     per-layer results
