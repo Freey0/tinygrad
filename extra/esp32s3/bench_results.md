@@ -34,6 +34,7 @@ esp-nn 1.6.0 (`CONFIG_NN_OPTIMIZED`, bit-exact requant). Times are the sum over 
 | 20 (2 cores) | same code with `--dual-core`; the parent takes 584 and 586 ms | 584 | 656 | 0.89x | 167 (0.92x) | 417 (0.88x) | 1 |
 | 21 | pad blocks and packed weights are filled by plain UOp loops instead of two C helpers. No change in speed: its parent (e9a6b45f5) takes 947 ms, single layers move by -0.5% to +0.9% | 948 | 1035 | 0.92x | 255 (1.00x) | 694 (0.89x) | 1 |
 | 21 (2 cores) | same code with `--dual-core`; the parent takes 586 ms | 584 | 657 | 0.89x | 167 (0.92x) | 417 (0.88x) | 1 |
+| 22 | the state of 3ff2fac72: one compile path for export and direct runs, one kind of dot product, loops that go back and forth, sums that saturate. Measured once after all of these, not for each | 926 | 1035 | 0.89x | 249 (0.98x) | 677 (0.87x) | 1 |
 
 The esp-nn time depends on where its scratch buffer is: 1035 ms with the buffer in internal RAM for all 40 shapes (`mem/s` ends in `/I`, step 18),
 1486 ms on the same board and firmware when the internal RAM is taken and it goes to PSRAM (`/P`). The 1435 ms of steps 0 to 17 is most likely the
