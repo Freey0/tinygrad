@@ -490,6 +490,19 @@ class TestESP32S3(unittest.TestCase):
     self.assertEqual(len(re.findall(r"void r_\w+\(", src)), 2)
     self.assertNotIn("ee.vmulas.s8.accx", src)
 
+  def test_kernels_in_chains(self):
+    # a value that one kernel reads is read right after it is written, if the output of that kernel is not larger and nothing else has to come first
+    from extra.esp32s3.row_schedule import _in_chains
+    from tinygrad.uop.ops import UOp
+    x, a, b, c, d, e, f = [UOp.new_buffer("NULL", n, dtypes.int8) for n in (64, 64, 64, 64, 64, 128, 64)]
+    def order(*args:tuple[UOp, ...]) -> list[int]:
+      calls = [UOp.sink(UOp.const(i, dtypes.int32)).call(*bufs) for i, bufs in enumerate(args)]
+      return [calls.index(k) for k in _in_chains(calls)]
+    self.assertEqual(order((a, x), (b, x), (c, a), (d, b), (f, c, d)), [0, 2, 1, 3, 4])
+    self.assertEqual(order((a, x), (b, x), (e, a), (d, b)), [0, 1, 3, 2])     # e is larger than a
+    self.assertEqual(order((a, x), (b, a), (c, b), (d, a)), [0, 1, 2, 3])     # two kernels read a
+    self.assertEqual(order((a, x), (b, c), (c, a), (d, c)), [0, 1, 2, 3])     # the old value of c is read first
+
   def test_aot_export_padded_single_channel(self):
     # every vector of a padded input is read or it is zeros: the windows are not copied value by value, also if there are no output channels to unroll
     from extra.esp32s3.export_esp32s3 import export_esp32s3

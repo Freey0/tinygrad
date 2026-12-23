@@ -218,10 +218,29 @@ def _one_row(k:RowKernel, rings:dict[Key, int], new:dict[Key, UOp]) -> UOp:
   st = graph_rewrite(st.substitute(moved, walk=True).substitute({k.y: row}), sym, name="one row")
   return k.call.replace(src=(k.call.body.replace(src=(k.end.replace(src=(st, *[r for r in k.end.src[1:] if r is not k.y])),)), *args))
 
+def _in_chains(calls:list[UOp]) -> list[UOp]:
+  """Only kernels that follow each other can take turns. So if one kernel alone reads a value, it comes right after the one that writes it, unless its
+  own output is larger, which would then be in memory for longer"""
+  keys, size = [[_key(a) for a in c.src[1:]] for c in calls], [c.src[1].max_numel()*c.src[1].dtype.itemsize for c in calls]
+  order: list[int] = []
+  for first in range(len(calls)):
+    j: int|None = first
+    while j is not None and j not in order:
+      order.append(j)
+      readers = [n for n, k in enumerate(keys) if keys[j][0] in k[1:]]
+      # two kernels stay in their order if one of them writes a buffer that the other one uses
+      j = n if len(readers) == 1 and size[n:=readers[0]] <= size[j] and \
+        all(i in order for i in range(n) if keys[i][0] in keys[n] or keys[n][0] in keys[i]) else None
+  return [calls[j] for j in order]
+
 def interleave_rows(linear:UOp, outputs:list[Buffer], code:Callable[[UOp], str]) -> tuple[UOp, list[tuple[int, int]]]:
   """code: compiles a kernel. Also returns the parts of the new list of calls that are done in turns, as their first call and their number"""
-  calls = list(linear.src)
-  if any(c.op is not Ops.CALL or c.body.op is not Ops.SINK for c in calls): return linear, []
+  if any(c.op is not Ops.CALL or c.body.op is not Ops.SINK for c in linear.src): return linear, []
+  _, ret, parts = max((_interleaved(calls, outputs, code) for calls in (list(linear.src), _in_chains(list(linear.src)))), key=lambda x: x[0])
+  return linear.replace(src=tuple(ret)), parts
+
+def _interleaved(calls:list[UOp], outputs:list[Buffer], code:Callable[[UOp], str]) -> tuple[float, list[UOp], list[tuple[int, int]]]:
+  """the same for this order of the calls, with the microseconds that it gains"""
   written, kept = {_key(c.src[1]) for c in calls}, set[Key](id(b.base) for b in outputs)
   written |= {_key(a) for c in calls for a in c.src[1:] if a.op is Ops.PARAM}
   uses: dict[Key, int] = {}
@@ -266,4 +285,4 @@ def interleave_rows(linear:UOp, outputs:list[Buffer], code:Callable[[UOp], str])
   for b in reversed(blocks):
     if len(b) > 1: parts.append((len(ret), len(b)))
     ret += b
-  return linear.replace(src=tuple(ret)), parts
+  return best[-1][0], ret, parts
