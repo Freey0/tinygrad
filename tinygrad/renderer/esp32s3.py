@@ -1099,7 +1099,11 @@ class ESP32S3Renderer(ClangRenderer):
   def supported_dtypes(self):
     return Renderer.supported_dtypes(self) - {*dtypes.fp8s, dtypes.bfloat16, dtypes.half, dtypes.double, dtypes.long, dtypes.ulong}
 
-  def render_buffer(self, x:UOp): return super().render_buffer(x)[:-1] + " __attribute__((aligned(16)));"
+  def render_buffer(self, x:UOp):
+    # GCC puts arrays between the stack pointer and the registers that it spills, and a load only reaches the first 1020 bytes
+    if (size:=x.max_numel() * x.dtype.itemsize) >= 1024:
+      return f"{self._render_dtype(x.dtype)} *{self[x]} = __builtin_alloca_with_align({size}, {SIMD_BYTES*8});"
+    return super().render_buffer(x)[:-1] + " __attribute__((aligned(16)));"
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
     called = [n for u in uops if u.op is Ops.CALL and u.body.op is Ops.NATIVE for n in re.findall(r"__esp32s3_(\w+)\(", str(u.body.arg.code))]
