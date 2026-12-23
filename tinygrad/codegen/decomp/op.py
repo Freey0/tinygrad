@@ -123,16 +123,3 @@ def get_late_rewrite_patterns(ops:tuple[Ops, ...], disable_fast_idiv:bool) -> Pa
     pat += [(UPat.var("x").reciprocal(), lambda x: UOp.const(1.0).alu(Ops.FDIV, x))]
     pat += [(UPat.var("a") * UPat(Ops.FDIV, dtypes.floats, src=(UPat.const(1), UPat.var("b"))), lambda a,b: a.alu(Ops.FDIV, b))]
   return PatternMatcher(pat)
-
-def trunc_f(x:UOp) -> UOp|None:
-  if x.dtype not in (dtypes.float16, dtypes.float32, dtypes.float64): return None
-  eb, mb = dtypes.finfo(x.dtype)
-  udt, idt = {16: (dtypes.uint16, dtypes.int16), 32: (dtypes.uint32, dtypes.int32), 64: (dtypes.uint64, dtypes.int64)}[x.dtype.bitsize]
-  u, z_i, mb_i = x.bitcast(udt), UOp.cconst(0, idt), UOp.cconst(mb, idt)
-  sign, mant, ones = UOp.cconst(1 << (x.dtype.bitsize - 1), udt), UOp.cconst((1 << mb) - 1, udt), UOp.cconst((1 << x.dtype.bitsize) - 1, udt)
-  e = ((u >> UOp.cconst(mb, udt)) & UOp.cconst((1 << eb) - 1, udt)).cast(idt) + UOp.cconst(-((1 << (eb - 1)) - 1), idt)
-  sh = (e < z_i).where(z_i, (e < mb_i).where(e, z_i)).cast(udt)
-  mask = (e < z_i).where(sign, (mant >> sh) ^ ones)
-  return (e < mb_i).where(u & mask, u).bitcast(x.dtype)
-
-pm_trunc_decomp = PatternMatcher([(UPat(Ops.TRUNC, src=(UPat.var("x"),)), trunc_f)])

@@ -1,7 +1,6 @@
 import itertools, math, re
 from dataclasses import replace
 from typing import Callable, Iterable, Iterator, NamedTuple, Sequence
-from tinygrad.codegen.decomp.op import pm_trunc_decomp
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
 from tinygrad.dtype import AddrSpace, DType, dtypes
@@ -1083,6 +1082,12 @@ def _round_clamp(call:UOp, x:UOp, lo:UOp, hi:UOp, v:UOp, out:UOp, c:UOp|None=Non
   return _ncall(f"__esp32s3_{name}({{0}}, {c_i})", x, dtype=out.dtype)
 
 pm_floor = PatternMatcher([(_FLOOR, lambda x: _ncall("__esp32s3_floorf({0})", x, dtype=dtypes.float32)), (_clamped("floor"), _round_clamp)])
+def _trunc(x:UOp) -> UOp:
+  """to an int and back, with the sign of x also for 0. From 2**23 on (the bits 0x4b000000) every float is an integer, or inf or nan"""
+  u, sign = x.bitcast(dtypes.uint32), UOp.cconst(1 << 31, dtypes.uint32)
+  whole = x.cast(dtypes.int32).cast(dtypes.float32).bitcast(dtypes.uint32) | (u & sign)
+  return ((u & UOp.cconst((1 << 31) - 1, dtypes.uint32)) < UOp.cconst(0x4b000000, dtypes.uint32)).where(whole.bitcast(dtypes.float32), x)
+pm_trunc = PatternMatcher([(UPat(Ops.TRUNC, src=(UPat.var("x"),)), _trunc)])
 
 class ESP32S3Renderer(ClangRenderer):
   has_shared, packed_args, supports_float4, view_align = False, False, False, SIMD_BYTES
@@ -1098,7 +1103,7 @@ class ESP32S3Renderer(ClangRenderer):
     (_RINT_GATE, lambda w: next((_ncall("__esp32s3_rintf({0})", m["x"], dtype=dtypes.float32) for m in _RINT.match(w, {})), None)),
     (_clamped("rint"), _round_clamp),
     # after the rules above: round() is made of floor() and trunc()
-    (UPat(Ops.SINK, name="sink"), lambda sink: graph_rewrite(graph_rewrite(sink, pm_floor), pm_trunc_decomp)),
+    (UPat(Ops.SINK, name="sink"), lambda sink: graph_rewrite(graph_rewrite(sink, pm_floor), pm_trunc)),
   ])
 
   def __init__(self, target:Target):
