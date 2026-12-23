@@ -35,7 +35,7 @@ def _lane_helpers(wide:bool) -> list[Helper]:
   def op(kind:str, n:int, *lines:str, shift:bool=False) -> Helper:  # o = op(a, ..), vectors in memory
     return _asm(kind, "void *o" + "".join(f", const void *{x}" for x in "abcd"[:n]) + ", int s"*shift, [
       *(f"ee.vld.128.ip q{i},%{i+1},0" for i in range(n)), *lines, "ee.vst.128.ip q0,%0,0"],
-      ", ".join(f'"+r"({x})' for x in "oabcd"[:n+1]), '"r"(s)'*shift, wide=wide)
+      "", ", ".join(f'"r"({x})' for x in "oabcd"[:n+1] + "s"*shift), wide=wide)
   return [
     op("vcopy", 1), *[op(x, 2, f"ee.{x}.s8 q0,q0,q1") for x in ("vmax", "vmin")],
     # a < b ? c : d
@@ -44,22 +44,22 @@ def _lane_helpers(wide:bool) -> list[Helper]:
     *[op(kind, 3, "ee.zero.q q3", "ee.vcmp.lt.s8 q4,q0,q3", "ee.vmin.s8 q5,q0,q3", "ee.vmax.s8 q0,q0,q3", "ee.zero.qacc", "ee.vmulas.s8.qacc q5,q1",
          "ee.vmulas.s8.qacc q4,q2", *twice, "ee.srcmb.s8.qacc q1,%4,0", "ee.orq q0,q0,q1", shift=True)
       for kind, twice in (("vprelu", []), ("vprelu2", ["ee.vadds.s8 q0,q0,q0"]))],
-    _asm("vdup", "void *o, const void *a", [f"ee.vldbc.{8*size}.ip q0,%1,0", "ee.vst.128.ip q0,%0,0"], '"+r"(o), "+r"(a)', wide=wide),
+    _asm("vdup", "void *o, const void *a", [f"ee.vldbc.{8*size}.ip q0,%1,0", "ee.vst.128.ip q0,%0,0"], "", '"r"(o), "r"(a)', wide=wide),
     # n bytes at any address: the vector from the two aligned ones that they are in, of which the second is the one with the last byte
-    _asm("vget", "void *o, const void *a, int n", ["add %2,%0,%2", "ee.ld.128.usar.ip q0,%0,0", "ee.vld.128.ip q1,%2,0", "ee.src.q q0,q0,q1",
-         "ee.vst.128.ip q0,%1,0"], '"+r"(a), "+r"(o), "+r"(e)', wide=wide, decl="int e = n - 1;\n  "),
-    # the lanes that qbias has packed
+    _asm("vget", "void *o, const void *a, int n", ["add %0,%1,%0", "ee.ld.128.usar.ip q0,%1,0", "ee.vld.128.ip q1,%0,0", "ee.src.q q0,q0,q1",
+         "ee.vst.128.ip q0,%2,0"], '"+r"(e)', '"r"(a), "r"(o)', wide=wide, decl="int e = n - 1;\n  "),
+    # the lanes that qbias has packed. b is again what it was, so the compiler does not need a copy of it
     _asm("qinit", "const void *b", ["ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,16", "ee.ld.qacc_l.h.32.ip %0,4",
-         "ee.ld.qacc_h.h.32.ip %0,0"], '"+r"(b)', wide=wide),
+         "ee.ld.qacc_h.h.32.ip %0,-36"], "", '"r"(b)', wide=wide),
     # shift right, saturate to int8
-    _asm("qout", "void *o, int s", ["ee.srcmb.s8.qacc q0,%1,0", "ee.vst.128.ip q0,%0,0"], '"+r"(o)', '"r"(s)', wide=wide),
+    _asm("qout", "void *o, int s", ["ee.srcmb.s8.qacc q0,%1,0", "ee.vst.128.ip q0,%0,0"], "", '"r"(o), "r"(s)', wide=wide),
     # like qtaps for any address of a, of whose vectors e bytes are used
     _asm("qtapsu", "const void *a, const void *w, int s, int n, int e", ["loopgtz %2,1f", "add %3,%0,%5", "ee.ld.128.usar.xp q0,%0,%4",
          "ee.vld.128.ip q1,%3,0", "ee.src.q q0,q0,q1", "ee.vld.128.ip q2,%1,16", "ee.vmulas.s8.qacc q0,q2", "1:"],
          '"+r"(a), "+r"(w), "+r"(n), "=&r"(t)', '"r"(s), "r"(e - 1)', wide=wide, decl="int t;\n  "),
     # n vectors of a, s bytes apart, each times the vector w
     _asm("qadd", "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,0", "ee.vld.128.xp q0,%0,%3", "loopgtz %2,1f",
-         "ee.vmulas.s8.qacc.ld.xp q0,%0,%3,q0,q1", "1:", "ee.vmulas.s8.qacc q0,q1"], '"+r"(a), "+r"(w)', n1, wide=wide),
+         "ee.vmulas.s8.qacc.ld.xp q0,%0,%3,q0,q1", "1:", "ee.vmulas.s8.qacc q0,q1"], '"+r"(a)', f'"r"(w), {n1}', wide=wide),
     # n values of a, s bytes apart, each times its own vector of w
     _asm("qcol", "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,16", "loopgtz %2,1f", ld:=f"ee.vldbc.{8*size}.xp q0,%0,%3",
          "ee.vmulas.s8.qacc.ld.ip q1,%1,16,q0,q1", "1:", ld, "ee.vmulas.s8.qacc q0,q1"], '"+r"(a), "+r"(w)', n1, wide=wide)]
@@ -111,10 +111,10 @@ def _qjoin(shift:int, cuts:int, high:int) -> Helper:
   """(lanes + (sum(h) << LOW_BITS)) >> shift, saturated: h are so many vectors that qsplit has made, and then those that qstart has made.
   srcmb leaves the shifted sums in the lanes. The vectors of qstart have one sign, so it does not matter if the last ones reach the limit"""
   low = min(shift, LOW_BITS)
-  adds = [x for n, at in ((cuts, 1), (high, 2)) if n for x in
+  adds = [x for at, n in enumerate((cuts, high)) if n for x in
           (f"ee.vld.128.ip q0,%{at},16", *[f"ee.vmulas.s8.qacc.ld.ip q0,%{at},16,q0,q2"]*(n-1), "ee.vmulas.s8.qacc q0,q2")]
   return _asm("qjoin", "void *o, const void *h, const unsigned *b, const unsigned *c", ["ee.srcmb.s8.qacc q1,%4,0", "ee.vld.128.ip q2,%3,0", *adds,
-    "ee.srcmb.s8.qacc q0,%5,0", "ee.vst.128.ip q0,%0,0"], '"+r"(o), "+r"(h), "+r"(b), "+r"(c)', f'"r"({low}), "r"({shift-low})', shift, cuts, high,
+    "ee.srcmb.s8.qacc q0,%5,0", "ee.vst.128.ip q0,%2,0"], '"+r"(h), "+r"(b)', f'"r"(o), "r"(c), "r"({low}), "r"({shift-low})', shift, cuts, high,
     decl="b += 12; c += 4;\n  ")
 
 def _qld(i:int, n:int) -> Helper:
@@ -186,11 +186,11 @@ _HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
     "    o[4*h] = l[0]; o[4*h+1] = u[0] | l[1] << 8; o[4*h+2] = l[1] >> 24 | u[1] << 8 | l[2] << 16;\n"
     "    o[4*h+3] = l[2] >> 16 | u[2] << 16 | l[3] << 24; o[8+h] = l[3] >> 8 | u[3] << 24;\n  }", wide=True, once=True),
   # h[at] = lanes >> LOW_BITS, the lanes keep the rest. The highest 32 bits of both halves do not need a vector
-  _asm("qsplit", "signed char *h, int at, const void *c", ["ee.st.qacc_l.l.128.ip %0,16", "ee.st.qacc_h.l.128.ip %0,-16", "rur.qacc_l_4 %3",
-       "rur.qacc_h_4 %4", "ee.srcmb.s8.qacc q0,%5,0", "ee.vst.128.ip q0,%1,0", "and %3,%3,%6", "and %4,%4,%6", "ee.vld.128.ip q2,%2,0",
+  _asm("qsplit", "signed char *h, int at, const void *c", ["ee.st.qacc_l.l.128.ip %0,16", "ee.st.qacc_h.l.128.ip %0,-16", "rur.qacc_l_4 %1",
+       "rur.qacc_h_4 %2", "ee.srcmb.s8.qacc q0,%5,0", "ee.vst.128.ip q0,%3,0", "and %1,%1,%6", "and %2,%2,%6", "ee.vld.128.ip q2,%4,0",
        "ee.vld.128.ip q0,%0,16", "ee.vld.128.ip q1,%0,-16", "ee.andq q0,q0,q2", "ee.andq q1,q1,q2", "ee.vst.128.ip q0,%0,16",
-       "ee.vst.128.ip q1,%0,-16", "ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,0", "wur.qacc_l_4 %3", "wur.qacc_h_4 %4"],
-       '"+r"(p), "+r"(h), "+r"(c), "=&r"(a), "=&r"(b)', f'"r"({LOW_BITS}), "r"(0xfff00f)',
+       "ee.vst.128.ip q1,%0,-16", "ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,0", "wur.qacc_l_4 %1", "wur.qacc_h_4 %2"],
+       '"+r"(p), "=&r"(a), "=&r"(b)', f'"r"(h), "r"(c), "r"({LOW_BITS}), "r"(0xfff00f)',
        decl="unsigned v[8] __attribute__((aligned(16))), *p = v; int a, b;\n  h += at;\n  "),
   # adds the 16 lanes to 32-bit sums and starts again with 0
   _helper("qflush", "int *s",
@@ -208,23 +208,23 @@ _HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
     '"+r"(o), "+r"(t), "+r"(n)', decl="int n = 16;\n  ", once=True),
   _asm("vlut", "void *o, const void *t, const void *a", ["ee.vld.128.ip q0,%2,0", "ee.zero.q q1", "ee.vzip.8 q0,q1",
     *[f"ee.ldxq.32 q{2+i//4},q{i//8},%1,{i%4},{i%8}" for i in range(16)], "ee.vunzip.16 q2,q3", "ee.vunzip.16 q4,q5", "ee.vunzip.8 q2,q4",
-    "ee.vst.128.ip q2,%0,0"], '"+r"(o), "+r"(t), "+r"(a)'),
+    "ee.vst.128.ip q2,%0,0"], "", '"r"(o), "r"(t), "r"(a)'),
   # the same for 8 int16 values: what is looked up is int8 too
   _asm("vlutx", "void *o, const void *t, const void *a", ["ee.vld.128.ip q0,%2,0", *[f"ee.ldxq.32 q{2+i//4},q0,%1,{i%4},{i}" for i in range(8)],
     "ee.vunzip.16 q2,q3", "ee.vunzip.8 q2,q3", "ee.zero.q q1", "ee.vcmp.lt.s8 q3,q2,q1", "ee.vzip.8 q2,q3", "ee.vst.128.ip q2,%0,0"],
-    '"+r"(o), "+r"(t), "+r"(a)'),
+    "", '"r"(o), "r"(t), "r"(a)'),
   # int16 values from a table that has one for every (a + add) >> shift, 8 int8 or uint8 values as int16, and n int16 values as bytes
   _helper("vlut", "void *o, const void *t, const void *a, int add, int shift",
     "for (int i = 0; i < 8; i++) ((short*)o)[i] = ((const short*)t)[(((const short*)a)[i] + add) >> shift];", wide=True),
   *[_helper(name, "void *o, const void *a",
     'if (((unsigned)a & 7) == 0)\n'
     f'    __asm__ volatile("ee.vld.l.64.ip q0,%1,0\\n{high}\\nee.vzip.8 q0,q1\\nee.vst.128.ip q0,%0,0"\n'
-    '                     : "+r"(o), "+r"(a) : : "memory");\n'
+    '                     : : "r"(o), "r"(a) : "memory");\n'
     f'  else for (int i = 0; i < 8; i++) ((short*)o)[i] = ((const {t} char*)a)[i];')
     for name, high, t in (("vext", "ee.zero.q q2\\nee.vcmp.lt.s8 q1,q0,q2", "signed"), ("vextu", "ee.zero.q q1", "unsigned"))],
   _helper("vnarrow", "void *o, const void *v, int n",
     'if (n == 8 && ((unsigned)o & 7) == 0)\n'
-    '    __asm__ volatile("ee.vld.128.ip q0,%1,0\\nee.vunzip.8 q0,q1\\nee.vst.l.64.ip q0,%0,0" : "+r"(o), "+r"(v) : : "memory");\n'
+    '    __asm__ volatile("ee.vld.128.ip q0,%1,0\\nee.vunzip.8 q0,q1\\nee.vst.l.64.ip q0,%0,0" : : "r"(o), "r"(v) : "memory");\n'
     '  else for (int i = 0; i < n; i++) ((signed char*)o)[i] = (signed char)((const short*)v)[i];'),
   # the first n bytes of a vector to any address
   _helper("vput", "void *o, const void *v, int n",
@@ -237,7 +237,8 @@ _HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
 # what QEMU 9.2.2 needs instead, because two instructions are not like on the chip
 _QEMU: dict[str, list[tuple[str, str]]] = {
   # ee.ldxq.32 loads the word before
-  **dict.fromkeys(("vlut", "vlutx"), [("ee.vld.128.ip q0,%2,0", "addi.n %1,%1,4\\nee.vld.128.ip q0,%2,0")]),
+  **dict.fromkeys(("vlut", "vlutx"), [("ee.vld.128.ip q0,%2,0", "addi.n %1,%1,4\\nee.vld.128.ip q0,%2,0"),
+                                      ("ee.vst.128.ip q2,%0,0", "ee.vst.128.ip q2,%0,0\\naddi.n %1,%1,-4")]),
   # ee.ld.accx.ip does not sign-extend bit 7 of accx_1, nor does wur.accx_1 (0x00ff instead of -1 saturates): what was there is added afterwards
   "qdot": [("ee.ld.accx.ip %[s],0", "ee.zero.accx"), (': "memory"', ': "a14", "a15", "memory"'),
            ("ee.st.accx.ip %[s],8", "rur.accx_0 a14\\nl32i a15,%[s],0\\nadd a14,a14,a15\\ns32i a14,%[s],0\\naddi %[s],%[s],8")]}
