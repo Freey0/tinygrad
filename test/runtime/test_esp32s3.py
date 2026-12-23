@@ -1,4 +1,4 @@
-import ctypes, io, itertools, json, os, pathlib, re, socket, struct, subprocess, tempfile, threading, time, unittest
+import io, itertools, json, os, pathlib, re, socket, struct, subprocess, tempfile, threading, time, unittest
 from contextlib import ExitStack, contextmanager, suppress
 from unittest.mock import patch
 import numpy as np
@@ -8,15 +8,14 @@ from tinygrad.device import Buffer
 from tinygrad.engine.realize import runtime_cache
 from tinygrad.helpers import DEV, getenv, round_up
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
-from tinygrad.runtime.ops_esp32s3 import (CAP_DATA, CAP_EXEC, CAP_FLASH, CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE,
-                                          ESP32S3RPCClient, SERIALIface, _xtensa_gcc, rpc_pack, rpc_read)
+from tinygrad.runtime.ops_esp32s3 import (CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE,
+                                          RPC_VERSION, SRAM_TO_CODE, ESP32S3RPCClient, SERIALIface, _xtensa_gcc, rpc_pack, rpc_read)
 
 class MockBoard:
   """the RPC firmware's (extra/esp32s3/rpc_firmware) buffers, served by a thread over a socket pair: everything but running kernels"""
   def __init__(self):
     self.sock, self.srv = socket.socketpair()
-    self.bufs: dict[int, tuple[ctypes.Array, int]] = {}  # buffer id -> (memory, board address)
-    self.ids, self.vaddr = itertools.count(1), 0x3FC80000
+    self.bufs, self.top = dict[int, bytearray](), 0x3FC90000  # by address
     threading.Thread(target=self._serve, daemon=True).start()
   def transport(self): return self.sock.recv, self.sock.sendall, self.sock.close
   def stop(self):
@@ -31,20 +30,21 @@ class MockBoard:
       except Exception as e: out = rpc_pack(cmd, str(e).encode(), 1, seq)
       with suppress(OSError): self.srv.sendall(out)
 
+  def _find(self, addr:int) -> tuple[bytearray, int]: return next((b, addr - at) for at, b in self.bufs.items() if at <= addr < at + len(b))
   def _dispatch(self, cmd:int, p:bytes) -> bytes:
-    if cmd == CMD_PING: return struct.pack("<IIIIII", 1, 512*1024, 0, 64*1024, 1, 240)
+    if cmd == CMD_PING: return struct.pack("<6I", RPC_VERSION, 512*1024, 0, 0, 0, 240)
     if cmd == CMD_RESET: self.bufs.clear()
     elif cmd == CMD_ALLOC:
-      bid, va, sz = next(self.ids), self.vaddr, round_up(struct.unpack_from("<I", p)[0], 16)
-      self.bufs[bid], self.vaddr = ((ctypes.c_uint8 * sz)(), va), va + sz
-      return struct.pack("<II", bid, va)
+      at, sz = self.top, round_up(struct.unpack_from("<I", p)[0], 16)
+      self.bufs[at], self.top = bytearray(sz), at + sz
+      return struct.pack("<I", at)
     elif cmd == CMD_FREE: self.bufs.pop(struct.unpack("<I", p)[0])
     elif cmd == CMD_WRITE:
-      bid, off = struct.unpack_from("<II", p)
-      ctypes.memmove(ctypes.addressof(self.bufs[bid][0]) + off, p[8:], len(p) - 8)
+      buf, off = self._find(struct.unpack_from("<I", p)[0])
+      buf[off:off+len(p)-4] = p[4:]
     elif cmd == CMD_READ:
-      bid, off, sz = struct.unpack("<III", p)
-      return ctypes.string_at(ctypes.addressof(self.bufs[bid][0]) + off, sz)
+      buf, off = self._find((req:=struct.unpack("<2I", p))[0])
+      return bytes(buf[off:off+req[1]])
     else: raise RuntimeError(f"unknown cmd {cmd}")
     return b""
 
@@ -822,7 +822,7 @@ class TestESP32S3(unittest.TestCase):
                 np.testing.assert_allclose(y_out, y_ref, rtol=1e-4, atol=1e-4)
               if x_test.dtype == np.int8 and is_mock:
                 # Unaligned int8 pointer must trap inside real Xtensa QEMU (exit code 81/82)
-                with self.assertRaisesRegex(RuntimeError, "QEMU ended with code"): prg(xin._buf._replace(addr=xin._buf.addr + 4), yout._buf)
+                with self.assertRaisesRegex(RuntimeError, "QEMU ended with code"): prg(xin._buf + 4, yout._buf)
 
       # Identity and unused-input AOT exports must not raise KeyError and must compile cleanly
       with tempfile.TemporaryDirectory() as td:
@@ -856,13 +856,12 @@ class TestESP32S3(unittest.TestCase):
     board = MockBoard()
     try:
       cli = ESP32S3RPCClient(*board.transport())
-      self.assertEqual(cli.ping()[0], 1)
+      self.assertEqual(cli.ping()[0], RPC_VERSION)
       big = bytes(i & 0xFF for i in range(10000))
-      bid, _ = cli.alloc(len(big), CAP_DATA)
-      cli.write(bid, 0, big)
-      self.assertEqual(cli.read(bid, 0, len(big)), big)
-      cli.free(bid)
-      with self.assertRaisesRegex(RuntimeError, "ESP32S3 RPC error"): cli.read(bid, 0, 16)
+      cli.write(at:=cli.alloc(len(big)), big)
+      self.assertEqual(cli.read(at, len(big)), big)
+      cli.free(at)
+      with self.assertRaisesRegex(RuntimeError, "ESP32S3 RPC error"): cli.read(at, 16)
     finally: board.stop()
 
     # Pure-Python ELF relocator patches .rodata + .bss pointers cleanly to arbitrary (text_addr, data_addr) with zero ld subprocesses
@@ -873,10 +872,10 @@ class TestESP32S3(unittest.TestCase):
         'static int bss_acc[8];\n'
         '__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int g) {\n'
         '  ((int*)(unsigned int)a[0])[0] = tbl[g & 15] + bss_acc[g & 7]; bss_acc[g & 7]++;\n}\n')
-      eo1, s1 = xtensa_relocate(elf, {".text": 0x40380000, ".data": 0x3FC80000})
-      eo2, s2 = xtensa_relocate(elf, {".text": 0x40381230, ".data": 0x3FC90000})
+      entry1, s1 = xtensa_relocate(elf, {".text": 0x40380000, ".data": 0x3FC80000})
+      entry2, s2 = xtensa_relocate(elf, {".text": 0x40381230, ".data": 0x3FC90000})
       t1, d1, t2, d2 = s1[".text"], s1[".data"], s2[".text"], s2[".data"]
-      self.assertEqual((len(t1), eo1, len(d1)), (len(t2), eo2, len(d2)))
+      self.assertEqual((len(t1), entry1 - 0x40380000, len(d1)), (len(t2), entry2 - 0x40381230, len(d2)))
       self.assertTrue(len(t1) > 0 and len(d1) >= 48 and t1 != t2)
       if _has_target():
         with open_esp32s3(_target_dev()):
@@ -884,18 +883,15 @@ class TestESP32S3(unittest.TestCase):
           rpc = dev.rpc
           assert rpc is not None
           for prg in list(dev.loaded): dev.unload(prg)
-          code, base, _ = dev.code_memory(CAP_EXEC)
-          did, daddr = rpc.alloc(max(round_up(len(d1), 16), 16), CAP_DATA)
-          oid, oaddr = rpc.alloc(16, CAP_DATA)
-          eo, secs = xtensa_relocate(elf, {".text": base + 0x100, ".data": daddr})
-          rpc.write(code, 0x100, secs[".text"])
+          code, data, out = dev.sram.base + 0x100, rpc.alloc(len(d1)), rpc.alloc(16)
+          entry, secs = xtensa_relocate(elf, {".text": code + SRAM_TO_CODE, ".data": data})
+          rpc.write(code, secs[".text"])
           # Run twice at g=0: first gives tbl[0]+0=1, second gives tbl[0]+1=2 (verifies .rodata read + .bss write!)
-          rpc.write(did, 0, secs[".data"])
+          rpc.write(data, secs[".data"])
           got_vals = []
           for _ in range(2):
-            st, _ = struct.unpack("<iQ", rpc.call(CMD_EXEC, struct.pack("<5I", code, 0x100 + eo, 1, 0, oaddr)))
-            self.assertEqual(st, 0)
-            got_vals.append(struct.unpack("<i", rpc.read(oid, 0, 4))[0])
+            rpc.call(CMD_EXEC, struct.pack("<3I", entry, 1, out))
+            got_vals.append(struct.unpack("<i", rpc.read(out, 4))[0])
           self.assertEqual(got_vals, [1, 2])
 
     # DEV=SERIAL+ESP32S3 keeps tensors in the board's buffers (running kernels needs the board itself, see bench_yolo_espnn.py)
@@ -981,8 +977,8 @@ class TestESP32S3(unittest.TestCase):
         xs = [Tensor(np.arange(n, dtype=np.float32)).realize() for n in range(20, 44)]
         for _ in range(2):
           for x in xs: np.testing.assert_allclose(x.sin().numpy(), np.sin(np.arange(x.shape[0])), atol=1e-5)
-        loaded = Device["ESP32S3"].loaded.values()
-        self.assertEqual({x[0] for x in loaded}, {CAP_FLASH if flash == "1" else CAP_EXEC})
+        loaded = (dev:=Device["ESP32S3"]).loaded.values()
+        self.assertTrue(all(x[0] is (dev.flash if flash == "1" else dev.sram) for x in loaded))
         if flash == "0" or _target_dev().startswith("MOCK"): self.assertLess(len(loaded), len(xs))  # a board can have more flash
 
 if __name__ == "__main__":

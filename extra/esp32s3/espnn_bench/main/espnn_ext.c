@@ -16,10 +16,8 @@
 #define CONFIG_NN_SKIP_NUDGE 0
 #endif
 
-void *tinygrad_rpc_buf(uint32_t id, uint32_t *size);
-
 typedef struct __attribute__((packed)) {
-  uint32_t in_id, flt_id, bias_id, mult_id, shift_id, out_id;
+  uint32_t in, flt, bias, mult, shift, out;  /* addresses */
   int32_t ih, iw, ic, oh, ow, oc, kh, kw, sh, sw, ph, pw, in_off, out_off, amin, amax;
   uint32_t iters, flags;
 } nn_conv_req_t;
@@ -41,12 +39,6 @@ static int fail(uint8_t *resp, uint32_t cap, uint32_t *rlen, int code, const cha
   return code;
 }
 
-static void *buf(uint32_t id, uint32_t need) {
-  uint32_t sz = 0;
-  void *p = tinygrad_rpc_buf(id, &sz);
-  return (p && sz >= need) ? p : NULL;
-}
-
 int tinygrad_rpc_ext(uint8_t cmd, const uint8_t *p, uint32_t len, uint8_t *resp, uint32_t cap, uint32_t *rlen) {
   if (cmd == 0x40) {
     int n = snprintf((char *)resp, cap, "esp-nn optimized=%d skip_nudge=%d dual_core_supported=%d dcache=%dKB cpu=%dMHz",
@@ -62,13 +54,10 @@ int tinygrad_rpc_ext(uint8_t cmd, const uint8_t *p, uint32_t len, uint8_t *resp,
   memcpy(&r, p, sizeof(r));
   if (!r.iters || r.iters > 64 || sizeof(nn_conv_resp_t) + 4 * r.iters > cap) return fail(resp, cap, rlen, 1, "bad iters");
 
-  const int8_t *in = buf(r.in_id, (uint32_t)(r.ih * r.iw * r.ic));
-  const int8_t *flt = buf(r.flt_id, (uint32_t)(r.oc * r.kh * r.kw * r.ic));
-  const int32_t *bias = buf(r.bias_id, 4u * (uint32_t)r.oc);
-  int32_t *mult = buf(r.mult_id, 4u * (uint32_t)r.oc);
-  int32_t *shift = buf(r.shift_id, 4u * (uint32_t)r.oc);
-  int8_t *out = buf(r.out_id, (uint32_t)(r.oh * r.ow * r.oc));
-  if (!in || !flt || !bias || !mult || !shift || !out) return fail(resp, cap, rlen, 2, "missing or short buffer");
+  const int8_t *in = (const int8_t *)r.in, *flt = (const int8_t *)r.flt;
+  const int32_t *bias = (const int32_t *)r.bias;
+  int32_t *mult = (int32_t *)r.mult, *shift = (int32_t *)r.shift;
+  int8_t *out = (int8_t *)r.out;
 
   data_dims_t in_d = { .width = r.iw, .height = r.ih, .channels = r.ic, .extra = 1 };
   data_dims_t flt_d = { .width = r.kw, .height = r.kh, .channels = r.ic, .extra = 1 };

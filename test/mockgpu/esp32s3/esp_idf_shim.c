@@ -28,8 +28,7 @@ __asm__(
 
 static uint32_t ccount(void) { uint32_t r; __asm__ volatile("rsr.ccount %0" : "=r"(r)); return r; }
 
-/* sdkconfig.h, esp_attr.h, esp_timer.h, esp_rom_crc.h */
-#define IRAM_ATTR __attribute__((section(".iram_pool")))
+/* sdkconfig.h, esp_timer.h, esp_rom_crc.h */
 #define CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ 240
 static int64_t esp_timer_get_time(void) {
   static uint32_t last; static int64_t total;
@@ -45,7 +44,7 @@ static uint32_t esp_rom_crc32_le(uint32_t crc, const uint8_t *p, uint32_t n) {
 }
 
 /* esp_heap_caps.h: first fit in the internal RAM left over by the firmware, or in the PSRAM */
-enum { MALLOC_CAP_INTERNAL = 1, MALLOC_CAP_SPIRAM = 2, MALLOC_CAP_8BIT = 4, MAX_BLOCKS = 512 };
+enum { MALLOC_CAP_INTERNAL = 1, MALLOC_CAP_SPIRAM = 2, MALLOC_CAP_8BIT = 4, MAX_BLOCKS = 1024 };
 #define PSRAM_BASE 0x3C000000u
 #define FLASH_SIZE 0x100000u /* the end of the PSRAM, see below */
 extern char _heap_start[], _heap_end[];
@@ -134,7 +133,18 @@ static int uart_write_bytes(int port, const char *buf, uint32_t n) {
   return sent;
 }
 
+/* the chip has its internal RAM at a second address for instructions, QEMU has another RAM there: what the firmware copies goes to both */
+static void *shim_memcpy(void *to, const void *from, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    ((volatile uint8_t *)to)[i] = ((const uint8_t *)from)[i];
+    if ((char *)to >= _heap_start && (char *)to < _heap_end) ((volatile uint8_t *)to)[i + 0x6F0000] = ((const uint8_t *)from)[i];
+  }
+  return to;
+}
+
 #define TINYGRAD_NO_SMP 1
+#include <string.h>
+#define memcpy shim_memcpy
 #include "tinygrad_rpc.c"
 
 __attribute__((used)) static void shim_main(void) {

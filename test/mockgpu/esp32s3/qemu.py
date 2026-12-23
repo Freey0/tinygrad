@@ -5,14 +5,13 @@ from tinygrad.helpers import getenv, unwrap
 from tinygrad.runtime import ops_esp32s3
 
 FIRMWARE = pathlib.Path(__file__).parents[3] / "extra/esp32s3/rpc_firmware/main"
-HEADERS = ["sdkconfig.h", "freertos/FreeRTOS.h", "esp_attr.h", "esp_heap_caps.h", "esp_timer.h", "esp_rom_crc.h", "driver/uart.h",
+HEADERS = ["sdkconfig.h", "freertos/FreeRTOS.h", "esp_heap_caps.h", "esp_timer.h", "esp_rom_crc.h", "driver/uart.h",
            "esp_partition.h", "soc/ext_mem_defs.h"]
 LINKER_SCRIPT = """ENTRY(_start)
 MEMORY { iram (rwx) : ORIGIN = 0x40378000, LENGTH = 0x18000 dram (rw) : ORIGIN = 0x3FCA0000, LENGTH = 0x60000 }
 SECTIONS {
   .vectors : { *(.vectors.literal) *(.vectors) } > iram
   .text : { *(.literal .literal.*) *(.text .text.*) } > iram
-  .iram_pool (NOLOAD) : ALIGN(16) { *(.iram_pool) } > iram
   .data : ALIGN(16) { *(.rodata .rodata.*) *(.data .data.*) *(.sdata*) } > dram
   .bss (NOLOAD) : ALIGN(16) { _bss_start = .; *(.bss .bss.*) *(.sbss*) *(COMMON) . = ALIGN(16); _bss_end = .; . += 0x8000; _stack = .; } > dram
   _heap_start = ALIGN(16); _heap_end = ORIGIN(dram) + LENGTH(dram);

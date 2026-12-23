@@ -1,4 +1,4 @@
-# for 2 MB of flash. "code" is for the programs that do not fit in IRAM: with more flash, make it larger
+# for 2 MB of flash. "code" is for the programs that do not fit in the internal memory: with more flash, make it larger
 # name, type, subtype, offset, size
 nvs, data, nvs, 0x9000, 0x6000
 factory, app, factory, 0x10000, 0xF0000

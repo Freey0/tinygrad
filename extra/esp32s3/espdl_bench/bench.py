@@ -267,7 +267,7 @@ def measure_tinygrad(transport:Transport, name:str, m:Model, cores:int, iters:in
       for buf, n in zip(ins, size): warm(buf, n, wait=True)
       us.append(round(model(*ins, *states, *outs, *new_states, wait=True) * 1e6))
       states, new_states = new_states, states
-    return us, psram, [dev.rpc.read(buf.ref, 0, n) for buf, n in zip(outs, size[n_in+n_states:])]
+    return us, psram, [dev.rpc.read(buf, n) for buf, n in zip(outs, size[n_in+n_states:])]
   finally: dev.finalize()  # closes the port
 
 def best(us) -> int: return int(min(us[1:] if len(us) > 1 else us))  # the first run fills the caches

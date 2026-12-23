@@ -6,7 +6,6 @@ import numpy as np
 from tinygrad import Context, Device, GlobalCounters, Tensor, dtypes
 from tinygrad.engine.realize import run_linear, runtime_cache
 from tinygrad.nn import Conv2d
-from tinygrad.runtime.ops_esp32s3 import CAP_DATA, CAP_PSRAM
 
 CMD_NN_INFO, CMD_NN_CONV = 0x40, 0x41
 NN_CONV_REQ, NN_CONV_RESP = struct.Struct("<6I16i2I"), struct.Struct("<4I")
@@ -38,7 +37,7 @@ def bench_layer(L:tuple[int, ...], count:int, rng:np.random.Generator, iters:int
   ci, h, w, co, k, st, pd = L
   oh, ow, macs, desc = layer_info(L)
   dev = Device.DEFAULT
-  rpc, caps = Device[dev].rpc, Device[dev].data_caps
+  rpc = Device[dev].rpc
   in_zp, out_zp = (-128 if ci == 3 else -110), -10
 
   x_np = rng.integers(-128, 128, (1, h, w, ci), dtype=np.int8)
@@ -75,29 +74,28 @@ def bench_layer(L:tuple[int, ...], count:int, rng:np.random.Generator, iters:int
     tg_times.append(GlobalCounters.time_sum_s * 1e6)
   kernels, tg_out = GlobalCounters.kernel_count, y.numpy()
   xb, wb, yb = (t.uop.buffer._buf for t in (x, wt, y))
-  assert xb.offset == wb.offset == yb.offset == 0 and (shift <= 0).all()
+  assert (shift <= 0).all()
 
-  ids = []
+  params = []
   for a in (bias_np, mult, shift):
-    bid, _ = rpc.alloc(max(a.nbytes, 16), caps)
-    rpc.write(bid, 0, a.tobytes())
-    ids.append(bid)
+    params.append(rpc.alloc(a.nbytes, Device[dev].psram))
+    rpc.write(params[-1], a.tobytes())
   try:
-    rpc.write(yb.ref, 0, b"\x5a" * oh * ow * co)
-    resp = rpc.call(CMD_NN_CONV, NN_CONV_REQ.pack(xb.ref, wb.ref, *ids, yb.ref, h, w, ci, oh, ow, co, k, k, st, st, pd, pd,
+    rpc.write(yb, b"\x5a" * oh * ow * co)
+    resp = rpc.call(CMD_NN_CONV, NN_CONV_REQ.pack(xb, wb, *params, yb, h, w, ci, oh, ow, co, k, k, st, st, pd, pd,
                                                   -in_zp, out_zp, -128, 127, iters, int(dual)))
     scratch, scratch_int, _, n = NN_CONV_RESP.unpack(resp[:NN_CONV_RESP.size])
     nn_times = struct.unpack(f"<{n}I", resp[NN_CONV_RESP.size:])
-    nn_out = np.frombuffer(rpc.read(yb.ref, 0, oh * ow * co), dtype=np.int8)
+    nn_out = np.frombuffer(rpc.read(yb, oh * ow * co), dtype=np.int8)
   finally:
-    for bid in ids: rpc.free(bid)
+    for addr in params: rpc.free(addr)
 
   return {
     "layer": desc, "count": count, "macs": macs, "kernels": kernels,
     "tinygrad_us": float(min(tg_times[1:] or tg_times)), "espnn_us": float(min(nn_times[1:] or nn_times)),
     "tinygrad_maxdiff": int(np.abs(tg_out.astype(np.int32) - ref).max()),
     "espnn_maxdiff": int(np.abs(nn_out.reshape(ref.shape).astype(np.int32) - ref).max()),
-    "mem": "".join("I" if 0x3FC00000 <= b.addr < 0x3FD00000 else "P" for b in (xb, wb, yb)),
+    "mem": "".join("I" if 0x3FC00000 <= b < 0x3FD00000 else "P" for b in (xb, wb, yb)),
     "espnn_scratch": scratch, "espnn_scratch_internal": bool(scratch_int),
   }
 
@@ -111,21 +109,20 @@ def main():
   os.environ["ESP32S3_CORES"] = "2" if args.dual_core else "1"
   if not dev.startswith("ESP32S3") or getattr(Device[dev], "rpc", None) is None: sys.exit("run: DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodemXXXX")
   rpc = Device[dev].rpc
-  Device[dev].data_caps = CAP_PSRAM if args.mem == "psram" else CAP_DATA
+  Device[dev].psram = args.mem == "psram"
   Device[dev].sram_max = 131072 if args.mem == "hybrid" else 0
   try: info = rpc.call(CMD_NN_INFO).decode()
   except RuntimeError as e: sys.exit(f"esp-nn unavailable ({e}): flash extra/esp32s3/espnn_bench first")
 
   lk = pathlib.Path(__file__).parent / "espnn_bench/dependencies.lock"
   ver = m.group(1) if lk.exists() and (m := re.search(r"espressif/esp-nn:.*?version: ([\w.\-]+)", lk.read_text(), re.S)) else "?"
-  _, sram, psram, iram, _, mhz = rpc.ping()
-  iram = iram or Device[dev].iram_size
+  _, sram, psram, _, _, mhz = rpc.ping()
   layers = yolov8_conv_layers(args.variant, args.imgsz)
   uniq = Counter(layers)
   todo = [(L, n) for L, n in uniq.items() if re.search(args.only, layer_info(L)[3])]
   hdr = (f"{'layer':42s} {'n':>2s} {'MMAC':>6s} | {'tinygrad ms':>11s} {'GMAC/s':>6s} | "
          f"{'esp-nn ms':>9s} {'GMAC/s':>6s} | {'nn/tg':>6s} | mem/s diff k")
-  print(f"board: {mhz} MHz, free SRAM {sram//1024} KB, PSRAM {psram//1024} KB, IRAM pool {iram//1024} KB | {info} version={ver}\n"
+  print(f"board: {mhz} MHz, free SRAM {sram//1024} KB, PSRAM {psram//1024} KB | {info} version={ver}\n"
         f"YOLOv8{args.variant} @ {args.imgsz}: {len(layers)} conv layers, {len(uniq)} shapes, {sum(layer_info(L)[2] for L in layers)/1e9:.3f} GMAC; "
         f"running {len(todo)} shapes, BEAM={args.beam}, {'2' if args.dual_core else '1'} core (both), tensors in {args.mem}\n\n{hdr}\n{'-'*len(hdr)}")
 
