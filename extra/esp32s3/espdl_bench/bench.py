@@ -13,7 +13,7 @@ from collections.abc import Iterator
 import numpy as np
 from tinygrad import Context, Tensor
 from tinygrad.helpers import fetch
-from tinygrad.runtime.ops_esp32s3 import ESP32S3RPCClient, _open_serial
+from tinygrad.runtime.ops_esp32s3 import ESP32S3RPCClient, _open_serial, board_lock
 from extra.esp32s3.espdl_bench.espdl_to_tinygrad import INT8, NP_DTYPE, Graph, Model
 from extra.esp32s3.export_esp32s3 import export_esp32s3_component
 
@@ -213,19 +213,26 @@ def measure(rpc:ESP32S3RPCClient, name:str, cores:int, engine:str, iters:int) ->
 
 def best(us) -> int: return int(min(us[1:] if len(us) > 1 else us))  # the first run fills the caches
 
+def run_model(name:str, cores:int, engine:str, port:str, iters:int, image:pathlib.Path|None=None) -> None:
+  for old in ("npz", "txt"): (folder(name, cores) / f"{engine}.{old}").unlink(missing_ok=True)
+  rpc = None
+  try:
+    if image is not None: flash(port, image)
+    measure(rpc:=connect(port), name, cores, engine, iters)
+  except (OSError, RuntimeError) as e: failed(name, cores, engine, e)
+  finally:
+    if rpc is not None: rpc.close()
+
 def run(names:list[str], cores:int, engines:list[str], port:str, iters:int) -> None:
-  for engine in engines:
-    if engine == "espdl": flash(port, OUT / "espdl.bin")
+  # the lock is kept from the flash to the last answer: nothing here would notice that somebody else has flashed the board in between
+  if "espdl" in engines:
+    with board_lock():  # one firmware for all models
+      flash(port, OUT / "espdl.bin")
+      for n in names: run_model(n, cores, "espdl", port, iters)
+  if "tinygrad" in engines:
     for n in names:
-      if engine == "tinygrad" and not (image:=folder(n, cores) / "flash.bin").exists(): continue  # report says why
-      for old in ("npz", "txt"): (folder(n, cores) / f"{engine}.{old}").unlink(missing_ok=True)
-      rpc = None
-      try:
-        if engine == "tinygrad": flash(port, image)
-        measure(rpc:=connect(port), n, cores, engine, iters)
-      except (OSError, RuntimeError) as e: failed(n, cores, engine, e)
-      finally:
-        if rpc is not None: rpc.close()
+      if not (image:=folder(n, cores) / "flash.bin").exists(): continue  # report says why
+      with board_lock(): run_model(n, cores, "tinygrad", port, iters, image)  # others can use the board between two models
 
 # *** report ***
 

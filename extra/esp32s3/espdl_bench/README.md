@@ -40,3 +40,5 @@ how much PSRAM the model needs and whether that fits. The last line has the argu
 measured again. The new C is in `build/<model>_1core/check`, the one of the last build in `build/<model>_1core/model`.
 
 `run` flashes one firmware after another and overwrites what is on the board: flash `rpc_firmware` again to use the board with `DEV=SERIAL+ESP32S3`.
+Several `run` at the same time, also from different checkouts, take turns: each waits until the board is free, for ESP-DL once and for tinygrad
+before each model (see "Sharing the board" in [../README.md](../README.md)).

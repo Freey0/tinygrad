@@ -62,6 +62,18 @@ DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodem1101 python3 your_script.py
 DEV=SERIAL+ESP32S3 ESP32S3_ADDR=127.0.0.1:8323 python3 your_script.py
 ```
 
+**Sharing the board.** A program with `ESP32S3_PORT` has the board for itself until it ends, `espdl_bench/bench.py run` for one model at a time. Others
+wait and say who uses it. The lock is `/tmp/esp32s3-board.lock`, it is free when its process ends, also after a crash. Other programs that use the
+board have to be started with it:
+
+```bash
+lockf -k /tmp/esp32s3-board.lock idf.py flash   # macOS, on Linux: flock /tmp/esp32s3-board.lock ..
+```
+
+The lock does not remember which firmware is on the board: flash yours again if somebody else has used it in the meantime.
+
+Do not put `lockf` around `bench.py run` or a program with `ESP32S3_PORT`: these take the lock themselves and would wait for it forever.
+
 To keep every board buffer in PSRAM (instead of internal SRAM first), set `ESP32S3_PSRAM=1`. To keep only the buffers over N bytes there, set
 `ESP32S3_SRAM_MAX=N`.
 

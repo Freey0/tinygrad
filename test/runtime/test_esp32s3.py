@@ -1,4 +1,4 @@
-import ctypes, itertools, os, pathlib, re, socket, struct, subprocess, tempfile, threading, time, unittest
+import ctypes, io, itertools, os, pathlib, re, socket, struct, subprocess, tempfile, threading, time, unittest
 from contextlib import ExitStack, contextmanager, suppress
 from unittest.mock import patch
 import numpy as np
@@ -8,7 +8,7 @@ from tinygrad.engine.realize import runtime_cache
 from tinygrad.helpers import DEV, getenv, round_up
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.ops_esp32s3 import (CAP_DATA, CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE,
-                                          ESP32S3RPCClient, _xtensa_gcc, rpc_pack, rpc_read)
+                                          ESP32S3RPCClient, SERIALIface, _xtensa_gcc, board_lock, rpc_pack, rpc_read)
 
 class MockBoard:
   """the RPC firmware's (extra/esp32s3/rpc_firmware) buffers, served by a thread over a socket pair: everything but running kernels"""
@@ -742,6 +742,28 @@ class TestESP32S3(unittest.TestCase):
         a = np.arange(5000, dtype=np.float32)
         np.testing.assert_equal(Tensor(a).numpy(), a)
     finally: board.stop()
+
+  def test_board_lock(self):
+    """who opens the serial port has the board until it is closed, others wait"""
+    mod, order = "tinygrad.runtime.ops_esp32s3", []
+    def other() -> threading.Thread:
+      def use():
+        with board_lock(): order.append("other")
+      (t:=threading.Thread(target=use, daemon=True)).start()
+      return t
+    with tempfile.TemporaryDirectory() as td, patch(f"{mod}.BOARD_LOCK", f"{td}/lock"), patch.dict(os.environ, {"ESP32S3_PORT": "port"}), \
+         patch("sys.stderr", new_callable=io.StringIO) as err:
+      with patch(f"{mod}._open_serial", return_value=(None, None, lambda: order.append("closed"))): iface = SERIALIface(None, 0)
+      (t:=other()).join(0.3)
+      self.assertEqual(order, [])
+      self.assertIn(f"used by pid {os.getpid()}", err.getvalue())
+      iface.transport[2]()
+      t.join(10)
+      self.assertEqual(order, ["closed", "other"])
+      # a port that does not open does not keep the lock
+      with patch(f"{mod}._open_serial", side_effect=OSError), self.assertRaises(OSError): SERIALIface(None, 0)
+      other().join(10)
+      self.assertEqual(order, ["closed", "other", "other"])
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_board_pie_asm_smoke(self):
