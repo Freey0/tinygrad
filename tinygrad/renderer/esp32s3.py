@@ -11,7 +11,7 @@ from tinygrad.uop.ops import AxisType, GroupOp, Ops, PatternMatcher, UOp, UPat, 
 from tinygrad.uop.symbolic import invalid_gate, sym, uop_given_valid
 
 # ESP32-S3 Xtensa LX7 + 128-bit PIE SIMD hardware parameters
-SIMD_BYTES, Q_HOLD_MAX, VEC_TILE, DCACHE_BYTES, PACK_MAX_BYTES, MULTICORE_MIN_WORK = 16, 6, 24, 32768, 2048, 65536
+SIMD_BYTES, Q_HOLD_MAX, VEC_TILE, DCACHE_BYTES, TURN_MAX, PACK_MAX_BYTES, MULTICORE_MIN_WORK = 16, 6, 24, 32768, 4096, 2048, 65536
 
 # On-demand freestanding C/Xtensa helpers (no libm/libc; volatile prevents GCC from folding rintf)
 _HELPERS: dict[str, tuple[str, str]] = {
@@ -949,7 +949,8 @@ pm_trunc = PatternMatcher([(UPat(Ops.TRUNC, src=(UPat.var("x"),)), _trunc)])
 
 def _turns(uops:list[UOp]) -> list[UOp]:
   """The loops that start where the last one of them stopped, in this kernel or in the one before: what was used last is still in the data cache.
-  They are the outermost loops that use more than the cache keeps, or the loop in one if every step of that one reads a buffer again and uses more"""
+  They are the outermost loops that use more than the cache keeps, or the loop in one if every step of that one reads a buffer again and uses more.
+  Not loops with many small steps: to calculate the addresses in both directions takes some 25 cycles for each"""
   nest, ret = list[UOp](), list[UOp]()
   if any(u.op is Ops.PARAM and u.addrspace is AddrSpace.ALU for u in uops): return ret  # one row of a kernel, the next one is another kernel's
   uses = [(u.src[0].buf_uop, {r for x in UOp.sink(u.src[1]).toposort(lambda x: x.op is not Ops.RANGE) for r in x.src if r.op is Ops.RANGE})
@@ -957,7 +958,7 @@ def _turns(uops:list[UOp]) -> list[UOp]:
   for u in uops:
     if u.op in {Ops.END, Ops.BACKEDGE}: nest.pop()
     if u.op is not Ops.RANGE: continue
-    if len(nest) < 2 and u.axis_type is AxisType.WEAK and all(r.src[0].vmin == r.src[0].vmax for r in (u, *nest)):
+    if len(nest) < 2 and _rlen(u) <= TURN_MAX and u.axis_type is AxisType.WEAK and all(r.src[0].vmin == r.src[0].vmax for r in (u, *nest)):
       steps = {b: _rlen(nest[0]) if any(nest[0] in ls for c, ls in uses if c is b) else 1 for b, ls in uses if ls & {u, *nest}} if nest else \
               {b: 1 for b, ls in uses if u in ls}
       if 1 in steps.values() and sum(b.max_numel() * b.dtype.itemsize // n for b, n in steps.items()) > DCACHE_BYTES:
