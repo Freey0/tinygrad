@@ -906,11 +906,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if not isinstance(offset, int): return None
     if dev is not None:
       from tinygrad.device import Device
-      def _va(d:str) -> int:
-        if d.split(":")[0] in ("DISK", "NPY", "PYTHON"): return 1
-        if d.startswith("NULL"): return getattr(Device.renderer_for(d), "view_align", 1)
-        return getattr(rs[0], "view_align", 1) if (rs:=getattr(Device.get_class(d), "renderers", ())) else 1
-      if (align:=max((_va(d) for d in to_tuple(dev)), default=1)) > 1 and (offset * b.element_size()) % align != 0: return None
+      rens = [Device.renderer_for(d) if d.startswith("NULL") else ren for d in to_tuple(dev) for ren in Device.get_class(d).renderers[:1]]
+      if any(offset * b.element_size() % ren.view_align for ren in rens): return None
     if b.op is not Ops.BITCAST: return b, offset
     osz, isz = b.element_size(), b.src[0].element_size()
     if (offset*osz) % isz or (self.numel()*osz) % isz: return b, offset

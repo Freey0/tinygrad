@@ -95,13 +95,12 @@ class Scheduler:
       check(type(amt) is int and (amt == 0 or amt > 1) and isinstance(new_type, AxisType) and new_type in split_targets and isinstance(top, bool),
             f"invalid split arg {opt.arg}")
       if new_type is AxisType.LOCAL: check(self.ren.has_local, "locals needed for opt")
-      # without locals the output loops run in order: a LOOP split is an inner tile of an output loop, nested inside all the WEAK ones
-      if new_type is AxisType.LOOP: check(not self.ren.has_local and rng not in self.reduce_ranges, "loop tiles are output loops without locals")
-      if new_type is AxisType.GLOBAL:
-        check(not self.ren.has_local and rng not in self.reduce_ranges and self.ren.global_max is not None and amt <= self.ren.global_max[0],
-              "global split is for multi-core output loops without locals")
 
       if amt == 0: amt = int(rng.vmax+1)
+      # without locals the output loops run in order: a LOOP split is an inner tile, nested inside all the WEAK ones, a GLOBAL split is for the cores
+      if new_type in (AxisType.LOOP, AxisType.GLOBAL):
+        check(not self.ren.has_local and rng not in self.reduce_ranges and (new_type is AxisType.LOOP or amt <= (self.ren.global_max or (0,))[0]),
+              f"{new_type} splits are for output loops without locals")
       is_reduce = rng in self.reduce_ranges
       if new_type is AxisType.UPCAST:
         if is_reduce: check(amt <= 32, "don't unroll more than 32")
@@ -146,9 +145,8 @@ class Scheduler:
         if u.op in GroupOp.Effect|{Ops.BACKEDGE} and rng in u.ranges:
           if u.op is Ops.STORE and u.src[0].op is Ops.INDEX: replaces[u] = u.replace(src=(gate(u.src[0]),)+u.src[1:])
           elif u.op is Ops.BACKEDGE: replaces[u] = u.replace(src=u.src[:2]+(valid&u.src[2],))
-          # a native expression has no effect
-          elif u.op is not Ops.CALL or u.dtype == dtypes.void or u.src[0].op is not Ops.NATIVE or not u.src[0].arg.read_only:
-            check(u.op is Ops.BARRIER, f"cannot gate {u.op} in a padded range")
+          # a native call that only reads has no effect
+          else: check(u.op is Ops.BARRIER or getattr(u.src[0].arg, "read_only", False), f"cannot gate {u.op} in a padded range")
       for r in self.reduceops:
         if rng in r.src[1:]:
           replaces[r] = r.replace(src=(valid.where(r.src[0], UOp.const(identity_element(r.arg[0], r.dtype), r.dtype)),)+r.src[1:])
@@ -159,12 +157,9 @@ class Scheduler:
       altrng:UOp = self.rngs[opt.arg]
       if self.ren.has_local: check(rng.axis_type == AxisType.GLOBAL and altrng.axis_type == AxisType.GLOBAL, "swap only for globals")
       else:
-        ends = [s.src[1:] for s in self.ast.src if s.op is Ops.END]
-        check(rng is not altrng and rng.axis_type == altrng.axis_type == AxisType.WEAK and not ({rng, altrng} & self.reduce_ranges)
-              and bool(ends) and len(ends) == len(self.ast.src) and all(rng in e and altrng in e for e in ends)
-              and not any(u.op is Ops.STAGE for u in self.ast.backward_slice)
-              and not rng.src[0].ranges and not altrng.src[0].ranges
-              and not any(rng in r.src[0].ranges or altrng in r.src[0].ranges for r in self.rngs),
+        # both are loops around all stores, and the size of a loop does not depend on another
+        check(all(r.axis_type is AxisType.WEAK and all(s.op is Ops.END and r in s.src[1:] for s in self.ast.src) for r in (rng, altrng))
+              and not any(r.src[0].ranges for r in self.rngs) and not any(u.op is Ops.STAGE for u in self.ast.backward_slice),
               "swap only for outer loops")
       self.ast = self.ast.substitute({rng:rng.replace(arg=(rng.axis_type, *altrng.axis_id)),
                                       altrng:altrng.replace(arg=(altrng.axis_type, *rng.axis_id))},
