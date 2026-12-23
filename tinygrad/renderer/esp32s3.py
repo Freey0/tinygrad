@@ -51,8 +51,13 @@ _HELPERS: dict[str, tuple[str, str]] = {
   "qsum": ("void __esp32s3_qsum(void *d, const int *s, const int *b, int add, int shift)",
     "signed char *o = (signed char*)d;\n"
     "  for (int i = 0; i < 16; i++) { int x = (s[i] + b[i] + add) >> shift; o[i] = x < -128 ? -128 : x > 127 ? 127 : x; }"),
-  "vlut": ("void __esp32s3_vlut(void *o, const void *t, const void *a)",
-    "for (int i = 0; i < 16; i++) ((char*)o)[i] = ((const char*)t)[((const unsigned char*)a)[i]];"),
+  # a table of 256 bytes: vwide makes words of it, because a vector can be the index of a load, but only of words
+  "vwide": ("void __esp32s3_vwide(void *o, const void *t)", 'int n = 16;\n  __asm__ volatile("' + "\\n".join([
+    "loopgtz %2,1f", "ee.vld.128.ip q0,%1,16", *[f"ee.zero.q q{i}" for i in (1, 2, 3)], "ee.vzip.8 q0,q1", "ee.vzip.16 q0,q2", "ee.vzip.16 q1,q3",
+    *[f"ee.vst.128.ip q{i},%0,16" for i in (0, 2, 1, 3)], "1:"]) + '" : "+r"(o), "+r"(t), "+r"(n) : : "memory");'),
+  "vlut": ("void __esp32s3_vlut(void *o, const void *t, const void *a)", '__asm__ volatile("' + "\\n".join([
+    "ee.vld.128.ip q0,%2,0", "ee.zero.q q1", "ee.vzip.8 q0,q1", *[f"ee.ldxq.32 q{2+i//4},q{i//8},%1,{i%4},{i%8}" for i in range(16)],
+    "ee.vunzip.16 q2,q3", "ee.vunzip.16 q4,q5", "ee.vunzip.8 q2,q4", "ee.vst.128.ip q2,%0,0"]) + '" : "+r"(o), "+r"(t), "+r"(a) : : "memory");'),
   # int16 values from a table that has one for every (a + add) >> shift, 8 int8 values as int16, and n int16 values as bytes
   "vlut16": ("void __esp32s3_vlut16(void *o, const void *t, const void *a, int add, int shift)",
     "for (int i = 0; i < 8; i++) ((short*)o)[i] = ((const short*)t)[(((const short*)a)[i] + add) >> shift];"),
@@ -555,8 +560,16 @@ class Lanes:
       else: raise NoLanes(f"a load of {buf.dtype}")
     elif self.n == 8 and buf.dtype == dtypes.int16: self.table(buf, idx, dst, gate)
     elif self.n == LANES and idx.op is Ops.CAST and idx.src[0].dtype == dtypes.uint8 and u.src[0].max_numel() == 256:
-      self.call("__esp32s3_vlut({1}, {2}, {3});", dst, _at(buf, UOp.const(0, dtypes.weakint)), self.value(idx.src[0], gate), gate=gate)
+      self.call("__esp32s3_vlut({1}, {2}, {3});", dst, self.wide(buf), self.value(idx.src[0], gate), gate=gate)
     else: raise NoLanes("the values are not consecutive in memory")
+
+  def wide(self, buf:UOp) -> UOp:
+    """a table of 256 bytes as words. It is done once per kernel"""
+    zero = UOp.const(0, dtypes.weakint)
+    if (key:=("wide", buf)) not in self.ctx.cache:
+      new = UOp.alloc((256,), dtypes.uint32, addrspace=AddrSpace.REG)
+      self.ctx.cache[key] = new.after(_ncall("__esp32s3_vwide({0}, {1});", _at(new, zero), _at(buf, zero)))
+    return _at(self.ctx.cache[key], zero)
 
   def table(self, buf:UOp, idx:UOp, dst:UOp, gate:UOp) -> None:
     """dst = buf[(v + add) >> shift]"""
@@ -876,6 +889,8 @@ def _helper_def(name:str, mock:bool) -> str:
   if kind in ("qdot", "qdotz"): return _pie_qdot(kind, args[0], int(args[1]), int(args[2]), mock)
   if kind.removesuffix("16") in (*_QACC_OPS, "vget", "vdup", *_VECTOR_OPS): return _pie_lanes(kind, args)
   if kind in ("rint", "floor"): return _rint_clamp_def(kind, args[0], *[int(a.replace("m", "-")) for a in args[1:]])
+  # QEMU's ee.ldxq.32 loads the word before the one that the chip loads
+  if kind == "vlut" and mock: return _cdef("VLUT", (vlut:=_HELPERS["vlut"])[0], vlut[1].replace('("', '("addi.n %1,%1,4\\n', 1))
   return _cdef(kind.upper(), *_HELPERS[kind])
 
 # ***** Scheduler policy (owned by ESP32S3Renderer, zero leakage into core heuristic.py) *****

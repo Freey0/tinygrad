@@ -565,6 +565,7 @@ class TestESP32S3(unittest.TestCase):
           self.assertEqual("ee.srcmb.s16" in src_txt, name in ("esp_int16", "esp_first"))
           if name == "esp_first": self.assertEqual(len(re.findall(r"^ +__esp32s3_qout16", src_txt, re.M)), 2)
           if name == "esp_attn": self.assertIn("__esp32s3_vdup(", src_txt)
+          if name == "esp_table": self.assertIn("ee.ldxq.32", src_txt)  # 16 values of a table without a scalar register
           self.assertIn("static __attribute__((noinline)) void ", src_txt)
           self.assertNotIn("xTaskCreatePinnedToCore(", src_txt)
           self.assertNotIn("_tg_c0_t", src_txt)
@@ -606,11 +607,13 @@ class TestESP32S3(unittest.TestCase):
               self.assertEqual(ps.returncode, 0, ps.stderr.decode())
           if _has_target() and (xt:=_xtensa_gcc()) is not None:
             # Compile once & relocate in pure Python (.text in IRAM, .rodata/.bss in DRAM) and run on QEMU or board
+            from tinygrad.renderer.esp32s3 import _helper_def
             from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, _elf32_sizes, xtensa_relocate
             inc = f'#include "{name}.h"'
             src_aot = (f'{src_txt.replace(inc, info["header"].read_text())}\n'
                        f'__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) '
                        f'{{ (void)gidx0; {name}_forward((const void*)(unsigned int)a[0], (void*)(unsigned int)a[1]); }}\n')
+            if _is_mock(): src_aot = src_aot.replace(_helper_def("vlut", False), _helper_def("vlut", True))  # a bug of QEMU
             elf = ESP32S3Compiler().compile(src_aot)
             _, data_sz = _elf32_sizes(elf)
             with open_esp32s3(_target_dev()):
