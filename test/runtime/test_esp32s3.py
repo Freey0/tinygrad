@@ -674,7 +674,9 @@ class TestESP32S3(unittest.TestCase):
         y_ref = fn(Tensor(x_test)).numpy()
         # only on one core: the kernels take turns if their values do not fit in the cache, and a loop starts where the one before it stopped
         one_core = patch("tinygrad.renderer.esp32s3.getenv", lambda k, d=0: 1 if k == "ESP32S3_CORES" else getenv(k, d))
-        patches = {"esp_rows": [one_core, patch.multiple("extra.esp32s3.row_schedule", IN_CACHE=1, START=0, START_BIAS=0, START_TABLE=0)],
+        no_cache = patch("extra.esp32s3.export_esp32s3.CACHE", 0)  # the large weights are copied to PSRAM
+        patches = {"esp_rows": [one_core, no_cache, patch.multiple("extra.esp32s3.row_schedule", IN_CACHE=1, START=0, START_BIAS=0, START_TABLE=0)],
+                   "esp_pieces": [no_cache],
                    "esp_attn": [one_core, patch("tinygrad.renderer.esp32s3.DCACHE_BYTES", 256)]}.get(name, [])
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
           for p in patches: stack.enter_context(p)
@@ -685,6 +687,7 @@ class TestESP32S3(unittest.TestCase):
             self.assertRegex(src_txt, r"%\d+\)|&\d+\)")
             self.assertRegex(src_txt, r"row\[\d+\]\+\+")
           self.assertIn(check_tok, src_txt)
+          self.assertEqual("  _tg_copy(" in src_txt, name in ("esp_rows", "esp_pieces"))
           self.assertEqual("ee.srcmb.s8" in src_txt, name in lanes)
           self.assertEqual("ee.srcmb.s16" in src_txt, name in ("esp_int16", "esp_first"))
           if name == "esp_first": self.assertEqual(len(re.findall(r"^ +__esp32s3_qout16", src_txt, re.M)), 2)

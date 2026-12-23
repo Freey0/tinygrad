@@ -10,7 +10,7 @@ from tinygrad.engine.realize import link_linear
 from tinygrad.helpers import Target, dedup, round_up, unwrap
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.uop.ops import Ops, UOp
-from extra.esp32s3.row_schedule import interleave_rows
+from extra.esp32s3.row_schedule import CACHE, interleave_rows
 from extra.export_model import compile_net
 
 def ctype(dt:DType) -> str: return "float" if dt == dtypes.float32 else f"{'' if dt in dtypes.sints else 'u'}int{8*dt.itemsize}_t"
@@ -18,21 +18,22 @@ def ctype(dt:DType) -> str: return "float" if dt == dtypes.float32 else f"{'' if
 def _hexdump(b:bytes) -> str:
   return ",\n".join("  " + ", ".join(f"0x{x:02x}" for x in b[i:i+16]) for i in range(0, len(b), 16)) or "  0x00"
 
+def _place(pool:list[tuple[int, int, int, int]], sz:int, lo:int, hi:int, limit:int=sys.maxsize) -> int|None:
+  off = 0
+  while off + sz <= limit:
+    nxt = max((b for a, b, s, e in pool if s <= hi and lo <= e and a < off + sz and off < b), default=off)
+    if nxt == off:
+      pool.append((off, off + sz, lo, hi))
+      return off
+    off = nxt
+  return None
+
 def _pack_tier(items:list[tuple[str, int, int, int]], budget:int) -> tuple[dict[str, tuple[str, int]], int, int]:
   """First-fit 16B-aligned lifetime packer: hot/small intermediates in internal SRAM (up to budget), overflow in PSRAM."""
-  def place(pool:list[tuple[int, int, int, int]], sz:int, lo:int, hi:int, limit:int) -> int|None:
-    off = 0
-    while off + sz <= limit:
-      nxt = max((b for a, b, s, e in pool if s <= hi and lo <= e and a < off + sz and off < b), default=off)
-      if nxt == off:
-        pool.append((off, off + sz, lo, hi))
-        return off
-      off = nxt
-    return None
   sram_pool: list[tuple[int, int, int, int]] = []
   placed: dict[str, tuple[str, int]] = {}
   for name, sz, lo, hi in (small_first:=sorted(items, key=lambda x: (x[1], x[2]))):
-    if (off:=place(sram_pool, sz, lo, hi, budget)) is not None: placed[name] = ("sram", off)
+    if (off:=_place(sram_pool, sz, lo, hi, budget)) is not None: placed[name] = ("sram", off)
   # no order is always the best one. What ends highest is placed first in the next try
   rest, best = [x for x in small_first if x[0] not in placed], (0, {}) if len(placed) == len(items) else (sys.maxsize, {})
   least = max((sum(sz for _, sz, lo, hi in rest if lo <= step <= hi) for _, _, step, _ in rest), default=0)
@@ -41,12 +42,26 @@ def _pack_tier(items:list[tuple[str, int, int, int]], budget:int) -> tuple[dict[
     for _ in range(32):
       if best[0] <= least: break
       pool: list[tuple[int, int, int, int]] = []
-      offs = {name: ("psram", unwrap(place(pool, sz, lo, hi, sys.maxsize))) for name, sz, lo, hi in order}
+      offs = {name: ("psram", unwrap(_place(pool, sz, lo, hi))) for name, sz, lo, hi in order}
       if (size:=max(b for _, b, _, _ in pool)) < best[0]: best = size, offs
       order.insert(0, order.pop(max(range(len(order)), key=lambda i: offs[order[i][0]][1] + order[i][1])))
   return placed | best[1], max((b for _, b, _, _ in sram_pool), default=0), best[0]
 
 _SMP_HELPER = (pathlib.Path(__file__).with_name("esp32s3_smp.h")).read_text().strip()
+
+# copies a weight to PSRAM, if the constants are not there already
+_COPY_HELPER = """#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+#ifdef CONFIG_SPIRAM_RODATA
+#define _TG_NEAR(copy, a) (a)
+#define _tg_copy(o, a, n)
+#else
+#define _TG_NEAR(copy, a) (copy)
+static void _tg_copy(void *o, const void *a, int n) {
+  __asm__ volatile("loopgtz %2,1f\\n ee.vld.128.ip q0,%1,16\\n ee.vst.128.ip q0,%0,16\\n1:" : "+r"(o), "+r"(a) : "r"((n + 15) >> 4) : "memory");
+}
+#endif"""
 
 def _in_turns(calls:list[tuple[str, list[str]]]) -> str:
   """kernels that take turns to do one row each. Every kernel counts its own rows: that is its last argument, if it needs the number"""
@@ -92,9 +107,18 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
   life: dict[str, list[int]] = {}
   for step, (_, args, _, _) in enumerate(statements):
     for a in args:
-      if a in inter: life[a] = [life.get(a, [step, step])[0], step]
-  placed, sram_bytes, psram_bytes = _pack_tier([(k, round_up(bufs[k][0], 16), *life[k]) for k in inter if k in life],
+      if a in bufs: life[a] = [life.get(a, [step, step])[0], step]
+  placed, sram_bytes, _ = _pack_tier([(k, round_up(bufs[k][0], 16), *life[k]) for k in inter if k in life],
                                                sram_budget if sram_budget >= 0 else sys.maxsize)
+  # a weight that is used while more data than the cache holds goes by is loaded again and again, and flash takes four times as long as PSRAM:
+  # it is copied there before its first use, or before the kernels that take turns with this one. This does not move the other values
+  far = {a for _, args, _, _ in statements for a in args if a in weights and bufs[a][0] > 1024
+         and sum(bufs[x][0] for x in {*args} - {a} if x in bufs and (x not in placed or placed[x][0] == "psram")) > 3*CACHE//2}
+  copies = {a: next((at for at, n in turns if at <= life[a][0] < at + n), life[a][0]) for a in weights if a in far}
+  pool = [(off, off + round_up(bufs[k][0], 16), *life[k]) for k, (tier, off) in placed.items() if tier == "psram"]
+  for a in sorted(copies, key=lambda a: -bufs[a][0]):
+    placed[a] = ("psram", unwrap(_place(pool, round_up(bufs[a][0], 16), copies[a], life[a][1])))
+  psram_bytes = max((b for _, b, _, _ in pool), default=0)
   flash_bytes, pfx = sum(b.nbytes for b in weights.values()), model_name.upper()
 
   fwd_args = [*(f"const {ctype(io_info[n][1])}* {n}" for n in ins), *(f"{ctype(dt)} {n}" for n, dt in syms.items()),
@@ -107,10 +131,11 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
   io = "".join(f"#define {pfx}_{k.upper()}_BYTES {io_info[k][0]}u\n#define {pfx}_{k.upper()}_NUMEL {io_info[k][0] // io_info[k][1].itemsize}u\n"
                for k in ins + outs_n)
   def arg(a:str) -> str:
-    if a in weights: return f"(void*)(uintptr_t){a}_flash"
     if a in placed:
       tier, off = placed[a]
-      return f"(void*)({model_name}_{'psram_' if tier == 'psram' else ''}arena + {off}u)"
+      at = f"(void*)({model_name}_{'psram_' if tier == 'psram' else ''}arena + {off}u)"
+      return f"_TG_NEAR({at}, (void*)(uintptr_t){a}_flash)" if a in copies else at
+    if a in weights: return f"(void*)(uintptr_t){a}_flash"
     return f"(void*)(uintptr_t){a}" if a in ins else f"(void*){a}" if a in outs_n else a
   wrappers: dict[str, str] = {}
   calls: list[str] = []
@@ -125,7 +150,10 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
       calls.append(f"  _tg_run2(_tg_w_{kfn}, (const uintptr_t[]){{{vals}}});\n")
     else:
       calls.append(f"  {kfn}({', '.join(map(arg, kargs))});\n")
-  for at, n in reversed(turns): calls[at:at+n] = [_in_turns([(kfn, [arg(a) for a in kargs]) for kfn, kargs, _, _ in statements[at:at+n]])]
+  def copy(step:int) -> str: return "".join(f"  _tg_copy({arg(a)}, {a}_flash, {bufs[a][0]});\n" for a, at in copies.items() if at == step)
+  calls = [copy(i) + c for i, c in enumerate(calls)]
+  for at, n in reversed(turns):
+    calls[at:at+n] = [copy(at) + _in_turns([(kfn, [arg(a) for a in kargs]) for kfn, kargs, _, _ in statements[at:at+n]])]
   for i, o in enumerate(outs):
     if (on:=f"output{i}") not in written_outs and o.uop.base in in_uops:
       src_in = f"input{in_uops.index(o.uop.base)}"
@@ -146,6 +174,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
     f'#ifndef {pfx}_PSRAM_ATTR\n#ifdef ESP_PLATFORM\n#include "esp_attr.h"\n#define {pfx}_PSRAM_ATTR EXT_RAM_BSS_ATTR\n#else\n'
     f'#define {pfx}_PSRAM_ATTR\n#endif\n#endif',
     *([_SMP_HELPER] if wrappers else []),
+    *([_COPY_HELPER] if copies else []),
     *functions.values(),
     *(f"static const unsigned char {k}_flash[{b.nbytes}] __attribute__((aligned(16))) = {{\n{_hexdump(bytes(b.as_memoryview()))}\n}};"
       for k, b in weights.items()),

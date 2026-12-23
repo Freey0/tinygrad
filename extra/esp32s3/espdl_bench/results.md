@@ -141,6 +141,7 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | a loop starts where the one before it stopped, in the same kernel or the last one: that is still in the cache; doanet 262.6 (358.6), imagenet 281.8 (426.0) | **3.4** | **57.7** | **68.7** | **565.8** | 23 |
 | a float value that two kernels need is stored, not calculated by both; doanet 242.6 (358.6) | **3.4** | **57.7** | **68.7** | **562.1** | 23 |
 | loops with more than 4096 steps do not go backwards: seg 3278.7 (4980.2), yolo26n 1583.1 and 2610.8 (2336.6, 3777.2) | **3.4** | **57.7** | **68.7** | **562.1** | 23 |
+| weights that the cache loses again and again are copied from flash to PSRAM first, only for models with weights in flash: 640 2165.2 (3890.4), pose 2556.2 (4361.2, 4420.3), seg 3021.5 (4980.2) | **3.4** | **57.7** | **68.7** | **546.2** | 23 |
 
 ## tinygrad after these steps, one core, BEAM=0 (2026-12-23)
 
@@ -160,14 +161,14 @@ The fastest of 5 runs after the first, of 2 for the models that a later step cha
 | espdet_pico_416_416_dog | 415.9 | 229.0 | 0.55x | 1.62 / 1.50 | same |
 | espdet_pico_224_224_hand | 114.7 | 68.5 | 0.60x | 0.76 / 0.70 | same |
 | mobilenetv2_0_5_128_128_gesture | 65.2 | 35.0 | 0.54x | 1.02 / 0.87 | same |
-| human_face_feat_mfn_s8_v1 | 246.1 | 167.2 | 0.68x | 2.10 / 1.55 | same |
-| human_face_feat_mbf_s8_v1 | 457.8 | 323.5 | 0.71x | 4.31 / 4.31 | same |
-| imagenet_cls_mobilenetv2_s8_v1 | 426.0 | 281.8 | 0.66x | 5.27 / 4.06 | same |
-| coco_detect_yolo11n_320_s8_v1 | 951.2 | 562.1 | 0.59x | 1.10 / 1.24 | same |
-| coco_detect_yolo11n_s8_v1 | 3890.4 | 2329.1 | 0.60x | 4.37 / 5.31 | same |
-| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 2738.4 | 0.63x | 4.18 / 5.07 | same |
-| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 2738.2 | 0.62x | 4.18 / 5.07 | same |
-| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 3278.7 | 0.66x | 6.02 / 7.63 | same |
-| yolo26n_512_s8_s3 | 2336.6 | 1583.1 | 0.68x | 5.58 / 6.35 | same |
-| yolo26n_640_s8_s3 | 3777.2 | 2610.8 | 0.69x | 7.06 / 8.33 | same |
-| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 242.6 | 0.68x | 4.28 / 4.14 | 138 of 3240 differ, by at most 3 (float) |
+| human_face_feat_mfn_s8_v1 | 246.1 | 167.2 | 0.68x | 2.10 / 1.57 | same |
+| human_face_feat_mbf_s8_v1 | 457.8 | 322.9 | 0.71x | 4.31 / 4.33 | same |
+| imagenet_cls_mobilenetv2_s8_v1 | 426.0 | 281.7 | 0.66x | 5.27 / 4.06 | same |
+| coco_detect_yolo11n_320_s8_v1 | 951.2 | 546.2 | 0.57x | 1.10 / 1.24 | same |
+| coco_detect_yolo11n_s8_v1 | 3890.4 | 2165.2 | 0.56x | 4.37 / 5.31 | same |
+| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 2556.2 | 0.59x | 4.18 / 5.08 | same |
+| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 2556.2 | 0.58x | 4.18 / 5.08 | same |
+| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 3021.5 | 0.61x | 6.02 / 7.66 | same |
+| yolo26n_512_s8_s3 | 2336.6 | 1582.0 | 0.68x | 5.58 / 6.35 | same |
+| yolo26n_640_s8_s3 | 3777.2 | 2609.4 | 0.69x | 7.06 / 8.34 | same |
+| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 242.9 | 0.68x | 4.28 / 4.15 | 138 of 3240 differ, by at most 3 (float) |
