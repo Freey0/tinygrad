@@ -2,7 +2,7 @@ import ctypes, io, itertools, os, pathlib, re, socket, struct, subprocess, tempf
 from contextlib import ExitStack, contextmanager, suppress
 from unittest.mock import patch
 import numpy as np
-from tinygrad import Context, Device, Tensor, Variable, dtypes
+from tinygrad import Context, Device, Tensor, TinyJit, Variable, dtypes
 from tinygrad.codegen import to_program
 from tinygrad.engine.realize import runtime_cache
 from tinygrad.helpers import DEV, getenv, round_up
@@ -468,6 +468,41 @@ class TestESP32S3(unittest.TestCase):
       _, src, _ = export_esp32s3(f, Tensor(np.zeros((1, 16, 16, 32), dtype=np.int8)))
     self.assertIn("? (const void*)", src)
     self.assertNotIn("?*(data1", src)
+
+  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  def test_direct_run_is_the_export(self):
+    # TinyJit(prune=True) knows the weights as the export does: it runs the same kernels. A state is not a weight, and an input neither
+    from extra.esp32s3.export_esp32s3 import export_esp32s3
+    rng = np.random.default_rng(11)
+    data = [rng.integers(-32, 32, s, dtype=np.int8) for s in ((32, 16, 1, 1), (32, 1, 3, 3), (256,))]
+    data.append(rng.integers(-500, 500, (32,), dtype=np.int32))
+    def model():
+      w1, w2, table, bias = [Tensor(d).realize() for d in data]
+      def req(y:Tensor, n:int) -> Tensor: return ((y + (1 << n-1)) >> n).clip(-128, 127).cast(dtypes.int8)
+      def f(x:Tensor):
+        y = req(req(x.int().permute(0, 3, 1, 2).conv2d(w1, bias), 5).int().conv2d(w2, bias, groups=32, padding=1), 6)
+        y = table[y.bitcast(dtypes.uint8)].contiguous()
+        return ((y.float() * 0.05).softmax(1) * 127).round().cast(dtypes.int8).int().mul(y).sum((2, 3)).contiguous()
+      return f
+    def kernels(src:str) -> set[str]: return set(re.findall(r"void [rE]_\w+(\(.*?^\})", src, re.M | re.S))
+    xs = rng.integers(-128, 128, (3, 1, 6, 5, 16), dtype=np.int8)
+    with Context(DEV="CPU"):
+      want, exported = [model()(Tensor(x)).numpy() for x in xs], kernels(export_esp32s3(model(), Tensor(xs[0]))[1])
+    with open_esp32s3(_target_dev()):
+      f = TinyJit(model(), prune=True)
+      for x, y in zip(xs, want): np.testing.assert_array_equal(f(Tensor(x).realize()).numpy(), y)
+      direct = "\n".join(c.body.src[2].arg for c in f.captured._linear.src)
+      self.assertIn("ee.srcmb.s8.qacc", direct)
+      self.assertEqual(kernels(direct), exported)
+      state = Tensor(np.zeros((1, 32), dtype=np.int8)).realize()
+      @TinyJit(prune=True)
+      def g(x:Tensor):
+        state.assign(((state.int() + x.int() * 3) >> 1).clip(-128, 127).cast(dtypes.int8)).realize()
+        return (state.int() * 2).realize()
+      ref = np.zeros((1, 32), dtype=int)
+      for x in rng.integers(-128, 128, (4, 1, 32), dtype=np.int8):
+        ref = np.clip((ref + x.astype(int) * 3) >> 1, -128, 127)
+        np.testing.assert_array_equal(g(Tensor(x).realize()).numpy(), ref * 2)
 
   def test_aot_export_compile_and_run(self):
     from extra.esp32s3.export_esp32s3 import export_esp32s3_component

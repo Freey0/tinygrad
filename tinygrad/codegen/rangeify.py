@@ -5,6 +5,7 @@ from tinygrad.uop.ops import AxisType, rewrite_group, SENTINEL, StageOpts
 from tinygrad.uop.symbolic import symbolic, invalid_pat
 from tinygrad.uop.spec import type_verify, spec_kernel_graph
 from tinygrad.codegen.simplify import pm_reduce_simplify
+from tinygrad.device import Device
 from tinygrad.dtype import can_lossless_cast
 from tinygrad.helpers import dedup, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
 from tinygrad.codegen.prepare import pm_views
@@ -81,15 +82,20 @@ def is_dilated(x:UOp) -> bool:
 def count_uses(tsink:UOp) -> dict[UOp, UOp]:
   uses: dict[UOp, UOp] = {tsink:tsink}
   stages: dict[UOp, UOp] = {}
+  repeated: set[UOp] = set()
   for x in reversed(tsink.toposort()):
     # a cast that keeps every value is not staged, its source is: that has the smaller dtype, and it is cast again where it is read
     if (use:=uses[x]) is SENTINEL and x.op in GroupOp.Elementwise|{Ops.REDUCE,Ops.SHRINK} and not x.is_virtual and \
        not (x.op is Ops.CAST and can_lossless_cast(x.src[0].dtype, x.dtype)) and not (x.op is Ops.SHRINK and is_dilated(x)):
-      stages.setdefault(x, x.stage(arg=StageOpts(device=x.device or tsink.device, removable=True)))
+      keep = x in repeated and x.op in GroupOp.Elementwise and (dev:=x.device or tsink.device) is not None and \
+        any(ren.slow_to_repeat(x) for ren in Device.renderer_types(dev))
+      stages.setdefault(x, x.stage(arg=StageOpts(device=x.device or tsink.device, removable=not keep)))
     # A kernel, a movement op, or a REDUCE are all distinct uses. If a uop receives >1 distinct use, it gets staged.
     if x in stages or kernel_boundary(x) or x.op is Ops.CALL or x.op in GroupOp.Movement|{Ops.REDUCE} and use is not SENTINEL: use = x
     for s in x.src:
-      src_use = SENTINEL if x.op in GroupOp.Broadcastable|{Ops.EXPAND} and x.max_numel() >= 2*s.max_numel() else use
+      again = x.op in GroupOp.Broadcastable|{Ops.EXPAND} and x.max_numel() >= 2*s.max_numel()
+      if again or (x in repeated and use is SENTINEL): repeated.add(s)  # by the same kernel
+      src_use = SENTINEL if again else use
       if uses.setdefault(s, src_use) is not src_use: uses[s] = SENTINEL
     # MSTACK, MSELECT, and custom kernel or program srcs are always materialized. MSTACK and MSELECT srcs drop their views.
     if x.op is Ops.MSTACK or x.op is Ops.MSELECT or x.op is Ops.CALL and (x.body.op is Ops.PROGRAM or isinstance(x.body.arg, KernelInfo)):

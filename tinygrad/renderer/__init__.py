@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Callable, Generator, cast
+from typing import Callable, Container, Generator, Iterable, cast
 import subprocess, pathlib, struct
 from dataclasses import dataclass, replace
 from tinygrad.helpers import prod, Target, EMULATED_DTYPES, CCACHE, getenv, diskcache_get, diskcache_put, unwrap, round_up
@@ -129,6 +129,11 @@ class Renderer:
 
   def __init__(self, target:Target): self.target = target
   def __reduce__(self): return self.__class__, (self.target,)
+  # a value that a kernel reads more than once is stored if its calculation reads many buffers or has a sum. Other reasons to store it:
+  @staticmethod
+  def slow_to_repeat(x:UOp) -> bool: return False
+  # the kernels of a whole model, linked to their buffers, that will only run with other inputs. kept: buffers that are visible outside
+  def prepare_model(self, linear:UOp, inputs:Container[UOp], kept:Iterable[UOp]) -> UOp: return linear
   def optimize(self, k): return None
   def render(self, uops:list[UOp]) -> str: raise NotImplementedError("needs a renderer")
   def asm(self, prg:UOp) -> bytes: raise NotImplementedError("needs an assembler")

@@ -62,6 +62,11 @@ DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodem1101 python3 your_script.py
 DEV=SERIAL+ESP32S3 ESP32S3_ADDR=127.0.0.1:8323 python3 your_script.py
 ```
 
+To run a whole model as fast as its export, use `TinyJit(f, prune=True)`. With it, tinygrad knows that everything except the inputs stays as it is, and
+prepares the kernels in the same way as for an export (`tinygrad/renderer/esp32s3_model.py`): weights get the memory layout that the vector instructions
+read. The kernels are the same, only what needs all calls in one function is left to the export: where the buffers are in SRAM and PSRAM, and kernels that
+take turns to do a row each. Do not change a weight after the second call, the kernels may read a copy of it.
+
 **Sharing the board.** A program with `ESP32S3_PORT` has the board for itself until it ends, `espdl_bench/bench.py run` for one model at a time. Others
 wait and say who uses it. The lock is `/tmp/esp32s3-board.lock`, it is free when its process ends, also after a crash. Other programs that use the
 board have to be started with it:

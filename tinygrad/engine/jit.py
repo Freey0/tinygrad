@@ -1,6 +1,7 @@
 from typing import TypeVar, Generic, Callable, Any, overload
 from dataclasses import replace
 import functools
+from tinygrad.device import Device
 from tinygrad.tensor import Tensor, all_tensors
 from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE, to_tuple, unwrap
 from tinygrad.uop.ops import UOp, Ops
@@ -12,10 +13,13 @@ from tinygrad.nn.state import get_parameters, get_state_dict, safe_save, safe_lo
 from tinygrad.uop.movement import mop_cleanup
 from tinygrad.uop.uir import render_uir, parse_uir
 
+def _live_buffers() -> set[UOp]:
+  return {u for tref in list(all_tensors) if (t:=tref()) is not None for u in t.uop.toposort() if u.op is Ops.BUFFER}
+
 def prune_exports(exports:list[tuple[UOp, dict[UOp, UOp]]], needed:set[UOp], var_vals:dict[str, int]) -> list[tuple[UOp, dict[UOp, UOp]]]:
   linears = [l.substitute({e: x.unbound() if x.is_variable else x for e,x in externs.items()}, walk=True) for l,externs in exports]
   linear = link_linear(UOp(Ops.LINEAR, src=tuple(flatten(l.src for l in linears))))
-  kept, onetime = [], []
+  inputs, kept, onetime = frozenset(needed), [], []
   for si in linear.src:
     si_bufs = {b for src in si.src[1:] for b in _collect_bufs(src)}
     if not si_bufs.isdisjoint(needed):
@@ -24,8 +28,10 @@ def prune_exports(exports:list[tuple[UOp, dict[UOp, UOp]]], needed:set[UOp], var
     else: onetime.append(si)
   if DEBUG >= 1: print(f"pruned from {len(linear.src)} -> {len(kept)} kernels")
   run_linear(link_linear(compile_linear(linear.replace(src=tuple(onetime)))), var_vals)
-  externs = {u.as_extern(i): u for i,u in enumerate(linear.replace(src=tuple(kept)).toposort()) if u.op is Ops.BUFFER or u.is_variable}
-  return [(linear.replace(src=tuple(kept)).substitute({u: e for e,u in externs.items()}, walk=True), externs)]
+  linear = linear.replace(src=tuple(kept))
+  if isinstance(dev:=linear.device, str): linear = Device.renderer_for(dev).prepare_model(linear, inputs, _live_buffers())
+  externs = {u.as_extern(i): u for i,u in enumerate(linear.toposort()) if u.op is Ops.BUFFER or u.is_variable}
+  return [(linear.substitute({u: e for e,u in externs.items()}, walk=True), externs)]
 
 class JitError(Exception): pass
 
@@ -136,7 +142,7 @@ class _TinyJit(Generic[ReturnType]):
       storage = dedup(x for _,externs in exports for x in externs.values() if not x.is_variable and x not in input_buf_uops)
       # hold all buffers with real storage reachable from live Tensors (e.g. lazy .grad created during capture) and all buffers with
       # allocated storage in the captured linear (e.g. constants baked in by copies): the memory planner can't suballocate those
-      live = {u for tref in list(all_tensors) if (t:=tref()) is not None for u in t.uop.toposort() if u.op is Ops.BUFFER}
+      live = _live_buffers()
       held = tuple(u for u in storage if u in live or u.buffer.is_allocated())
       table = {u: UOp.alloc((u.max_numel(),), u.dtype, device=u.device) for u in storage}
       table |= {u: UOp.param(i, u.dtype, u.max_numel(), u.device) for i,u in enumerate(input_buf_uops)}
