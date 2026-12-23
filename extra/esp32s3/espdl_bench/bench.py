@@ -99,6 +99,9 @@ def idf_python(*args, **env:str) -> subprocess.CompletedProcess:  # ESP-IDF has 
 
 def idf(project:str, build:pathlib.Path, dst:pathlib.Path, **env:str) -> None:
   """Builds a project and writes its whole flash image to dst"""
+  # ESP-IDF reads the defaults only if there is no sdkconfig: one from before a change of them would stay
+  if (config:=build / "sdkconfig").exists() and \
+     any(f.stat().st_mtime > config.stat().st_mtime for f in (*(HERE / project).glob("sdkconfig.*"), *HERE.glob("sdkconfig.*"))): config.unlink()
   r = idf_python(f"{os.environ['IDF_PATH']}/tools/idf.py", "-C", HERE / project, "-B", build, f"-DSDKCONFIG={build}/sdkconfig",
                  "build", "merge-bin", **env)
   if r.returncode:
