@@ -243,16 +243,20 @@ class TestESP32S3(unittest.TestCase):
     self.assertIn("ee.vmax.s8", prg.src[2].arg)
     self.assertIn(0, prg.arg.outs)
 
-  def test_beam_has_vectors(self):
-    """a step of 16 is one of the actions of BEAM. Which one is the fastest is not tested: QEMU needs much longer for vector code"""
+  def test_beam_has_vectors_and_cores(self):
+    """a step of 16 and one for each core are actions of BEAM. Which one is the fastest is not tested: QEMU needs much longer for vector code"""
     from tinygrad.codegen.opt.postrange import Scheduler
     from tinygrad.codegen.opt.search import get_kernel_actions
     with Context(DEV="NULL:ESP32S3"):
       ren = Device["NULL"].renderer
       k = Scheduler((E(32, 32).matmul(E(32, 32), dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8).schedule_linear().src[0].body, ren)
       srcs = [to_program(x.get_optimized_ast(), ren).src[2].arg for x in (ren.optimize(k), *get_kernel_actions(k).values())]
+      k = Scheduler(E(64, 256).matmul(E(64, 256).T, dtype=dtypes.int32).schedule_linear().src[0].body, ren)
+      cores = [to_program(x.get_optimized_ast(), ren).src[2].arg for x in (ren.optimize(k), *get_kernel_actions(k).values())]
     self.assertIn("ee.vmulas.s8.qacc", srcs[0])
     self.assertIn(srcs[0], srcs[1:])
+    self.assertIn("__gidx0", cores[0])
+    self.assertIn(cores[0], cores[1:])
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_beam(self):
