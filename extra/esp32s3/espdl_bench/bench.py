@@ -236,7 +236,7 @@ def measure(rpc:ESP32S3RPCClient, name:str, cores:int, engine:str, iters:int) ->
     load = struct.pack("<2I", len(data), zlib.crc32(data))
   psram, us = u32(rpc.call(CMD_LOAD, load)), []
   for _ in range(iters):
-    for i, a in enumerate(make_inputs(m)):
+    for i, a in enumerate(make_inputs(m) if engine == "espdl" or not us else []):  # only ESP-DL uses the memory of its inputs again
       raw = a.tobytes()
       for o in range(0, len(raw), CHUNK): rpc.call(CMD_SET, struct.pack("<2I", i, o) + raw[o:o+CHUNK])
     us.append(u32(rpc.call(CMD_RUN, struct.pack("<I", cores))))

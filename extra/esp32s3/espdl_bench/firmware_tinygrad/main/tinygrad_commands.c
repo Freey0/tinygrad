@@ -47,6 +47,8 @@ int tinygrad_rpc_ext(uint8_t cmd, const uint8_t *p, uint32_t len, uint8_t *resp,
   }
   if (!g_tensor[N_TENSORS - 1]) return fail(resp, cap, rlen, "no model");
   if (cmd == CMD_RUN) {  // -> microseconds
+    // the inputs are sent once, but each run finds them in the cache like new ones, as far as they fit. ESP-DL gets them before each run
+    for (int i = 0; i < N_INPUTS; i++) for (uint32_t o = 0; o < g_size[i]; o += 64) (void)*((volatile uint8_t *)g_tensor[i] + o);
     int64_t t0 = esp_timer_get_time();
     FORWARD(g_tensor);
     for (int i = N_INPUTS; i < N_INPUTS + N_STATES; i++) {
