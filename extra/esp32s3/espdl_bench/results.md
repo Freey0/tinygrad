@@ -135,6 +135,7 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | the helpers of the inner loops are never calls, those of the start always | **3.7** | **60.5** | **88.6** | **602.7** | 23 |
 | kernels that follow each other take turns, a row each | **3.7** | **58.0** | **68.8** | **592.0** | 23 |
 | an attention does one head after the other | **3.7** | **58.0** | **68.8** | **592.0** | 23 |
+| what every step of the outermost loop reads again stays in the cache | **3.7** | **58.0** | **68.8** | **592.0** | 23 |
 
 ## tinygrad after these steps, one core, BEAM=0 (2026-12-23)
 
@@ -164,4 +165,4 @@ The fastest of 5 runs after the first, of 2 for the models that a later step cha
 | coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 3308.9 | 0.66x | 6.02 / 7.63 | same |
 | yolo26n_512_s8_s3 | 2336.6 | 1622.0 | 0.69x | 5.58 / 6.35 | same |
 | yolo26n_640_s8_s3 | 3777.2 | 2651.1 | 0.70x | 7.06 / 8.33 | same |
-| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 298.7 | 0.83x | 4.28 / 4.14 | 91 of 3240 differ, by at most 3 (float) |
+| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 288.9 | 0.81x | 4.28 / 4.14 | 91 of 3240 differ, by at most 3 (float) |

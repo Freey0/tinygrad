@@ -963,22 +963,19 @@ def _apply_multicore(k):
   return k
 
 def _tile_dcache(k):
-  """32KB D-Cache tiling: tile & hoist innermost exclusive weight loop when all outputs share the outer loops"""
+  """What every step of the outermost loop reads again, like the weights for every pixel or the values of an attention, has to stay in the data
+  cache. If it is too large, the first loop that it has for itself goes outermost, except for as many of its steps as fit"""
   if len(axes:=k.upcastable_dims()) < 2: return k
-  outer = [k.rngs[i] for i in axes]
-  # a factor that has the last two loops for itself, like the values of an attention with its heads and channels: the first of them outermost
-  if len(axes) > 2 and sum(x.src[0].max_numel() * x.src[0].dtype.itemsize for x in k.bufs
-                           if [r in x.src[1].ranges for r in outer] == [False]*(len(axes)-2) + [True]*2) > DCACHE_BYTES:
-    for aa, bb in reversed(list(itertools.pairwise(axes[:-1]))): k.apply_opt(Opt(OptOps.SWAP, aa, bb))
-    return k
-  inner, n = outer[-1], _rlen(outer[-1])
-  own = sum(x.src[0].max_numel() * x.src[0].dtype.itemsize for x in k.bufs
-            if inner in x.src[1].ranges and not any(r in x.src[1].ranges for r in outer[:-1]))
-  if (tile:=max(d for d in range(1, n + 1) if n % d == 0 and (d == 1 or own * d <= DCACHE_BYTES * n))) == n: return k
-  tk = k.copy()
+  outer, own = [k.rngs[i] for i in axes], dict[int, int]()
+  for x in k.bufs:
+    if outer[0] not in x.src[1].ranges and (first:=next((i for i, r in enumerate(outer) if r in x.src[1].ranges), None)) is not None:
+      own[first] = own.get(first, 0) + x.src[0].max_numel() * x.src[0].dtype.itemsize
+  if not own or own[at:=max(own, key=lambda i: own[i])] <= DCACHE_BYTES: return k
+  n, tk = _rlen(outer[at]), k.copy()
+  tile = max(d for d in range(1, n + 1) if n % d == 0 and (d == 1 or own[at] * d <= DCACHE_BYTES * n))
   try:
-    if tile > 1: tk.apply_opt(Opt(OptOps.SPLIT, axes[-1], (tile, AxisType.LOOP)))
-    for aa, bb in reversed(list(itertools.pairwise(axes))): tk.apply_opt(Opt(OptOps.SWAP, aa, bb))
+    if tile > 1: tk.apply_opt(Opt(OptOps.SPLIT, axes[at], (tile, AxisType.LOOP)))
+    for aa, bb in reversed(list(itertools.pairwise(axes[:at+1]))): tk.apply_opt(Opt(OptOps.SWAP, aa, bb))
   except KernelOptError: return k
   return tk
 
