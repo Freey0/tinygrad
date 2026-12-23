@@ -11,6 +11,7 @@ import numpy as np
 from tinygrad.device import Buffer
 from tinygrad.helpers import dedup, prod
 from tinygrad.dtype import AddrSpace, dtypes
+from tinygrad.renderer.esp32s3_model import evaluate
 from tinygrad.uop.ops import Ops, UOp, graph_rewrite
 from tinygrad.uop.symbolic import sym
 
@@ -26,23 +27,6 @@ TAP, VECTOR = 0.005, 0.18  # to calculate 16 values: every product that is added
 START = 1.5          # the start of a kernel for one row
 START_BIAS = 0.025   # and for every value of a bias, they are packed at the start
 START_TABLE = 1.2    # and for a table of 256 bytes, which becomes one of words
-
-_ALU: dict[Ops, Callable] = {
-  Ops.ADD: np.add, Ops.MUL: np.multiply, Ops.SUB: np.subtract, Ops.MAX: np.maximum, Ops.MOD: np.mod, Ops.DIV: np.floor_divide, Ops.TRUNCMOD: np.fmod,
-  Ops.TRUNCDIV: lambda a, b: np.trunc(a / b).astype(np.int64), Ops.CMPLT: np.less, Ops.CMPEQ: np.equal, Ops.CMPNE: np.not_equal,
-  Ops.AND: np.bitwise_and, Ops.OR: np.bitwise_or, Ops.XOR: np.bitwise_xor, Ops.SHL: np.left_shift, Ops.SHR: np.right_shift, Ops.WHERE: np.where}
-
-def _evaluate(u:UOp, at:dict[UOp, np.ndarray]) -> np.ndarray|None:
-  """an index or a condition for all values of its axes"""
-  done: dict[UOp, np.ndarray] = {}
-  for x in u.toposort():
-    if x in at: done[x] = at[x]
-    elif x.is_invalid: return None
-    elif x.op is Ops.CONST: done[x] = np.asarray(x.val)
-    elif x.op is Ops.CAST: done[x] = done[x.src[0]]
-    elif x.op in _ALU and all(s in done for s in x.src): done[x] = _ALU[x.op](*[done[s] for s in x.src])
-    elif x.op is not Ops.RANGE: return None
-  return done.get(u)
 
 def _terms(u:UOp, by:int=1) -> list[tuple[UOp, int]]:
   """u*by as a sum of terms that are multiplied by constants"""
@@ -76,7 +60,7 @@ def _rows(index:UOp, y:UOp, size:int) -> Rows|None:
   if prod(len(s) for s in steps) > 1 << 23: return None
   at = {r: s.reshape([-1 if i == j else 1 for j in range(len(axes))]) for i, (r, s) in enumerate(zip(axes, steps))}
   shape = tuple(len(s) for s in steps)
-  if (flat:=_evaluate(idx, at)) is None or (ok:=_evaluate(valid, at)) is None: return None
+  if (flat:=evaluate(idx, at)) is None or (ok:=evaluate(valid, at)) is None: return None
   flat, ok = np.broadcast_to(flat, shape), np.broadcast_to(ok, shape)
   if not ok.any(): return None
   # an index of a padded input is (x + total - pad) % total: without the modulo where it is valid
@@ -87,7 +71,7 @@ def _rows(index:UOp, y:UOp, size:int) -> Rows|None:
   one, crow = UOp.const(1, dtypes.weakint), (const + size//2) // size
   row = _sum([(u, by//size) for u, by in parts if by % size == 0] + [(one, crow)])
   col = _sum([(u, by) for u, by in parts if by % size != 0] + [(one, const - crow*size)])
-  if (r:=_evaluate(row, at)) is None or (c:=_evaluate(col, at)) is None or y in col.ranges: return None
+  if (r:=evaluate(row, at)) is None or (c:=evaluate(col, at)) is None or y in col.ranges: return None
   r, c = np.broadcast_to(r, shape), np.broadcast_to(c, shape)
   if not (r*size + c == flat)[ok].all() or not ((0 <= c) & (c < size))[ok].all(): return None
   rest = tuple(range(1, len(axes)))

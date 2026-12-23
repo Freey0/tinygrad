@@ -541,7 +541,7 @@ class Lanes(Calls):
     ks, mul = list(r.src[1:]), _strip(r.src[0])
     if mul.op is not Ops.MUL or r.dtype != dtypes.int32 or not all(map(_is_const_rng, ks)) or self.lane in ks: raise NoLanes("not a dot product")
     # w is the factor that has the lanes. If there is only one lane, it is the one without padding
-    a, w = sorted((graph_rewrite(_strip(f), sym) for f in mul.src), key=lambda f: (self.lane in f.ranges, f.op is Ops.INDEX))
+    a, w = sorted(map(_strip, mul.src), key=lambda f: (self.lane in f.ranges, f.op is Ops.INDEX))
     if a.dtype != w.dtype or a.dtype not in _I_OP or self.lane in a.ranges: raise NoLanes("no vectors for the factors")
     # what is not in memory like that is stored first, with the steps of the sum in the order that the other factor has
     for store_a, store_w in ((False, False), (True, False), (False, True), (True, True)):
@@ -883,36 +883,40 @@ def _tile_dcache(k):
   except KernelOptError: return k
   return tk
 
-def _opt_lanes(k):
-  """16 steps of an axis at a time, or 8 with int16 values: for a kernel that is one store, or for a sum in it"""
+def _out_stride(k, r:UOp) -> int: return abs(_stride(k.ast.src[0].src[0].src[0].src[1].get_idx(), r) or 0)
+
+def lane_axes(k) -> list[tuple[PatternMatcher, UOp|None, int]]:
+  """The axes that can have the vectors, the best one first, as (rules, axis, steps): 16 steps at a time, or 8 with int16 values, for a kernel that is
+  one store, or for a sum in it. An exact sum of products can have any number of them, also only one"""
   n, uops = lane_count(k.ast), k.ast.toposort()
-  def stride(k, r:UOp) -> int: return abs(_stride(k.ast.src[0].src[0].src[0].src[1].get_idx(), r) or 0)
   def inner_first(*ops:Ops) -> list[UOp]:
     return dedup([r for op in ops for u in uops if u.op is op and u.dtype in (dtypes.int32, dtypes.int64)
                   for r in reversed(_const_rngs(AxisType.WEAK, u.ranges))])
   axes: list[tuple[PatternMatcher, UOp|None, int]] = []
   if len(k.ast.src) == 1 and _STORE.match(k.ast.src[0], {}):
-    axes += [(pm_lane_store, r, n) for r in _const_rngs(AxisType.WEAK, k.ast.src[0].src[1:]) if stride(k, r) == 1 and _rlen(r) > n // 4]
+    axes += [(pm_lane_store, r, n) for r in _const_rngs(AxisType.WEAK, k.ast.src[0].src[1:]) if _out_stride(k, r) == 1 and _rlen(r) > n // 4]
   axes += [(pm_lane_value, r, n) for r in inner_first(Ops.REDUCE, Ops.WHERE) if _rlen(r) % n == 0]
-  # an exact sum of products can have any number of lanes, also only one
-  axes += [(pm_lane_exact, r, m) for r in inner_first(Ops.REDUCE) if (m:=_factor(_rlen(r), LANES)) > 1] + [(pm_lane_exact, None, 1)]
-  for pm, lane, m in axes:
-    tk = k.copy()
-    if lane is not None:
-      i = k.rngs.index(lane)
-      if _rlen(lane) % m != 0: tk.apply_opt(Opt(OptOps.PADTO, i, m))
-      tk.apply_opt(Opt(OptOps.SPLIT, i, (m, AxisType.UPCAST)))
-    if all(pm.rewrite(x, ctx=_layout_ctx(tk.ast)) is None for x in tk.ast.toposort()): continue
-    if pm is pm_lane_store:  # the output is written consecutively
-      for i, x in enumerate(loops:=tk.upcastable_dims()):
-        if (y:=max(loops[i:], key=lambda j: stride(tk, tk.rngs[j]))) != x: tk.apply_opt(Opt(OptOps.SWAP, x, y))
-    return _tile_dcache(tk)
-  return None
+  return axes + [(pm_lane_exact, r, m) for r in inner_first(Ops.REDUCE) if (m:=_factor(_rlen(r), LANES)) > 1] + [(pm_lane_exact, None, 1)]
+
+def split_lane(k, pm:PatternMatcher, lane:UOp|None, m:int):
+  """k with the steps for a vector as an axis of their own, None if the rules lower nothing then"""
+  tk = k.copy()
+  if lane is not None:
+    i = k.rngs.index(lane)
+    if _rlen(lane) % m != 0: tk.apply_opt(Opt(OptOps.PADTO, i, m))
+    tk.apply_opt(Opt(OptOps.SPLIT, i, (m, AxisType.UPCAST)))
+  tk.ast = graph_rewrite(tk.ast, sym, name="lanes")
+  return tk if any(pm.rewrite(x, ctx=_layout_ctx(tk.ast)) is not None for x in tk.ast.toposort()) else None
 
 def _optimize_esp32s3(k):
   k = k.copy()
   k.ast = graph_rewrite(k.ast, pm_narrow_gate, name="narrow gates")
-  if (tk:=_opt_lanes(k)) is not None: return _apply_multicore(tk)
+  for pm, lane, m in lane_axes(k):
+    if (tk:=split_lane(k, pm, lane, m)) is None: continue
+    if pm is pm_lane_store:  # the output is written consecutively
+      for i, x in enumerate(loops:=tk.upcastable_dims()):
+        if (y:=max(loops[i:], key=lambda j: _out_stride(tk, tk.rngs[j]))) != x: tk.apply_opt(Opt(OptOps.SWAP, x, y))
+    return _apply_multicore(_tile_dcache(tk))
   k.ast = graph_rewrite(k.ast, pm_forget_fits, name="no lanes")
   return _apply_multicore(hand_coded_optimizations(k))
 
