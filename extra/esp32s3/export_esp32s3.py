@@ -8,7 +8,7 @@ from tinygrad.codegen import create_linear, to_program
 from tinygrad.dtype import DType
 from tinygrad.engine.realize import link_linear
 from tinygrad.helpers import Target, dedup, round_up, unwrap
-from tinygrad.renderer.esp32s3 import ESP32S3Renderer
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer, called_helpers
 from tinygrad.uop.ops import Ops, UOp
 from extra.esp32s3.row_schedule import CACHE, interleave_rows
 from extra.export_model import compile_net
@@ -95,7 +95,8 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
   ren, out_bufs = ESP32S3Renderer(Target("NULL", "ESP32S3", "xtensa-lx7-pie", props="aot=1")), [o.uop.base.buffer for o in outs]
   linked, turns = ren.prepare_model(linked, ()), []
   num_kernels = len(linked.src)
-  if ren.global_max[0] == 1: linked, turns = interleave_rows(linked, out_bufs, lambda body: to_program(body, ren).src[2].arg)
+  def helpers(body:UOp) -> set[str]: return {h.kind for h in called_helpers(to_program(body, ren).src[1].src)}
+  if ren.global_max[0] == 1: linked, turns = interleave_rows(linked, out_bufs, helpers)
   functions, statements, bufs, weights = compile_net(linked, out_bufs, renderer=ren)
   ins, outs_n, syms = [f"input{i}" for i in range(len(inputs))], [f"output{i}" for i in range(len(out_bufs))], {}
   io_info = {**{f"input{i}": (t.nbytes(), t.dtype) for i, t in enumerate(in_ts)},

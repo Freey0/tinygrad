@@ -1232,11 +1232,11 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
   @staticmethod
   def native(code:Any, src:UOp|None=None, shape:tuple[sint, ...]|None=None, dtype:DType|None=None, fmt:bool=False,
-             ops:int=0, read_only:bool=False) -> UOp:
+             ops:int=0, read_only:bool=False, defs:tuple=()) -> UOp:
     if shape is not None or dtype is not None:
       assert src is None, f"native either receives src or {dtype=} and {shape=}"
       src = UOp.param(-1, dtype or dtypes.void, shape or ())
-    return UOp(Ops.NATIVE, src=(src,) if src is not None else (), arg=NativeInfo(code, fmt, ops, read_only))
+    return UOp(Ops.NATIVE, src=(src,) if src is not None else (), arg=NativeInfo(code, fmt, ops, read_only, defs))
 
   def call(self, *srcs:UOp, grad_fxn:Callable|None=None,
            precompile:bool=False, precompile_backward:bool=False, inline:bool=False, hcq:HCQInfo|None=None) -> UOp:
@@ -1392,6 +1392,7 @@ class NativeInfo:
   fmt: bool = False
   ops: int = 0
   read_only: bool = False  # does not write any Ops.PARAM buffer arguments
+  defs: tuple = ()         # what has to be defined before the kernel
 
 @dataclass(frozen=True)
 class CallInfo:

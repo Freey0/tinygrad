@@ -1,4 +1,4 @@
-import itertools, re, sys
+import functools, itertools, sys
 from typing import Callable, Iterable, Iterator, NamedTuple, Sequence
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
@@ -12,105 +12,137 @@ from tinygrad.uop.symbolic import invalid_gate, sym, uop_given_valid
 # ESP32-S3 Xtensa LX7 + 128-bit PIE SIMD hardware parameters
 SIMD_BYTES, Q_HOLD_MAX, VEC_TILE, DCACHE_BYTES, TURN_MAX, PACK_MAX_BYTES, MULTICORE_MIN_WORK = 16, 6, 24, 32768, 4096, 2048, 65536
 
-# On-demand freestanding C/Xtensa helpers (no libm/libc; volatile prevents GCC from folding rintf)
-_HELPERS: dict[str, tuple[str, str]] = {
-  "rintf": ("float __esp32s3_rintf(float x)",
-    "if (!(__builtin_fabsf(x) < 8388608.0f)) return x;\n"
-    "  float t = __builtin_copysignf(8388608.0f, x);\n"
-    "  volatile float y = x + t;\n"
-    "  return __builtin_copysignf(y - t, x);"),
-  "floorf": ("float __esp32s3_floorf(float x)",
-    "if (!(__builtin_fabsf(x) < 8388608.0f)) return x;\n"
-    '  int r;\n  __asm__("floor.s %0, %1, 0" : "=r"(r) : "f"(x));\n'
-    "  return __builtin_copysignf((float)r, x);"),
-  # 16 sums of a and add in the format that qinit loads: 8 lanes of 20 bits are 16 and 4 bytes
-  "qbias": ("void __esp32s3_qbias(unsigned *o, const int *a, int add)",
-    "for (int h = 0; h < 2; h++, a += 8) {\n"
-    "    unsigned " + ", ".join(f"v{i} = a[{i}] + add" for i in range(8)) + ";\n"
-    "    o[4*h] = (v0 & 0xfffffu) | v1 << 20; o[4*h+1] = (v1 >> 12 & 0xffu) | (v2 & 0xfffffu) << 8 | v3 << 28;\n"
-    "    o[4*h+2] = (v3 >> 4 & 0xffffu) | v4 << 16; o[4*h+3] = (v4 >> 16 & 0xfu) | (v5 & 0xfffffu) << 4 | v6 << 24;\n"
-    "    o[8+h] = (v6 >> 8 & 0xfffu) | v7 << 12;\n  }"),
-  # the same for 8 sums: 4 lanes of 40 bits
-  "qbias16": ("void __esp32s3_qbias16(unsigned *o, const int *a, int add)",
-    "for (int h = 0; h < 2; h++, a += 4) {\n"
-    "    unsigned l[4], u[4];\n"
-    "    for (int i = 0; i < 4; i++) { long long x = (long long)a[i] + add; l[i] = (unsigned)x; u[i] = (unsigned)(x >> 32) & 0xffu; }\n"
-    "    o[4*h] = l[0]; o[4*h+1] = u[0] | l[1] << 8; o[4*h+2] = l[1] >> 24 | u[1] << 8 | l[2] << 16;\n"
-    "    o[4*h+3] = l[2] >> 16 | u[2] << 16 | l[3] << 24; o[8+h] = l[3] >> 8 | u[3] << 24;\n  }"),
-  # adds the 16 lanes to 32-bit sums and starts again with 0
-  "qflush": ("void __esp32s3_qflush(int *s)",
-    "unsigned v[10] __attribute__((aligned(16))), *o = v;\n"
-    '  __asm__ volatile("ee.st.qacc_l.l.128.ip %0,16\\nee.st.qacc_h.l.128.ip %0,16\\nee.st.qacc_l.h.32.ip %0,4\\nee.st.qacc_h.h.32.ip %0,0\\n"\n'
-    '                   "ee.zero.qacc" : "+r"(o) : : "memory");\n'
-    "  for (int h = 0; h < 2; h++, s += 8) {\n"
-    "    unsigned a = v[4*h], b = v[4*h+1], c = v[4*h+2], d = v[4*h+3], e = v[8+h];\n"
-    "    s[0] += (int)(a << 12) >> 12; s[1] += (int)((a >> 20 | b << 12) << 12) >> 12; s[2] += (int)(b << 4) >> 12;\n"
-    "    s[3] += (int)((b >> 28 | c << 4) << 12) >> 12; s[4] += (int)((c >> 16 | d << 16) << 12) >> 12; s[5] += (int)(d << 8) >> 12;\n"
-    "    s[6] += (int)((d >> 24 | e << 8) << 12) >> 12; s[7] += (int)e >> 12;\n  }"),
-  # the start of a sum in pieces: the low bits of what is added to it for the lanes, and 16 int16 with the rest. If that is too large, 64 pieces
-  # cannot bring the sum back into the range of the output
-  "qstart": ("void __esp32s3_qstart(unsigned *o, const int *b, int add)", "int l[16]; short *g = (short*)(o + 12);\n"
-    "  for (int i = 0; i < 16; i++) {\n    int x = b[i] + add, h = x >> 12;\n"
-    "    l[i] = x & 4095; g[i] = h > 24575 ? 24575 : h < -24575 ? -24575 : h;\n  }\n  __esp32s3_qbias(o, l, 0);"),
-  # a table of 256 bytes: vwide makes words of it, because a vector can be the index of a load, but only of words
-  "vwide": ("void __esp32s3_vwide(void *o, const void *t)", 'int n = 16;\n  __asm__ volatile("' + "\\n".join([
-    "loopgtz %2,1f", "ee.vld.128.ip q0,%1,16", *[f"ee.zero.q q{i}" for i in (1, 2, 3)], "ee.vzip.8 q0,q1", "ee.vzip.16 q0,q2", "ee.vzip.16 q1,q3",
-    *[f"ee.vst.128.ip q{i},%0,16" for i in (0, 2, 1, 3)], "1:"]) + '" : "+r"(o), "+r"(t), "+r"(n) : : "memory");'),
-  "vlut": ("void __esp32s3_vlut(void *o, const void *t, const void *a)", '__asm__ volatile("' + "\\n".join([
-    "ee.vld.128.ip q0,%2,0", "ee.zero.q q1", "ee.vzip.8 q0,q1", *[f"ee.ldxq.32 q{2+i//4},q{i//8},%1,{i%4},{i%8}" for i in range(16)],
-    "ee.vunzip.16 q2,q3", "ee.vunzip.16 q4,q5", "ee.vunzip.8 q2,q4", "ee.vst.128.ip q2,%0,0"]) + '" : "+r"(o), "+r"(t), "+r"(a) : : "memory");'),
-  # int16 values from a table that has one for every (a + add) >> shift, 8 int8 values as int16, and n int16 values as bytes
-  "vlut16": ("void __esp32s3_vlut16(void *o, const void *t, const void *a, int add, int shift)",
-    "for (int i = 0; i < 8; i++) ((short*)o)[i] = ((const short*)t)[(((const short*)a)[i] + add) >> shift];"),
-  "vext": ("void __esp32s3_vext(void *o, const void *a)",
-    'if (((unsigned)a & 7) == 0)\n'
-    '    __asm__ volatile("ee.vld.l.64.ip q0,%1,0\\nee.zero.q q2\\nee.vcmp.lt.s8 q1,q0,q2\\nee.vzip.8 q0,q1\\nee.vst.128.ip q0,%0,0"\n'
-    '                     : "+r"(o), "+r"(a) : : "memory");\n'
-    '  else for (int i = 0; i < 8; i++) ((short*)o)[i] = ((const signed char*)a)[i];'),
-  "vnarrow": ("void __esp32s3_vnarrow(void *o, const void *v, int n)",
-    "for (int i = 0; i < n; i++) ((signed char*)o)[i] = (signed char)((const short*)v)[i];"),
-  # the first n bytes of a vector to any address
-  "vput": ("void __esp32s3_vput(void *o, const void *v, int n)",
-    'if ((((unsigned)o | (unsigned)n) & 7) == 0) {\n'
-    '    __asm__ volatile("ee.vld.128.ip q0,%1,0\\nee.vst.l.64.ip q0,%0,8" : "+r"(o), "+r"(v) : : "memory");\n'
-    '    if (n > 8) __asm__ volatile("ee.vst.h.64.ip q0,%0,0" : "+r"(o) : : "memory");\n'
-    '  } else for (int i = 0; i < n; i++) ((char*)o)[i] = ((const char*)v)[i];'),
-  "zero": ("void __esp32s3_zero(void *s, int n)",
-    '__asm__ volatile("ee.zero.q q0\\n\\tloopgtz %1, 1f\\n\\tee.vst.128.ip q0, %0, 16\\n1:" : "+r"(s) : "r"(n) : "memory");'),
-}
+# ***** the C helpers. A call takes the definitions of the helpers in it along *****
 
-def _cdef(name:str, sig:str, body:str) -> str:
-  inline = "__attribute__((noinline))" if name.lower().startswith(("qbias", "qstart", "qwide", "vwide")) else "inline"  # these run once
-  return f"#ifndef TINYGRAD_ESP32S3_{name}\n#define TINYGRAD_ESP32S3_{name}\nstatic {inline} {sig} {{\n  {body}\n}}\n#endif"
+class Helper(NamedTuple):
+  kind: str
+  name: str  # the kind and the numbers that it is made for
+  code: str
 
-def _rint_clamp_def(kind:str, dt_s:str, lo:int, hi:int) -> str:
-  ctype = "signed char" if dt_s == "s8" else "short"
-  bits = {(-128, 127): 7, (-32768, 32767): 15}.get((lo, hi))
-  clamp = f'__asm__("clamps %0, %0, {bits}" : "+r"(r));' if bits else f"if (r < {lo}) r = {lo}; if (r > {hi}) r = {hi};"
-  tag = f"{kind.upper()}_{dt_s.upper()}_{lo}_{hi}".replace("-", "M")
-  fn, instr = f"__esp32s3_{kind}_{dt_s}_{lo}_{hi}".replace("-", "m"), {"rint": "round", "floor": "floor"}[kind]
-  return _cdef(tag, f"{ctype} {fn}(float x, int c)",
-               f'int r;\n  __asm__("{instr}.s %0, %1, 0" : "=r"(r) : "f"(x));\n  __asm__("clamps %0, %0, 22" : "+r"(r));\n'
-               f'  r += c;\n  {clamp}\n  return ({ctype})r;')
+def _helper(kind:str, params:str, body:str, *args:int|str, wide:bool=False, ret:str="void", once:bool=False) -> Helper:
+  """wide: for int16. once: it runs once per kernel, so it is not inlined"""
+  name = "_".join(map(str, (kind + "16"*wide, *args))).replace("-", "m")
+  return Helper(kind, name, f"#ifndef TINYGRAD_ESP32S3_{name}\n#define TINYGRAD_ESP32S3_{name}\n"
+                f"static {'__attribute__((noinline))' if once else 'inline'} {ret} __esp32s3_{name}({params}) {{\n  {body}\n}}\n#endif")
 
-def _pie_qld(i:int, n:int) -> str:
+def _asm(kind:str, params:str, lines:list[str], outs:str, ins:str="", *args:int|str, wide:bool=False, decl:str="", once:bool=False) -> Helper:
+  code = "\\n".join(lines).replace(".s8", ".s16" if wide else ".s8")
+  return _helper(kind, params, f'{decl}__asm__ volatile("{code}" : {outs} : {ins} : "memory");', *args, wide=wide, once=once)
+
+# QACC has 16 sums of 20 bits, one for each lane of an int8 vector, or 8 of 40 bits for int16: the names of these helpers end with 16
+def _lane_helpers(wide:bool) -> list[Helper]:
+  size, n1 = 1 + wide, '"r"(n - 1), "r"(s)'
+  def op(kind:str, n:int, *lines:str, shift:bool=False) -> Helper:  # o = op(a, ..), vectors in memory
+    return _asm(kind, "void *o" + "".join(f", const void *{x}" for x in "abcd"[:n]) + ", int s"*shift, [
+      *(f"ee.vld.128.ip q{i},%{i+1},0" for i in range(n)), *lines, "ee.vst.128.ip q0,%0,0"],
+      ", ".join(f'"+r"({x})' for x in "oabcd"[:n+1]), '"r"(s)'*shift, wide=wide)
+  return [
+    op("vcopy", 1), *[op(x, 2, f"ee.{x}.s8 q0,q0,q1") for x in ("vmax", "vmin")],
+    # a < b ? c : d
+    op("vsel", 4, "ee.vcmp.lt.s8 q0,q0,q1", "ee.andq q2,q2,q0", "ee.notq q0,q0", "ee.andq q0,q0,q3", "ee.orq q0,q0,q2"),
+    # a < 0 ? (a*b - c) >> s : a, or 2*a. The sum of a lane that is not negative is 0
+    *[op(kind, 3, "ee.zero.q q3", "ee.vcmp.lt.s8 q4,q0,q3", "ee.vmin.s8 q5,q0,q3", "ee.vmax.s8 q0,q0,q3", "ee.zero.qacc", "ee.vmulas.s8.qacc q5,q1",
+         "ee.vmulas.s8.qacc q4,q2", *twice, "ee.srcmb.s8.qacc q1,%4,0", "ee.orq q0,q0,q1", shift=True)
+      for kind, twice in (("vprelu", []), ("vprelu2", ["ee.vadds.s8 q0,q0,q0"]))],
+    _asm("vdup", "void *o, const void *a", [f"ee.vldbc.{8*size}.ip q0,%1,0", "ee.vst.128.ip q0,%0,0"], '"+r"(o), "+r"(a)', wide=wide),
+    # n bytes at any address: the vector from the two aligned ones that they are in, of which the second is the one with the last byte
+    _asm("vget", "void *o, const void *a, int n", ["add %2,%0,%2", "ee.ld.128.usar.ip q0,%0,0", "ee.vld.128.ip q1,%2,0", "ee.src.q q0,q0,q1",
+         "ee.vst.128.ip q0,%1,0"], '"+r"(a), "+r"(o), "+r"(e)', wide=wide, decl="int e = n - 1;\n  "),
+    # the lanes that qbias has packed
+    _asm("qinit", "const void *b", ["ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,16", "ee.ld.qacc_l.h.32.ip %0,4",
+         "ee.ld.qacc_h.h.32.ip %0,0"], '"+r"(b)', wide=wide),
+    # shift right, saturate to int8
+    _asm("qout", "void *o, int s", ["ee.srcmb.s8.qacc q0,%1,0", "ee.vst.128.ip q0,%0,0"], '"+r"(o)', '"r"(s)', wide=wide),
+    # like qtaps for any address of a, of whose vectors e bytes are used
+    _asm("qtapsu", "const void *a, const void *w, int s, int n, int e", ["loopgtz %2,1f", "add %3,%0,%5", "ee.ld.128.usar.xp q0,%0,%4",
+         "ee.vld.128.ip q1,%3,0", "ee.src.q q0,q0,q1", "ee.vld.128.ip q2,%1,16", "ee.vmulas.s8.qacc q0,q2", "1:"],
+         '"+r"(a), "+r"(w), "+r"(n), "=&r"(t)', '"r"(s), "r"(e - 1)', wide=wide, decl="int t;\n  "),
+    # n vectors of a, s bytes apart, each times the vector w
+    _asm("qadd", "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,0", "ee.vld.128.xp q0,%0,%3", "loopgtz %2,1f",
+         "ee.vmulas.s8.qacc.ld.xp q0,%0,%3,q0,q1", "1:", "ee.vmulas.s8.qacc q0,q1"], '"+r"(a), "+r"(w)', n1, wide=wide),
+    # n values of a, s bytes apart, each times its own vector of w
+    _asm("qcol", "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,16", "loopgtz %2,1f", ld:=f"ee.vldbc.{8*size}.xp q0,%0,%3",
+         "ee.vmulas.s8.qacc.ld.ip q1,%1,16,q0,q1", "1:", ld, "ee.vmulas.s8.qacc q0,q1"], '"+r"(a), "+r"(w)', n1, wide=wide)]
+
+def _qtaps(n:int, wide:bool) -> Helper:
+  """n vectors of a, s bytes apart, each times its own vector of w"""
+  lines = [x for i in range(min(n, 2)) for x in (f"ee.vld.128.xp q{i},%0,%2", f"ee.vld.128.ip q{2+i},%1,16")]
+  for i in range(n):
+    if i + 2 < n: lines += [f"ee.vmulas.s8.qacc.ld.xp q{i%2},%0,%2,q{i%2},q{2+i%2}", f"ee.vld.128.ip q{2+i%2},%1,16"]
+    else: lines.append(f"ee.vmulas.s8.qacc q{i%2},q{2+i%2}")
+  return _asm("qtaps", "const void *a, const void *w, int s", lines, '"+r"(a), "+r"(w)', '"r"(s)', n, wide=wide)
+
+def _qrowu(n:int, wide:bool) -> Helper:
+  """n values from any address of a, each times its own vector of w"""
+  size, lanes = 1 + wide, SIMD_BYTES // (1 + wide)
+  lines = [f"ee.vld.128.ip q{1+i},%1,16" for i in range(min(n, 2))]
+  for i in range(n):
+    if i % lanes == 0:
+      lines += [f"addi %2,%0,{min(lanes, n-i)*size-1}", f"ee.ld.128.usar.ip q0,%0,{16 if i+lanes < n else 0}", "ee.vld.128.ip q3,%2,0",
+                "ee.src.q q0,q0,q3"]
+    ld, at = (".ld.incp", f"q{1+i%2},%1,") if i+2 < n else ("", "")
+    lines.append(f"ee.vsmulas.s8.qacc{ld} {at}q{1+i%2},q0,{i%lanes}")
+  return _asm("qrowu", "const void *a, const void *w", lines, '"+r"(a), "+r"(w), "=&r"(e)', "", n, wide=wide, decl="const void *e;\n  ")
+
+def _qrow(g:int, n:int|None, wide:bool) -> Helper:
+  """n groups of g values of a, each value times its own vector of w. Without n that is an argument, and the groups are a loop"""
+  size = 1 + wide
+  if g == 1:
+    ld = f"ee.vldbc.{8*size}.ip q0,%0,{size}"
+    lines = ["ee.vld.128.ip q1,%1,16", "loopgtz %2,1f", ld, "ee.vmulas.s8.qacc.ld.ip q1,%1,16,q0,q1", "1:", ld, "ee.vmulas.s8.qacc q0,q1"]
+  else:
+    ld = f"ee.vld.{'128' if g*size == 16 else 'l.64'}.ip q0,%0,{g*size}"
+    mac = [f"ee.vsmulas.s8.qacc.ld.incp q{1+i%2},%1,q{1+i%2},q0,{i}" for i in range(g)]
+    lines = ["ee.vld.128.ip q1,%1,16", "ee.vld.128.ip q2,%1,16", *(["loopgtz %2,1f", ld, *mac, "1:"] if n is None else [ld, *mac]*(n-1)), ld,
+             *mac[:-2], *[f"ee.vsmulas.s8.qacc q{1+i%2},q0,{i}" for i in (g-2, g-1)]]
+  if n is not None: return _asm("qrow", "const void *a, const void *w", lines, '"+r"(a), "+r"(w)', "", g, n, wide=wide)
+  return _asm("qrow", "const void *a, const void *w, int n", lines, '"+r"(a), "+r"(w)', '"r"(n - 1)', g, wide=wide)
+
+# a sum that leaves the lanes: after every piece, what is above LOW_BITS goes to 16 int16 sums, and only the rest stays in the lanes
+LANES, LANE_BITS, LOW_BITS = SIMD_BYTES, 20, 12
+
+def _qwide(shift:int) -> Helper:
+  """the vectors that qsplit and qjoin need: two masks for the rest, the limits of int8, and the factors for *g and for the rest"""
+  mask = sum(((1 << LOW_BITS)-1) << LANE_BITS*i for i in range(8))
+  m = [mask >> 32*i & 0xffffffff for i in range(5)]
+  factors = [(1 << LOW_BITS-shift)*0x01010101, 0x01010101] if shift < LOW_BITS else [0x00010001, 0]
+  words = [*m[:4], m[4], m[4], 0, 0, *[x for v in (0x007f007f, 0xff80ff80, *factors) for x in [v]*4]]
+  return _helper("qwide", "unsigned *o", "\n  ".join(f"o[{i}] = {x:#x}u;" for i, x in enumerate(words)), shift, once=True)
+
+def _qsplit(shift:int|None=None) -> Helper:
+  """qsplit: *o = *g + (lanes >> LOW_BITS), the lanes keep the rest. With a shift qjoin: *o = (*g << LOW_BITS + lanes) >> shift, saturated to int8"""
+  split = ["ee.st.qacc_l.l.128.ip %0,16", "ee.st.qacc_h.l.128.ip %0,16", "ee.st.qacc_l.h.32.ip %0,4", "ee.st.qacc_h.h.32.ip %0,-36",
+           f"movi.n %4,{LOW_BITS}", "ee.srcmb.s8.qacc q0,%4,0", "ee.zero.q q1", "ee.vcmp.lt.s8 q1,q0,q1", "ee.vzip.8 q0,q1",
+           "ee.vld.128.ip q2,%2,16", "ee.vld.128.ip q3,%2,0", "ee.vadds.s16 q2,q2,q0", "ee.vadds.s16 q3,q3,q1"]
+  by = (16, 16, -32)
+  rest = ["ee.vld.128.ip q4,%3,16", "ee.vld.128.ip q5,%3,16", *[f"ee.vld.128.ip q{i},%0,{by[i]}" for i in range(3)],
+          "ee.andq q0,q0,q4", "ee.andq q1,q1,q4", "ee.andq q2,q2,q5", *[f"ee.vst.128.ip q{i},%0,{by[i]}" for i in range(3)],
+          "ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,16", "ee.ld.qacc_l.h.32.ip %0,4", "ee.ld.qacc_h.h.32.ip %0,0"]
+  narrow = [*[f"ee.v{op}.s16 q{i},q{i},q{by}" for op, by in (("min", 6), ("max", 7)) for i in (2, 3)], "ee.vunzip.8 q2,q3"]
+  if shift is None: lines = [*split, "ee.vst.128.ip q2,%1,16", "ee.vst.128.ip q3,%1,0", *rest]
+  elif shift < LOW_BITS:  # (int8(*g) << LOW_BITS-shift) + (rest >> shift): the lanes add and saturate them
+    lines = [*split, "addi %3,%3,32", "ee.vld.128.ip q6,%3,16", "ee.vld.128.ip q7,%3,-48", *narrow, "mv.qr q3,q2", *rest, f"movi.n %4,{shift}",
+             "ee.srcmb.s8.qacc q0,%4,0", "addi %3,%3,32", "ee.vld.128.ip q4,%3,16", "ee.vld.128.ip q5,%3,0", "ee.zero.qacc",
+             "ee.vmulas.s8.qacc q3,q4", "ee.vmulas.s8.qacc q0,q5", "movi.n %4,0", "ee.srcmb.s8.qacc q0,%4,0", "ee.vst.128.ip q0,%1,0"]
+  else:
+    more = ["ee.vld.128.ip q5,%3,0", f"ssai {shift-LOW_BITS}", "ee.vmul.s16 q2,q2,q5", "ee.vmul.s16 q3,q3,q5"] if shift > LOW_BITS else []
+    lines = [*split, "addi %3,%3,32", "ee.vld.128.ip q6,%3,16", "ee.vld.128.ip q7,%3,16", *more, *narrow, "ee.vst.128.ip q2,%1,0"]
+  return _asm("qsplit" if shift is None else "qjoin", "void *o, const void *g, const void *c", lines,
+              '"+r"(p), "+r"(o), "+r"(g), "+r"(c), "=&r"(t)', "", *(() if shift is None else (shift,)),
+              decl="unsigned v[12] __attribute__((aligned(16))), *p = v; int t;\n  ")
+
+def _qld(i:int, n:int) -> Helper:
   ld = "\\n".join(f"ee.vld.128.ip q{2+i+j},%[a],16" for j in range(n))
-  return _cdef(f"QLD_{i}_{n}", f"void __esp32s3_qld_{i}_{n}(const void *a)",
-               f'__asm__ volatile("{ld}" : [a]"+r"(a) : "m"(*(const char (*)[{16*n}])a));')
+  return _helper("qld", "const void *a", f'__asm__ volatile("{ld}" : [a]"+r"(a) : "m"(*(const char (*)[{16*n}])a));', i, n)
 
-def _pie_qdot(op:str, dt:str, n:int, m:int, mock:bool=False) -> str:
-  # 64-bit ACCX slots: ee.ld/st.accx.ip (1 cycle/row on silicon). QEMU 9.2.2 fails to sign-extend bit 7 of accx_1 on both ee.ld.accx.ip and
-  # wur.accx_1 (loading 0x00ff instead of -1, saturating to 0x7f_ffff_ffff on the next MAC), so MOCK accumulates via rur.accx_0.
-  q_reload = mock and op == "qdot"
-  init = "ee.zero.accx" if (op == "qdotz" or q_reload) else "ee.ld.accx.ip %[s],0"
-  end_row = (["rur.accx_0 %[t]", "l32i %[v],%[s],0", "add %[t],%[t],%[v]", "s32i %[t],%[s],0", "addi %[s],%[s],8"]
-             if q_reload else ["ee.st.accx.ip %[s],8"])
+def _qdot(first:bool, dt:str, n:int, m:int) -> Helper:
+  """adds the products of the n vectors that qld has loaded with those of b, for m sums. first: the sums start with 0"""
+  # 64-bit ACCX slots: ee.ld/st.accx.ip take 1 cycle
+  kind, init, store = ("qdotz", "ee.zero.accx", "ee.st.accx.ip %[s],8") if first else ("qdot", "ee.ld.accx.ip %[s],0", "ee.st.accx.ip %[s],8")
+  params = "int *s, const void *b, int skip"
   if n == 1 and m == 1:
-    asm = "\\n".join(["ee.vld.128.ip q0,%[b],0", init, f"ee.vmulas.{dt}.accx q0,q2", *end_row])
-    decls = "int t, v; " if q_reload else ""
-    outs = '[s]"+r"(s), [t]"=&r"(t), [v]"=&r"(v)' if q_reload else '[s]"+r"(s)'
-    return _cdef(f"{op}_{dt}_{n}_{m}", f"void __esp32s3_{op}_{dt}_{n}_{m}(int *s, const void *b, int skip)",
-                 f'(void)skip; {decls}__asm__ volatile("{asm}" : {outs} : [b]"r"(b) : "memory");')
+    return _asm(kind, params, ["ee.vld.128.ip q0,%[b],0", init, f"ee.vmulas.{dt}.accx q0,q2", store], '[s]"+r"(s)', '[b]"r"(b)', dt, n, m,
+                decl="(void)skip; ")
   def step(e:int) -> str:
     return f"{'ip' if e % n != n - 1 else 'xp'} q{e%2},%[b],{'16' if e % n != n - 1 else '%[skip]'}"
   per = 1 + n % 2
@@ -123,130 +155,104 @@ def _pie_qdot(op:str, dt:str, n:int, m:int, mock:bool=False) -> str:
       if e % n == 0: lines.append(init)
       if is_tail and e >= cnt * n - 2: lines.append(f"ee.vmulas.{dt}.accx q{e%2},q{2+e%n}")
       else: lines.append(f"ee.vmulas.{dt}.accx.ld.{step(e+2)},q{e%2},q{2+e%n}")
-      if e % n == n - 1: lines.extend(end_row)
-  decls = "int t, v, n" if q_reload else "int n"
-  outs = '[s]"+r"(s), [b]"+r"(b), [t]"=&r"(t), [v]"=&r"(v)' if q_reload else '[s]"+r"(s), [b]"+r"(b)'
-  asm = "\\n".join(lines)
-  return _cdef(f"{op}_{dt}_{n}_{m}", f"void __esp32s3_{op}_{dt}_{n}_{m}(int *s, const void *b, int skip)",
-               f'{decls} = {(m-tail)//per}; __asm__ volatile("{asm}" : {outs} : [skip]"r"(skip), [n]"r"(n) : "memory");')
+      if e % n == n - 1: lines.append(store)
+  return _asm(kind, params, lines, '[s]"+r"(s), [b]"+r"(b)', '[skip]"r"(skip), [n]"r"(n)', dt, n, m, decl=f"int n = {(m-tail)//per}; ")
 
-_VECTOR_OPS: dict[str, tuple[int, list[str]]] = {
-  "vcopy": (1, []), **{x: (2, [f"ee.{x}.s8 q0,q0,q1"]) for x in ("vmax", "vmin")},
-  "vsel": (4, ["ee.vcmp.lt.s8 q0,q0,q1", "ee.andq q2,q2,q0", "ee.notq q0,q0", "ee.andq q0,q0,q3", "ee.orq q0,q0,q2"]),  # a < b ? c : d
-  # a < 0 ? (a*b - c) >> s : a, or 2*a. The sum of a lane that is not negative is 0
-  **{f"vprelu{x}": (3, ["ee.zero.q q3", "ee.vcmp.lt.s8 q4,q0,q3", "ee.vmin.s8 q5,q0,q3", "ee.vmax.s8 q0,q0,q3", "ee.zero.qacc",
-                        "ee.vmulas.s8.qacc q5,q1", "ee.vmulas.s8.qacc q4,q2", *twice, "ee.srcmb.s8.qacc q1,%4,0", "ee.orq q0,q0,q1"])
-     for x, twice in (("", []), ("2", ["ee.vadds.s8 q0,q0,q0"]))}}
+def _to_int(kind:str, dt:DType, lo:int, hi:int) -> Helper:
+  """a float rounded by rint or floor, + c and clamped"""
+  ctype, bits = "signed char" if dt == dtypes.int8 else "short", {(-128, 127): 7, (-32768, 32767): 15}.get((lo, hi))
+  clamp = f'__asm__("clamps %0, %0, {bits}" : "+r"(r));' if bits else f"if (r < {lo}) r = {lo}; if (r > {hi}) r = {hi};"
+  return _helper(kind, "float x, int c", f'int r;\n  __asm__("{dict(rint="round", floor="floor")[kind]}.s %0, %1, 0" : "=r"(r) : "f"(x));\n'
+                 f'  __asm__("clamps %0, %0, 22" : "+r"(r));\n  r += c;\n  {clamp}\n  return ({ctype})r;', f"s{8*dt.itemsize}", lo, hi, ret=ctype)
 
-_QACC_OPS = ("qinit", "qout", "qtaps", "qtapsu", "qadd", "qrow", "qrowu", "qcol")
-# a sum that leaves the lanes: after every piece, what is above LOW_BITS goes to 16 int16 sums, and only the rest stays in the lanes
-LOW_BITS = 12
+_QBIAS = _helper("qbias", "unsigned *o, const int *a, int add",
+  "for (int h = 0; h < 2; h++, a += 8) {\n"
+  "    unsigned " + ", ".join(f"v{i} = a[{i}] + add" for i in range(8)) + ";\n"
+  "    o[4*h] = (v0 & 0xfffffu) | v1 << 20; o[4*h+1] = (v1 >> 12 & 0xffu) | (v2 & 0xfffffu) << 8 | v3 << 28;\n"
+  "    o[4*h+2] = (v3 >> 4 & 0xffffu) | v4 << 16; o[4*h+3] = (v4 >> 16 & 0xfu) | (v5 & 0xfffffu) << 4 | v6 << 24;\n"
+  "    o[8+h] = (v6 >> 8 & 0xfffu) | v7 << 12;\n  }", once=True)
+_QSTART = _helper("qstart", "unsigned *o, const int *b, int add", "int l[16]; short *g = (short*)(o + 12);\n"
+  "  for (int i = 0; i < 16; i++) {\n    int x = b[i] + add, h = x >> 12;\n"
+  "    l[i] = x & 4095; g[i] = h > 24575 ? 24575 : h < -24575 ? -24575 : h;\n  }\n  __esp32s3_qbias(o, l, 0);", once=True)
 
-def _pie_pieces(kind:str, shift:int) -> str:
-  """qsplit: *o = *g + (lanes >> LOW_BITS), the lanes keep the rest. qjoin: *o = (*g << LOW_BITS + lanes) >> shift, saturated to int8.
-  qwide makes the vectors that they need: two masks for the rest, the limits of int8, and the factors for *g and for the rest"""
-  below = shift < LOW_BITS
-  if kind == "qwide":
-    mask = sum(((1 << LOW_BITS)-1) << LANE_BITS*i for i in range(8))
-    m = [mask >> 32*i & 0xffffffff for i in range(5)]
-    factors = [(1 << LOW_BITS-shift)*0x01010101, 0x01010101] if below else [0x00010001, 0]
-    words = [*m[:4], m[4], m[4], 0, 0, *[x for v in (0x007f007f, 0xff80ff80, *factors) for x in [v]*4]]
-    return _cdef(f"{kind}_{shift}", f"void __esp32s3_{kind}_{shift}(unsigned *o)", "\n  ".join(f"o[{i}] = {x:#x}u;" for i, x in enumerate(words)))
-  split = ["ee.st.qacc_l.l.128.ip %0,16", "ee.st.qacc_h.l.128.ip %0,16", "ee.st.qacc_l.h.32.ip %0,4", "ee.st.qacc_h.h.32.ip %0,-36",
-           f"movi.n %4,{LOW_BITS}", "ee.srcmb.s8.qacc q0,%4,0", "ee.zero.q q1", "ee.vcmp.lt.s8 q1,q0,q1", "ee.vzip.8 q0,q1",
-           "ee.vld.128.ip q2,%2,16", "ee.vld.128.ip q3,%2,0", "ee.vadds.s16 q2,q2,q0", "ee.vadds.s16 q3,q3,q1"]
-  by = (16, 16, -32)
-  rest = ["ee.vld.128.ip q4,%3,16", "ee.vld.128.ip q5,%3,16", *[f"ee.vld.128.ip q{i},%0,{by[i]}" for i in range(3)],
-          "ee.andq q0,q0,q4", "ee.andq q1,q1,q4", "ee.andq q2,q2,q5", *[f"ee.vst.128.ip q{i},%0,{by[i]}" for i in range(3)],
-          "ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,16", "ee.ld.qacc_l.h.32.ip %0,4", "ee.ld.qacc_h.h.32.ip %0,0"]
-  narrow = [*[f"ee.v{op}.s16 q{i},q{i},q{by}" for op, by in (("min", 6), ("max", 7)) for i in (2, 3)], "ee.vunzip.8 q2,q3"]
-  if kind == "qsplit": lines = [*split, "ee.vst.128.ip q2,%1,16", "ee.vst.128.ip q3,%1,0", *rest]
-  elif below:  # (int8(*g) << LOW_BITS-shift) + (rest >> shift): the lanes add and saturate them
-    lines = [*split, "addi %3,%3,32", "ee.vld.128.ip q6,%3,16", "ee.vld.128.ip q7,%3,-48", *narrow, "mv.qr q3,q2", *rest, f"movi.n %4,{shift}",
-             "ee.srcmb.s8.qacc q0,%4,0", "addi %3,%3,32", "ee.vld.128.ip q4,%3,16", "ee.vld.128.ip q5,%3,0", "ee.zero.qacc",
-             "ee.vmulas.s8.qacc q3,q4", "ee.vmulas.s8.qacc q0,q5", "movi.n %4,0", "ee.srcmb.s8.qacc q0,%4,0", "ee.vst.128.ip q0,%1,0"]
-  else:
-    more = ["ee.vld.128.ip q5,%3,0", f"ssai {shift-LOW_BITS}", "ee.vmul.s16 q2,q2,q5", "ee.vmul.s16 q3,q3,q5"] if shift > LOW_BITS else []
-    lines = [*split, "addi %3,%3,32", "ee.vld.128.ip q6,%3,16", "ee.vld.128.ip q7,%3,16", *more, *narrow, "ee.vst.128.ip q2,%1,0"]
-  name, code = kind if kind == "qsplit" else f"{kind}_{shift}", "\\n".join(lines)
-  return _cdef(name, f"void __esp32s3_{name}(void *o, const void *g, const void *c)",
-    f'unsigned v[12] __attribute__((aligned(16))), *p = v; int t;\n  __asm__ volatile("{code}"\n'
-    '                   : "+r"(p), "+r"(o), "+r"(g), "+r"(c), "=&r"(t) : : "memory");')
+# those that are not made for certain numbers, by name. No libm and no libc: volatile keeps GCC from folding rintf
+_HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True), _qsplit(),
+  _helper("rintf", "float x",
+    "if (!(__builtin_fabsf(x) < 8388608.0f)) return x;\n"
+    "  float t = __builtin_copysignf(8388608.0f, x);\n"
+    "  volatile float y = x + t;\n"
+    "  return __builtin_copysignf(y - t, x);", ret="float"),
+  _helper("floorf", "float x",
+    "if (!(__builtin_fabsf(x) < 8388608.0f)) return x;\n"
+    '  int r;\n  __asm__("floor.s %0, %1, 0" : "=r"(r) : "f"(x));\n'
+    "  return __builtin_copysignf((float)r, x);", ret="float"),
+  # 16 sums of a and add in the format that qinit loads: 8 lanes of 20 bits are 16 and 4 bytes
+  _QBIAS,
+  # the same for 8 sums: 4 lanes of 40 bits
+  _helper("qbias", "unsigned *o, const int *a, int add",
+    "for (int h = 0; h < 2; h++, a += 4) {\n"
+    "    unsigned l[4], u[4];\n"
+    "    for (int i = 0; i < 4; i++) { long long x = (long long)a[i] + add; l[i] = (unsigned)x; u[i] = (unsigned)(x >> 32) & 0xffu; }\n"
+    "    o[4*h] = l[0]; o[4*h+1] = u[0] | l[1] << 8; o[4*h+2] = l[1] >> 24 | u[1] << 8 | l[2] << 16;\n"
+    "    o[4*h+3] = l[2] >> 16 | u[2] << 16 | l[3] << 24; o[8+h] = l[3] >> 8 | u[3] << 24;\n  }", wide=True, once=True),
+  # the start of a sum in pieces: the low bits of what is added to it for the lanes, and 16 int16 with the rest. If that is too large, 64 pieces
+  # cannot bring the sum back into the range of the output
+  _QSTART._replace(code=f"{_QBIAS.code}\n{_QSTART.code}"),
+  # adds the 16 lanes to 32-bit sums and starts again with 0
+  _helper("qflush", "int *s",
+    "unsigned v[10] __attribute__((aligned(16))), *o = v;\n"
+    '  __asm__ volatile("ee.st.qacc_l.l.128.ip %0,16\\nee.st.qacc_h.l.128.ip %0,16\\nee.st.qacc_l.h.32.ip %0,4\\nee.st.qacc_h.h.32.ip %0,0\\n"\n'
+    '                   "ee.zero.qacc" : "+r"(o) : : "memory");\n'
+    "  for (int h = 0; h < 2; h++, s += 8) {\n"
+    "    unsigned a = v[4*h], b = v[4*h+1], c = v[4*h+2], d = v[4*h+3], e = v[8+h];\n"
+    "    s[0] += (int)(a << 12) >> 12; s[1] += (int)((a >> 20 | b << 12) << 12) >> 12; s[2] += (int)(b << 4) >> 12;\n"
+    "    s[3] += (int)((b >> 28 | c << 4) << 12) >> 12; s[4] += (int)((c >> 16 | d << 16) << 12) >> 12; s[5] += (int)(d << 8) >> 12;\n"
+    "    s[6] += (int)((d >> 24 | e << 8) << 12) >> 12; s[7] += (int)e >> 12;\n  }"),
+  # a table of 256 bytes: vwide makes words of it, because a vector can be the index of a load, but only of words
+  _asm("vwide", "void *o, const void *t", ["loopgtz %2,1f", "ee.vld.128.ip q0,%1,16", *[f"ee.zero.q q{i}" for i in (1, 2, 3)],
+    "ee.vzip.8 q0,q1", "ee.vzip.16 q0,q2", "ee.vzip.16 q1,q3", *[f"ee.vst.128.ip q{i},%0,16" for i in (0, 2, 1, 3)], "1:"],
+    '"+r"(o), "+r"(t), "+r"(n)', decl="int n = 16;\n  ", once=True),
+  _asm("vlut", "void *o, const void *t, const void *a", ["ee.vld.128.ip q0,%2,0", "ee.zero.q q1", "ee.vzip.8 q0,q1",
+    *[f"ee.ldxq.32 q{2+i//4},q{i//8},%1,{i%4},{i%8}" for i in range(16)], "ee.vunzip.16 q2,q3", "ee.vunzip.16 q4,q5", "ee.vunzip.8 q2,q4",
+    "ee.vst.128.ip q2,%0,0"], '"+r"(o), "+r"(t), "+r"(a)'),
+  # int16 values from a table that has one for every (a + add) >> shift, 8 int8 values as int16, and n int16 values as bytes
+  _helper("vlut", "void *o, const void *t, const void *a, int add, int shift",
+    "for (int i = 0; i < 8; i++) ((short*)o)[i] = ((const short*)t)[(((const short*)a)[i] + add) >> shift];", wide=True),
+  _helper("vext", "void *o, const void *a",
+    'if (((unsigned)a & 7) == 0)\n'
+    '    __asm__ volatile("ee.vld.l.64.ip q0,%1,0\\nee.zero.q q2\\nee.vcmp.lt.s8 q1,q0,q2\\nee.vzip.8 q0,q1\\nee.vst.128.ip q0,%0,0"\n'
+    '                     : "+r"(o), "+r"(a) : : "memory");\n'
+    '  else for (int i = 0; i < 8; i++) ((short*)o)[i] = ((const signed char*)a)[i];'),
+  _helper("vnarrow", "void *o, const void *v, int n", "for (int i = 0; i < n; i++) ((signed char*)o)[i] = (signed char)((const short*)v)[i];"),
+  # the first n bytes of a vector to any address
+  _helper("vput", "void *o, const void *v, int n",
+    'if ((((unsigned)o | (unsigned)n) & 7) == 0) {\n'
+    '    __asm__ volatile("ee.vld.128.ip q0,%1,0\\nee.vst.l.64.ip q0,%0,8" : "+r"(o), "+r"(v) : : "memory");\n'
+    '    if (n > 8) __asm__ volatile("ee.vst.h.64.ip q0,%0,0" : "+r"(o) : : "memory");\n'
+    '  } else for (int i = 0; i < n; i++) ((char*)o)[i] = ((const char*)v)[i];'),
+  _asm("zero", "void *s, int n", ["ee.zero.q q0", "loopgtz %1, 1f", "ee.vst.128.ip q0, %0, 16", "1:"], '"+r"(s)', '"r"(n)')]}
 
-def _pie_lanes(kind:str, args:list[str]) -> str:
-  """QACC has 16 sums of 20 bits, one for each lane of an int8 vector, or 8 of 40 bits for int16: these helpers end with 16"""
-  s16 = "16" if (wide:=kind.endswith("16")) else ""
-  kind, size = kind.removesuffix("16"), 2 if wide else 1
-  def asm(name:str, sig:str, lines:list[str], outs:str, ins:str="") -> str:
-    code = "\\n".join(lines).replace(".s8", ".s16" if wide else ".s8")
-    return _cdef(name, f"void __esp32s3_{name}({sig})", f'__asm__ volatile("{code}" : {outs} : {ins} : "memory");')
-  if kind == "qinit":  # the 20-bit lanes that qbias has packed
-    return asm(kind+s16, "const void *b", ["ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,16", "ee.ld.qacc_l.h.32.ip %0,4",
-                                       "ee.ld.qacc_h.h.32.ip %0,0"], '"+r"(b)')
-  if kind == "qout":  # shift right, saturate to int8
-    return asm(kind+s16, "void *o, int s", ["ee.srcmb.s8.qacc q0,%1,0", "ee.vst.128.ip q0,%0,0"], '"+r"(o)', '"r"(s)')
-  # n bytes at any address: the vector from the two aligned ones that they are in, of which the second is the one with the last byte
-  unaligned = ["add %{e},%0,%{e}", "ee.ld.128.usar.ip q0,%0,0", "ee.vld.128.ip q1,%{e},0", "ee.src.q q0,q0,q1"]
-  if kind == "vdup": return asm(kind+s16, "void *o, const void *a", [f"ee.vldbc.{8*size}.ip q0,%1,0", "ee.vst.128.ip q0,%0,0"], '"+r"(o), "+r"(a)')
-  if kind == "vget":
-    return asm(kind+s16, "void *o, const void *a, int n", [*(x.replace("{e}", "2") for x in unaligned), "ee.vst.128.ip q0,%1,0"],
-               '"+r"(a), "+r"(o), "+r"(e)').replace("{\n  ", "{\n  int e = n - 1;\n  ", 1)
-  if (ops:=_VECTOR_OPS.get(kind)) is not None:  # o = op(a, ..), vectors in memory
-    names, shift = "abcd"[:ops[0]], any("%4" in x for x in ops[1])
-    return asm(kind+s16, "void *o" + "".join(f", const void *{x}" for x in names) + ", int s"*shift, [
-               *(f"ee.vld.128.ip q{i},%{i+1},0" for i in range(ops[0])), *ops[1], "ee.vst.128.ip q0,%0,0"],
-               ", ".join(f'"+r"({x})' for x in "o" + names), '"r"(s)'*shift)
-  if kind == "qtapsu":  # like qtaps for any address of a, of whose vectors e bytes are used
-    lines = ["loopgtz %2,1f", "add %3,%0,%5", "ee.ld.128.usar.xp q0,%0,%4", "ee.vld.128.ip q1,%3,0", "ee.src.q q0,q0,q1", "ee.vld.128.ip q2,%1,16",
-             "ee.vmulas.s8.qacc q0,q2", "1:"]
-    return asm(kind+s16, "const void *a, const void *w, int s, int n, int e", lines, '"+r"(a), "+r"(w), "+r"(n), "=&r"(t)', '"r"(s), "r"(e - 1)')\
-      .replace("{\n  ", "{\n  int t;\n  ", 1)
-  if kind == "qtaps":  # n vectors of a, s bytes apart, each times its own vector of w
-    n = int(args[0])
-    lines = [x for i in range(min(n, 2)) for x in (f"ee.vld.128.xp q{i},%0,%2", f"ee.vld.128.ip q{2+i},%1,16")]
-    for i in range(n):
-      if i + 2 < n: lines += [f"ee.vmulas.s8.qacc.ld.xp q{i%2},%0,%2,q{i%2},q{2+i%2}", f"ee.vld.128.ip q{2+i%2},%1,16"]
-      else: lines.append(f"ee.vmulas.s8.qacc q{i%2},q{2+i%2}")
-    return asm(f"qtaps{s16}_{n}", "const void *a, const void *w, int s", lines, '"+r"(a), "+r"(w)', '"r"(s)')
-  if kind == "qadd":  # n vectors of a, s bytes apart, each times the vector w
-    return asm(kind+s16, "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,0", "ee.vld.128.xp q0,%0,%3", "loopgtz %2,1f",
-               "ee.vmulas.s8.qacc.ld.xp q0,%0,%3,q0,q1", "1:", "ee.vmulas.s8.qacc q0,q1"], '"+r"(a), "+r"(w)', '"r"(n - 1), "r"(s)')
-  if kind == "qcol":  # n values of a, s bytes apart, each times its own vector of w
-    ld = f"ee.vldbc.{8*size}.xp q0,%0,%3"
-    return asm(kind+s16, "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,16", "loopgtz %2,1f", ld,
-               "ee.vmulas.s8.qacc.ld.ip q1,%1,16,q0,q1", "1:", ld, "ee.vmulas.s8.qacc q0,q1"], '"+r"(a), "+r"(w)', '"r"(n - 1), "r"(s)')
-  if kind == "qrowu":  # n values from any address of a, each times its own vector of w
-    n, lanes = int(args[0]), SIMD_BYTES // size
-    lines = [f"ee.vld.128.ip q{1+i},%1,16" for i in range(min(n, 2))]
-    for i in range(n):
-      if i % lanes == 0:
-        lines += [f"addi %2,%0,{min(lanes, n-i)*size-1}", f"ee.ld.128.usar.ip q0,%0,{16 if i+lanes < n else 0}", "ee.vld.128.ip q3,%2,0",
-                  "ee.src.q q0,q0,q3"]
-      ld, at = (".ld.incp", f"q{1+i%2},%1,") if i+2 < n else ("", "")
-      lines.append(f"ee.vsmulas.s8.qacc{ld} {at}q{1+i%2},q0,{i%lanes}")
-    return asm(f"qrowu{s16}_{n}", "const void *a, const void *w", lines, '"+r"(a), "+r"(w), "=&r"(e)').replace("{\n  ", "{\n  const void *e;\n  ", 1)
-  # qrow: n groups of g values of a, each value times its own vector of w
-  g = int(args[0])
-  if g == 1:
-    ld = f"ee.vldbc.{8*size}.ip q0,%0,{size}"
-    lines = ["ee.vld.128.ip q1,%1,16", "loopgtz %2,1f", ld, "ee.vmulas.s8.qacc.ld.ip q1,%1,16,q0,q1", "1:", ld, "ee.vmulas.s8.qacc q0,q1"]
-  else:
-    ld = f"ee.vld.{'128' if g*size == 16 else 'l.64'}.ip q0,%0,{g*size}"
-    mac = [f"ee.vsmulas.s8.qacc.ld.incp q{1+i%2},%1,q{1+i%2},q0,{i}" for i in range(g)]
-    # a number of groups in the name: they are not a loop
-    loop = [ld, *mac]*(int(args[1])-1) if len(args) > 1 else ["loopgtz %2,1f", ld, *mac, "1:"]
-    lines = ["ee.vld.128.ip q1,%1,16", "ee.vld.128.ip q2,%1,16", *loop, ld, *mac[:-2],
-             *[f"ee.vsmulas.s8.qacc q{1+i%2},q0,{i}" for i in (g-2, g-1)]]
-    if len(args) > 1: return asm(f"qrow{s16}_{g}_{args[1]}", "const void *a, const void *w", lines, '"+r"(a), "+r"(w)')
-  return asm(f"qrow{s16}_{g}", "const void *a, const void *w, int n", lines, '"+r"(a), "+r"(w)', '"r"(n - 1)')
+# what QEMU 9.2.2 needs instead, because two instructions are not like on the chip
+_QEMU: dict[str, list[tuple[str, str]]] = {
+  # ee.ldxq.32 loads the word before
+  "vlut": [("ee.vld.128.ip q0,%2,0", "addi.n %1,%1,4\\nee.vld.128.ip q0,%2,0")],
+  # ee.ld.accx.ip does not sign-extend bit 7 of accx_1, nor does wur.accx_1 (0x00ff instead of -1 saturates): what was there is added afterwards
+  "qdot": [("ee.ld.accx.ip %[s],0", "ee.zero.accx"), (': "memory"', ': "a14", "a15", "memory"'),
+           ("ee.st.accx.ip %[s],8", "rur.accx_0 a14\\nl32i a15,%[s],0\\nadd a14,a14,a15\\ns32i a14,%[s],0\\naddi %[s],%[s],8")]}
+def qemu_code(h:Helper) -> str: return functools.reduce(lambda code, r: code.replace(*r), _QEMU.get(h.kind, []), h.code)
+
+def called_helpers(uops:Iterable[UOp]) -> list[Helper]:
+  return sorted({Helper(*h) for u in uops if u.op is Ops.CALL and u.body.op is Ops.NATIVE for h in u.body.arg.defs})
 
 def _is_const_rng(u:UOp) -> bool: return u.op is Ops.RANGE and u.src[0].op is Ops.CONST
 def _rlen(u:UOp) -> int: return int(u.vmax) + 1
 def _const_rngs(ax:AxisType, rngs:Iterable[UOp], *excl:Iterable[UOp]) -> list[UOp]:
   return sorted([u for u in rngs if _is_const_rng(u) and u.axis_type is ax and not any(u in e for e in excl)], key=lambda u: u.arg)
 def _factor(n, most:int) -> int: return max(d for d in range(1, min(most, n)+1) if n % d == 0) if isinstance(n, int) and n > 0 else 1
-def _ncall(code:str, *args:UOp, dtype:DType=dtypes.void, ops:int=0, inline:bool=False) -> UOp:
-  return UOp.native(code, dtype=dtype, fmt=True, ops=ops, read_only=True).call(*args, inline=inline)
+def _ncall(code:str, *args:UOp, helpers:Iterable[Helper]=(), dtype:DType=dtypes.void, ops:int=0, inline:bool=False) -> UOp:
+  # plain tuples, because UOps go to the disk cache: an older version that finds one of its own classes missing there fails
+  defs = tuple(map(tuple, dedup(helpers)))
+  return UOp.native(code, dtype=dtype, fmt=True, ops=ops, read_only=True, defs=defs).call(*args, inline=inline)
 
 _I_OP = (dtypes.int8, dtypes.int16)
 def _size(rngs:Iterable[UOp]) -> int: return prod(_rlen(r) for r in rngs)
@@ -257,19 +263,20 @@ _TRUE = UOp.const(True)
 
 class Calls:
   """Calls of helpers that are one statement of the kernel, in the order in which they are added. The accumulator belongs to one statement"""
-  def __init__(self): self.lines, self.args, self.ops = list[str](), list[UOp](), 0
-  def call(self, name:str, *args:UOp|int, gate:UOp=_TRUE, unless:UOp|None=None, ops:int=0) -> None:
+  def __init__(self): self.lines, self.args, self.helpers, self.ops = list[str](), list[UOp](), list[Helper](), 0
+  def call(self, helper:Helper|str, *args:UOp|int, gate:UOp=_TRUE, unless:UOp|None=None, ops:int=0) -> None:
     def text(x:UOp|int) -> str:
       if isinstance(x, int): return str(x)
       self.args.append(x)
       return f"{{{len(self.args)-1}}}"
-    line = f"__esp32s3_{name}({', '.join(map(text, args))});"
+    self.helpers.append(h:=_HELPERS[helper] if isinstance(helper, str) else helper)
+    line = f"__esp32s3_{h.name}({', '.join(map(text, args))});"
     if gate is not _TRUE: line = f"if ({text(gate)}) {line}"
     # a test of its own: the compiler jumps over all calls that have the same one
     if unless is not None: line = f"if (!({text(unless)})) {line}"
     self.lines.append(line)
     self.ops += ops
-  def done(self) -> UOp: return _ncall("\n".join(self.lines), *self.args, ops=self.ops)
+  def done(self) -> UOp: return _ncall("\n".join(self.lines), *self.args, helpers=self.helpers, ops=self.ops)
 
 # ***** values in memory *****
 
@@ -326,7 +333,6 @@ def _at(buf:UOp, idx:UOp) -> UOp: return buf.index(graph_rewrite(idx, sym))
 
 # ***** int8 values for 16 consecutive steps of an axis at a time: one vector, or the 16 sums of LANE_BITS in QACC *****
 
-LANES, LANE_BITS = SIMD_BYTES, 20
 LANE_MAX = (1 << LANE_BITS-1) - 1
 PIECE_MAX = LANE_MAX - (1 << LOW_BITS) + 1  # the rest of the pieces before is in the lanes too
 
@@ -425,7 +431,7 @@ class Lanes(Calls):
       case ("muls", add, shift), factors:
         muls = [self.value(x, gate) for x in factors]
         self.call("qinit", self.packed([UOp.const(add, dtypes.int32)]), gate=gate)
-        for a, b in zip(muls[::2], muls[1::2]): self.call(f"qtaps{self.kind}_1", a, b, 0, gate=gate, ops=2*self.n)
+        for a, b in zip(muls[::2], muls[1::2]): self.call(_qtaps(1, self.n == 8), a, b, 0, gate=gate, ops=2*self.n)
         self.call(f"qout{self.kind}", dst, shift, gate=gate)
       case ("dot", shift, steps), (r, *rest): self.dot(r, rest, shift, steps, dst, gate)
       case ("ins", name, *imm), args: self.call(name, dst, *[self.value(x, gate) for x in args], *imm, gate=gate)
@@ -433,7 +439,7 @@ class Lanes(Calls):
   def fits(self, u:UOp) -> bool: return self.lo <= (l:=value_bounds(u))[0] and l[1] <= self.hi
   def limit(self, u:UOp) -> int: return min(self.most, int(u.dtype.max))  # what an exact sum with the dtype of u can be
 
-  def once(self, name:str, size:int, *args:UOp|int, groups:Sequence[UOp]=(), gate:UOp=_TRUE) -> UOp:
+  def once(self, name:Helper|str, size:int, *args:UOp|int, groups:Sequence[UOp]=(), gate:UOp=_TRUE) -> UOp:
     """memory that a helper fills once per kernel, so many words for every step of the groups"""
     if (key:=("once", name, gate, *args)) not in self.ctx.cache:
       new = {r: UOp.range(_rlen(r), next(self.ctx.axis)) for r in groups}
@@ -483,11 +489,11 @@ class Lanes(Calls):
       start = self.packed(rest, *(("qstart", 20) if steps else ()))
       self.call("qinit", start, gate=gate)
       if steps and not runs: raise NoLanes("a sum of nothing")
-      pieces = (self.temp(LANES, dtypes.int16), start.src[0].index(start.src[1] + 12), self.once(f"qwide_{shift}", 24)) if steps else None
+      pieces = (self.temp(LANES, dtypes.int16), start.src[0].index(start.src[1] + 12), self.once(_qwide(shift), 24)) if steps else None
       if merged is not None: self.add(merged, own, steps, pieces, _and(gate, inside))
       self.add(runs, own, steps, pieces, gate, None if merged is None else inside)
       if pieces is None: return self.call(f"qout{self.kind}", dst, shift, gate=gate)
-      return self.call(f"qjoin_{shift}", dst, pieces[0], pieces[2], gate=gate)
+      return self.call(_qsplit(shift), dst, pieces[0], pieces[2], gate=gate)
     raise NoLanes("no factor has consecutive values for the lanes")
 
   def add(self, runs:list[Run], own:bool, steps:int, pieces:tuple[UOp, UOp, UOp]|None, gate:UOp, unless:UOp|None=None) -> None:
@@ -500,14 +506,15 @@ class Lanes(Calls):
     first = True
     g = 1 if own else next(g for g in (self.n, self.n//2, 1) if g == 1 or grouped(g))
     for i, x in enumerate(runs):
-      by, more = x.step * self.dt.itemsize, tuple[UOp|int, ...]()
-      if own and x.step % self.n == 0 and x.a.src[1].divides(self.n) is not None: name, more = f"qtaps{self.kind}_{x.n}", (by,)
-      elif own: name, more = f"qtapsu{self.kind}", (by, x.n, self.used(self.dt.itemsize))
-      elif x.step != 1: name, more = f"qcol{self.kind}", (x.n, by)
-      elif g == 1 and 3 <= x.n <= 48: name = f"qrowu{self.kind}_{x.n}"
-      elif g > 1 and x.n//g <= 2: name = f"qrow{self.kind}_{g}_{x.n//g}"
-      else: name, more = f"qrow{self.kind}_{g}", (x.n//g,)
-      self.call(name, x.a, x.w, *more, gate=_and(gate, x.gate), unless=unless, ops=2*self.n*x.n)
+      by, wide, more = x.step * self.dt.itemsize, self.n == 8, tuple[UOp|int, ...]()
+      helper: Helper|str
+      if own and x.step % self.n == 0 and x.a.src[1].divides(self.n) is not None: helper, more = _qtaps(x.n, wide), (by,)
+      elif own: helper, more = f"qtapsu{self.kind}", (by, x.n, self.used(self.dt.itemsize))
+      elif x.step != 1: helper, more = f"qcol{self.kind}", (x.n, by)
+      elif g == 1 and 3 <= x.n <= 48: helper = _qrowu(x.n, wide)
+      elif g > 1 and x.n//g <= 2: helper = _qrow(g, x.n//g, wide)
+      else: helper, more = _qrow(g, None, wide), (x.n//g,)
+      self.call(helper, x.a, x.w, *more, gate=_and(gate, x.gate), unless=unless, ops=2*self.n*x.n)
       # qjoin splits the last piece, but it reads the high sums from where the first split has put them
       if pieces is not None and (runs[i+1].pos // steps != x.pos // steps if i < len(runs)-1 else first):
         self.call("qsplit", pieces[0], pieces[1 if first else 0], pieces[2], gate=gate, unless=unless)
@@ -602,9 +609,9 @@ class Lanes(Calls):
         if x.gate is not _TRUE:
           p = _ncall("{0} ? (const void*)({1}) : (const void*)({2})", x.gate.load() if x.gate.op is Ops.INDEX else x.gate, p,
                      self.splat(x.pad, a.dtype, Q_HOLD_MAX*vlen), dtype=a.dtype, inline=True)
-        self.call(f"qld_{q}_{len(held)}", p, gate=gate)
+        self.call(_qld(q, len(held)), p, gate=gate)
       x, i = chunk[0]
-      self.call(f"{'qdotz' if first is sums and c == 0 else 'qdot'}_s{8*size}_{len(chunk)}_{m}", first, _at(x.w.src[0], x.w.src[1] + i),
+      self.call(_qdot(first is sums and c == 0, f"s{8*size}", len(chunk), m), first, _at(x.w.src[0], x.w.src[1] + i),
                 (by*size - SIMD_BYTES*(len(chunk)-1)) if m > 1 else 0, gate=gate, ops=2*len(chunk)*vlen*m)
     return sums.src[0].after(self.done().end(*loops)).index(self.lane*2 if m > 1 else UOp.const(0, dtypes.weakint))
 
@@ -831,19 +838,6 @@ def _lower_pie(sink:UOp) -> UOp:
   sink = graph_rewrite(sink, pm_lane_store + pm_lane_value + pm_lane_exact, ctx=ctx, bottom_up=True, name="lanes")
   return graph_rewrite(sink, pm_forget_fits, name="no lanes")
 
-# ***** the C helpers a kernel calls, by name *****
-
-def _helper_def(name:str, mock:bool) -> str:
-  kind, *args = name.split("_")
-  if kind == "qld": return _pie_qld(int(args[0]), int(args[1]))
-  if kind in ("qdot", "qdotz"): return _pie_qdot(kind, args[0], int(args[1]), int(args[2]), mock)
-  if kind.removesuffix("16") in (*_QACC_OPS, "vget", "vdup", *_VECTOR_OPS): return _pie_lanes(kind, args)
-  if kind in ("qsplit", "qjoin", "qwide"): return _pie_pieces(kind, int(args[0]) if args else 0)
-  if kind in ("rint", "floor"): return _rint_clamp_def(kind, args[0], *[int(a.replace("m", "-")) for a in args[1:]])
-  # QEMU's ee.ldxq.32 loads the word before the one that the chip loads
-  if kind == "vlut" and mock: return _cdef("VLUT", (vlut:=_HELPERS["vlut"])[0], vlut[1].replace('("', '("addi.n %1,%1,4\\n', 1))
-  return _cdef(kind.upper(), *_HELPERS[kind])
-
 # ***** Scheduler policy (owned by ESP32S3Renderer, zero leakage into core heuristic.py) *****
 
 def _apply_multicore(k):
@@ -931,7 +925,8 @@ def _uop_to_upat(u:UOp, vmap:dict[UOp, UPat]) -> UPat:
 _VX = UOp.variable("_esp_rx", -1e9, 1e9, dtypes.float32)
 _RINT, _FLOOR = [_uop_to_upat(graph_rewrite(u, sym), {_VX: UPat.var("x", dtypes.float32)}) for u in (_VX.round(), _VX.floor())]
 _RINT_GATE = UPat(_RINT.op, dtypes.float32, src=tuple(UPat(s.op) for s in unwrap(_RINT.src)[0]), name="w")
-def _rounded(kind:str) -> UOp: return _ncall(f"__esp32s3_{kind}f({{0}})", _VX, dtype=dtypes.float32)
+def _float_call(name:str, x:UOp) -> UOp: return _ncall(f"__esp32s3_{name}({{0}})", x, helpers=[_HELPERS[name]], dtype=dtypes.float32)
+def _rounded(kind:str) -> UOp: return _float_call(f"{kind}f", _VX)
 def _clamped(kind:str) -> UPat:
   """a value that is rounded to an integer by a helper, clamped, and cast to int8 or int16: there are instructions for this"""
   call = UPat(Ops.CALL, src=(UPat(Ops.NATIVE, arg=_rounded(kind).body.arg), UPat.var("x")), name="call")
@@ -942,11 +937,10 @@ def _round_clamp(call:UOp, x:UOp, lo:UOp, hi:UOp, v:UOp, out:UOp, c:UOp|None=Non
   if not all(float(u.arg).is_integer() for u in (lo, hi, c) if u is not None): return None
   lo_i, hi_i, c_i = int(lo.arg), int(hi.arg), 0 if c is None else int(c.arg)
   if not out.dtype.min <= lo_i <= hi_i <= out.dtype.max or abs(c_i) >= 1<<21: return None
-  kind = "rint" if call.body.arg == _rounded("rint").body.arg else "floor"
-  name = f"{kind}_{'s8' if out.dtype == dtypes.int8 else 's16'}_{lo_i}_{hi_i}".replace("-", "m")
-  return _ncall(f"__esp32s3_{name}({{0}}, {c_i})", x, dtype=out.dtype)
+  h = _to_int("rint" if call.body.arg == _rounded("rint").body.arg else "floor", out.dtype, lo_i, hi_i)
+  return _ncall(f"__esp32s3_{h.name}({{0}}, {c_i})", x, helpers=[h], dtype=out.dtype)
 
-pm_floor = PatternMatcher([(_FLOOR, lambda x: _ncall("__esp32s3_floorf({0})", x, dtype=dtypes.float32)), (_clamped("floor"), _round_clamp)])
+pm_floor = PatternMatcher([(_FLOOR, lambda x: _float_call("floorf", x)), (_clamped("floor"), _round_clamp)])
 def _trunc(x:UOp) -> UOp:
   """to an int and back, with the sign of x also for 0. From 2**23 on (the bits 0x4b000000) every float is an integer, or inf or nan"""
   u, sign = x.bitcast(dtypes.uint32), UOp.cconst(1 << 31, dtypes.uint32)
@@ -986,7 +980,7 @@ class ESP32S3Renderer(ClangRenderer):
     (UPat(Ops.SINK, name="sink"), _lower_pie),
   ])
   extra_matcher = pm_narrow_uint + PatternMatcher([
-    (_RINT_GATE, lambda w: next((_ncall("__esp32s3_rintf({0})", m["x"], dtype=dtypes.float32) for m in _RINT.match(w, {})), None)),
+    (_RINT_GATE, lambda w: next((_float_call("rintf", m["x"]) for m in _RINT.match(w, {})), None)),
     (_clamped("rint"), _round_clamp),
     # after the rules above: round() is made of floor() and trunc()
     (UPat(Ops.SINK, name="sink"), lambda sink: graph_rewrite(graph_rewrite(sink, pm_floor), pm_trunc)),
@@ -1026,9 +1020,7 @@ class ESP32S3Renderer(ClangRenderer):
     return super()._render(uops)
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
-    called = [n for u in uops if u.op is Ops.CALL and u.body.op is Ops.NATIVE for n in re.findall(r"__esp32s3_(\w+)\(", str(u.body.arg.code))]
-    if "qstart" in (names:=set(called)): names.add("qbias")
-    hdr = [*(prefix or []), *(_helper_def(n, self.target.interface == "MOCK") for n in sorted(names))]
+    hdr = [*(prefix or []), *(qemu_code(h) if self.target.interface == "MOCK" else h.code for h in called_helpers(uops))]
     # all kernels of a model have one variable, but not if they run on two cores
     if self.turns and self.target.get("aot", 0) and self.global_max[0] == 1: hdr.append("static int __turn;")
     elif self.turns: kernel = ["  int __turn = 0;", *kernel]

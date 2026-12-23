@@ -758,13 +758,13 @@ class TestESP32S3(unittest.TestCase):
               self.assertEqual(ps.returncode, 0, ps.stderr.decode())
           if has_target and (xt:=_xtensa_gcc()) is not None:
             # Compile once & relocate in pure Python (.text in IRAM, .rodata/.bss in DRAM) and run on QEMU or board
-            from tinygrad.renderer.esp32s3 import _helper_def
+            from tinygrad.renderer.esp32s3 import _HELPERS, qemu_code
             from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, _elf32_sizes, xtensa_relocate
             inc = f'#include "{name}.h"'
             src_aot = (f'{src_txt.replace(inc, info["header"].read_text())}\n'
                        f'__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) '
                        f'{{ (void)gidx0; {name}_forward((const void*)(unsigned int)a[0], (void*)(unsigned int)a[1]); }}\n')
-            if is_mock: src_aot = src_aot.replace(_helper_def("vlut", False), _helper_def("vlut", True))  # a bug of QEMU
+            if is_mock: src_aot = src_aot.replace(_HELPERS["vlut"].code, qemu_code(_HELPERS["vlut"]))  # a bug of QEMU
             elf = ESP32S3Compiler().compile(src_aot)
             _, data_sz = _elf32_sizes(elf)
             with open_esp32s3(target_dev):

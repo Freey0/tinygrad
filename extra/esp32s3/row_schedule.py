@@ -4,7 +4,6 @@ A value between two kernels that is larger than the cache goes over the PSRAM bu
 line is written back, and the next kernel reads it. If every kernel of a group calculates one row of its output at a time, as soon as the
 rows that it needs are there, only a few rows of such a value are used at once. They are kept in a small ring buffer: row y is at y % rows."""
 from __future__ import annotations
-import re
 from dataclasses import dataclass
 from typing import Callable
 import numpy as np
@@ -233,13 +232,14 @@ def _in_chains(calls:list[UOp]) -> list[UOp]:
         all(i in order for i in range(n) if keys[i][0] in keys[n] or keys[n][0] in keys[i]) else None
   return [calls[j] for j in order]
 
-def interleave_rows(linear:UOp, outputs:list[Buffer], code:Callable[[UOp], str]) -> tuple[UOp, list[tuple[int, int]]]:
-  """code: compiles a kernel. Also returns the parts of the new list of calls that are done in turns, as their first call and their number"""
+def interleave_rows(linear:UOp, outputs:list[Buffer], helpers:Callable[[UOp], set[str]]) -> tuple[UOp, list[tuple[int, int]]]:
+  """helpers: the kinds of the C helpers that a kernel calls.
+  Also returns the parts of the new list of calls that are done in turns, as their first call and their number"""
   if any(c.op is not Ops.CALL or c.body.op is not Ops.SINK for c in linear.src): return linear, []
-  _, ret, parts = max((_interleaved(calls, outputs, code) for calls in (list(linear.src), _in_chains(list(linear.src)))), key=lambda x: x[0])
+  _, ret, parts = max((_interleaved(calls, outputs, helpers) for calls in (list(linear.src), _in_chains(list(linear.src)))), key=lambda x: x[0])
   return linear.replace(src=tuple(ret)), parts
 
-def _interleaved(calls:list[UOp], outputs:list[Buffer], code:Callable[[UOp], str]) -> tuple[float, list[UOp], list[tuple[int, int]]]:
+def _interleaved(calls:list[UOp], outputs:list[Buffer], helpers:Callable[[UOp], set[str]]) -> tuple[float, list[UOp], list[tuple[int, int]]]:
   """the same for this order of the calls, with the microseconds that it gains"""
   written, kept = {_key(c.src[1]) for c in calls}, set[Key](id(b.base) for b in outputs)
   written |= {_key(a) for c in calls for a in c.src[1:] if a.op is Ops.PARAM}
@@ -251,7 +251,6 @@ def _interleaved(calls:list[UOp], outputs:list[Buffer], code:Callable[[UOp], str
   for c in calls:
     ks.append(k:=_by_rows(c, sizes, written))
     if k is not None: sizes[_key(c.src[1])] = k.out.size
-  def helpers(body:UOp) -> set[str]: return set(re.findall(r"__esp32s3_([a-z]+)", code(body)))
   while True:
     best: list[tuple[float, int, Group|None]] = [(0, 0, None)]  # up to a kernel: the gain, and where its last group starts
     for j in range(1, len(ks)+1):
