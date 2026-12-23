@@ -217,13 +217,14 @@ class TestESP32S3(unittest.TestCase):
 
   def test_helpers_do_not_move_the_stack_pointer(self):
     """the compiler can give any pointer that is only an input in the stack pointer. If the helper moves it, an interrupt overwrites the stack"""
-    from tinygrad.renderer.esp32s3 import _HELPERS, _qcol, _qdot, _qjoin, _qrow, _qrowu, _qstart, _qtaps, _qwide, qemu_code
+    from tinygrad.renderer.esp32s3 import _HELPERS, _qcol, _qdot, _qjoin, _qrow, _qrowu, _qstart, _qtaps, _qwide
+    from test.mockgpu.esp32s3.qemu import qemu_code
     made = [h(*args, wide) for wide in (False, True) for h, args in [(_qtaps, (1,)), (_qtaps, (5,)), (_qdot, (1,)), (_qdot, (8,)),
                                                                      (_qrowu, (3,)), (_qrowu, (99,)), (_qcol, (True,)), (_qrow, (8, None)),
                                                                      (_qrow, (8, 2))]]
     found = 0
     for h in [*_HELPERS.values(), *made, _qjoin(7, 2, 0), _qjoin(9, 3, 1), _qstart(1), _qwide(9)]:
-      for code in (h.code, qemu_code(h)):
+      for code in (h.code, qemu_code(h.code)):
         for lines, operands in re.findall(r'volatile\("(.*?)"\s*(:.*?): "memory"\)', code, re.S):
           kinds = re.findall(r'"([^"]+)"\s*\(', operands)
           for line in lines.split("\\n"):
@@ -814,9 +815,8 @@ class TestESP32S3(unittest.TestCase):
               self.assertEqual(ps.returncode, 0, ps.stderr.decode())
           if has_target and (xt:=_xtensa_gcc()) is not None:
             # the whole export as one program of the runtime, on QEMU or the board
-            from tinygrad.renderer.esp32s3 import Helper, qemu_code
-            if is_mock:  # a bug of QEMU
-              src_txt = re.sub(r"(?s)#ifndef TINYGRAD_ESP32S3_(q?vlut\w*)\n.*?#endif", lambda m: qemu_code(Helper("vlut", *m.group(1, 0))), src_txt)
+            from test.mockgpu.esp32s3.qemu import qemu_code
+            if is_mock: src_txt = qemu_code(src_txt)
             with open_esp32s3(target_dev):
               xin, yout = [Buffer("ESP32S3", dt.itemsize * shape[0]).allocate() for _, _, dt, shape in info["signature"]]
               xin.copy_from(Buffer("NPY", x_test.nbytes, opaque=memoryview(bytearray(x_test.tobytes()))))

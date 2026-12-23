@@ -1,7 +1,8 @@
 # DEV=MOCK+ESP32S3: the board is Espressif's QEMU, running the RPC firmware. Kernels take the board's whole path: the Xtensa compiler, the flat binary
 # linked at its load address, the RPC protocol and the PIE assembly
-import atexit, functools, pathlib, shutil, socket, subprocess, tempfile
+import atexit, functools, pathlib, re, shutil, socket, subprocess, tempfile
 from tinygrad.helpers import getenv, unwrap
+from tinygrad.renderer import Compiler
 from tinygrad.runtime import ops_esp32s3
 
 FIRMWARE = pathlib.Path(__file__).parents[3] / "extra/esp32s3/rpc_firmware/main"
@@ -16,6 +17,17 @@ SECTIONS {
   .bss (NOLOAD) : ALIGN(16) { _bss_start = .; *(.bss .bss.*) *(.sbss*) *(COMMON) . = ALIGN(16); _bss_end = .; . += 0x8000; _stack = .; } > dram
   _heap_start = ALIGN(16); _heap_end = ORIGIN(dram) + LENGTH(dram);
 }"""
+
+def qemu_code(src:str) -> str:
+  """ee.ldxq.32 loads the word before in QEMU 9.2.2: the helpers that look up a table get the address of its second word"""
+  def later(m:re.Match) -> str:
+    return m[0].replace('"r"(t)', '"a"(t)').replace('volatile("', 'volatile("addi.n %1,%1,4\\n') \
+               .replace("ee.vst.128.ip q2,%0,0", "ee.vst.128.ip q2,%0,0\\naddi.n %1,%1,-4")
+  return re.sub(r"(?s)#ifndef TINYGRAD_ESP32S3_q?vlut.*?#endif", later, src)
+
+class QEMUCompiler(ops_esp32s3.ESP32S3Compiler):
+  def __init__(self): Compiler.__init__(self, "compile_esp32s3_qemu")
+  def compile(self, src:str) -> bytes: return super().compile(qemu_code(src))
 
 @functools.cache
 def qemu() -> str|None:

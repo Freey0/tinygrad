@@ -214,13 +214,6 @@ _HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
     '  } else for (int i = 0; i < n; i++) ((char*)o)[i] = ((const char*)v)[i];'),
   _asm("zero", "void *s, int n", ["ee.zero.q q0", "loopgtz %1, 1f", "ee.vst.128.ip q0, %0, 16", "1:"], '"+r"(s)', '"r"(n)')]}
 
-# what QEMU 9.2.2 needs instead, because one instruction is not like on the chip
-_QEMU: dict[str, list[tuple[str, str]]] = {
-  # ee.ldxq.32 loads the word before
-  **dict.fromkeys(("vlut", "vlutx"), [('"r"(t)', '"a"(t)'), ('volatile("', 'volatile("addi.n %1,%1,4\\n'),
-                                      ("ee.vst.128.ip q2,%0,0", "ee.vst.128.ip q2,%0,0\\naddi.n %1,%1,-4")])}
-def qemu_code(h:Helper) -> str: return functools.reduce(lambda code, r: code.replace(*r), _QEMU.get(h.kind, []), h.code)
-
 def called_helpers(uops:Iterable[UOp]) -> list[Helper]:
   return sorted({Helper(*h) for u in uops if u.op is Ops.CALL and u.body.op is Ops.NATIVE and isinstance(u.body.arg.code, tuple)
                  for h in u.body.arg.code[1:]})
@@ -1004,6 +997,9 @@ class ESP32S3Renderer(ClangRenderer):
     self.suffix = f"{'MOCK_' if target.interface == 'MOCK' else ''}{self.global_max[0]}c"
     if target.get("aot", 0): self.kernel_typedef = "static __attribute__((noinline)) void"
     self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler()
+    if target.interface == "MOCK":
+      from test.mockgpu.esp32s3.qemu import QEMUCompiler
+      self.compiler = QEMUCompiler()
 
   def prepare_model(self, linear, inputs):
     from tinygrad.renderer.esp32s3_model import prepare_model  # needs numpy
@@ -1024,7 +1020,7 @@ class ESP32S3Renderer(ClangRenderer):
     return super()._render(uops)
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
-    hdr = [*(prefix or []), *(qemu_code(h) if self.target.interface == "MOCK" else h.code for h in called_helpers(uops))]
+    hdr = [*(prefix or []), *(h.code for h in called_helpers(uops))]
     # all kernels of a model have one variable, but not if they run on two cores
     if self.turns and self.target.get("aot", 0) and self.global_max[0] == 1: hdr.append("static int __turn;")
     elif self.turns: kernel = ["  int __turn = 0;", *kernel]
