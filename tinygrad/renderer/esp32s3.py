@@ -907,17 +907,20 @@ def split_lane(k, pm:PatternMatcher, lane:UOp|None, m:int):
   tk.ast = graph_rewrite(tk.ast, sym, name="lanes")
   return tk if any(pm.rewrite(x, ctx=_layout_ctx(tk.ast)) is not None for x in tk.ast.toposort()) else None
 
+def _in_output_order(k):
+  """the output is written consecutively"""
+  for i, x in enumerate(loops:=k.upcastable_dims()):
+    if (y:=max(loops[i:], key=lambda j: _out_step(k, k.rngs[j]))) != x: k.apply_opt(Opt(OptOps.SWAP, x, y))
+  return k
+
 def _optimize_esp32s3(k):
   k = k.copy()
   k.ast = graph_rewrite(k.ast, pm_narrow_gate, name="narrow gates")
   for pm, lane, m in lane_axes(k):
     if (tk:=split_lane(k, pm, lane, m)) is None: continue
-    if pm is pm_lane_store:  # the output is written consecutively
-      for i, x in enumerate(loops:=tk.upcastable_dims()):
-        if (y:=max(loops[i:], key=lambda j: _out_step(tk, tk.rngs[j]))) != x: tk.apply_opt(Opt(OptOps.SWAP, x, y))
-    return _apply_multicore(_tile_dcache(tk))
+    return _apply_multicore(_tile_dcache(_in_output_order(tk) if pm is pm_lane_store else tk))
   k.ast = graph_rewrite(k.ast, pm_forget_fits, name="no lanes")
-  return _apply_multicore(hand_coded_optimizations(k))
+  return _apply_multicore(hand_coded_optimizations(k if k.reduceops else _in_output_order(k)))
 
 # Programmatically derive _RINT and _FLOOR from UOp.round() and floor() (single source of truth, tracks elementwise.py automatically)
 def _uop_to_upat(u:UOp, vmap:dict[UOp, UPat]) -> UPat:

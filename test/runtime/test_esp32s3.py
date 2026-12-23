@@ -303,6 +303,15 @@ class TestESP32S3(unittest.TestCase):
         want = np.where(x < 0, (x.astype(int) * a + (1 << shift-1)) >> shift, x.astype(int) * times).clip(-128, 127)
         with open_esp32s3(_target_dev()): np.testing.assert_array_equal(prelu(Tensor(x), Tensor(a), shift, times).numpy(), want)
 
+  def test_scalar_loops_follow_the_output(self):
+    """the exporter changes the order of values in memory. A copy still writes one line of the cache after the other, whatever its loops are"""
+    from tinygrad.uop import Ops
+    with Context(DEV="NULL:ESP32S3"):
+      ast = E(40, 64).permute(1, 0).contiguous().schedule_linear().src[0].body
+      i, j = [u for u in ast.toposort() if u.op is Ops.RANGE]
+      for body in (ast, ast.substitute({i: i.replace(arg=j.arg), j: j.replace(arg=i.arg)})):
+        self.assertIn("void E_64_", to_program(body, Device["NULL"].renderer).src[2].arg)
+
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_loop_goes_backwards(self):
     """the weights have 3 parts of 12 KB, and every part reads the input again: for 50 pixels that is more than the cache keeps, so the pixels go
