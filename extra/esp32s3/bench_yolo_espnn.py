@@ -37,7 +37,7 @@ def bench_layer(L:tuple[int, ...], count:int, rng:np.random.Generator, iters:int
   ci, h, w, co, k, st, pd = L
   oh, ow, macs, desc = layer_info(L)
   dev = Device.DEFAULT
-  rpc = Device[dev].rpc
+  rpc = Device[dev].iface
   in_zp, out_zp = (-128 if ci == 3 else -110), -10
 
   x_np = rng.integers(-128, 128, (1, h, w, ci), dtype=np.int8)
@@ -107,8 +107,8 @@ def main():
     ap.add_argument(f"--{k.replace('_', '-')}", **kw)
   args, dev = ap.parse_args(), Device.DEFAULT
   os.environ["ESP32S3_CORES"] = "2" if args.dual_core else "1"
-  if not dev.startswith("ESP32S3") or getattr(Device[dev], "rpc", None) is None: sys.exit("run: DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodemXXXX")
-  rpc = Device[dev].rpc
+  if not dev.startswith("ESP32S3"): sys.exit("run: DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodemXXXX")
+  rpc = Device[dev].iface
   Device[dev].psram = args.mem == "psram"
   Device[dev].sram_max = 131072 if args.mem == "hybrid" else 0
   try: info = rpc.call(CMD_NN_INFO).decode()

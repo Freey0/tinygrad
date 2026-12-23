@@ -1024,8 +1024,6 @@ class ESP32S3Renderer(ClangRenderer):
 
   def _render_entry(self, function_name:str, bufs:list[tuple[str, tuple[UOp, bool]]]) -> str:
     if self.target.get("aot", 0): return ""
-    a = ", ".join([*(f"*(const {self.render_dtype(u.dtype)}*)(const void*)&a[{i}]" if u.addrspace is AddrSpace.ALU
-                     else f"(void*)(unsigned int)a[{i}]" for i, (_, (u, _)) in enumerate(bufs)),
-                   *(["gidx0"] if self.extra_args else [])])
-    return (f'#ifdef TINYGRAD_ESP32S3_ENTRY\n__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) {{ '
-            f'(void)gidx0; {function_name}({a}); }}\n#endif')
+    a = [f"*(const {self.render_dtype(u.dtype)}*)&a[{i}]" if u.addrspace is AddrSpace.ALU else f"(void*)a[{i}]" for i, (_, (u, _)) in enumerate(bufs)]
+    return ('__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) { '
+            f'{function_name}({", ".join([*a, *["gidx0"]*len(self.extra_args)])}); }}')

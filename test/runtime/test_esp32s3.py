@@ -9,7 +9,7 @@ from tinygrad.engine.realize import runtime_cache
 from tinygrad.helpers import DEV, getenv, round_up
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.ops_esp32s3 import (CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE,
-                                          RPC_VERSION, SRAM_TO_CODE, ESP32S3RPCClient, SERIALIface, _xtensa_gcc, rpc_pack, rpc_read)
+                                          RPC_VERSION, SRAM_TO_CODE, RPCIface, SERIALIface, _xtensa_gcc, rpc_pack, rpc_read)
 
 class MockBoard:
   """the RPC firmware's (extra/esp32s3/rpc_firmware) buffers, served by a thread over a socket pair: everything but running kernels"""
@@ -99,7 +99,8 @@ def _is_mock() -> bool: return DEV.target("ESP32S3").interface == "MOCK"
 def _has_target() -> bool: return _is_mock() or bool(os.environ.get("ESP32S3_PORT") or os.environ.get("ESP32S3_ADDR"))
 def _target_dev() -> str: return "MOCK+ESP32S3" if _is_mock() else "SERIAL+ESP32S3"
 
-def kernel_body(src:str) -> str: return "\n".join(k.split("\nvoid ", 1)[1] for k in src.split("#ifdef TINYGRAD_ESP32S3_ENTRY") if "\nvoid " in k)
+def kernel_body(src:str) -> str:
+  return "\n".join(k.split("\nvoid ", 1)[1] for k in src.split('__attribute__((section(".text.entry")') if "\nvoid " in k)
 
 class TestESP32S3(unittest.TestCase):
   def _render(self, t:Tensor) -> str:
@@ -205,8 +206,9 @@ class TestESP32S3(unittest.TestCase):
       with tempfile.TemporaryDirectory() as td:
         for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_i16, s_f32, s_floor, s_round, s_pad_int, s_two, s_half, s_i64, s_add,
                                  s_mask, s_one, s_symk, s_inf, s_nan, s_odd_smp)):
+          n = itertools.count()  # some are two kernels
           p = subprocess.run([cc, "-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-", "-o", f"{td}/k{i}.o"],
-                             input=src.encode(), capture_output=True)
+                             input=re.sub("__tiny_entry", lambda _: f"entry{next(n)}", src).encode(), capture_output=True)
           self.assertEqual(p.returncode, 0, f"{cc} failed:\n{p.stderr.decode()}")
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
@@ -848,18 +850,16 @@ class TestESP32S3(unittest.TestCase):
     bad[-1] ^= 0xFF
     with self.assertRaisesRegex(RuntimeError, "CRC mismatch"): rpc_read(_rd(bytes(bad), [0]))
 
-    # Xtensa flat-binary entry, rendered with the kernel and compiled in only for the RPC board
+    # the entry of a kernel gets its arguments as words
     with Context(DEV="NULL:ESP32S3"):
       w = self._render((E(96, dt=dtypes.int32) * Variable("n", 1, 10).bind(3)).contiguous())
-    self.assertIn('#ifdef TINYGRAD_ESP32S3_ENTRY\n__attribute__((section(".text.entry"), used)) '
-                  'void __tiny_entry(const unsigned int *a, int gidx0)', w)
-    self.assertIn("(void*)(unsigned int)a[0]", w)
-    self.assertIn("(void*)(unsigned int)a[1], *(const int*)(const void*)&a[2]); }", w)
+    self.assertIn('__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) {', w)
+    self.assertIn("((void*)a[0], (void*)a[1], *(const int*)&a[2]); }", w)
 
     # the client over the binary RPC wire protocol: chunked writes and reads, and the board's errors
     board = MockBoard()
     try:
-      cli = ESP32S3RPCClient(*board.transport())
+      cli = RPCIface(*board.transport())
       self.assertEqual(cli.ping()[0], RPC_VERSION)
       big = bytes(i & 0xFF for i in range(10000))
       cli.write(at:=cli.alloc(len(big)), big)
@@ -884,8 +884,7 @@ class TestESP32S3(unittest.TestCase):
       if _has_target():
         with open_esp32s3(_target_dev()):
           dev = Device["ESP32S3"]
-          rpc = dev.rpc
-          assert rpc is not None
+          rpc = dev.iface
           for prg in list(dev.loaded): dev.unload(prg)
           code, data, out = dev.sram.base + 0x100, rpc.alloc(len(d1)), rpc.alloc(16)
           entry, secs = xtensa_relocate(elf, {".text": code + SRAM_TO_CODE, ".data": data})
@@ -898,29 +897,31 @@ class TestESP32S3(unittest.TestCase):
             got_vals.append(struct.unpack("<i", rpc.read(out, 4))[0])
           self.assertEqual(got_vals, [1, 2])
 
-    # DEV=SERIAL+ESP32S3 keeps tensors in the board's buffers (running kernels needs the board itself, see bench_yolo_espnn.py)
+    # DEV=TCP+ESP32S3 keeps tensors in the board's buffers (running kernels needs the board itself, see bench_yolo_espnn.py)
     board = MockBoard()
     try:
       with patch("tinygrad.runtime.ops_esp32s3._open_tcp", return_value=board.transport()), \
-           patch.dict(os.environ, {"ESP32S3_ADDR": "mock:1"}), open_esp32s3("SERIAL+ESP32S3"):
+           patch.dict(os.environ, {"ESP32S3_ADDR": "mock:1"}), open_esp32s3("TCP+ESP32S3"):
         a = np.arange(5000, dtype=np.float32)
         np.testing.assert_equal(Tensor(a).numpy(), a)
     finally: board.stop()
 
   def test_board_lock(self):
     """who opens the serial port has the board until it is closed. Another one fails at once, it does not wait"""
+    self.addCleanup(getenv.cache_clear)
     def use(port:str) -> SERIALIface:
+      getenv.cache_clear()
       with patch.dict(os.environ, {"ESP32S3_PORT": port}): return SERIALIface(None, 0)
     with tempfile.TemporaryDirectory() as td, patch("tempfile.tempdir", td):
       with patch(f"{(mod:='tinygrad.runtime.ops_esp32s3')}._open_serial", side_effect=lambda *_: (None, None, lambda: None)):
         iface = use("/dev/cu.usbmodem101")
         with self.assertRaisesRegex(RuntimeError, "Failed to acquire lock file esp32s3_usbmodem101"): use("/dev/tty.usbmodem101")
-        use("/dev/cu.usbmodem102").transport[2]()  # another board is free
-        iface.transport[2]()
-        use("/dev/cu.usbmodem101").transport[2]()
+        use("/dev/cu.usbmodem102").device_fini()  # another board is free
+        iface.device_fini()
+        use("/dev/cu.usbmodem101").device_fini()
       # a port that does not open does not keep the lock
       with patch(f"{mod}._open_serial", side_effect=OSError), self.assertRaises(OSError): use("/dev/cu.usbmodem101")
-      with patch(f"{mod}._open_serial", return_value=(None, None, lambda: None)): use("/dev/cu.usbmodem101").transport[2]()
+      with patch(f"{mod}._open_serial", return_value=(None, None, lambda: None)): use("/dev/cu.usbmodem101").device_fini()
 
   def test_board_queue(self):
     """bench.py waits for its turn, not without end, and writes down how long the board was in use"""

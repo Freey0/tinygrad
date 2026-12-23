@@ -11,14 +11,14 @@ MODEL is a regex over the names. Both sides get the same model, input, board set
 model in one call that the chip times. build and run need the environment of ESP-IDF >= 5.4 (export.sh)."""
 import argparse, collections, concurrent.futures, contextlib, json, multiprocessing, os, pathlib, pickle, re, shutil, struct, subprocess, sys, time
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 import numpy as np
 from tinygrad import Context, Tensor
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import Target, cache_dir, fetch
 from tinygrad.renderer import TinyELF
 from tinygrad.runtime import ops_esp32s3
-from tinygrad.runtime.ops_esp32s3 import CMD_PING, ESP32S3Compiler, ESP32S3RPCClient, _open_serial, lock_name
+from tinygrad.runtime.ops_esp32s3 import CMD_PING, ESP32S3Compiler, RPCIface, _open_serial, lock_name
 from tinygrad.runtime.support.system import System
 from extra.bench_log import WallTimeEvent, bench_log
 from extra.esp32s3.espdl_bench.espdl_to_tinygrad import INT8, NP_DTYPE, Graph, Model
@@ -192,9 +192,7 @@ def flash(port:str, image:pathlib.Path) -> None:
     r = idf_python("-m", "esptool", "--chip", "esp32s3", "-p", port, "-b", "921600", "write_flash", "0", image)
   if r.returncode: raise RuntimeError(f"esptool: {(r.stdout + r.stderr).strip().splitlines()[-1]}")
 
-Transport = tuple[Callable[[int], bytes], Callable[[bytes], None], Callable[[], None]]
-
-def connect(port:str, image:pathlib.Path) -> Transport:
+def connect(port:str, image:pathlib.Path) -> RPCIface:
   """The port, with the firmware of image behind it: flashed if something else answers, or nothing"""
   with image.open("rb") as f:  # the app is at 0x10000. The sha256 of its ELF is 144 bytes into its description, that comes after two headers
     f.seek(0x10000 + 32 + 144)
@@ -214,15 +212,15 @@ def connect(port:str, image:pathlib.Path) -> Transport:
       def patient_read(n:int) -> bytes:  # a large model runs for 5 s. A chip that has crashed says nothing, and keeps the board from the others
         return next((b for _ in range(30) if (b:=read(n))), b"")
       with contextlib.suppress(OSError, RuntimeError):
-        if ESP32S3RPCClient(brief_read, write).call(CMD_PING, b"sha") == sha: return patient_read, write, close
+        if RPCIface(brief_read, write, close).call(CMD_PING, b"sha") == sha: return RPCIface(patient_read, write, close)
         if not flashed: end = 0
       close()
   raise RuntimeError("the firmware does not answer")
 
 def u32(b:bytes) -> int: return struct.unpack("<I", b)[0]
 
-def measure_espdl(transport:Transport, name:str, m:Model, cores:int, iters:int) -> tuple[list[int], int, list[bytes]]:
-  rpc, data = ESP32S3RPCClient(*transport), model_file(name).read_bytes()
+def measure_espdl(rpc:RPCIface, name:str, m:Model, cores:int, iters:int) -> tuple[list[int], int, list[bytes]]:
+  data = model_file(name).read_bytes()
   try:
     if u32(rpc.call(CMD_FLASH_CRC, struct.pack("<I", len(data)))) != zlib.crc32(data):
       for o in range(0, len(data), CHUNK): rpc.call(CMD_FLASH_WRITE, struct.pack("<I", o) + data[o:o+CHUNK])
@@ -234,7 +232,7 @@ def measure_espdl(transport:Transport, name:str, m:Model, cores:int, iters:int) 
       us.append(u32(rpc.call(CMD_RUN, struct.pack("<I", cores))))
     return us, psram, [b"".join(rpc.call(CMD_GET, struct.pack("<3I", i, o, min(CHUNK, x.nbytes - o))) for o in range(0, x.nbytes, CHUNK))
                        for i, x in enumerate(sorted(m.outputs, key=lambda x: x.name))]
-  finally: rpc.close()
+  finally: rpc.device_fini()
 
 # reads a buffer: the inputs are sent once, but each run finds them in the cache like new ones, as far as they fit. ESP-DL gets them before each run
 TOUCH = """__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int g) {
@@ -242,11 +240,10 @@ TOUCH = """__attribute__((section(".text.entry"), used)) void __tiny_entry(const
   for (unsigned int o = 0; o < a[1]; o += 64) (void)*((volatile unsigned char *)a[0] + o);
 }"""
 
-def measure_tinygrad(transport:Transport, name:str, m:Model, cores:int, iters:int) -> tuple[list[int], int, list[bytes]]:
-  class BoardIface:  # the port that is open already, and locked since before the flash
-    count = 1
-    def __init__(self, dev, device_id:int): self.transport = transport
-  class ESP32S3Device(ops_esp32s3.ESP32S3Device): ifaces = [BoardIface]
+def measure_tinygrad(rpc:RPCIface, name:str, m:Model, cores:int, iters:int) -> tuple[list[int], int, list[bytes]]:
+  # the port that is open already, and locked since before the flash
+  class ESP32S3Device(ops_esp32s3.ESP32S3Device):
+    def _select_iface(self, device:str): return rpc
   dev, us = ESP32S3Device("ESP32S3"), []
   try:
     prg = pickle.loads((folder(name, cores) / "program.pkl").read_bytes())
@@ -262,12 +259,12 @@ def measure_tinygrad(transport:Transport, name:str, m:Model, cores:int, iters:in
     ins, states, outs, new_states = [[bufs.pop(0) for _ in range(n)] for n in (n_in, n_states, n_out, n_states)]
     for buf, a in zip(ins + states, make_inputs(m) + [np.zeros(n, np.uint8) for n in size[n_in:n_in+n_states]]):
       dev.allocator._copyin(buf, memoryview(a.tobytes()))
-    warm, psram = dev.runtime(touch), (8 << 20) - dev.rpc.ping()[2]
+    warm, psram = dev.runtime(touch), (8 << 20) - rpc.ping()[2]
     for _ in range(iters):
       for buf, n in zip(ins, size): warm(buf, n, wait=True)
       us.append(round(model(*ins, *states, *outs, *new_states, wait=True) * 1e6))
       states, new_states = new_states, states
-    return us, psram, [dev.rpc.read(buf, n) for buf, n in zip(outs, size[n_in+n_states:])]
+    return us, psram, [rpc.read(buf, n) for buf, n in zip(outs, size[n_in+n_states:])]
   finally: dev.finalize()  # closes the port
 
 def best(us) -> int: return int(min(us[1:] if len(us) > 1 else us))  # the first run fills the caches

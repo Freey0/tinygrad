@@ -81,7 +81,7 @@ idf.py build flash
 ```bash
 DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodem1101 python3 your_script.py
 # Or over TCP (Wi-Fi bridge / socat / mock RPC server):
-DEV=SERIAL+ESP32S3 ESP32S3_ADDR=127.0.0.1:8323 python3 your_script.py
+DEV=TCP+ESP32S3 ESP32S3_ADDR=127.0.0.1:8323 python3 your_script.py
 ```
 
 To run a whole model as fast as its export, use `TinyJit(f, prune=True)`. With it, tinygrad knows that everything except the inputs stays as it is, and
