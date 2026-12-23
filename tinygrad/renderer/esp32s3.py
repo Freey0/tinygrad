@@ -81,7 +81,8 @@ _HELPERS: dict[str, tuple[str, str]] = {
 }
 
 def _cdef(name:str, sig:str, body:str) -> str:
-  return f"#ifndef TINYGRAD_ESP32S3_{name}\n#define TINYGRAD_ESP32S3_{name}\nstatic inline {sig} {{\n  {body}\n}}\n#endif"
+  inline = "__attribute__((noinline))" if name.lower().startswith(("qbias", "qstart", "qwide", "vwide")) else "inline"  # these run once
+  return f"#ifndef TINYGRAD_ESP32S3_{name}\n#define TINYGRAD_ESP32S3_{name}\nstatic {inline} {sig} {{\n  {body}\n}}\n#endif"
 
 def _rint_clamp_def(kind:str, dt_s:str, lo:int, hi:int) -> str:
   ctype = "signed char" if dt_s == "s8" else "short"

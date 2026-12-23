@@ -132,6 +132,7 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | a table of 256 bytes is read 16 values at a time | **3.7** | **69.4** | **89.3** | **653.2** | 23 |
 | short rows are not a loop, a bias is packed without loops | **3.7** | **68.8** | **88.8** | **648.0** | 23 |
 | sums that leave the 20-bit lanes stay in vectors | **3.7** | **60.9** | **88.7** | **614.6** | 23 |
+| the helpers of the inner loops are never calls, those of the start always | **3.7** | **60.5** | **88.6** | **602.7** | 23 |
 
 ## tinygrad after these steps, one core, BEAM=0 (2026-12-23)
 
@@ -141,24 +142,24 @@ The fastest of 5 runs after the first, of 2 for the models that a later step cha
 |---|---|---|---|---|---|
 | human_face_detect_msr_s8_v1 | 30.9 | 15.4 | 0.50x | 0.24 / 0.28 | same |
 | human_face_detect_mnp_s8_v1 | 5.2 | 3.7 | 0.71x | 0.17 / 0.20 | same |
-| person_reid_feat_osn_s8_v1 | 94.7 | 60.9 | 0.64x | 0.45 / 0.47 | same |
-| pedestrian_detect_pico_s8_v1 | 107.6 | 90.8 | 0.84x | 0.93 / 0.97 | same |
+| person_reid_feat_osn_s8_v1 | 94.7 | 60.5 | 0.64x | 0.45 / 0.47 | same |
+| pedestrian_detect_pico_s8_v1 | 107.6 | 90.5 | 0.84x | 0.93 / 0.97 | same |
 | espdet_pico_224_224_face | 123.8 | 96.0 | 0.78x | 0.74 / 0.84 | same |
 | espdet_pico_416_416_face | 415.5 | 311.8 | 0.75x | 1.62 / 1.98 | same |
-| espdet_pico_224_224_cat | 115.0 | 88.7 | 0.77x | 0.76 / 0.87 | same |
-| espdet_pico_416_416_cat | 411.7 | 312.1 | 0.76x | 1.62 / 1.98 | same |
+| espdet_pico_224_224_cat | 115.0 | 88.6 | 0.77x | 0.76 / 0.87 | same |
+| espdet_pico_416_416_cat | 411.7 | 312.0 | 0.76x | 1.62 / 1.98 | same |
 | espdet_pico_224_224_dog | 115.7 | 88.9 | 0.77x | 0.76 / 0.87 | same |
-| espdet_pico_416_416_dog | 415.9 | 312.0 | 0.75x | 1.62 / 1.98 | same |
-| espdet_pico_224_224_hand | 114.7 | 88.8 | 0.77x | 0.76 / 0.87 | same |
-| mobilenetv2_0_5_128_128_gesture | 65.2 | 48.7 | 0.75x | 1.02 / 1.06 | same |
-| human_face_feat_mfn_s8_v1 | 246.1 | 202.1 | 0.82x | 2.10 / 1.90 | same |
-| human_face_feat_mbf_s8_v1 | 457.8 | 344.8 | 0.75x | 4.31 / 4.31 | same |
-| imagenet_cls_mobilenetv2_s8_v1 | 426.0 | 366.1 | 0.86x | 5.27 / 5.25 | same |
-| coco_detect_yolo11n_320_s8_v1 | 951.2 | 614.6 | 0.65x | 1.10 / 1.33 | same |
-| coco_detect_yolo11n_s8_v1 | 3890.4 | 2475.6 | 0.64x | 4.37 / 5.31 | same |
-| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 2935.8 | 0.67x | 4.18 / 5.07 | same |
-| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 2935.8 | 0.66x | 4.18 / 5.07 | same |
-| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 3488.4 | 0.70x | 6.02 / 7.63 | same |
-| yolo26n_512_s8_s3 | 2336.6 | 1674.1 | 0.72x | 5.58 / 6.35 | same |
-| yolo26n_640_s8_s3 | 3777.2 | 2759.3 | 0.73x | 7.06 / 8.33 | same |
-| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 299.0 | 0.83x | 4.28 / 4.14 | 91 of 3240 differ, by at most 3 (float) |
+| espdet_pico_416_416_dog | 415.9 | 311.6 | 0.75x | 1.62 / 1.98 | same |
+| espdet_pico_224_224_hand | 114.7 | 88.5 | 0.77x | 0.76 / 0.87 | same |
+| mobilenetv2_0_5_128_128_gesture | 65.2 | 48.5 | 0.74x | 1.02 / 1.06 | same |
+| human_face_feat_mfn_s8_v1 | 246.1 | 200.8 | 0.82x | 2.10 / 1.90 | same |
+| human_face_feat_mbf_s8_v1 | 457.8 | 343.5 | 0.75x | 4.31 / 4.31 | same |
+| imagenet_cls_mobilenetv2_s8_v1 | 426.0 | 365.2 | 0.86x | 5.27 / 5.25 | same |
+| coco_detect_yolo11n_320_s8_v1 | 951.2 | 602.7 | 0.63x | 1.10 / 1.33 | same |
+| coco_detect_yolo11n_s8_v1 | 3890.4 | 2411.2 | 0.62x | 4.37 / 5.31 | same |
+| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 2867.2 | 0.66x | 4.18 / 5.07 | same |
+| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 2867.2 | 0.65x | 4.18 / 5.07 | same |
+| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 3343.0 | 0.67x | 6.02 / 7.63 | same |
+| yolo26n_512_s8_s3 | 2336.6 | 1644.2 | 0.70x | 5.58 / 6.35 | same |
+| yolo26n_640_s8_s3 | 3777.2 | 2700.8 | 0.72x | 7.06 / 8.33 | same |
+| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 298.7 | 0.83x | 4.28 / 4.14 | 91 of 3240 differ, by at most 3 (float) |

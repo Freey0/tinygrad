@@ -533,7 +533,8 @@ def export_esp32s3_component(model:Any, *inputs:Tensor, out_dir:str|pathlib.Path
   (h:=out / f"{model_name}.h").write_text(header)
   (c:=out / f"{model_name}.c").write_text(source)
   (cm:=out / "CMakeLists.txt").write_text(f'idf_component_register(SRCS "{model_name}.c" INCLUDE_DIRS ".")\n'
-                                          'target_compile_options(${COMPONENT_LIB} PRIVATE -O2 -Wno-unused-variable)\n')
+                                          # without the limit for the whole file, or in a large model the inner loops call the helpers
+                                          'target_compile_options(${COMPONENT_LIB} PRIVATE -O2 --param=inline-unit-growth=1000 -Wno-unused-variable)\n')
   return {"header": h, "source": c, "cmake": cm, **stats}
 
 if __name__ == "__main__":
