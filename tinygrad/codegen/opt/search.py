@@ -112,7 +112,7 @@ def beam_search(s:Scheduler, amt:int, allow_test_size=True):
     return ret
 
   beam: list[tuple[Scheduler, float]] = [(s, float("inf"))]
-  seen_libs, no_opt = set(), math.inf
+  seen_libs = set()
 
   pool = get_worker_pool()
 
@@ -132,8 +132,7 @@ def beam_search(s:Scheduler, amt:int, allow_test_size=True):
     exiting, st = False, time.perf_counter()
     dev = Device[s.ren.target.device]
     while not exiting:
-      # without locals every action can make a kernel slower: the one without any is timed too, and compared at the end
-      candidates: list[Scheduler] = flatten([get_kernel_actions(si, include_0=si is s and not s.ren.has_local).values() for si,_ in beam])
+      candidates: list[Scheduler] = flatten([get_kernel_actions(si, include_0=False).values() for si,_ in beam])
       timed: list[tuple[Scheduler, float]] = []
       least_compute_ops = math.inf
       for i, proc in ((map if pool is None else pool.imap_unordered)(_try_compile, enumerate(candidates))):
@@ -146,7 +145,7 @@ def beam_search(s:Scheduler, amt:int, allow_test_size=True):
         if least_compute_ops*1000 < this_compute_ops:
           if getenv("BEAM_LOG_SURPASS_MAX"): print(f"too much compute. {this_compute_ops} when least is {least_compute_ops}")
           continue
-        if candidates[i] is not s: seen_libs.add(lib)
+        seen_libs.add(lib)
         try: tms = _time_program(prg, var_vals, args, early_stop=beam[0][1]*3,
                                  allow_test_size=allow_test_size, clear_l2=hasattr(dev, 'invalidate_caches'),
                                  dev_timeout=getenv("BEAM_DEV_TIMEOUT", 1))
@@ -164,19 +163,21 @@ def beam_search(s:Scheduler, amt:int, allow_test_size=True):
                 f"      {len(timed):4d}/{len(candidates):4d}         {timed[-1][0].colored_shape()}\033[K", end="")
 
       # done
-      opts = sorted([x for x in timed if x[0] is not s], key=lambda x: x[1])
-      no_opt = min([tm for k,tm in timed if k is s], default=no_opt)
+      opts = sorted(timed, key=lambda x: x[1])
       exiting = len(opts) == 0 or (opts[0][1] < min_progress) or ((beam[0][1]-opts[0][1]) < min_progress)
       if not exiting: beam = opts[:amt]
       elif len(opts) > 0 and opts[0][1] < beam[0][1]: beam = opts[:1]
       if DEBUG >= 2:
         print(f"\r{time.perf_counter() - st:7.2f}s:", colored(time_to_str(beam[0][1], w=12), "green" if exiting else None),
               f"from {len(candidates):3d} -> {len(opts):3d} actions\033[K", beam[0][0].colored_shape())
+    # without locals every action can make a kernel slower: what was found is compared with the kernel without any
+    if not s.ren.has_local and (no_opt:=_try_compile((0, s))[1]) is not None:
+      tms = _time_program(no_opt[0], var_vals, args, beam[0][1]*3, allow_test_size, clear_l2=hasattr(dev, 'invalidate_caches'))
+      if min(tms) < beam[0][1]: beam = [(s, min(tms))]
   except KeyboardInterrupt as e:
     terminate_worker_pool()
     raise e
 
-  if no_opt < beam[0][1]: beam = [(s, no_opt)]
   if CACHELEVEL >= 1: diskcache_put("beam_search", key, beam[0][0].applied_opts)
   if BEAM_DEBUG: print(f"BEAM_SEARCH: final tm={time_to_str(beam[0][1], w=0)}, applied_opts={beam[0][0].applied_opts}")
   return beam[0][0]
