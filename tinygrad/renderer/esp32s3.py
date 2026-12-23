@@ -1,12 +1,13 @@
 import functools, itertools
+from dataclasses import replace
 from typing import Callable, Iterable, Iterator, NamedTuple, Sequence
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.helpers import Target, dedup, getenv, partition, prod, unwrap
-from tinygrad.renderer import Compiler, Renderer
+from tinygrad.renderer import Compiler, Estimates, Renderer
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, pm_narrow_uint
-from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, UOp, UPat, graph_rewrite
+from tinygrad.uop.ops import AxisType, GroupOp, Ops, PatternMatcher, UOp, UPat, graph_rewrite
 from tinygrad.uop.symbolic import invalid_gate, sym, uop_given_valid
 
 # ESP32-S3 Xtensa LX7 + 128-bit PIE SIMD hardware parameters
@@ -229,10 +230,10 @@ def _rlen(u:UOp) -> int: return int(u.vmax) + 1
 def _const_rngs(ax:AxisType, rngs:Iterable[UOp], *excl:Iterable[UOp]) -> list[UOp]:
   return sorted([u for u in rngs if _is_const_rng(u) and u.axis_type is ax and not any(u in e for e in excl)], key=lambda u: u.arg)
 def _factor(n, most:int) -> int: return max(d for d in range(1, min(most, n)+1) if n % d == 0) if isinstance(n, int) and n > 0 else 1
-def _ncall(code:str, *args:UOp, helpers:Iterable[Helper]=(), dtype:DType=dtypes.void, ops:int=0, inline:bool=False) -> UOp:
+def _ncall(code:str, *args:UOp, helpers:Iterable[Helper]=(), dtype:DType=dtypes.void, inline:bool=False) -> UOp:
   """C code and the helpers in it"""
   # plain tuples, because UOps go to the disk cache: an older version that finds one of its own classes missing there fails
-  return UOp.native((code, *map(tuple, dedup(helpers))), dtype=dtype, fmt=True, ops=ops).call(*args, inline=inline)
+  return UOp.native((code, *map(tuple, dedup(helpers))), dtype=dtype, fmt=True).call(*args, inline=inline)
 
 _I_OP = (dtypes.int8, dtypes.int16)
 def _size(rngs:Iterable[UOp]) -> int: return prod(_rlen(r) for r in rngs)
@@ -242,20 +243,20 @@ def _size(rngs:Iterable[UOp]) -> int: return prod(_rlen(r) for r in rngs)
 _TRUE, _FALSE = UOp.const(True), UOp.const(False)
 
 def _uops(args:Iterable[UOp|int]) -> list[UOp]: return [UOp.const(x, dtypes.weakint) if isinstance(x, int) else x for x in args]
-def _do(helper:Helper|str, *args:UOp|int, gate:UOp=_TRUE, unless:UOp=_FALSE, after:Sequence[UOp]=(), ops:int=0) -> UOp:
+def _do(helper:Helper|str, *args:UOp|int, gate:UOp=_TRUE, unless:UOp=_FALSE, after:Sequence[UOp]=()) -> UOp:
   """The call of a helper, where gate and not unless. As an argument of another call it is the memory that it writes, its own first argument.
   after: what has to be done before. These are the last sources, so nothing gets between the calls that share the accumulator"""
   h = _HELPERS[helper] if isinstance(helper, str) else helper
-  return UOp.native(("do", h, len(args), ops)).call(gate, unless, *_uops(args), *after)
+  return UOp.native(("do", h, len(args))).call(gate, unless, *_uops(args), *after)
 def _is_do(u:UOp) -> bool: return u.op is Ops.CALL and u.src[0].op is Ops.NATIVE and u.src[0].arg.code[0] == "do"
 
 def _from_sum(u:UOp, v:UOp) -> UOp|None:
   """u writes a sum that only v needs, as its argument a: then v takes it from the accumulator instead of memory, and a is the shift"""
-  (_, out, _, _), (_, h, n, ops), i = u.src[0].arg.code, v.src[0].arg.code, v.src.index(u) - 3 if u in v.src else 0
+  (_, out, _), (_, h, n), i = u.src[0].arg.code, v.src[0].arg.code, v.src.index(u) - 3 if u in v.src else 0
   if out.kind != "qout" or u.src[1:3] != v.src[1:3] or not 0 < i < n or (load:=f"ee.vld.128.ip q0,%{i},0") not in h.code: return None
   code = h.code.replace(load, f"ee.srcmb.{'s16' if out.name == 'qout16' else 's8'}.qacc q0,%{i},0").replace("const void *a", "int a")
   h = h._replace(name="q"+h.name, code=code.replace("_"+h.name, "_q"+h.name))
-  return v.replace(src=(UOp.native(("do", h, n, ops)), *[u.src[4] if x is u else x for x in v.src[1:]], *u.src[5:]))
+  return v.replace(src=(UOp.native(("do", h, n)), *[u.src[4] if x is u else x for x in v.src[1:]], *u.src[5:]))
 
 def _code(*calls:UOp) -> UOp:
   """these calls and all that they need as one statement of the kernel"""
@@ -268,13 +269,13 @@ def _code(*calls:UOp) -> UOp:
     args.append(x)
     return f"{{{len(args)-1}}}"
   for u in todo:
-    (_, h, n, _), (gate, unless, *srcs) = u.src[0].arg.code, u.src[1:]
+    (_, h, n), (gate, unless, *srcs) = u.src[0].arg.code, u.src[1:]
     line = f"__esp32s3_{h.name}({', '.join(map(text, srcs[:n]))});"
     if gate is not _TRUE: line = f"if ({text(gate)}) {line}"
     # a test of its own: the compiler jumps over all calls that have the same one
     if unless is not _FALSE: line = f"if (!({text(unless)})) {line}"
     lines.append(line)
-  return _ncall("\n".join(lines), *args, helpers=[u.src[0].arg.code[1] for u in todo], ops=sum(u.src[0].arg.code[3] for u in todo))
+  return _ncall("\n".join(lines), *args, helpers=[u.src[0].arg.code[1] for u in todo])
 
 def _when(gate:UOp, unless:UOp, calls:UOp, acc:UOp) -> UOp:
   """a chain of calls after another one, where gate and not unless"""
@@ -507,7 +508,7 @@ class Lanes:
       rows = [_at(row.after(fill.end(*ks)), UOp.const(0, dtypes.weakint))]
     zero = _do("zero", t:=self.temp(LANES, dtypes.int32), 4)
     acc = _do("qinit", self.packed([]), after=[zero])
-    for a in rows: acc = _do("qadd", a, self.splat(1), n, by, after=[acc], ops=2*self.n*n)
+    for a in rows: acc = _do("qadd", a, self.splat(1), n, by, after=[acc])
     return t.src[0].after(_code(_do("qflush", t, after=[acc]))).index(self.lane)
 
   def clamped(self, u:UOp) -> UOp:
@@ -575,7 +576,7 @@ pm_inside = PatternMatcher([(_step(UPat.var("gate"), UPat()), lambda u,gate,**_:
   u.replace(src=(*u.src[:5], _TRUE, u.src[6])) if gate.op is not Ops.CONST else None)])
 
 def _mac(ctx:Lanes, u:UOp, helper:Helper|str, *more:UOp|int) -> UOp:
-  return _do(helper, *u.src[1:3], *more, gate=u.src[5], after=u.src[6:], ops=2*ctx.n*u.src[3].val)
+  return _do(helper, *u.src[1:3], *more, gate=u.src[5], after=u.src[6:])
 def _mac_groups(ctx:Lanes, u:UOp, a:UOp, n:int) -> UOp|None:
   if (g:=next((g for g in (ctx.n, ctx.n//2) if n % g == 0 and a.src[1].divides(g) is not None), None)) is None: return None
   return _mac(ctx, u, _qrow(g, n//g, ctx.wide)) if n//g <= 2 else _mac(ctx, u, _qrow(g, None, ctx.wide), n//g)
@@ -601,7 +602,7 @@ def _put_pool(ctx:Lanes, dst:UOp, gate:UOp, *steps:UOp) -> UOp:
   return dst
 def _put_muls(ctx:Lanes, dst:UOp, gate:UOp, add:UOp, shift:UOp, *factors:UOp) -> UOp:
   acc, muls = ctx.start(dst, ctx.packed([add]), gate), [ctx.value(x, gate) for x in factors]
-  for a, b in zip(muls[::2], muls[1::2]): acc = _do(_qtaps(1, ctx.wide), a, b, 0, gate=gate, after=[acc], ops=2*ctx.n)
+  for a, b in zip(muls[::2], muls[1::2]): acc = _do(_qtaps(1, ctx.wide), a, b, 0, gate=gate, after=[acc])
   return _do("qout"+ctx.kind, dst, shift, gate=gate, after=[*muls, acc])
 def _is_put(v:UPat) -> UPat: return UPat(Ops.CALL, src=(UPat.native("put"), UPat.var("dst"), v, UPat.var("gate")))
 pm_put = PatternMatcher([
@@ -813,7 +814,7 @@ def _dot(ctx:LayoutCtx, u:UOp) -> UOp|None:
                    dtype=p.dtype, inline=True)
       rows.append(p)
     h = _qdot(n, vlen == 8)
-    row = _ncall(f"__esp32s3_{h.name}({{0}}, {{1}})", *rows, helpers=[h], dtype=dtypes.int32, ops=2*n*vlen)
+    row = _ncall(f"__esp32s3_{h.name}({{0}}, {{1}})", *rows, helpers=[h], dtype=dtypes.int32)
     axes, calls = [r for x in u.src[1:] if (r:=rest if x is k else x).vmax > 0], 1
     # short loops are unrolled: then the padding is checked outside of the loop over the outputs
     while axes and _is_const_rng(r:=axes[-1]) and (calls:=calls*_rlen(r)) <= DOT_CALLS:
@@ -829,11 +830,19 @@ pm_dot = PatternMatcher([(_SUM, _dot)])
 def _layout_ctx(sink:UOp) -> LayoutCtx:
   return LayoutCtx({}, itertools.count(max((u.axis_id[0] for u in sink.toposort() if u.op is Ops.RANGE), default=-1) + 1))
 
-def _lower_pie(sink:UOp) -> UOp:
-  ctx = _layout_ctx(sink)
+def _estimates(sink:UOp) -> Estimates:
+  uops = sink.toposort()
+  mem, alu = [u for u in uops if u.op is Ops.INDEX], [u for u in uops if u.op in GroupOp.ALU|{Ops.REDUCE}]
+  indexing = UOp.sink(*[u.src[1] for u in mem]).toposort()
+  return Estimates(sum(_size((u.src[0] if u.op is Ops.REDUCE else u).ranges) for u in alu if u not in indexing),
+                   sum(_size(u.ranges) * u.dtype.itemsize for u in mem), sum(b.max_numel() * b.dtype.itemsize for b in dedup(u.src[0] for u in mem)))
+
+def _lower_pie(sink:UOp) -> UOp|None:
+  if sink.arg.estimates is not None: return None
   # from the outside to the inside: a value in one of these can be another one
-  sink = graph_rewrite(sink, pm_lane_store + pm_lane_value + pm_dot, ctx=ctx, bottom_up=True, name="lanes")
-  return graph_rewrite(sink, pm_forget_fits, name="no lanes")
+  ret = graph_rewrite(sink, pm_lane_store + pm_lane_value + pm_dot, ctx=_layout_ctx(sink), bottom_up=True, name="lanes")
+  # what is in the calls can not be counted afterwards
+  return graph_rewrite(ret.replace(arg=replace(sink.arg, estimates=_estimates(sink))) if ret is not sink else sink, pm_forget_fits, name="no lanes")
 
 # ***** Scheduler policy (owned by ESP32S3Renderer, zero leakage into core heuristic.py) *****
 

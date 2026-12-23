@@ -1229,11 +1229,11 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return ret if axis is None else ret.unshard(axis)
 
   @staticmethod
-  def native(code:Any, src:UOp|None=None, shape:tuple[sint, ...]|None=None, dtype:DType|None=None, fmt:bool=False, ops:int=0) -> UOp:
+  def native(code:Any, src:UOp|None=None, shape:tuple[sint, ...]|None=None, dtype:DType|None=None, fmt:bool=False) -> UOp:
     if shape is not None or dtype is not None:
       assert src is None, f"native either receives src or {dtype=} and {shape=}"
       src = UOp.param(-1, dtype or dtypes.void, shape or ())
-    return UOp(Ops.NATIVE, src=(src,) if src is not None else (), arg=NativeInfo(code, fmt, ops))
+    return UOp(Ops.NATIVE, src=(src,) if src is not None else (), arg=NativeInfo(code, fmt))
 
   def call(self, *srcs:UOp, grad_fxn:Callable|None=None,
            precompile:bool=False, precompile_backward:bool=False, inline:bool=False, hcq:HCQInfo|None=None) -> UOp:
@@ -1385,7 +1385,6 @@ class NativeInfo:
   # renderer specific
   code: Any
   fmt: bool = False
-  ops: int = 0
 
 @dataclass(frozen=True)
 class CallInfo:

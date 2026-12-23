@@ -102,8 +102,6 @@ class Estimates:
         flops += (mults * (2 if u.op is Ops.MULACC else 1)) * u.max_numel()
       elif u.op is Ops.WMMA and u not in excluded:
         flops += 2 * prod(u.arg[0]) // u.arg[2] * mults
-      elif u.op is Ops.CALL and u.body.op is Ops.NATIVE and u.body.arg.ops:
-        flops += u.body.arg.ops * mults
     return Estimates(flops, lds, sum(mem.values())).simplify()
 
 class Renderer:
