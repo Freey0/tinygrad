@@ -463,7 +463,7 @@ class Lanes(Calls):
     prods = [i*j for i in value_bounds(f0, {}) for j in value_bounds(f1, {})]
     lo, hi = [sum(int(x) for x in v) + _size(ks)*f(0, *prods) for f, v in ((min, [u.vmin for u in rest]), (max, [u.vmax for u in rest]))]
     # so many steps fit with any values, that is at least 31
-    if steps is None: steps = 0 if -(most:=self.limit(r)) <= lo and hi <= most else PIECE_MAX // max(map(abs, prods)) // LANES * LANES
+    if steps is None: steps = 0 if -(most:=self.limit(r)) <= lo and hi <= most else max(PIECE_MAX // max(map(abs, prods)) // LANES, 1) * LANES
     if steps and (self.n == 8 or not 6 <= shift <= 18 or _size(ks) > 64*steps): raise NoLanes("the sum can leave the lanes")
     def ungated(u:UOp) -> UOp:
       while u.op is Ops.WHERE and _implies(gate, u.src[0]): u = u.src[1]
@@ -628,17 +628,18 @@ class Lanes(Calls):
     inner = ks[-1] if not own and _stride(w_idx, ks[-1]) == each else None
     def steps(at:dict[UOp, UOp], pos:int, k:UOp|None=None) -> Run|None:
       """the steps of the axis k, or one step. None if a is not in memory, or not consecutive along k. Only rows can have another pad value than 0"""
-      if (la:=_load_at(a, at | self.zero)) is None or (la[1] and each != 1): return None
-      (gate, pad, p), n, by, first = la, 1 if k is None else _rlen(k), 0 if own else 1, {} if k is None else {k: k.const_like(0)}
-      wp = _at(w.src[0], w_idx.substitute(at | self.zero).substitute(first))
+      if (la:=_load_at(a, at)) is None or (la[1] and each != 1): return None
+      (gate, pad, p), n, by, first = la, 1 if k is None else _rlen(k), 0 if own else 1, self.zero if k is None else self.zero | {k: k.const_like(0)}
+      wp = _at(w.src[0], w_idx.substitute(at).substitute(first))
       if p.op is not Ops.INDEX: return Run(gate, pad, wp, wp, n, by, pos)
+      if own and (self.lane in gate.ranges or _stride(p.src[1], self.lane) != 1): return None  # its values for the lanes are no vector
       if k is not None and (k in gate.ranges or not (by:=_stride(p.src[1], k) or 0) > 0): return None
       return Run(_TRUE if inside else gate, pad, _at(p.src[0], p.src[1].substitute(first)), wp, n, by, pos)
     ret, pos = list[Run](), 0
     for vals in itertools.product(*(range(_rlen(r)) for r in (ks if inner is None else ks[:-1]))):
       at = {r: r.const_like(v) for r, v in zip(ks, vals)}
       new = [steps(at if inner is None else at | {inner: inner}, pos, inner)]
-      if new[0] is None and inner is not None and _rlen(inner) % 8 == 0:
+      if new[0] is None and inner is not None and _rlen(inner) % 8 == 0 and _rlen(inner) > 8:
         # e.g. a concat along this axis: groups of 8 come from one of the buffers
         k0 = inner.replace(src=(inner.src[0].const_like(8),))
         new = [steps(at | {inner: k0 + v}, pos + v, k0) for v in range(0, _rlen(inner), 8)]

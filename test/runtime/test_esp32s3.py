@@ -275,6 +275,22 @@ class TestESP32S3(unittest.TestCase):
         np.testing.assert_array_equal(out.numpy(), np.clip((m.astype(int) @ w) >> 3, lo, hi).sum(0), err_msg=f"clamp {lo} {hi}")
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  def test_lanes_of_a_factor(self):
+    """every lane has its own values of both factors, but only those of the weights are consecutive in memory"""
+    rng = np.random.default_rng(0)
+    for dt, shift in ((np.int8, 7), (np.int16, 14)):
+      w, by_lane, half = [rng.integers(np.iinfo(dt).min, np.iinfo(dt).max, s, dtype=dt) for s in ((8, 16), (16, 8), (2, 8, 8))]
+      with open_esp32s3(_target_dev()):
+        wt, xt, (p, q) = Tensor(w).realize(), Tensor(by_lane).realize(), [Tensor(x).realize() for x in half]
+        for name, a, want in (("far apart", xt.T, by_lane.T), ("two buffers", p.cat(q, dim=1), np.concatenate(half, 1)),
+                              ("padding", p.pad(((0, 0), (0, 8))), np.pad(half[0], ((0, 0), (0, 8)))),
+                              ("padding before", p.pad(((0, 0), (8, 0))), np.pad(half[0], ((0, 0), (8, 0))))):
+          with self.subTest(name, dt=dt.__name__):
+            out = (((a.int() * wt).sum(0) + (1 << shift-1)) >> shift).clip(np.iinfo(dt).min, np.iinfo(dt).max).cast(wt.dtype)
+            want = (((want.astype(int) * w).sum(0).astype(np.int32) + (1 << shift-1)) >> shift).clip(np.iinfo(dt).min, np.iinfo(dt).max)
+            np.testing.assert_array_equal(out.numpy(), want)
+
+  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_prelu(self):
     """every value with every factor. The half that is added for a shift of 9 is no int8 factor: that PReLU is still selected"""
     def prelu(x:Tensor, a:Tensor, shift:int, times:int) -> Tensor:
