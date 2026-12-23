@@ -55,7 +55,7 @@ def _lane_helpers(wide:bool) -> list[Helper]:
     _asm("qout", "void *o, int s", ["ee.srcmb.s8.qacc q0,%1,0", "ee.vst.128.ip q0,%0,0"], "", '"r"(o), "r"(s)', wide=wide),
     # like qtaps for any address of a, of whose vectors e bytes are used
     _asm("qtapsu", "const void *a, const void *w, int s, int n, int e", ["loopgtz %2,1f", "add %3,%0,%5", "ee.ld.128.usar.xp q0,%0,%4",
-         "ee.vld.128.ip q1,%3,0", "ee.src.q q0,q0,q1", "ee.vld.128.ip q2,%1,16", "ee.vmulas.s8.qacc q0,q2", "1:"],
+         "ee.vld.128.ip q1,%3,0", "ee.vld.128.ip q2,%1,16", "ee.src.q q0,q0,q1", "ee.vmulas.s8.qacc q0,q2", "1:"],
          '"+r"(a), "+r"(w), "+r"(n), "=&r"(t)', '"r"(s), "r"(e - 1)', wide=wide, decl="int t;\n  "),
     # n vectors of a, s bytes apart, each times the vector w
     _asm("qadd", "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,0", "ee.vld.128.xp q0,%0,%3", "loopgtz %2,1f",
@@ -75,11 +75,12 @@ def _qtaps(n:int, wide:bool) -> Helper:
 def _qrowu(n:int, wide:bool) -> Helper:
   """n values from any address of a, each times its own vector of w"""
   size, lanes = 1 + wide, SIMD_BYTES // (1 + wide)
-  lines = [f"ee.vld.128.ip q{1+i},%1,16" for i in range(min(n, 2))]
+  lines, first = list[str](), [f"ee.vld.128.ip q{1+i},%1,16" for i in range(min(n, 2))]
   for i in range(n):
     if i % lanes == 0:
       lines += [f"addi %2,%0,{min(lanes, n-i)*size-1}", f"ee.ld.128.usar.ip q0,%0,{16 if i+lanes < n else 0}", "ee.vld.128.ip q3,%2,0",
-                "ee.src.q q0,q0,q3"]
+                *first[:1], "ee.src.q q0,q0,q3", *first[1:]]
+      first = []
     ld, at = (".ld.incp", f"q{1+i%2},%1,") if i+2 < n else ("", "")
     lines.append(f"ee.vsmulas.s8.qacc{ld} {at}q{1+i%2},q0,{i%lanes}")
   return _asm("qrowu", "const void *a, const void *w", lines, '"+r"(a), "+r"(w), "=&r"(e)', "", n, wide=wide, decl="const void *e;\n  ")
@@ -91,10 +92,12 @@ def _qrow(g:int, n:int|None, wide:bool) -> Helper:
     ld = f"ee.vldbc.{8*size}.ip q0,%0,{size}"
     lines = ["ee.vld.128.ip q1,%1,16", "loopgtz %2,1f", ld, "ee.vmulas.s8.qacc.ld.ip q1,%1,16,q0,q1", "1:", ld, "ee.vmulas.s8.qacc q0,q1"]
   else:
-    ld = f"ee.vld.{'128' if g*size == 16 else 'l.64'}.ip q0,%0,{g*size}"
+    ld, w = f"ee.vld.{'128' if g*size == 16 else 'l.64'}.ip q0,%0,{g*size}", ["ee.vld.128.ip q1,%1,16", "ee.vld.128.ip q2,%1,16"]
     mac = [f"ee.vsmulas.s8.qacc.ld.incp q{1+i%2},%1,q{1+i%2},q0,{i}" for i in range(g)]
-    lines = ["ee.vld.128.ip q1,%1,16", "ee.vld.128.ip q2,%1,16", *(["loopgtz %2,1f", ld, *mac, "1:"] if n is None else [ld, *mac]*(n-1)), ld,
-             *mac[:-2], *[f"ee.vsmulas.s8.qacc q{1+i%2},q0,{i}" for i in (g-2, g-1)]]
+    # the last step can load the next values of a, so that they are not used right after the load: that would take a cycle more
+    group = [*mac[:-1], f"ee.vsmulas.s8.qacc.ld.incp q0,%0,q2,q0,{g-1}", w[1]] if g*size == 16 else [*mac, ld]
+    lines = [ld, *w, *(["loopgtz %2,1f", *group, "1:"] if n is None else group*(n-1)), *mac[:-2],
+             *[f"ee.vsmulas.s8.qacc q{1+i%2},q0,{i}" for i in (g-2, g-1)]]
   if n is not None: return _asm("qrow", "const void *a, const void *w", lines, '"+r"(a), "+r"(w)', "", g, n, wide=wide)
   return _asm("qrow", "const void *a, const void *w, int n", lines, '"+r"(a), "+r"(w)', '"r"(n - 1)', g, wide=wide)
 
