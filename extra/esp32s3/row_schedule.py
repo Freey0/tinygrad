@@ -10,7 +10,6 @@ import numpy as np
 from tinygrad.device import Buffer
 from tinygrad.helpers import dedup, prod
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.renderer.esp32s3 import index_terms
 from tinygrad.renderer.esp32s3_model import evaluate
 from tinygrad.uop.ops import Ops, UOp, graph_rewrite
 from tinygrad.uop.symbolic import sym
@@ -28,8 +27,10 @@ START = 1.5          # the start of a kernel for one row
 START_BIAS = 0.025   # and for every value of a bias, they are packed at the start
 START_TABLE = 1.2    # and for a table of 256 bytes, which becomes one of words
 
-def _sum(terms:list[tuple[UOp, int]]) -> UOp:
-  return graph_rewrite(UOp.const(0, dtypes.weakint).usum(*[u*by for u, by in terms]) if terms else UOp.const(0, dtypes.weakint), sym)
+def _terms(idx:UOp) -> list[tuple[UOp, int]]:
+  """an index as a sum of values that are multiplied by constants"""
+  return [(u, int(by)) for u, by in (x.pop_const(Ops.MUL) for x in idx.split_uop(Ops.ADD))]
+def _sum(terms:list[tuple[UOp, int]]) -> UOp: return graph_rewrite(UOp.const(0, dtypes.weakint).usum(*[u*by for u, by in terms]), sym)
 
 @dataclass(frozen=True)
 class Rows:
@@ -48,7 +49,7 @@ def _rows(index:UOp, y:UOp, size:int) -> Rows|None:
   axes = list(dict.fromkeys([y, *idx.ranges, *valid.ranges]))
   if not all(r.op is Ops.RANGE and r.src[0].op is Ops.CONST for r in axes): return None
   # an axis like the channels, that is only multiplied and added, needs only its first and last step
-  other = {r for u, _ in index_terms(idx) if u.op is not Ops.RANGE for r in u.ranges} | set(valid.ranges) | {y}
+  other = {r for u, _ in _terms(idx) if u.op is not Ops.RANGE for r in u.ranges} | set(valid.ranges) | {y}
   steps = [np.arange(int(r.vmax)+1) if r in other else np.array([0, int(r.vmax)]) for r in axes]
   if prod(len(s) for s in steps) > 1 << 23: return None
   at = {r: s.reshape([-1 if i == j else 1 for j in range(len(axes))]) for i, (r, s) in enumerate(zip(axes, steps))}
@@ -59,8 +60,8 @@ def _rows(index:UOp, y:UOp, size:int) -> Rows|None:
   # an index of a padded input is (x + total - pad) % total: without the modulo where it is valid
   plain = idx.substitute({m: m.src[0] - (m.src[0].vmax // m.src[1].val)*m.src[1].val for m in idx.toposort()
                           if m.op is Ops.MOD and m.src[1].op is Ops.CONST and total % m.src[1].val == 0 and y in m.ranges})
-  parts = index_terms(plain)
-  const, parts = sum(by for u, by in parts if u.op is Ops.CONST), [(u, by) for u, by in parts if u.op is not Ops.CONST]
+  rest, const = graph_rewrite(plain, sym).pop_const()
+  parts = _terms(rest)
   one, crow = UOp.const(1, dtypes.weakint), (const + size//2) // size
   row = _sum([(u, by//size) for u, by in parts if by % size == 0] + [(one, crow)])
   col = _sum([(u, by) for u, by in parts if by % size != 0] + [(one, const - crow*size)])
@@ -100,7 +101,7 @@ def _by_rows(c:UOp, sizes:dict[Key, int], written:set[Key]) -> RowKernel|None:
   if st.src[0].op is not Ops.INDEX or st.src[0].src[0].op is not Ops.PARAM: return None
   if not all(r.op is Ops.RANGE and r.src[0].op is Ops.CONST for r in end.src[1:]): return None
   if not all(a.op is Ops.PARAM or (a.op is Ops.BUFFER and a.buffer is _base(a)) for a in c.src[1:]): return None
-  steps = {u: by for u, by in index_terms(st.src[0].src[1].get_idx()) if u.op is Ops.RANGE}
+  steps = {u: by for u, by in _terms(st.src[0].src[1].get_idx()) if u.op is Ops.RANGE}
   if not steps or min(steps.values()) < 1 or set(steps) != set(end.src[1:]): return None
   top, by = max(steps.items(), key=lambda x: x[1])
   indexes = [u for u in end.src[0].src[1].toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM]
@@ -116,7 +117,7 @@ def _by_rows(c:UOp, sizes:dict[Key, int], written:set[Key]) -> RowKernel|None:
   ways = [1]
   for u in loads:
     if (size:=sizes.get(_key(c.src[1+_slot(u)]))) is not None:
-      ways += [size//k for t, k in index_terms(u.src[1].get_idx()) if t is top and size % k == 0 and (int(top.vmax)+1) % (size//k) == 0]
+      ways += [size//k for t, k in _terms(u.src[1].get_idx()) if t is top and size % k == 0 and (int(top.vmax)+1) % (size//k) == 0]
   best: RowKernel|None = None
   free = max(r.arg[1] for r in end.toposort() if r.op is Ops.RANGE) + 1
   for n in dedup(ways):

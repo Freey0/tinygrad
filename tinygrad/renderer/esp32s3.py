@@ -314,20 +314,10 @@ def _once(ctx:LayoutCtx, key:tuple, shape:tuple[int, ...], dt:DType, value:Calla
 def _splat(ctx:LayoutCtx, dt:DType, val:int, n:int) -> UOp:
   return _at(_once(ctx, ("splat", dt, val, n), (n,), dt, lambda i: UOp.const(val, dt)), UOp.const(0, dtypes.weakint))
 
-def index_terms(u:UOp, by:int=1) -> list[tuple[UOp, int]]:
-  """u*by as a sum of terms that are multiplied by constants"""
-  if u.op is Ops.ADD: return [t for s in u.src for t in index_terms(s, by)]
-  if u.op is Ops.MUL and u.src[1].op is Ops.CONST: return index_terms(u.src[0], by*int(u.src[1].val))
-  if u.op is Ops.CONST and not u.is_invalid: return [(u.const_like(1), by*int(u.val))]
-  return [(u, by)]
 def index_step(idx:UOp, r:UOp) -> int|None:
   """how far an index goes with every step of an axis, None if it is not linear in it"""
-  terms = [(u, by) for u, by in index_terms(idx) if r in u.ranges]
-  return sum(by for _, by in terms) if all(u is r for u, _ in terms) else None
-
-def _split_index(idx:UOp) -> tuple[UOp|None, int]:
-  root, off = (None, idx.val) if idx.op is Ops.CONST else idx.pop_const()
-  return root, int(off)
+  terms = [u.pop_const(Ops.MUL) for u in idx.split_uop(Ops.ADD) if r in u.ranges]
+  return sum(int(by) for _, by in terms) if all(u is r for u, _ in terms) else None
 
 def _flat_index(rngs:Sequence[UOp]) -> UOp:
   acc = UOp.const(0, dtypes.weakint)
@@ -369,8 +359,7 @@ class NoLanes(Exception): pass
 
 def _distance(p:UOp, q:UOp) -> int|None:
   """from one pointer to another one, None if that is not constant"""
-  (root, off), (q_root, q_off) = _split_index(p.src[1]), _split_index(q.src[1])
-  return q_off - off if p.src[0] is q.src[0] and root is q_root else None
+  return d if p.src[0] is q.src[0] and isinstance(d:=(q.src[1] - p.src[1]).ssimplify(), int) else None
 def _and(a:UOp, b:UOp) -> UOp: return graph_rewrite(a & b, sym)
 def _simplify(x:UOp, at:dict[UOp, UOp]) -> UOp:
   x = graph_rewrite(x.substitute(at), sym)
