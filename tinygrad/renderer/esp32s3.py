@@ -216,9 +216,13 @@ _HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
   _asm("vlutx", "void *o, const void *t, const void *a", ["ee.vld.128.ip q0,%2,0", *[f"ee.ldxq.32 q{2+i//4},q0,%1,{i%4},{i}" for i in range(8)],
     "ee.vunzip.16 q2,q3", "ee.vunzip.8 q2,q3", "ee.zero.q q1", "ee.vcmp.lt.s8 q3,q2,q1", "ee.vzip.8 q2,q3", "ee.vst.128.ip q2,%0,0"],
     "", '"r"(o), "r"(t), "r"(a)'),
-  # int16 values from a table that has one for every (a + add) >> shift, 8 int8 or uint8 values as int16, and n int16 values as bytes
-  _helper("vlut", "void *o, const void *t, const void *a, int add, int shift",
-    "for (int i = 0; i < 8; i++) ((short*)o)[i] = ((const short*)t)[(((const short*)a)[i] + add) >> shift];", wide=True),
+  # int16 values from a table that has one for every ((a >> s) + b) >> 1. It is loaded in pairs, the last bit of the index selects one of them
+  _asm("vlut", "void *o, const void *t, const void *a, const void *b, const void *one, int s", ["ee.vld.128.ip q0,%2,0", "ee.vld.128.ip q1,%4,0",
+    "ee.vld.128.ip q2,%3,0", "ssr %5", "ee.vmul.s16 q0,q0,q1", "ee.vadds.s16 q5,q1,q1", "ee.vadds.s16 q0,q0,q2", "ssai 2", "ee.vmul.s16 q4,q0,q1",
+    "ee.andq q0,q0,q5", "ee.vcmp.eq.s16 q0,q0,q5", *[f"ee.ldxq.32 q{2+i//4},q4,%1,{i%4},{i}" for i in range(8)], "ee.vunzip.16 q2,q3",
+    "ee.xorq q3,q3,q2", "ee.andq q3,q3,q0", "ee.xorq q2,q2,q3", "ee.vst.128.ip q2,%0,0"],
+    "", '"r"(o), "r"(t), "r"(a), "r"(b), "r"(one), "r"(s)', wide=True),
+  # 8 int8 or uint8 values as int16, and n int16 values as bytes
   *[_helper(name, "void *o, const void *a",
     'if (((unsigned)a & 7) == 0)\n'
     f'    __asm__ volatile("ee.vld.l.64.ip q0,%1,0\\n{high}\\nee.vzip.8 q0,q1\\nee.vst.128.ip q0,%0,0"\n'
@@ -740,7 +744,8 @@ def _vec_table(ctx:Lanes, buf:UOp, x:UOp) -> UOp|None:
     if x.op is not Ops.SHR and (c & (c-1) or value_bounds(x.src[0])[0] < 0): return None
     x, shift = x.src[0], c if x.op is Ops.SHR else c.bit_length() - 1
   if x.op is Ops.ADD and (c:=_cval(x.src[1])) is not None: x, add = x.src[0], c
-  return _sel("vlut16", _at(buf, UOp.const(0, dtypes.weakint)), _vec(x), add, shift) if ctx.fits(x) else None
+  if shift == 0 or add % (half:=1 << (shift-1)) != 0 or buf.max_numel() > 1 << 14 or not ctx.fits(x): return None
+  return _sel("vlut16", _at(buf, UOp.const(0, dtypes.weakint)), _vec(x), _sel("splat", add // half), _sel("splat", 1), shift-1)
 
 def _vec_minmax(ctx:Lanes, op:str, a:UOp, b:UOp) -> UOp:
   if _cval(a) is not None: a, b = b, a

@@ -284,6 +284,12 @@ class TestESP32S3(unittest.TestCase):
       xt, at, bt, tt = [Tensor(v).realize() for v in (x, a, b, table)]
       np.testing.assert_array_equal((xt.bitcast(dtypes.uint8) < 100).where(at, bt).numpy(), np.where(x.view(np.uint8) < 100, a, b))
       np.testing.assert_array_equal(tt[xt.bitcast(dtypes.uint8)].numpy(), table[x.view(np.uint8)])
+      # a table for every 32 int16 values, from the smallest to the largest one
+      wide, steps = np.linspace(-32768, 32767, 64).astype(np.int16), rng.integers(-32768, 32768, (2049,), dtype=np.int16)
+      out = Tensor(steps).realize()[(Tensor(wide).realize().int() + 32784) >> 5]
+      np.testing.assert_array_equal(out.numpy(), steps[(wide.astype(int) + 32784) >> 5])
+      with Context(DEV="NULL:ESP32S3"):
+        self.assertIn(" __esp32s3_vlut16((", self._render(E(2049, dt=dtypes.int16)[(E(64, dt=dtypes.int16).int() + 32784) >> 5]))
       # an int8 table in a kernel with int16 vectors, and uint8 values that are numbers there
       ut, small = xt.bitcast(dtypes.uint8).contiguous().realize(), rng.integers(-128, 128, (256,), dtype=np.int8)
       out = xt.int().lshift(8).cast(dtypes.int16).cat(Tensor(small).realize()[ut].int().lshift(8).cast(dtypes.int16), (ut < 200).where(at, bt), dim=1)
@@ -808,7 +814,7 @@ class TestESP32S3(unittest.TestCase):
             src_aot = (f'{src_txt.replace(inc, info["header"].read_text())}\n'
                        f'__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) '
                        f'{{ (void)gidx0; {name}_forward((const void*)(unsigned int)a[0], (void*)(unsigned int)a[1]); }}\n')
-            if is_mock: src_aot = src_aot.replace(_HELPERS["vlut"].code, qemu_code(_HELPERS["vlut"]))  # a bug of QEMU
+            for h in (_HELPERS["vlut"], _HELPERS["vlut16"]) if is_mock else (): src_aot = src_aot.replace(h.code, qemu_code(h))  # a bug of QEMU
             elf = ESP32S3Compiler().compile(src_aot)
             _, data_sz = _elf32_sizes(elf)
             with open_esp32s3(target_dev):
