@@ -791,7 +791,7 @@ class TestESP32S3(unittest.TestCase):
           if name == "esp_first": self.assertEqual(len(re.findall(r"^ +__esp32s3_qout16", src_txt, re.M)), 2)
           if name == "esp_attn":
             self.assertEqual(len(re.findall(r"^ +__esp32s3_vdup\(", src_txt, re.M)), 1)
-            self.assertGreater(src_txt.count("static int __turn;"), 1)
+            self.assertGreater(src_txt.count("static int __turn[2];"), 1)
           if name == "esp_table": self.assertIn("ee.ldxq.32", src_txt)  # 16 values of a table without a scalar register
           self.assertIn("static __attribute__((noinline)) void ", src_txt)
           self.assertNotIn("xTaskCreatePinnedToCore(", src_txt)

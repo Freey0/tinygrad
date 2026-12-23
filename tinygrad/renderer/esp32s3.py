@@ -963,7 +963,7 @@ class ESP32S3Renderer(ClangRenderer):
   code_for_op = {**{k: v for k, v in ClangRenderer.code_for_op.items() if k is not Ops.SQRT}, Ops.TRUNC: lambda x,dtype:
     f"({{ float _x = {x}; __builtin_fabsf(_x) < 8388608.0f ? __builtin_copysignf((float)(int)_x, _x) : _x; }})"}
   string_rewrite = PatternMatcher([(UPat(Ops.RANGE, name="x"), lambda ctx,x: None if x not in ctx.turns else
-    f"for (int {ctx[x]}_by = (__turn ^= 1) ? 1 : -1, {ctx[x]} = {ctx[x]}_by > 0 ? 0 : {_rlen(x)-1}; (unsigned){ctx[x]} < {_rlen(x)}; "
+    f"for (int {ctx[x]}_by = (__turn[{ctx.core}] ^= 1) ? 1 : -1, {ctx[x]} = {ctx[x]}_by > 0 ? 0 : {_rlen(x)-1}; (unsigned){ctx[x]} < {_rlen(x)}; "
     f"{ctx[x]} += {ctx[x]}_by) {{"),
     (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="f"),), allow_any_len=True, name="x"), lambda ctx,x,f:
      f.arg.code[0].format(*[ctx[y] for y in x.src[1:]]) if isinstance(f.arg.code, tuple) else None)]) + TCCRenderer.string_rewrite
@@ -1002,15 +1002,14 @@ class ESP32S3Renderer(ClangRenderer):
     return super().render_buffer(x)[:-1] + " __attribute__((aligned(16)));"
 
   def _render(self, uops:list[UOp]):
-    self.turns = _turns(uops)
+    self.turns, self.core = _turns(uops), "__gidx0" if any(u.op is Ops.SPECIAL for u in uops) else "0"
     return super()._render(uops)
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
     hdr = [*(prefix or []), *(h.code for h in called_helpers(uops))]
-    # all kernels of a model have one variable, but not if they run on two cores
-    if self.turns and self.target.get("aot", 0) and self.global_max[0] == 1: hdr.append("static int __turn;")
-    elif self.turns: kernel = ["  int __turn = 0;", *kernel]
-    self.extra_args = ["int __gidx0"] if any(u.op is Ops.SPECIAL for u in uops) else []
+    # the direction of the last loop of each core, all kernels of a model have the same variable
+    if self.turns: hdr.append("static int __turn[2];")
+    self.extra_args = ["int __gidx0"] if self.core == "__gidx0" else []
     return super().render_kernel(function_name, kernel, bufs, uops, hdr or None)
 
   def _render_entry(self, function_name:str, bufs:list[tuple[str, tuple[UOp, bool]]]) -> str:
