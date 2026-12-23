@@ -4,7 +4,7 @@ from typing import Callable, Iterable, Iterator, NamedTuple, Sequence
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.helpers import Target, getenv, partition, prod, round_up, unwrap
+from tinygrad.helpers import Target, dedup, getenv, partition, prod, round_up, unwrap
 from tinygrad.renderer import Compiler, Renderer
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, pm_narrow_uint
 from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, UOp, UPat, graph_rewrite
@@ -850,60 +850,46 @@ def lane_count(x:UOp) -> int:
   """int8 values are calculated 16 at a time. With an int16 value anywhere, also as the output, all are int16"""
   return 8 if any(u.op is Ops.INDEX and u.dtype == dtypes.int16 for u in x.toposort()) else LANES
 
+def _lanes(ctx:LayoutCtx, rngs:Iterable[UOp]) -> Lanes|None:
+  """one of the axes has the steps for a vector. The calls are not expanded: all other axes have to be loops"""
+  steps, loops = partition(rngs, lambda r: _is_const_rng(r) and r.axis_type is AxisType.UPCAST)
+  return Lanes(ctx, steps[0], loops) if len(steps) == 1 and _rlen(steps[0]) in (LANES // 2, LANES) else None
+
 def _lane_store(ctx:LayoutCtx, end:UOp, o:UOp, x:UOp) -> UOp|None:
   """a whole kernel: 16 steps of the axis that is consecutive in the output, or 8 if it calculates with int16"""
   x, idx, valid = graph_rewrite(x, sym), o.src[1].get_idx(), graph_rewrite(o.src[1].get_valid(), sym)
-  for lane in _const_rngs(AxisType.UPCAST, end.src[1:]):
-    if _rlen(lane) != lane_count(end) or _stride(idx, lane) != 1: continue
-    # the calls are not expanded: the other axes have to be loops
-    if _const_rngs(AxisType.UPCAST, loops:=[r for r in end.src[1:] if r is not lane]): continue
-    # an axis that is no multiple of 16 was padded, its last vector is only valid in part
-    part, rest = partition(valid.split_uop(Ops.AND), lambda g: lane in g.ranges)
-    count, value, at = None, x, {lane: lane.const_like(0)}
-    if part:
-      if len(part) != 1 or part[0].op is not Ops.CMPLT or _stride(part[0].src[0], lane) != 1 or lane in part[0].src[1].ranges: continue
-      count = graph_rewrite((part[0].src[1] - part[0].src[0].substitute(at)).cast(dtypes.int32).minimum(_rlen(lane)), sym)
-      value = graph_rewrite(x.substitute({part[0]: _TRUE}), sym)
-    if o.dtype == dtypes.uint8 and value.op is Ops.BITCAST: value = value.src[0]  # only the bits are stored
-    lanes, gate = Lanes(ctx, lane, loops, count), graph_rewrite(_TRUE.uand(*rest), sym)
-    dst = _at(o.src[0], graph_rewrite(idx.substitute(at), sym))
-    try:
-      if count is None and dst.src[1].divides(lanes.n) is not None and o.dtype.itemsize == lanes.dt.itemsize: lanes.into(value, dst, gate)
-      else:
-        lanes.into(value, t:=lanes.temp(), gate)
-        if o.dtype.itemsize == lanes.dt.itemsize: lanes.call("__esp32s3_vput({1}, {2}, {3});", dst, t, lanes.used(o.dtype.itemsize), gate=gate)
-        else: lanes.call("__esp32s3_vnarrow({1}, {2}, {3});", dst, t, lanes.used(), gate=gate)
-    except NoLanes: continue
-    if len(lanes.last): return lanes.last[0].end(*loops)
-  return None
+  if (lanes:=_lanes(ctx, end.src[1:])) is None or lanes.n != lane_count(end) or _stride(idx, lane:=lanes.lane) != 1: return None
+  # an axis that is no multiple of 16 was padded, its last vector is only valid in part
+  part, rest = partition(valid.split_uop(Ops.AND), lambda g: lane in g.ranges)
+  if part:
+    if len(part) != 1 or part[0].op is not Ops.CMPLT or _stride(part[0].src[0], lane) != 1 or lane in part[0].src[1].ranges: return None
+    lanes.count = graph_rewrite((part[0].src[1] - part[0].src[0].substitute(lanes.zero)).cast(dtypes.int32).minimum(lanes.n), sym)
+    x = graph_rewrite(x.substitute({part[0]: _TRUE}), sym)
+  if o.dtype == dtypes.uint8 and x.op is Ops.BITCAST: x = x.src[0]  # only the bits are stored
+  gate, dst, same = graph_rewrite(_TRUE.uand(*rest), sym), _at(o.src[0], idx.substitute(lanes.zero)), o.dtype.itemsize == lanes.dt.itemsize
+  whole = lanes.count is None and same and dst.src[1].divides(lanes.n) is not None
+  try: lanes.into(x, t:=dst if whole else lanes.temp(), gate)
+  except NoLanes: return None
+  if not whole: lanes.call(f"__esp32s3_{'vput' if same else 'vnarrow'}({{1}}, {{2}}, {{3}});", dst, t, lanes.used(o.dtype.itemsize), gate=gate)
+  return lanes.last[0].end(*lanes.loops) if lanes.last else None
 
-def _lane_requant(ctx:LayoutCtx, x:UOp, y:UOp, lo:UOp, hi:UOp) -> UOp|None:
-  """a clamped sum in any other kernel"""
-  if y.op is not Ops.SHR or (lo.val, hi.val) not in ((-128, 127), (-32768, 32767)): return None
-  for lane in _const_rngs(AxisType.UPCAST, y.ranges):
-    if _rlen(lane) not in (LANES // 2, LANES): continue
-    if _const_rngs(AxisType.UPCAST, loops:=[r for r in y.ranges if r is not lane]): continue
-    if not (lanes:=Lanes(ctx, lane, loops)).fits(x): continue  # a vector saturates to its own type
-    try: lanes.into(x, t:=lanes.temp())
-    except NoLanes: continue
-    return t.src[0].after(*lanes.last).index(lane).cast(x.dtype)
-  return None
+def _lane_value(ctx:LayoutCtx, u:UOp) -> UOp|None:
+  """a clamped sum, or a sum of int8 values like for a mean, in any other kernel"""
+  if (lanes:=_lanes(ctx, u.ranges)) is None: return None
+  try:
+    if u.op is Ops.REDUCE: t = lanes.total(u)
+    elif lanes.fits(u): lanes.into(u, t:=lanes.temp())
+    else: return None  # a vector saturates to its own type
+  except NoLanes: return None
+  return t.src[0].after(*lanes.last).index(lanes.lane).cast(u.dtype)
 
-def _lane_total(ctx:LayoutCtx, r:UOp) -> UOp|None:
-  """a sum of int8 values in any other kernel, for example for a mean"""
-  for lane in _const_rngs(AxisType.UPCAST, r.ranges):
-    if _const_rngs(AxisType.UPCAST, loops:=[x for x in r.ranges if x is not lane]): continue
-    try: t = (lanes:=Lanes(ctx, lane, loops)).total(r)
-    except NoLanes: continue
-    return t.src[0].after(*lanes.last).index(lane)
-  return None
-
-pm_lane_store = PatternMatcher([
-  (UPat(Ops.END, src=(UPat(Ops.STORE, src=(UPat(Ops.INDEX, (dtypes.int8, dtypes.uint8, dtypes.int16), name="o"), UPat.var("x"))),),
-        allow_any_len=True, name="end"), _lane_store)])
-_SAT = UPat.var("y", (dtypes.int32, dtypes.int64)).maximum(UPat.cvar("lo"))
-pm_lane_total = PatternMatcher([(UPat(Ops.REDUCE, dtypes.int32, arg=(Ops.ADD, 0), name="r"), _lane_total)])
-pm_lane_requant = PatternMatcher([((UPat.cvar("hi") < _SAT).where(UPat.cvar("hi"), _SAT).named("x"), _lane_requant)])
+_STORE = UPat(Ops.END, src=(UPat(Ops.STORE, src=(UPat(Ops.INDEX, (dtypes.int8, dtypes.uint8, dtypes.int16), name="o"), UPat.var("x"))),),
+              allow_any_len=True, name="end")
+_SAT = UPat(Ops.SHR, (dtypes.int32, dtypes.int64)).maximum(UPat.cvar())
+pm_lane_store = PatternMatcher([(_STORE, _lane_store)])
+pm_lane_value = PatternMatcher([
+  (UPat(Ops.REDUCE, dtypes.int32, arg=(Ops.ADD, 0), name="u"), _lane_value),
+  ((UPat.cvar("hi") < _SAT).where(UPat.cvar("hi"), _SAT).named("u"), lambda ctx,u,hi: _lane_value(ctx, u))])
 
 def _layout_ctx(sink:UOp) -> LayoutCtx:
   uops = sink.toposort()
@@ -913,8 +899,7 @@ def _layout_ctx(sink:UOp) -> LayoutCtx:
 def _lower_pie(sink:UOp) -> UOp:
   ctx = _layout_ctx(sink)
   # from the outside to the inside: a value in one of these can be another one
-  for name, pm in (("lanes", pm_lane_store), ("total lanes", pm_lane_total), ("requant lanes", pm_lane_requant)):
-    sink = graph_rewrite(sink, pm, ctx=ctx, name=name)
+  sink = graph_rewrite(sink, pm_lane_store + pm_lane_value, ctx=ctx, bottom_up=True, name="lanes")
   sink = graph_rewrite(sink, pm_forget_fits, name="no lanes")
   return graph_rewrite(graph_rewrite(sink, pm_layout, ctx=ctx, name="pie layout", walk=True), pm_pie, name="lower pie")
 
@@ -1018,32 +1003,22 @@ def _opt_short_rows(ctx, r:UOp, a:UOp, b:UOp):
   return tk if pm_plan.rewrite(tk.reduceops[r_idx]) is not None else None
 
 def _opt_lanes(k):
-  """16 steps of an output axis at a time, or 8 with int16 values"""
-  n = lane_count(k.ast)
-  def split(lane:UOp):
+  """16 steps of an axis at a time, or 8 with int16 values: for a kernel that is one store, or for a sum in it"""
+  n, uops = lane_count(k.ast), k.ast.toposort()
+  def stride(k, r:UOp) -> int: return abs(_stride(k.ast.src[0].src[0].src[0].src[1].get_idx(), r) or 0)
+  axes = [(pm_lane_store, r) for r in _const_rngs(AxisType.WEAK, k.ast.src[0].src[1:]) if stride(k, r) == 1 and _rlen(r) > n // 4] \
+    if len(k.ast.src) == 1 and _STORE.match(k.ast.src[0], {}) else []
+  axes += [(pm_lane_value, r) for op in (Ops.REDUCE, Ops.WHERE) for u in uops if u.op is op and u.dtype in (dtypes.int32, dtypes.int64)
+           for r in reversed(_const_rngs(AxisType.WEAK, u.ranges)) if _rlen(r) % n == 0]
+  for pm, lane in dedup(axes):
     tk, i = k.copy(), k.rngs.index(lane)
     if _rlen(lane) % n != 0: tk.apply_opt(Opt(OptOps.PADTO, i, n))
     tk.apply_opt(Opt(OptOps.SPLIT, i, (n, AxisType.UPCAST)))
-    return tk
-  if len(k.ast.src) == 1 and (end:=k.ast.src[0]).op is Ops.END and end.src[0].op is Ops.STORE and end.src[0].src[0].op is Ops.INDEX:
-    def stride(st:UOp, r:UOp) -> int: return abs(_stride(st.src[0].src[1].get_idx(), r) or 0)
-    for lane in _const_rngs(AxisType.WEAK, end.src[1:]):
-      if stride(end.src[0], lane) != 1 or _rlen(lane) <= n // 4: continue
-      if pm_lane_store.rewrite((tk:=split(lane)).ast.src[0], ctx=_layout_ctx(tk.ast)) is None: continue
-      # the output is written consecutively
-      order = sorted(axes:=tk.upcastable_dims(), key=lambda i: -stride(tk.ast.src[0].src[0], tk.rngs[i]))
-      for i, x in enumerate(axes):
-        if (y:=order[i]) != x:
-          tk.apply_opt(Opt(OptOps.SWAP, x, y))
-          order = [x if z == y else y if z == x else z for z in order]
-      return _tile_dcache(tk)
-  for pm, op in ((pm_lane_total, Ops.REDUCE), (pm_lane_requant, Ops.WHERE)):
-    for u in k.ast.toposort():
-      if u.op is not op or u.dtype not in (dtypes.int32, dtypes.int64): continue
-      for lane in reversed(_const_rngs(AxisType.WEAK, u.ranges)):
-        if _rlen(lane) % n != 0: continue
-        tk = split(lane)
-        if any(pm.rewrite(x, ctx=_layout_ctx(tk.ast)) is not None for x in tk.ast.toposort()): return _tile_dcache(tk)
+    if all(pm.rewrite(x, ctx=_layout_ctx(tk.ast)) is None for x in tk.ast.toposort()): continue
+    if pm is pm_lane_store:  # the output is written consecutively
+      for i, x in enumerate(loops:=tk.upcastable_dims()):
+        if (y:=max(loops[i:], key=lambda j: stride(tk, tk.rngs[j]))) != x: tk.apply_opt(Opt(OptOps.SWAP, x, y))
+    return _tile_dcache(tk)
   return None
 
 # the first rule that finds a PIE plan for a dot product schedules the kernel
