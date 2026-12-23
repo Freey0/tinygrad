@@ -127,6 +127,7 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | int16 sums also in kernels that do other work with the result (tables, floats, an output that is not consecutive for its channels): doanet 299.9 (358.6), yolo26n 2055.8 (2336.6) and 3396.6 (3777.2) | **3.9** | **82.7** | **94.8** | **769.6** | 23 |
 | fix: the step before made yolo11n 640 slower (5086.8), a table was taken for weights. It is 3140.0 (3890.4) now, the C of the other models is the same | **3.9** | **82.7** | **94.8** | **769.6** | 23 |
 | a padded window that is completely inside is read without gates, one call per row | **3.9** | **77.0** | **90.9** | **747.4** | 23 |
+| sums of int8 vectors use the vector lanes (global average pools): gesture 49.8 (65.2), imagenet 412.8 (426.0) | **3.9** | **73.6** | **90.9** | **747.4** | 23 |
 
 ## tinygrad after these steps, one core, BEAM=0 (2026-12-23)
 
@@ -136,8 +137,8 @@ The fastest of 5 runs after the first, of 2 for the models that a later step cha
 |---|---|---|---|---|---|
 | human_face_detect_msr_s8_v1 | 30.9 | 16.1 | 0.52x | 0.24 / 0.28 | same |
 | human_face_detect_mnp_s8_v1 | 5.2 | 3.9 | 0.75x | 0.17 / 0.20 | same |
-| person_reid_feat_osn_s8_v1 | 94.7 | 77.0 | 0.81x | 0.45 / 0.47 | same |
-| pedestrian_detect_pico_s8_v1 | 107.6 | 93.3 | 0.87x | 0.93 / 0.97 | same |
+| person_reid_feat_osn_s8_v1 | 94.7 | 73.6 | 0.78x | 0.45 / 0.47 | same |
+| pedestrian_detect_pico_s8_v1 | 107.6 | 92.6 | 0.86x | 0.93 / 0.97 | same |
 | espdet_pico_224_224_face | 123.8 | 98.4 | 0.79x | 0.74 / 0.84 | same |
 | espdet_pico_416_416_face | 415.5 | 320.5 | 0.77x | 1.62 / 1.98 | same |
 | espdet_pico_224_224_cat | 115.0 | 90.9 | 0.79x | 0.76 / 0.87 | same |
@@ -145,10 +146,10 @@ The fastest of 5 runs after the first, of 2 for the models that a later step cha
 | espdet_pico_224_224_dog | 115.7 | 91.1 | 0.79x | 0.76 / 0.87 | same |
 | espdet_pico_416_416_dog | 415.9 | 318.5 | 0.77x | 1.62 / 1.98 | same |
 | espdet_pico_224_224_hand | 114.7 | 91.3 | 0.80x | 0.76 / 0.87 | same |
-| mobilenetv2_0_5_128_128_gesture | 65.2 | 51.4 | 0.79x | 1.02 / 1.06 | same |
+| mobilenetv2_0_5_128_128_gesture | 65.2 | 49.8 | 0.76x | 1.02 / 1.06 | same |
 | human_face_feat_mfn_s8_v1 | 246.1 | 231.7 | 0.94x | 2.10 / 1.90 | same |
 | human_face_feat_mbf_s8_v1 | 457.8 | 415.5 | 0.91x | 4.31 / 4.31 | same |
-| imagenet_cls_mobilenetv2_s8_v1 | 426.0 | 414.6 | 0.97x | 5.27 / 5.25 | same |
+| imagenet_cls_mobilenetv2_s8_v1 | 426.0 | 412.8 | 0.97x | 5.27 / 5.25 | same |
 | coco_detect_yolo11n_320_s8_v1 | 951.2 | 747.4 | 0.79x | 1.10 / 1.33 | same |
 | coco_detect_yolo11n_s8_v1 | 3890.4 | 3052.1 | 0.78x | 4.37 / 5.31 | same |
 | coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 3573.9 | 0.82x | 4.18 / 5.07 | same |

@@ -127,6 +127,7 @@ _VECTOR_OPS: dict[str, tuple[int, list[str]]] = {
   "vcopy": (1, []), **{x: (2, [f"ee.{x}.s8 q0,q0,q1"]) for x in ("vmax", "vmin")},
   "vsel": (4, ["ee.vcmp.lt.s8 q0,q0,q1", "ee.andq q2,q2,q0", "ee.notq q0,q0", "ee.andq q0,q0,q3", "ee.orq q0,q0,q2"])}  # a < b ? c : d
 
+_QACC_OPS = ("qinit", "qout", "qtaps", "qtapsu", "qadd", "qrow", "qcol")
 def _pie_lanes(kind:str, args:list[str]) -> str:
   """QACC has 16 sums of 20 bits, one for each lane of an int8 vector, or 8 of 40 bits for int16: these helpers end with 16"""
   s16 = "16" if (wide:=kind.endswith("16")) else ""
@@ -161,6 +162,9 @@ def _pie_lanes(kind:str, args:list[str]) -> str:
       if i + 2 < n: lines += [f"ee.vmulas.s8.qacc.ld.xp q{i%2},%0,%2,q{i%2},q{2+i%2}", f"ee.vld.128.ip q{2+i%2},%1,16"]
       else: lines.append(f"ee.vmulas.s8.qacc q{i%2},q{2+i%2}")
     return asm(f"qtaps{s16}_{n}", "const void *a, const void *w, int s", lines, '"+r"(a), "+r"(w)', '"r"(s)')
+  if kind == "qadd":  # n vectors of a, s bytes apart, each times the vector w
+    return asm(kind+s16, "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,0", "ee.vld.128.xp q0,%0,%3", "loopgtz %2,1f",
+               "ee.vmulas.s8.qacc.ld.xp q0,%0,%3,q0,q1", "1:", "ee.vmulas.s8.qacc q0,q1"], '"+r"(a), "+r"(w)', '"r"(n - 1), "r"(s)')
   if kind == "qcol":  # n values of a, s bytes apart, each times its own vector of w
     ld = f"ee.vldbc.{8*size}.xp q0,%0,%3"
     return asm(kind+s16, "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,16", "loopgtz %2,1f", ld,
@@ -695,6 +699,28 @@ class Lanes:
       if total is not None and (i == len(runs)-1 or runs[i+1].pos // steps != x.pos // steps):
         self.call("__esp32s3_qflush({1});", total, gate=gate, unless=unless)
 
+  def total(self, r:UOp) -> UOp:
+    """a pointer to 16 int32 sums of int8 values"""
+    ks, x, loops = list(r.src[1:]), self.strip(r.src[0]), self.loops
+    if self.n != LANES or not self.fits(x) or not all(map(_is_const_rng, ks)): raise NoLanes("not a sum of int8")
+    if (n:=_size(ks))*max(map(abs, value_bounds(x, {}))) > self.most: raise NoLanes("the sum can leave the lanes")
+    if x.op is Ops.INDEX and x.src[1].get_valid() is _TRUE and not any(k in x.src[0].ranges for k in ks) and (p:=self.aligned(x)) is not None and \
+       (by:=_stride(p.src[1], ks[-1])) is not None and by % self.n == 0:
+      a, n, loops = _at(p.src[0], p.src[1].substitute({ks[-1]: ks[-1].const_like(0)})), _rlen(ks[-1]), (*loops, *ks[:-1])
+    else:  # it is calculated, and that needs the accumulator too: all values are stored first
+      if n > 128: raise NoLanes("too many values for the stack")
+      lanes, row, by = Lanes(self.ctx, self.lane, (*loops, *ks)), UOp.alloc((n*self.n,), self.dt, addrspace=AddrSpace.REG), self.n
+      lanes.into(x, _at(row, _flat_index(ks)*self.n))
+      a, self.last = _at(row, UOp.const(0, dtypes.weakint)), (lanes.last[0].end(*ks),)
+    self.call("__esp32s3_zero({1}, 4);", t:=self.temp(LANES, dtypes.int32))
+    self.call("__esp32s3_qinit({1});", self.packed([]))
+    outer, self.loops = self.loops, loops
+    self.call(f"__esp32s3_qadd({{1}}, {{2}}, {n}, {by});", a, self.splat(1), ops=2*self.n*n)
+    if len(loops) > len(outer): self.last = (self.last[0].end(*loops[len(outer):]),)
+    self.loops = outer
+    self.call("__esp32s3_qflush({1});", t)
+    return t
+
   def computed(self, a:UOp, w:UOp, ks:list[UOp], own:bool, gate:UOp) -> UOp:
     """a is not in memory as it is: the values that one output needs are stored first, in the order of w. All output channels share them, so without
     own the loop over these is not around it"""
@@ -802,10 +828,20 @@ def _lane_requant(ctx:LayoutCtx, x:UOp, y:UOp, lo:UOp, hi:UOp) -> UOp|None:
     return t.src[0].after(*lanes.last).index(lane).cast(x.dtype)
   return None
 
+def _lane_total(ctx:LayoutCtx, r:UOp) -> UOp|None:
+  """a sum of int8 values in any other kernel, for example for a mean"""
+  for lane in _const_rngs(AxisType.UPCAST, r.ranges):
+    if _const_rngs(AxisType.UPCAST, loops:=[x for x in r.ranges if x is not lane]): continue
+    try: t = (lanes:=Lanes(ctx, lane, loops)).total(r)
+    except NoLanes: continue
+    return t.src[0].after(*lanes.last).index(lane)
+  return None
+
 pm_lane_store = PatternMatcher([
   (UPat(Ops.END, src=(UPat(Ops.STORE, src=(UPat(Ops.INDEX, (dtypes.int8, dtypes.uint8, dtypes.int16), name="o"), UPat.var("x"))),),
         allow_any_len=True, name="end"), _lane_store)])
 _SAT = UPat.var("y", (dtypes.int32, dtypes.int64)).maximum(UPat.cvar("lo"))
+pm_lane_total = PatternMatcher([(UPat(Ops.REDUCE, dtypes.int32, arg=(Ops.ADD, 0), name="r"), _lane_total)])
 pm_lane_requant = PatternMatcher([((UPat.cvar("hi") < _SAT).where(UPat.cvar("hi"), _SAT).named("x"), _lane_requant)])
 
 def _layout_ctx(sink:UOp) -> LayoutCtx:
@@ -815,7 +851,9 @@ def _layout_ctx(sink:UOp) -> LayoutCtx:
 
 def _lower_pie(sink:UOp) -> UOp:
   ctx = _layout_ctx(sink)
-  sink = graph_rewrite(graph_rewrite(sink, pm_lane_store, ctx=ctx, name="lanes"), pm_lane_requant, ctx=ctx, name="requant lanes")
+  # from the outside to the inside: a value in one of these can be another one
+  for name, pm in (("lanes", pm_lane_store), ("total lanes", pm_lane_total), ("requant lanes", pm_lane_requant)):
+    sink = graph_rewrite(sink, pm, ctx=ctx, name=name)
   sink = graph_rewrite(sink, pm_forget_fits, name="no lanes")
   return graph_rewrite(graph_rewrite(sink, pm_layout, ctx=ctx, name="pie layout", walk=True), pm_pie, name="lower pie")
 
@@ -825,7 +863,7 @@ def _helper_def(name:str, mock:bool) -> str:
   kind, *args = name.split("_")
   if kind == "qld": return _pie_qld(int(args[0]), int(args[1]))
   if kind in ("qdot", "qdotz"): return _pie_qdot(kind, args[0], int(args[1]), int(args[2]), mock)
-  if kind.removesuffix("16") in ("qinit", "qout", "qtaps", "qtapsu", "qrow", "qcol", "vget", "vdup", *_VECTOR_OPS): return _pie_lanes(kind, args)
+  if kind.removesuffix("16") in (*_QACC_OPS, "vget", "vdup", *_VECTOR_OPS): return _pie_lanes(kind, args)
   if kind in ("rint", "floor"): return _rint_clamp_def(kind, args[0], *[int(a.replace("m", "-")) for a in args[1:]])
   return _cdef(kind.upper(), *_HELPERS[kind])
 
@@ -933,12 +971,13 @@ def _opt_lanes(k):
           tk.apply_opt(Opt(OptOps.SWAP, x, y))
           order = [x if z == y else y if z == x else z for z in order]
       return _tile_dcache(tk)
-  for u in k.ast.toposort():
-    if u.op is not Ops.WHERE or u.dtype not in (dtypes.int32, dtypes.int64): continue
-    for lane in reversed(_const_rngs(AxisType.WEAK, u.ranges)):
-      if _rlen(lane) % n != 0: continue
-      tk = split(lane)
-      if any(pm_lane_requant.rewrite(x, ctx=_layout_ctx(tk.ast)) is not None for x in tk.ast.toposort()): return _tile_dcache(tk)
+  for pm, op in ((pm_lane_total, Ops.REDUCE), (pm_lane_requant, Ops.WHERE)):
+    for u in k.ast.toposort():
+      if u.op is not op or u.dtype not in (dtypes.int32, dtypes.int64): continue
+      for lane in reversed(_const_rngs(AxisType.WEAK, u.ranges)):
+        if _rlen(lane) % n != 0: continue
+        tk = split(lane)
+        if any(pm.rewrite(x, ctx=_layout_ctx(tk.ast)) is not None for x in tk.ast.toposort()): return _tile_dcache(tk)
   return None
 
 # the first rule that finds a PIE plan for a dot product schedules the kernel

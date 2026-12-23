@@ -306,6 +306,18 @@ class TestESP32S3(unittest.TestCase):
       px, pw = rng.integers(-32, 32, (64, 32), dtype=np.int8), rng.integers(-32, 32, (32, 32), dtype=np.int8)
       np.testing.assert_array_equal((Tensor(px).matmul(Tensor(pw).T, dtype=dtypes.int32) >> 6).clip(0, 127).sum(axis=0).numpy(),
                                     np.clip((px.astype(np.int32) @ pw.T.astype(np.int32)) >> 6, 0, 127).sum(axis=0))
+      # sums of int8 vectors: over the image, over windows, from an address that is not aligned, and too many of them for a lane
+      gx = rng.integers(-128, 128, (12, 16, 32), dtype=np.int8)
+      gx[:, :, :3] = [-128, 127, 0]
+      np.testing.assert_array_equal(Tensor(gx).int().sum((0, 1)).numpy(), gx.astype(np.int32).sum((0, 1)))
+      for f in (lambda x: x.reshape(3, 4, 4, 4, 32).sum((1, 3)), lambda x: x.reshape(48, 128)[:, 5:101].sum(0)):
+        np.testing.assert_array_equal(f(Tensor(gx).int()).numpy(), f(gx.astype(np.int32)))
+      # too many values that are calculated: they are not stored
+      kx, kw = rng.integers(-32, 32, (200, 16), dtype=np.int8), rng.integers(-32, 32, (16, 32), dtype=np.int8)
+      np.testing.assert_array_equal((Tensor(kx).matmul(Tensor(kw), dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8).int().sum(0).numpy(),
+                                    np.clip((kx.astype(np.int32) @ kw) >> 6, -128, 127).sum(0))
+      lx = np.full((5000, 16), -128, dtype=np.int8)
+      np.testing.assert_array_equal(Tensor(lx).int().sum(0).numpy(), lx.astype(np.int32).sum(0))
       # int8 NHWC 3x3 convs padded with a nonzero zero point (stride 1 and 2): vectors in runs of 6 and less, an odd number of them in one group and
       # an odd number of rows, several groups and window loops, and 3 input channels (27 values packed into 2 vectors) for 1 or more loops of rows
       for (h, w, ci, co, st, pv) in [
@@ -372,6 +384,16 @@ class TestESP32S3(unittest.TestCase):
         _, src, stats = export_esp32s3(fn, Tensor(np.zeros((8, 16), dtype=np.int8)))
         self.assertEqual(stats["num_kernels"], kernels)
         for i in range(2 if fn is with_values else 1): self.assertIn(f"((void*)output{i},", src)
+
+  def test_aot_export_mean(self):
+    # the mean of an image adds vectors, from memory or as they are calculated
+    from extra.esp32s3.export_esp32s3 import export_esp32s3
+    with Context(DEV="CPU"):
+      w = Tensor(np.random.default_rng(7).integers(-32, 32, (16, 32), dtype=np.int8)).realize()
+      def mean(x:Tensor) -> Tensor: return (x.int().sum(0).float() * 0.03 + 0.5).floor().clip(-128, 127).cast(dtypes.int8)
+      for f in (mean, lambda x: mean((x.matmul(w, dtype=dtypes.int32) >> 6).clip(0, 127).cast(dtypes.int8))):
+        _, src, stats = export_esp32s3(f, Tensor(np.zeros((49, 16), dtype=np.int8)))
+        self.assertEqual((stats["num_kernels"], len(re.findall(r"^ +__esp32s3_qadd\(", src, re.M))), (1, 1))
 
   def test_aot_export_window_inside(self):
     # where all of a padded window is inside, its rows are read with one call each
