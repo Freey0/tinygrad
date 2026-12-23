@@ -97,7 +97,7 @@ and person_reid.
 | coco_seg_yolo11n_seg_s8_v1 | 4980.2 | does not fit | - | 6.02 / 23.72 | 8 of 87 | - |
 | yolo26n_512_s8_s3 | 2336.6 | does not fit | - | 5.58 / 9.89 | 11 of 86 | - |
 | yolo26n_640_s8_s3 | 3777.2 | does not fit | - | 7.06 / 13.86 | 11 of 86 | - |
-| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 3489.6 | 9.7x | 4.28 / 4.25 | 0 of 52 | 91 of 3240 differ, by at most 3 (float) |
+| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 3489.6 | 9.7x | 4.28 / 4.25 | 0 of 52 | 138 of 3240 differ, by at most 3 (float) |
 
 Most convolutions do not use the vector instructions. The backend finds int8 products after a cast to int32, but not when the padding is between the cast
 and the product, and not when the result of the layer before was stored as int32. That also takes 4 times the memory.
@@ -139,6 +139,7 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | PReLU is one helper: the comparison, the product and the choice stay in registers; mbf 330.4 (457.8), mfn 169.3 (246.1) | **3.4** | **58.0** | **68.8** | **592.0** | 23 |
 | arrays of 1 KB and more come from alloca, so the registers that GCC spills stay near the stack pointer | **3.4** | **57.7** | **68.8** | **588.0** | 23 |
 | a loop starts where the one before it stopped, in the same kernel or the last one: that is still in the cache; doanet 262.6 (358.6), imagenet 281.8 (426.0) | **3.4** | **57.7** | **68.7** | **565.8** | 23 |
+| a float value that two kernels need is stored, not calculated by both; doanet 242.6 (358.6) | **3.4** | **57.7** | **68.7** | **562.1** | 23 |
 
 ## tinygrad after these steps, one core, BEAM=0 (2026-12-23)
 
@@ -161,11 +162,11 @@ The fastest of 5 runs after the first, of 2 for the models that a later step cha
 | human_face_feat_mfn_s8_v1 | 246.1 | 167.2 | 0.68x | 2.10 / 1.55 | same |
 | human_face_feat_mbf_s8_v1 | 457.8 | 323.5 | 0.71x | 4.31 / 4.31 | same |
 | imagenet_cls_mobilenetv2_s8_v1 | 426.0 | 281.8 | 0.66x | 5.27 / 4.06 | same |
-| coco_detect_yolo11n_320_s8_v1 | 951.2 | 565.8 | 0.59x | 1.10 / 1.24 | same |
+| coco_detect_yolo11n_320_s8_v1 | 951.2 | 562.1 | 0.59x | 1.10 / 1.24 | same |
 | coco_detect_yolo11n_s8_v1 | 3890.4 | 2328.4 | 0.60x | 4.37 / 5.31 | same |
 | coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 2742.6 | 0.63x | 4.18 / 5.07 | same |
 | coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 2742.4 | 0.62x | 4.18 / 5.07 | same |
 | coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 3296.4 | 0.66x | 6.02 / 7.63 | same |
 | yolo26n_512_s8_s3 | 2336.6 | 1588.1 | 0.68x | 5.58 / 6.35 | same |
 | yolo26n_640_s8_s3 | 3777.2 | 2626.7 | 0.70x | 7.06 / 8.33 | same |
-| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 262.6 | 0.73x | 4.28 / 4.14 | 91 of 3240 differ, by at most 3 (float) |
+| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 242.6 | 0.68x | 4.28 / 4.14 | 138 of 3240 differ, by at most 3 (float) |
