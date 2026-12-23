@@ -203,32 +203,32 @@ class TestESP32S3(unittest.TestCase):
     self.assertIn("int __gidx0", s_chain)
     self.assertIn("int gidx0 = __gidx0;", s_chain)
     b_i8, b_i16, b_f32, b_round, b_pad, b_chain = map(kernel_body, (s_i8, s_i16, s_f32, s_round, s_pad, s_chain))
-    self.assertIn("__esp32s3_qdotz_s8_2_1(", b_i8)
+    # the columns of a matmul are stored once, consecutively. After that they are rows as any others
+    for b, tok in ((b_i8, "__esp32s3_qdotz_s8_2_12("), (b_i16, "__esp32s3_qdotz_s16_3_10(")):
+      self.assertIn(tok, b)
+      self.assertLess(b.index("*(data2_"), b.index("< 8;" if b is b_i8 else "< 6;"))
     # a GEMV's 16 outputs share the vector: at most 6 of its 16-byte vectors are held in q registers for 16 rows of the matrix, whose sums stay in
     # 64-bit ACCX slots over the K loop, or for PW+GAP over the K and spatial loops. A single dot product is one row
-    for tok in ("__esp32s3_zero(buf0, 8);", "__esp32s3_qld_0_6(", "__esp32s3_qdot_s8_6_16((buf0+0), "): self.assertIn(tok, kernel_body(s_gemv))
+    for tok in ("__esp32s3_zero((buf0+0), 8);", "__esp32s3_qld_0_6(", "__esp32s3_qdot_s8_6_16((buf0+0), "): self.assertIn(tok, kernel_body(s_gemv))
     self.assertIn("__esp32s3_qdotz_s8_2_12(", kernel_body(s_fc32))
     self.assertIn("__esp32s3_qdot_s8_2_16((buf0+0), ", kernel_body(s_pw_gap))
-    for tok in ("__esp32s3_zero(buf0, 1);", "__esp32s3_qdot_s8_6_1((buf0+0), "): self.assertIn(tok, kernel_body(s_dot))
-    self.assertIn("__esp32s3_qdotz_s16_3_1(", b_i16)
+    for tok in ("__esp32s3_zero((buf0+0), 1);", "__esp32s3_qdot_s8_6_1((buf0+0), "): self.assertIn(tok, kernel_body(s_dot))
     # trunc() is decomposed in UOp IR (no C prelude helper, no libm)
     self.assertNotIn("__esp32s3_truncf", s_f32)
     # round() is recognized as a whole and lowered to the FPU (if Tensor.round's decomposition changes, update _RINT)
     self.assertIn("__esp32s3_rintf(", b_round)
     self.assertIn("__esp32s3_floor_s8_m128_127(", kernel_body(s_floor))
-    self.assertIn("__esp32s3_qdot_s8_2_1(", b_pad)
+    # with OIHW weights no window is consecutive in both operands: it is stored in the order of the weights, for all 8 outputs
+    self.assertIn("__esp32s3_qdot_s8_6_8(", b_pad)
     for b, n in ((kernel_body(s_pad_int), 1), (kernel_body(s_two), 2)):
       self.assertEqual((len(re.findall(r"\w+\(signed char\* restrict data0_", b)), b.count("__esp32s3_qdotz_s8_")), (n, n))
     # every padded tap (the edge rows and columns too) is a pointer to the input or to a block of the pad value, never a per-lane select
-    self.assertNotIn("((signed char)(-110)):", b_pad)
-    for b in (b_pad, b_chain):
-      self.assertRegex(b, r"< 96; (\w+)\+\+\) \{\n *\*\((buf\d+)\+\1\) = \(\(signed char\)\(-110\)\);[^$]* : \(const void\*\)\(\2\)\);")
+    self.assertNotIn("((signed char)(-110)):", b_chain)
+    self.assertRegex(b_chain, r"< 96; (\w+)\+\+\) \{\n *\*\((buf\d+)\+\1\) = \(\(signed char\)\(-110\)\);[^$]* : \(const void\*\)\(\(\2\+0\)\)\);")
     self.assertIn("ee.vmulas.s8.accx.ld.ip", s_chain)
     self.assertEqual((b_chain.count("__esp32s3_qdotz_s8_6_8("), b_chain.count("__esp32s3_qdot_s8_6_8("), b_chain.count("__esp32s3_qld_")), (1, 2, 9))
-    self.assertEqual(len(re.findall(r"\(\w+<27\)\?\*\(data2_864\+", kernel_body(s_first))), 1)
+    self.assertEqual(kernel_body(s_first).count("*(data2_864+"), 1)
     self.assertIn("__esp32s3_qdotz_s8_2_16(", kernel_body(s_first))
-    # a matmul's columns are gathered value by value, and no int16 rows share registers: not unrolled for 16 outputs, the code would not fit
-    for s_strided in (s_i8, s_i16): self.assertEqual(kernel_body(s_strided).count("__esp32s3_qdot"), 1)
     # bool-buffer gate loads from memory instead of testing pointer truthiness
     self.assertRegex(kernel_body(s_mask), r"\*\(data\d+_\d+\+[^)]+\)")
     # n=1 m=1 uses single load without q1 preload; n=1 m=3 uses tail=3 (0 loop iters + 2 preloads + 1 tail load = 3 exact loads, zero OOB)
