@@ -93,7 +93,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
                                 for u in linear.toposort() if u.op is Ops.EXTERN and u.arg.name is None})
     linked = link_linear(linear, repl)
   ren, out_bufs = ESP32S3Renderer(Target("NULL", "ESP32S3", "xtensa-lx7-pie", props="aot=1")), [o.uop.base.buffer for o in outs]
-  linked, turns = ren.prepare_model(linked, (), [o.uop.base for o in outs]), []
+  linked, turns = ren.prepare_model(linked, ()), []
   num_kernels = len(linked.src)
   if ren.global_max[0] == 1: linked, turns = interleave_rows(linked, out_bufs, lambda body: to_program(body, ren).src[2].arg)
   functions, statements, bufs, weights = compile_net(linked, out_bufs, renderer=ren)

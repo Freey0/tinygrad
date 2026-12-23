@@ -1005,9 +1005,9 @@ class ESP32S3Renderer(ClangRenderer):
     uops = x.toposort(gate=lambda u: u.op in GroupOp.Elementwise|GroupOp.Movement)
     return x.dtype == dtypes.int8 and any(s.dtype == dtypes.int16 for u in uops for s in u.src) or \
       any(u.op in GroupOp.ALU and u.dtype in dtypes.floats and not u.is_virtual for u in uops)
-  def prepare_model(self, linear, inputs, kept):
+  def prepare_model(self, linear, inputs):
     from tinygrad.renderer.esp32s3_model import prepare_model  # needs numpy
-    return prepare_model(self, linear, inputs, kept)
+    return prepare_model(self, linear, inputs)
   def optimize(self, k): return _optimize_esp32s3(k)
 
   def supported_dtypes(self):

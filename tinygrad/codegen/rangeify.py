@@ -1,10 +1,11 @@
 import itertools, sys
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from tinygrad.uop.ops import PatternMatcher, UOp, UPat, GroupOp, Ops, graph_rewrite, KernelInfo, BottomUpGate, resolve, sint, AddrSpace
 from tinygrad.uop.ops import AxisType, rewrite_group, SENTINEL, StageOpts
 from tinygrad.uop.symbolic import symbolic, invalid_pat
 from tinygrad.uop.spec import type_verify, spec_kernel_graph
-from tinygrad.codegen.simplify import pm_reduce_simplify
+from tinygrad.codegen.simplify import pm_load_collapse, pm_reduce_simplify
 from tinygrad.device import Device
 from tinygrad.dtype import can_lossless_cast
 from tinygrad.helpers import dedup, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
@@ -193,6 +194,27 @@ def remove_invariant_axes(ind, st, x):
   varying = [r if r in x.ranges else UOp.const(0) for r in st.src[1:]]
   return x.stage(*varying, arg=st.arg).index(*[sr if sr.op is Ops.CONST else ir for ir,sr in zip(ind.src[1:], varying)])
 
+def fuse_lookup(ctx:Counter[tuple[UOp, ...]], t:UOp, x:UOp) -> UOp|None:
+  # an index into a table was a REDUCE over its entries, and the value that is looked up was staged because of that. It is not needed anymore
+  # if this is the only one that reads it, once for each element. ctx: how often the STAGE with these axes is read
+  uops = x.toposort(gate=lambda u: u.op is not Ops.STAGE and not kernel_boundary(u))
+  reads = [u for u in uops if u.op is Ops.INDEX]
+  if any(u.op is Ops.REDUCE for u in uops) or not any(s.op_in_backward_slice_with_self(Ops.INDEX) for u in reads for s in u.src[1:]): return None
+  loops = {r for s in (t if t.op is Ops.STAGE else t.src[0]).src[1:] for r in s.ranges}
+  for ind in reads:
+    st, axes = ind.src[0], [r for r in ind.src[1:] if r.op is not Ops.CONST]
+    if st.op is not Ops.STAGE or st.arg is None or not st.arg.removable or ctx[st.src[1:]] != 1: continue
+    if len(axes) != len(loops) or set(axes) != loops: continue
+    value = st.src[0].substitute(dict(zip(st.src[1:], ind.src[1:])), extra_pm=pm_gate_ranges)
+    return t.replace(src=tuple(x.substitute({ind: value}) if s is x else s for s in t.src))
+  # it is still as slow as a REDUCE to repeat
+  return t.replace(arg=replace(t.arg, removable=False)) if t.op is Ops.STAGE and t.arg is not None and t.arg.removable else None
+
+pm_fuse_lookup = PatternMatcher([
+  (UPat(Ops.STAGE, src=(UPat.var("x"),), allow_any_len=True, name="t"), fuse_lookup),
+  (UPat(Ops.STORE, src=(UPat(Ops.INDEX), UPat.var("x")), name="t"), fuse_lookup),
+])
+
 # a removable STAGE is not visible outside, so its dtype and the order of its axes are free
 
 def stage_narrow(ind:UOp, st:UOp, c:UOp, x:UOp) -> UOp|None:
@@ -269,6 +291,9 @@ def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_push_ranges, bottom_up=True, name="push ranges")
   tsink = graph_rewrite(tsink, pm_simplify_graph+pm_views+symbolic+pm_reduce_simplify, name="simplify graph")
 
+  tsink = graph_rewrite(tsink, pm_load_collapse, name="collapse loads")
+  reads = Counter(u.src[0].src[1:] for u in tsink.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.STAGE)
+  tsink = graph_rewrite(tsink, pm_fuse_lookup, ctx=reads, name="fuse lookups")
   tsink = graph_rewrite(tsink, pm_stage_storage, ctx={}, name="stage storage")
   tsink = graph_rewrite(tsink, pm_count_buffers, ctx={}, walk=True, name="count buffers")
   tsink = graph_rewrite(tsink, pm_stage_to_store+pm_views+pm_push_ranges, ctx=next(UOp.unique_num), bottom_up=True, name="stage to store")

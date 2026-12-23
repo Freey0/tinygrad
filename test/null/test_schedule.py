@@ -691,6 +691,14 @@ class TestSchedule(unittest.TestCase):
     loss = yt.sparse_categorical_crossentropy(Y_train[samples])
     check_schedule(loss, 4)
 
+  def test_lookup_of_a_sum(self):
+    x, w, table = Tensor.empty(4, 8), Tensor.empty(8, 16), Tensor.empty(256)
+    idx = x.dot(w).cast(dtypes.uint8)
+    check_schedule(table[idx], 1)
+    check_schedule(table[idx].permute(1, 0), 1)
+    check_schedule(table[idx] + idx, 2)           # it is needed for something else
+    check_schedule(table[idx[0]].expand(4, 16) + x[:, :1], 2)  # the result is stored, or every row looks it up again
+
   def test_arange_fuse_grouped_children(self):
     X = Tensor.empty(4, 4).realize()
     r = (X+Tensor.arange(16).reshape(4, 4)).sum()

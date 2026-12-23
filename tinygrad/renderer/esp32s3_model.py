@@ -7,7 +7,7 @@ from functools import partial
 from typing import Any, Callable, Container, Iterable, NamedTuple, Sequence, cast
 import numpy as np
 from tinygrad.codegen.opt.postrange import Scheduler
-from tinygrad.codegen.simplify import pm_flatten_range, pm_load_collapse, pm_split_ranges
+from tinygrad.codegen.simplify import pm_flatten_range, pm_split_ranges
 from tinygrad.device import Buffer
 from tinygrad.dtype import DType, _to_np_dtype, dtypes
 from tinygrad.helpers import partition, prod, round_up, unwrap
@@ -59,47 +59,6 @@ def _single_store(body:UOp) -> tuple[UOp, UOp, UOp]|None:
   if len(body.src) != 1 or (end:=body.src[0]).op is not Ops.END or (st:=end.src[0]).op is not Ops.STORE or st.src[0].op is not Ops.INDEX: return None
   if st.src[0].src[0].op is not Ops.PARAM or st.src[0].src[1].get_valid() is not UOp.const(True): return None
   return (end, st, st.src[0].src[1].get_idx()) if all(r.op is Ops.RANGE and r.src[0].op is Ops.CONST for r in end.src[1:]) else None
-
-def fuse_elementwise(linear:UOp, kept:Iterable[UOp]) -> UOp:
-  """A kernel that only reads the result of a convolution element by element, like the table of an activation, is done in the kernel of the
-  convolution: the intermediate values are not written to PSRAM and read again. The scheduler keeps them apart, because at first a table is a sum
-  over its entries"""
-  calls = [c.replace(src=(graph_rewrite(c.body, pm_load_collapse, name="tables"), *c.src[1:])) for c in linear.src]
-  def used(c:UOp) -> list[int]: return sorted({u.arg.slot for u in c.body.toposort() if u.op is Ops.PARAM and u.arg.slot >= 0})
-  uses: dict[Buffer|None, list[int]] = {}
-  for i, c in enumerate(calls):
-    for slot in used(c): uses.setdefault(_memory(c.src[1+slot]), []).append(i)
-  removed, visible = set[int](), set(map(_memory, kept))
-  for i, c in enumerate(calls):
-    if (user:=_single_store(c.body)) is None or any(u.op is Ops.REDUCE for u in c.body.toposort()): continue
-    for load in (loads:=_loads(user[1].src[1])):
-      b = c.src[1+load.src[0].arg.slot]
-      # it is written by one kernel, and read only here and only once
-      if (k:=_memory(b)) is None or k in visible or sum(_memory(c.src[1+u.src[0].arg.slot]) == k for u in loads) != 1: continue
-      if len(at:=uses[k]) != 2 or (j:=at[0]) >= i or j in removed or _memory(calls[j].src[1]) != k: continue
-      if (made:=_single_store(calls[j].body)) is None or not any(u.op is Ops.REDUCE for u in calls[j].body.toposort()): continue
-      if load.src[1].get_valid() is not UOp.const(True) or load.src[0].max_numel() != made[1].src[0].src[0].max_numel(): continue
-      if b.buffer is not b.buffer.base or made[1].src[0].dtype != load.dtype: continue
-      # every element is read once: the axes of the first kernel are axes of this one
-      idx, steps = load.src[1].get_idx(), {r: _step(made[2], r) for r in made[0].src[1:]}
-      if prod(int(r.vmax) + 1 for r in user[0].src[1:]) != load.src[0].max_numel() or 0 in steps.values(): continue
-      axes = {r: (idx // step % (int(r.vmax) + 1)).simplify() for r, step in steps.items()}
-      if len(set(axes.values())) != len(axes) or not all(x.op is Ops.RANGE and x.vmax == r.vmax for r, x in axes.items()): continue
-      if any(_memory(calls[n].src[1]) in {_memory(a) for a in calls[j].src[2:]} for n in range(j+1, i)): continue  # its inputs are the same until now
-      # the reduced axes get new numbers, the buffers new slots
-      first, args = max(r.arg[1] for r in c.body.toposort() if r.op is Ops.RANGE) + 1, list(c.src[1:])
-      reduced = [r for r in made[1].src[1].toposort() if r.op is Ops.RANGE and r not in axes]
-      new = axes | {r: r.replace(arg=(r.arg[0], first + n)) for n, r in enumerate(reduced)}
-      for p in [u for u in made[1].src[1].toposort() if u.op is Ops.PARAM and u.arg.slot >= 0]:
-        new[p] = p.replace(arg=replace(p.arg, slot=len(args)))
-        args.append(calls[j].src[1+p.arg.slot])
-      # the axes of both kernels have the same numbers, so what is replaced once stays: with walk nothing is replaced again
-      value = graph_rewrite(c.body.substitute({load: made[1].src[1].substitute(new, walk=True)}, walk=True), sym, name="fuse elementwise")
-      calls[i] = c.replace(src=(value, *args))
-      for slot in used(calls[j])[1:]: uses[_memory(calls[j].src[1+slot])] = sorted([i if n == j else n for n in uses[_memory(calls[j].src[1+slot])]])
-      removed.add(j)
-      break
-  return linear.replace(src=tuple(c for i, c in enumerate(calls) if i not in removed))
 
 def split_concats(linear:UOp) -> UOp:
   """A concat along the consecutive axis whose parts are no whole vectors, like 48, 24 and 24 channels: a kernel for each part, up to where the
@@ -289,8 +248,8 @@ def share_constants(first:dict[tuple, UOp], c:UOp, const:ConstData) -> list[UOp]
     return a if (d:=const(slot)) is None else first.setdefault((a.dtype, d.size, hashlib.sha256(d).digest()), a)
   return [c.replace(src=(c.body, *[shared(slot, a) for slot, a in enumerate(c.src[1:])]))]
 
-def prepare_model(ren:ESP32S3Renderer, linear:UOp, inputs:Container[UOp], kept:Iterable[UOp]) -> UOp:
-  """linear: the calls of all kernels, linked to their buffers. kept: the buffers that are visible outside"""
+def prepare_model(ren:ESP32S3Renderer, linear:UOp, inputs:Container[UOp]) -> UOp:
+  """linear: the calls of all kernels, linked to their buffers"""
   if any(c.op is not Ops.CALL or c.body.op is not Ops.SINK for c in linear.src): return linear
   read: dict[UOp, np.ndarray] = {}  # reading it from a board takes a while
   def each_kernel(linear:UOp, step:Callable[[UOp, ConstData], list[UOp]]) -> UOp:
@@ -301,6 +260,6 @@ def prepare_model(ren:ESP32S3Renderer, linear:UOp, inputs:Container[UOp], kept:I
       if a not in read: read[a] = np.frombuffer(cast(Buffer, a.buffer).as_memoryview(), _to_np_dtype(a.dtype))
       return read[a]
     return linear.replace(src=tuple(y for c in linear.src for y in step(c, partial(const, c.src[1:]))))
-  linear = split_concats(fuse_elementwise(each_kernel(linear, narrow_constants), kept))
+  linear = split_concats(each_kernel(linear, narrow_constants))
   linear = each_kernel(each_kernel(linear, split_axes), partial(lay_out, ren, {}))
   return each_kernel(linear, partial(share_constants, {}))
