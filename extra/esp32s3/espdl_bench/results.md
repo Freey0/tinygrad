@@ -157,6 +157,7 @@ ms on the board, the outputs are the same as ESP-DL's. `-`: not measured at that
 | two registers in turn have the values that are far apart in memory | **3.2** | **42.5** | **62.6** | **515.0** | 23 |
 | arrays and buffers of an exported model start at a cache line | **3.2** | **42.4** | **62.5** | **514.8** | 23 |
 | a sum goes from the accumulator into the table or the PReLU | **3.1** | **41.0** | **61.2** | **512.3** | 23 |
+| large convolutions go over blocks of pixels | **3.1** | **41.0** | **61.2** | **507.0** | 23 |
 
 ## tinygrad after these steps, one core, BEAM=0 (2026-12-23)
 
@@ -185,11 +186,11 @@ all but the YOLO11n models, where they never were.
 | human_face_feat_mfn_s8_v1 | 246.1 | 150.4 | 0.61x | 2.10 / 1.53 | same |
 | human_face_feat_mbf_s8_v1 | 457.8 | 291.4 | 0.64x | 4.31 / 4.29 | same |
 | imagenet_cls_mobilenetv2_s8_v1 | 426.0 | 253.6 | 0.60x | 5.27 / 4.02 | same |
-| coco_detect_yolo11n_320_s8_v1 | 951.2 | 512.3 | 0.54x | 1.10 / 1.24 | same |
-| coco_detect_yolo11n_s8_v1 | 3890.4 | 1992.1 | 0.51x | 4.37 / 5.31 | same |
-| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 2248.4 | 0.52x | 4.18 / 5.08 | same |
-| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 2248.7 | 0.51x | 4.18 / 5.08 | same |
-| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 2772.1 | 0.56x | 6.02 / 7.56 | same |
-| yolo26n_512_s8_s3 | 2336.6 | 1376.3 | 0.59x | 5.58 / 6.32 | same |
-| yolo26n_640_s8_s3 | 3777.2 | 2221.9 | 0.59x | 7.06 / 8.30 | same |
-| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 227.9 | 0.64x | 4.28 / 4.11 | 138 of 3240 differ, by at most 3 (float) |
+| coco_detect_yolo11n_320_s8_v1 | 951.2 | 507.0 | 0.53x | 1.10 / 1.24 | same |
+| coco_detect_yolo11n_s8_v1 | 3890.4 | 1959.1 | 0.50x | 4.37 / 5.31 | same |
+| coco_pose_yolo11n_pose_s8_v1 | 4361.2 | 2213.2 | 0.51x | 4.18 / 5.08 | same |
+| coco_pose_yolo11n_pose_s8_v2 | 4420.3 | 2213.4 | 0.50x | 4.18 / 5.08 | same |
+| coco_seg_yolo11n_seg_s8_v1 | 4980.2 | 2704.1 | 0.54x | 6.02 / 7.56 | same |
+| yolo26n_512_s8_s3 | 2336.6 | 1367.3 | 0.59x | 5.58 / 6.32 | same |
+| yolo26n_640_s8_s3 | 3777.2 | 2190.5 | 0.58x | 7.06 / 8.30 | same |
+| doanet_int16_no_stft_streaming_mf1536 | 358.6 | 228.1 | 0.64x | 4.28 / 4.11 | 138 of 3240 differ, by at most 3 (float) |

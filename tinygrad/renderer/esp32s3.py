@@ -914,20 +914,30 @@ def _apply_multicore(k):
     except KernelOptError: pass
   return k
 
+def _nbytes(x:UOp) -> int: return x.src[0].max_numel() * x.src[0].dtype.itemsize
 def _tile_dcache(k):
   """What every step of the outermost loop reads again, like the weights for every pixel or the values of an attention, has to stay in the data
-  cache. If it is too large, the first loop that it has for itself goes outermost, except for as many of its steps as fit"""
+  cache. If it is too large, as many steps of its first loop as fit are done for all steps of the loops before it, then the next ones. These read a
+  large input again each time, so they go over a block of it that stays in the cache too, together with all the weights if these are few"""
   if len(axes:=k.upcastable_dims()) < 2: return k
   outer, own = [k.rngs[i] for i in axes], dict[int, int]()
   for x in k.bufs:
     if outer[0] not in x.src[1].ranges and (first:=next((i for i, r in enumerate(outer) if r in x.src[1].ranges), None)) is not None:
-      own[first] = own.get(first, 0) + x.src[0].max_numel() * x.src[0].dtype.itemsize
+      own[first] = own.get(first, 0) + _nbytes(x)
   if not own or own[at:=max(own, key=lambda i: own[i])] <= DCACHE_BYTES: return k
-  n, tk = _rlen(outer[at]), k.copy()
-  tile = max(d for d in range(1, n + 1) if n % d == 0 and (d == 1 or own[at] * d <= DCACHE_BYTES * n))
+  sizes, tk, few = [_rlen(r) for r in outer], k.copy(), own[at] <= DCACHE_BYTES * 5 // 4
+  steps = [[d for d in range(1, n + 1) if n % d == 0] for n in sizes]
+  def used(block:Sequence[int], out:bool=False) -> float:
+    return sum(_nbytes(x) * prod(n / _rlen(r) for n, r in zip(block, outer) if r in x.src[1].ranges) for x in k.bufs
+               if outer[0] in x.src[1].ranges and (out or outer[at] not in x.src[1].ranges))
+  fit = [b for b in itertools.product(*steps[:at]) if used(b, few) <= (own[at] if few else 2 * DCACHE_BYTES) and used(sizes) > 4 * DCACHE_BYTES]
+  block = max(fit, key=lambda b: (prod(b), b[-1]), default=())
+  tile = max(d for d in steps[at] if d == 1 or own[at] * d <= DCACHE_BYTES * sizes[at])
   try:
-    if tile > 1: tk.apply_opt(Opt(OptOps.SPLIT, axes[at], (tile, AxisType.LOOP)))
-    for aa, bb in reversed(list(itertools.pairwise(axes[:at+1]))): tk.apply_opt(Opt(OptOps.SWAP, aa, bb))
+    for r, n in [*zip(outer, block), *(zip(outer[at+1:], sizes[at+1:]) if block else ()), (outer[at], tile)]:
+      if n > 1: tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(r), (n, AxisType.LOOP)))
+    if not block:
+      for aa, bb in reversed(list(itertools.pairwise(axes[:at+1]))): tk.apply_opt(Opt(OptOps.SWAP, aa, bb))
   except KernelOptError: return k
   return tk
 
@@ -1005,20 +1015,21 @@ pm_trunc = PatternMatcher([(UPat(Ops.TRUNC, src=(UPat.var("x"),)), _trunc)])
 
 def _turns(uops:list[UOp]) -> list[UOp]:
   """The loops that start where the last one of them stopped, in this kernel or in the one before: what was used last is still in the data cache.
-  They are the outermost loops that use more than the cache keeps, or the loop in one if every step of that one reads a buffer again and uses more.
-  Not loops with many small steps: to calculate the addresses in both directions takes some 25 cycles for each"""
-  nest, ret = list[UOp](), list[UOp]()
+  They are outermost or read a buffer again for every step of the loop around them, and use more than the cache keeps. Not loops with many small
+  steps: to calculate the addresses in both directions takes some 25 cycles for each"""
+  nest, ret, uses = list[UOp](), list[UOp](), dict[UOp, set[UOp]]()
   if any(u.op is Ops.PARAM and u.addrspace is AddrSpace.ALU for u in uops): return ret  # one row of a kernel, the next one is another kernel's
-  uses = [(u.src[0].buf_uop, {r for x in UOp.sink(u.src[1]).toposort(lambda x: x.op is not Ops.RANGE) for r in x.src if r.op is Ops.RANGE})
-          for u in uops if u.op is Ops.INDEX and u.src[0].buf_uop.op is Ops.PARAM]
+  for u in uops:
+    if u.op is Ops.INDEX and u.src[0].buf_uop.op is Ops.PARAM:
+      rngs = {r for x in UOp.sink(u.src[1]).toposort(lambda x: x.op is not Ops.RANGE) for r in x.src if r.op is Ops.RANGE}
+      uses[u.src[0].buf_uop] = uses.get(u.src[0].buf_uop, set()) | rngs
   for u in uops:
     if u.op in {Ops.END, Ops.BACKEDGE}: nest.pop()
     if u.op is not Ops.RANGE: continue
-    if len(nest) < 2 and _rlen(u) <= TURN_MAX and u.axis_type is AxisType.WEAK and all(r.src[0].vmin == r.src[0].vmax for r in (u, *nest)):
-      steps = {b: _rlen(nest[0]) if any(nest[0] in ls for c, ls in uses if c is b) else 1 for b, ls in uses if ls & {u, *nest}} if nest else \
-              {b: 1 for b, ls in uses if u in ls}
-      if 1 in steps.values() and sum(b.max_numel() * b.dtype.itemsize // n for b, n in steps.items()) > DCACHE_BYTES:
-        ret = [*[r for r in ret if r not in nest], u]
+    if _rlen(u) <= TURN_MAX and all(r.src[0].vmin == r.src[0].vmax for r in (u, *nest)) and \
+       any(u in ls and not ls & {*nest[-1:]} for ls in uses.values()) and \
+       sum(b.max_numel() * b.dtype.itemsize // prod(_rlen(r) for r in nest if r in ls) for b, ls in uses.items() if ls & {u, *nest}) > DCACHE_BYTES:
+      ret = [*[r for r in ret if r not in nest[:1]], u]
     nest.append(u)
   return ret
 

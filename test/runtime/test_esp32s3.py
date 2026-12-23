@@ -350,15 +350,16 @@ class TestESP32S3(unittest.TestCase):
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_loop_goes_backwards(self):
     """the weights have 3 parts of 12 KB, and every part reads the input again: for 50 pixels that is more than the cache keeps, so the pixels go
-    back and forth. For 2 pixels only the loop over the parts can use what is still in the cache"""
+    back and forth. For 2 pixels only the loop over the parts can use what is still in the cache. 800 pixels go in blocks that stay there, with the
+    weights"""
     def conv(x:Tensor, w:Tensor) -> Tensor:  # w: blocks of 16 output channels
       y = (x.reshape(-1, 1, w.shape[1], 1).int() * w.reshape(1, *w.shape)).sum(2)
       return ((y + 256) >> 9).clip(-128, 127).cast(dtypes.int8)
     rng = np.random.default_rng(0)
-    for pixels, turns in ((100, 50), (4, 3)):  # two cores
+    for pixels, turns in ((100, [50]), (4, [3]), (800, [3, 80])):  # two cores
       x, w = rng.integers(-128, 128, (pixels, 256), dtype=np.int8), rng.integers(-128, 128, (9, 256, 16), dtype=np.int8)
       with Context(DEV="NULL:ESP32S3"): src = self._render(conv(E(*x.shape), E(*w.shape)))
-      self.assertEqual(re.findall(r"< (\d+); \w+ \+= \w+_by\)", src), [str(turns)])
+      self.assertEqual(re.findall(r"< (\d+); \w+ \+= \w+_by\)", src), list(map(str, turns)))
       want = ((np.einsum("pi,bio->pbo", x.astype(np.int32), w.astype(np.int32)) + 256) >> 9).clip(-128, 127)
       with open_esp32s3(_target_dev()): np.testing.assert_array_equal(conv(Tensor(x), Tensor(w)).numpy(), want)
 
