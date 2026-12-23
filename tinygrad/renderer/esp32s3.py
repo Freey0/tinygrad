@@ -782,6 +782,18 @@ pm_lane_value = PatternMatcher([
   (_SUM, lambda ctx,u: _lane_value(ctx, u, Lanes.total)),
   ((UPat.cvar("hi") < _SAT).where(UPat.cvar("hi"), _SAT).named("u"), lambda ctx,u,hi: _lane_value(ctx, u, Lanes.clamped))])
 
+STORE_MAX = 2048  # bytes on the stack
+def _to_store(u:UOp) -> tuple[UOp, UOp, list[UOp]]|None:
+  """(w, a, axes) if only w is consecutive in memory, like the weights of a convolution: a is stored first in that order, for all sums that use it"""
+  if (mul:=_strip(u.src[0])).op is not Ops.MUL or not all(map(_is_const_rng, u.src[1:])): return None
+  for w, a in itertools.permutations(map(_strip, mul.src)):
+    if w.op is not Ops.INDEX or w.src[1].get_valid() is not _TRUE or a.dtype != w.dtype or a.dtype not in _I_OP: continue
+    ks = sorted(u.src[1:], key=lambda k: -abs(index_step(w.src[1], k) or 0))
+    if (size:=_size(ks)*w.dtype.itemsize) % SIMD_BYTES == 0 and size <= STORE_MAX and {*a.ranges} - {*ks} < {*u.ranges} and \
+       [index_step(w.src[1], k) for k in ks] == [_size(ks[i+1:]) for i in range(len(ks))] and \
+       ((la:=_load_at(a, {})) is None or la[2].op is Ops.CONST or index_step(la[2].src[1], ks[-1]) != 1): return w, a, ks
+  return None
+
 DOT_VECTORS = 8  # so many vectors are one call, more are a loop
 def _dot(ctx:LayoutCtx, u:UOp) -> UOp|None:
   """an exact sum of products of two factors that are consecutive in memory along the same axis: a helper adds the products of two rows"""
@@ -805,7 +817,11 @@ def _dot(ctx:LayoutCtx, u:UOp) -> UOp|None:
     if axes and _is_const_rng(r:=axes[-1]) and _rlen(r) <= DOT_VECTORS:  # a short loop is unrolled: that is one check for the padding less
       axes, row = axes[:-1], functools.reduce(UOp.add, [row.substitute({r: r.const_like(i)}) for i in range(_rlen(r))])
     return u.replace(src=(row, *axes)) if axes else row
-  return None
+  if (found:=_to_store(u)) is None: return None
+  w, a, ks = found
+  row = _once(ctx, ("row", a, *ks), tuple(map(_rlen, ks)), a.dtype, lambda *at: a.substitute(dict(zip(ks, at))))
+  k, first = UOp.range(_size(ks), next(ctx.axis)), w.src[1].substitute({r: r.const_like(0) for r in ks})
+  return u.replace(src=(_at(row, k).cast(u.dtype) * _at(w.src[0], first + k).cast(u.dtype), k))
 pm_dot = PatternMatcher([(_SUM, _dot)])
 
 def _layout_ctx(sink:UOp) -> LayoutCtx:
@@ -893,20 +909,27 @@ def split_lane(k, pm:PatternMatcher, lane:UOp|None, m:int):
   tk.ast = graph_rewrite(tk.ast, sym, name="lanes")
   return tk if any(pm.rewrite(x, ctx=_layout_ctx(tk.ast)) is not None for x in tk.ast.toposort()) else None
 
-def _in_output_order(k):
-  """the output is written consecutively"""
+def _outermost(k, key:Callable[[UOp], int]):
+  """the loops with the largest key are outermost"""
   for i, x in enumerate(loops:=k.upcastable_dims()):
-    if (y:=max(loops[i:], key=lambda j: _out_step(k, k.rngs[j]))) != x: k.apply_opt(Opt(OptOps.SWAP, x, y))
+    if (y:=max(loops[i:], key=lambda j: key(k.rngs[j]))) != x: k.apply_opt(Opt(OptOps.SWAP, x, y))
   return k
+
+def _order_loops(k, pm:PatternMatcher|None):
+  """the output is written consecutively, but what _dot stores first is stored outside of the loops that do not change it"""
+  if pm is pm_dot:
+    stored = next((x[1] for u in k.ast.toposort() if u.op is Ops.REDUCE and (x:=_to_store(u)) is not None), None)
+    return k if stored is None else _outermost(k, lambda r: r in stored.ranges)
+  return k if pm is pm_lane_value else _outermost(k, functools.partial(_out_step, k))
 
 def _optimize_esp32s3(k):
   k = k.copy()
   k.ast = graph_rewrite(k.ast, pm_narrow_gate, name="narrow gates")
   for pm, lane, m in lane_axes(k):
     if (tk:=split_lane(k, pm, lane, m)) is None: continue
-    return _apply_multicore(_tile_dcache(_in_output_order(tk) if pm is pm_lane_store else tk))
+    return _apply_multicore(_tile_dcache(_order_loops(tk, pm)))
   k.ast = graph_rewrite(k.ast, pm_forget_fits, name="no lanes")
-  return _apply_multicore(hand_coded_optimizations(k if k.reduceops else _in_output_order(k)))
+  return _apply_multicore(hand_coded_optimizations(k if k.reduceops else _order_loops(k, None)))
 
 # floor(x) that is clamped and cast to int8 or int16: there are instructions for this
 _T = UPat(Ops.TRUNC, src=(_X:=UPat.var("x", dtypes.float32),))
