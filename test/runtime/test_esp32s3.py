@@ -726,12 +726,12 @@ class TestESP32S3(unittest.TestCase):
         ("esp_pieces", i8pieces, rng.integers(-128, 128, (1, 5, 6, 64), dtype=np.int8), np.int8, "__esp32s3_qjoin_10_"),
         ("esp_bias", i8bias, xb.astype(np.int8), np.int8, "__esp32s3_qstart_"),
         ("esp_limit", i8limit, xs.reshape(1, 16, 16, 128).astype(np.int8), np.int8, "__esp32s3_qrow_16("),
-        ("esp_ops", i8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vlut("),
+        ("esp_ops", i8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qvlut("),
         ("esp_fuse", i8fuse, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qjoin_"),
         ("esp_odd", i8odd, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vput("),
-        ("esp_table", i8table, rng.integers(-128, 128, (1, 4, 16, 16), dtype=np.int8), np.int8, "__esp32s3_vlut("),
+        ("esp_table", i8table, rng.integers(-128, 128, (1, 4, 16, 16), dtype=np.int8), np.int8, "__esp32s3_qvlut("),
         ("esp_attn", i8attn, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qcol_"),
-        ("esp_int16", i16conv, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vlut16("),
+        ("esp_int16", i16conv, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qvlut16("),
         ("esp_first", i16first, rng.integers(-128, 128, (9, 16), dtype=np.int8), np.int64, "__esp32s3_qcol16_"),
         ("esp_rows", i8rows, rng.integers(-128, 128, (1, 12, 10, 16), dtype=np.int8), np.int8, "switch (order[i])"),
         ("esp_u8", u8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.uint8, "esp_u8_forward("),
@@ -809,8 +809,9 @@ class TestESP32S3(unittest.TestCase):
               self.assertEqual(ps.returncode, 0, ps.stderr.decode())
           if has_target and (xt:=_xtensa_gcc()) is not None:
             # the whole export as one program of the runtime, on QEMU or the board
-            from tinygrad.renderer.esp32s3 import _HELPERS, qemu_code
-            for h in (_HELPERS["vlut"], _HELPERS["vlut16"]) if is_mock else (): src_txt = src_txt.replace(h.code, qemu_code(h))  # a bug of QEMU
+            from tinygrad.renderer.esp32s3 import Helper, qemu_code
+            if is_mock:  # a bug of QEMU
+              src_txt = re.sub(r"(?s)#ifndef TINYGRAD_ESP32S3_(q?vlut\w*)\n.*?#endif", lambda m: qemu_code(Helper("vlut", *m.group(1, 0))), src_txt)
             with open_esp32s3(target_dev):
               xin, yout = [Buffer("ESP32S3", dt.itemsize * shape[0]).allocate() for _, _, dt, shape in info["signature"]]
               xin.copy_from(Buffer("NPY", x_test.nbytes, opaque=memoryview(bytearray(x_test.tobytes()))))

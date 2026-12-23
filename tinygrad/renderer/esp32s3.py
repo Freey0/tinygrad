@@ -244,7 +244,7 @@ _HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
 # what QEMU 9.2.2 needs instead, because two instructions are not like on the chip
 _QEMU: dict[str, list[tuple[str, str]]] = {
   # ee.ldxq.32 loads the word before
-  **dict.fromkeys(("vlut", "vlutx"), [('"r"(t)', '"a"(t)'), ("ee.vld.128.ip q0,%2,0", "addi.n %1,%1,4\\nee.vld.128.ip q0,%2,0"),
+  **dict.fromkeys(("vlut", "vlutx"), [('"r"(t)', '"a"(t)'), ('volatile("', 'volatile("addi.n %1,%1,4\\n'),
                                       ("ee.vst.128.ip q2,%0,0", "ee.vst.128.ip q2,%0,0\\naddi.n %1,%1,-4")]),
   # ee.ld.accx.ip does not sign-extend bit 7 of accx_1, nor does wur.accx_1 (0x00ff instead of -1 saturates): what was there is added afterwards
   "qdot": [("ee.ld.accx.ip %[s],0", "ee.zero.accx"), (': "memory"', ': "a14", "a15", "memory"'),
@@ -279,9 +279,19 @@ def _do(helper:Helper|str, *args:UOp|int, gate:UOp=_TRUE, unless:UOp=_FALSE, aft
   return UOp.native(("do", h, len(args), ops)).call(gate, unless, *_uops(args), *after)
 def _is_do(u:UOp) -> bool: return u.op is Ops.CALL and u.src[0].op is Ops.NATIVE and u.src[0].arg.code[0] == "do"
 
+def _from_sum(u:UOp, v:UOp) -> UOp|None:
+  """u writes a sum that only v needs, as its argument a: then v takes it from the accumulator instead of memory, and a is the shift"""
+  (_, out, _, _), (_, h, n, ops), i = u.src[0].arg.code, v.src[0].arg.code, v.src.index(u) - 3 if u in v.src else 0
+  if out.kind != "qout" or u.src[1:3] != v.src[1:3] or not 0 < i < n or (load:=f"ee.vld.128.ip q0,%{i},0") not in h.code: return None
+  code = h.code.replace(load, f"ee.srcmb.{'s16' if out.name == 'qout16' else 's8'}.qacc q0,%{i},0").replace("const void *a", "int a")
+  h = h._replace(name="q"+h.name, code=code.replace("_"+h.name, "_q"+h.name))
+  return v.replace(src=(UOp.native(("do", h, n, ops)), *[u.src[4] if x is u else x for x in v.src[1:]], *u.src[5:]))
+
 def _code(*calls:UOp) -> UOp:
   """these calls and all that they need as one statement of the kernel"""
   lines, args, todo = list[str](), list[UOp](), list(UOp.sink(*calls).toposort(gate=lambda u: u.op is Ops.SINK or _is_do(u)))[:-1]
+  for i in range(len(todo)-1, 0, -1):
+    if sum(u.src.count(todo[i-1]) for u in todo) == 1 and (u:=_from_sum(*todo[i-1:i+1])) is not None: todo[i-1:i+1] = [u]
   def text(x:UOp) -> str:
     while _is_do(x): x = x.src[3]
     if x.op is Ops.CONST: return str(x.val)
