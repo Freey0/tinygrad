@@ -8,7 +8,7 @@ from tinygrad.device import Buffer
 from tinygrad.engine.realize import runtime_cache
 from tinygrad.helpers import DEV, getenv, round_up
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
-from tinygrad.runtime.ops_esp32s3 import (CAP_DATA, CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE,
+from tinygrad.runtime.ops_esp32s3 import (CAP_DATA, CAP_EXEC, CAP_FLASH, CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE,
                                           ESP32S3RPCClient, SERIALIface, _xtensa_gcc, rpc_pack, rpc_read)
 
 class MockBoard:
@@ -972,12 +972,18 @@ class TestESP32S3(unittest.TestCase):
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_board_code_memory(self):
-    # more programs than the board's 64 KB of code memory holds: the ones that ran the longest ago make room, and run again afterwards
-    with open_esp32s3(_target_dev()):
-      xs = [Tensor(np.arange(n, dtype=np.float32)).realize() for n in range(20, 44)]
-      for _ in range(2):
-        for x in xs: np.testing.assert_allclose(x.sin().numpy(), np.sin(np.arange(x.shape[0])), atol=1e-5)
-      self.assertLess(len(Device["ESP32S3"].loaded), len(xs))
+    # more programs than the board's 64 KB of code memory holds: the ones that ran the longest ago make room, and run again afterwards. The same in
+    # flash, where each has a block of 64 KB
+    for flash in ("0", "1"):
+      with patch.dict(os.environ, ESP32S3_FLASH=flash), open_esp32s3(_target_dev()):
+        getenv.cache_clear()
+        self.addCleanup(getenv.cache_clear)
+        xs = [Tensor(np.arange(n, dtype=np.float32)).realize() for n in range(20, 44)]
+        for _ in range(2):
+          for x in xs: np.testing.assert_allclose(x.sin().numpy(), np.sin(np.arange(x.shape[0])), atol=1e-5)
+        loaded = Device["ESP32S3"].loaded.values()
+        self.assertEqual({x[0] for x in loaded}, {CAP_FLASH if flash == "1" else CAP_EXEC})
+        if flash == "0" or _target_dev().startswith("MOCK"): self.assertLess(len(loaded), len(xs))  # a board can have more flash
 
 if __name__ == "__main__":
   unittest.main()

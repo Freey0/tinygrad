@@ -44,7 +44,7 @@ static void io_init(void) {
 
 enum { CMD_PING = 1, CMD_ALLOC, CMD_FREE, CMD_WRITE, CMD_READ, CMD_EXEC, CMD_RESET };
 enum { CAP_DATA = 0, CAP_EXEC = 1, CAP_PSRAM = 2, CAP_FLASH = 3 };
-enum { RPC_MAX_PAYLOAD = 4200, SECTOR = 4096, MAX_BUFS = 256, MAX_ARGS = 64, IRAM_POOL_SIZE = 65536 };
+enum { RPC_MAX_PAYLOAD = 4200, SECTOR = 4096, BLOCK = 65536, MAX_BUFS = 256, MAX_ARGS = 64, IRAM_POOL_SIZE = 65536 };
 
 typedef struct __attribute__((packed)) { uint8_t m[2], cmd, flags; uint16_t seq; uint32_t len; } rpc_hdr_t;
 typedef struct { uint8_t used, caps; uint32_t size; void *ptr; } rpc_buf_t;
@@ -91,15 +91,26 @@ static void *flash_map(uint32_t *size) {
   *size = g_flash->size;
   return (void *)ptr;
 }
-/* one sector. Flash is slow to write, and does not last forever: what is there already stays */
+/* ESP-IDF forgets the old contents in one of the two caches only */
+static void flash_forget(uint8_t *ptr, uint32_t off, uint32_t size) {
+  esp_cache_msync(ptr + off, size, ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_INST);
+  esp_cache_msync(FLASH_DATA(ptr) + off, size, ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+}
+/* one sector. Flash is slow to write, and does not last forever: what is there already stays. A block of 64 KB is erased much faster than its sectors one
+ * by one. The host gives each program blocks of its own and writes them from the start: if the first sector of one changes, all of it is erased */
 static int flash_write(uint8_t *ptr, uint32_t off, const uint8_t *buf, uint32_t len) {
   if (off % SECTOR || len > SECTOR) return 0;
-  if (!memcmp(FLASH_DATA(ptr) + off, buf, len)) return 1;
-  if (esp_partition_erase_range(g_flash, off, SECTOR) != ESP_OK || esp_partition_write(g_flash, off, buf, len) != ESP_OK) return 0;
-  /* ESP-IDF forgets the old contents in one of the two caches only */
-  esp_cache_msync(ptr + off, SECTOR, ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_INST);
-  esp_cache_msync(FLASH_DATA(ptr) + off, SECTOR, ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
-  return !memcmp(FLASH_DATA(ptr) + off, buf, len);
+  const uint32_t *now = (const uint32_t *)(FLASH_DATA(ptr) + off), size = off % BLOCK ? SECTOR : BLOCK;
+  if (!memcmp(now, buf, len)) return 1;
+  int erased = 0;
+  while (erased < SECTOR / 4 && now[erased] == 0xFFFFFFFFu) erased++;
+  if (erased < SECTOR / 4) {
+    if (esp_partition_erase_range(g_flash, off, size) != ESP_OK) return 0;
+    flash_forget(ptr, off, size);
+  }
+  if (esp_partition_write(g_flash, off, buf, len) != ESP_OK) return 0;
+  flash_forget(ptr, off, SECTOR);
+  return !memcmp(now, buf, len);
 }
 #else
 #define FLASH_DATA(p) ((uint8_t *)(p))

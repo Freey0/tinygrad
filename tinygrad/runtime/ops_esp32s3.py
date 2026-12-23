@@ -9,7 +9,7 @@ from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 RPC_HDR = struct.Struct("<2sBBHI")
 CMD_PING, CMD_ALLOC, CMD_FREE, CMD_WRITE, CMD_READ, CMD_EXEC, CMD_RESET = range(1, 8)
 CAP_DATA, CAP_EXEC, CAP_PSRAM, CAP_FLASH = 0, 1, 2, 3
-SECTOR = 4096
+FLASH_BLOCK = 65536
 ESP32S3Buf = NamedTuple("ESP32S3Buf", [("ref", int), ("addr", int), ("offset", int)])
 
 def rpc_pack(cmd:int, payload:bytes=b"", flags:int=0, seq:int=0) -> bytes:
@@ -177,8 +177,8 @@ class ESP32S3RPCProgram(Program['ESP32S3Device']):
     # flash is slower, but large, and the only place for constants that are to stay there
     cap = CAP_FLASH if sz[".flash"] or sz[".text"] > dev.iram_size or getenv("ESP32S3_FLASH", 0) else CAP_EXEC
     self.mem, base, size = dev.code_memory(cap)
-    flash_off = round_up(sz[".text"], 64)
-    need = round_up(max(flash_off + sz[".flash"], 1), SECTOR) if cap == CAP_FLASH else max(round_up(sz[".text"], 16), 16)
+    text_off = round_up(sz[".flash"], 64)  # what is in flash already is not written again: the constants stay where they are if only the code changes
+    need = round_up(max(text_off + sz[".text"], 1), FLASH_BLOCK if cap == CAP_FLASH else 16)
     while (off:=dev._code_gap(cap, need, size)[0]) is None:
       if (old:=next((p for p, x in loaded.items() if x[0] == cap), None)) is None:
         raise RuntimeError(f"ESP32S3 program of {need} B is too large for {size} B of {'flash' if cap == CAP_FLASH else 'IRAM'}")
@@ -192,12 +192,12 @@ class ESP32S3RPCProgram(Program['ESP32S3Device']):
     try:
       psram = alloc(round_up(sz[".psram"], 64) + sz[".noinit"], CAP_PSRAM)
       data = alloc(sz[".data"], CAP_DATA if cap == CAP_EXEC else dev.data_caps)
-      self.entry_off, secs = xtensa_relocate(self.lib, {".text": base + off, ".flash": base + off + flash_off + _FLASH_DATA, ".data": data,
+      self.entry_off, secs = xtensa_relocate(self.lib, {".text": base + off + text_off, ".flash": base + off + _FLASH_DATA, ".data": data,
                                                         ".psram": psram, ".noinit": psram + round_up(sz[".psram"], 64)})
-      self.entry_off += off
+      self.entry_off += off + text_off
       if secs[".psram"]: rpc.write(ids[0], 0, secs[".psram"])
       if sz[".data"]: rpc.write(ids[-1], 0, secs[".data"].ljust(sz[".data"], b"\0"))
-      rpc.write(self.mem, off, secs[".text"].ljust(flash_off, b"\0") + secs[".flash"] if secs[".flash"] else secs[".text"])
+      rpc.write(self.mem, off, secs[".flash"].ljust(text_off, b"\0") + secs[".text"])
       loaded[self] = (cap, off, need, ids)
     except BaseException:
       for bid in ids:

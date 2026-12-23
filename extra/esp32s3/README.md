@@ -103,9 +103,10 @@ Do not put `lockf` around a program that takes the lock itself: it fails, and `b
 somebody else has used it in the meantime. `usage` knows what used `board()`, not what opened the port itself or was started with `lockf`.
 
 **Large programs.** A program runs from the 64 KB of IRAM that the firmware keeps for it. A larger one is written to the flash partition `code` of
-`rpc_firmware/partitions.csv` and runs from there, just as the code of a firmware does. Only the sectors that change are written. `ESP32S3_FLASH=1` does
-that with every program. The partition has 1 MB, so that the table fits a board with 2 MB of flash. For a model with its weights in flash make it larger,
-or use `partitions_8mb.csv` (`CONFIG_PARTITION_TABLE_CUSTOM_FILENAME`).
+`rpc_firmware/partitions.csv` and runs from there, just as the code of a firmware does. Only what changes is written, and the weights come before the
+code: a YOLO11n takes 19 s, but 4 s if only its code is new. Each program has blocks of 64 KB for itself. `ESP32S3_FLASH=1` does that with every program.
+The partition has 1 MB, so that the table fits a board with 2 MB of flash. For a model with its weights in flash make it larger (a multiple of 64 KB), or
+use `partitions_8mb.csv` (`CONFIG_PARTITION_TABLE_CUSTOM_FILENAME`).
 A whole model from section 1 runs that way too, without an ESP-IDF project of its own:
 
 ```python
