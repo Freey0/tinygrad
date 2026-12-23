@@ -318,6 +318,11 @@ class TestESP32S3(unittest.TestCase):
                                     np.clip((kx.astype(np.int32) @ kw) >> 6, -128, 127).sum(0))
       lx = np.full((5000, 16), -128, dtype=np.int8)
       np.testing.assert_array_equal(Tensor(lx).int().sum(0).numpy(), lx.astype(np.int32).sum(0))
+      # rows from addresses that are not aligned, with numbers of channels that are no multiple of 8, for int8 and int16
+      for C, off, udt in itertools.product((3, 7, 11, 17, 33, 45), (0, 1, 13), (np.int8, np.int16)):
+        ux, uw = rng.integers(-128, 128, (20, 64), dtype=udt), rng.integers(-60, 60, (C, 16), dtype=udt)
+        np.testing.assert_array_equal((Tensor(ux)[:, off:off+C].int() @ Tensor(uw).int() >> 9).clip(-128, 127).cast(Tensor(ux).dtype).numpy(),
+                                      np.clip((ux[:, off:off+C].astype(np.int32) @ uw.astype(np.int32)) >> 9, -128, 127))
       # int8 NHWC 3x3 convs padded with a nonzero zero point (stride 1 and 2): vectors in runs of 6 and less, an odd number of them in one group and
       # an odd number of rows, several groups and window loops, and 3 input channels (27 values packed into 2 vectors) for 1 or more loops of rows
       for (h, w, ci, co, st, pv) in [

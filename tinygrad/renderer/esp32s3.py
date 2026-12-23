@@ -127,7 +127,7 @@ _VECTOR_OPS: dict[str, tuple[int, list[str]]] = {
   "vcopy": (1, []), **{x: (2, [f"ee.{x}.s8 q0,q0,q1"]) for x in ("vmax", "vmin")},
   "vsel": (4, ["ee.vcmp.lt.s8 q0,q0,q1", "ee.andq q2,q2,q0", "ee.notq q0,q0", "ee.andq q0,q0,q3", "ee.orq q0,q0,q2"])}  # a < b ? c : d
 
-_QACC_OPS = ("qinit", "qout", "qtaps", "qtapsu", "qadd", "qrow", "qcol")
+_QACC_OPS = ("qinit", "qout", "qtaps", "qtapsu", "qadd", "qrow", "qrowu", "qcol")
 def _pie_lanes(kind:str, args:list[str]) -> str:
   """QACC has 16 sums of 20 bits, one for each lane of an int8 vector, or 8 of 40 bits for int16: these helpers end with 16"""
   s16 = "16" if (wide:=kind.endswith("16")) else ""
@@ -169,6 +169,16 @@ def _pie_lanes(kind:str, args:list[str]) -> str:
     ld = f"ee.vldbc.{8*size}.xp q0,%0,%3"
     return asm(kind+s16, "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,16", "loopgtz %2,1f", ld,
                "ee.vmulas.s8.qacc.ld.ip q1,%1,16,q0,q1", "1:", ld, "ee.vmulas.s8.qacc q0,q1"], '"+r"(a), "+r"(w)', '"r"(n - 1), "r"(s)')
+  if kind == "qrowu":  # n values from any address of a, each times its own vector of w
+    n, lanes = int(args[0]), SIMD_BYTES // size
+    lines = [f"ee.vld.128.ip q{1+i},%1,16" for i in range(min(n, 2))]
+    for i in range(n):
+      if i % lanes == 0:
+        lines += [f"addi %2,%0,{min(lanes, n-i)*size-1}", f"ee.ld.128.usar.ip q0,%0,{16 if i+lanes < n else 0}", "ee.vld.128.ip q3,%2,0",
+                  "ee.src.q q0,q0,q3"]
+      ld, at = (".ld.incp", f"q{1+i%2},%1,") if i+2 < n else ("", "")
+      lines.append(f"ee.vsmulas.s8.qacc{ld} {at}q{1+i%2},q0,{i%lanes}")
+    return asm(f"qrowu{s16}_{n}", "const void *a, const void *w", lines, '"+r"(a), "+r"(w), "=&r"(e)').replace("{\n  ", "{\n  const void *e;\n  ", 1)
   # qrow: n groups of g values of a, each value times its own vector of w
   g = int(args[0])
   if g == 1:
@@ -690,7 +700,8 @@ class Lanes:
     g = 1 if own else next(g for g in (self.n, self.n//2, 1) if g == 1 or grouped(g))
     for i, x in enumerate(runs):
       by = x.step * self.dt.itemsize
-      if not own and x.step == 1: code = f"__esp32s3_qrow{self.kind}_{g}({{1}}, {{2}}, {x.n//g});"
+      if not own and x.step == 1 and g == 1 and 3 <= x.n <= 48: code = f"__esp32s3_qrowu{self.kind}_{x.n}({{1}}, {{2}});"
+      elif not own and x.step == 1: code = f"__esp32s3_qrow{self.kind}_{g}({{1}}, {{2}}, {x.n//g});"
       elif not own: code = f"__esp32s3_qcol{self.kind}({{1}}, {{2}}, {x.n}, {by});"
       elif x.step % self.n == 0 and x.a.src[1].divides(self.n) is not None: code = f"__esp32s3_qtaps{self.kind}_{x.n}({{1}}, {{2}}, {by});"
       else: code = f"__esp32s3_qtapsu{self.kind}({{1}}, {{2}}, {by}, {x.n}, {{3}});"
