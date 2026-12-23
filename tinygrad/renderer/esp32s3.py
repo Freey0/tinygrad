@@ -459,11 +459,9 @@ PIECE_MAX = LANE_MAX - (1 << LOW_BITS) + 1  # the rest of the pieces before is i
 def fits_lanes(acc:UOp, steps:int=0) -> UOp:
   """The identity, with a statement from who knows the constants, like the exporter: no partial sum of acc leaves LANE_BITS. With steps: this is so
   for every piece of that many steps, counted in the order in which the constant factor has them in memory, and without what is added to the sum"""
-  return _ncall(f"/* {steps or 'all'} steps fit {LANE_BITS} bits */ ({{0}})", acc, dtype=acc.dtype, inline=True)
-_FITS = UPat(Ops.CALL, (dtypes.int32, dtypes.int64), src=(UPat(Ops.NATIVE, name="how"), UPat.var("acc")))
-def _fits_steps(how:UOp) -> int|None:
-  return None if (m:=re.match(r"/\* (\w+) steps fit", str(how.arg.code))) is None else 0 if m[1] == "all" else int(m[1])
-pm_forget_fits = PatternMatcher([(_FITS, lambda how,acc: acc if _fits_steps(how) is not None else None)])
+  return UOp.native(("fits", steps), dtype=acc.dtype, read_only=True).call(acc)
+pm_forget_fits = PatternMatcher([
+  (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="how"), UPat.var("acc"))), lambda how,acc: acc if how.arg.code[0] == "fits" else None)])
 
 def _cval(u:UOp) -> int|None:
   while u.op is Ops.CAST: u = u.src[0]
@@ -798,7 +796,7 @@ def _vec_sum(ctx:Lanes, u:UOp) -> UOp|None:
   if ctx.lane not in u.ranges or (u.dtype == dtypes.int64 and ctx.n == LANES): return None
   acc, shift = (u.src[0], _cval(u.src[1])) if u.op is Ops.SHR else (u, 0)
   steps = None
-  if acc.op is Ops.CALL: acc, steps = acc.src[1], _fits_steps(acc.src[0])
+  if acc.op is Ops.CALL and acc.src[0].arg.code[0] == "fits": acc, steps = acc.src[1], acc.src[0].arg.code[1]
   if shift is None or not 0 <= shift < (LANE_BITS if ctx.n == LANES else 32): return None
   sums, rest = partition(graph_rewrite(acc, sym).split_uop(Ops.ADD), lambda x: x.op is Ops.REDUCE)
   if sums: return UOp.native(("dot", shift, steps)).call(sums[0], *rest) if len(sums) == 1 else None
