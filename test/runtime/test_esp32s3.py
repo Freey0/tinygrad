@@ -729,7 +729,8 @@ class TestESP32S3(unittest.TestCase):
         c = req(b.int().conv2d(rw[2]), 6)
         d = (c.int() + x.permute(0, 3, 1, 2)).clip(-128, 127).cast(dtypes.int8)
         return req(d.cat(c, dim=1).int().conv2d(rw[3], stride=2, padding=1), 7).permute(0, 2, 3, 1)
-      lanes = {"esp_wide", "esp_pieces", "esp_bias", "esp_limit", "esp_lanes", "esp_ops", "esp_fuse", "esp_odd", "esp_table", "esp_attn", "esp_rows"}
+      lanes = {"esp_wide", "esp_pieces", "esp_bias", "esp_limit", "esp_lanes", "esp_ops", "esp_fuse", "esp_odd", "esp_table", "esp_attn", "esp_rows",
+               "esp_rows_smp"}
       cases = [
         ("esp_lanes", i8lanes, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.srcmb.s8.qacc"),
         ("esp_wide", i8wide, np.full((1, 2, 2, 128), 127, dtype=np.int8), np.int8, "__esp32s3_qjoin_7_"),
@@ -744,6 +745,7 @@ class TestESP32S3(unittest.TestCase):
         ("esp_int16", i16conv, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qvlut16("),
         ("esp_first", i16first, rng.integers(-128, 128, (9, 16), dtype=np.int8), np.int64, "__esp32s3_qcol16_"),
         ("esp_rows", i8rows, rng.integers(-128, 128, (1, 12, 10, 16), dtype=np.int8), np.int8, "switch (order[i])"),
+        ("esp_rows_smp", i8rows, rng.integers(-128, 128, (1, 12, 10, 16), dtype=np.int8), np.int8, ": _tg_run2("),
         ("esp_u8", u8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.uint8, "esp_u8_forward("),
         ("esp_wrap", i8wrap, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.vmulas.s8.accx"),
         ("esp_conv", i8conv, rng.integers(-64, 64, (1, 6, 5, 16), dtype=np.int8), np.int32, "__esp32s3_qdot_1("),
@@ -754,23 +756,24 @@ class TestESP32S3(unittest.TestCase):
       ]
       for name, fn, x_test, out_dt, check_tok in cases:
         y_ref = fn(Tensor(x_test)).numpy()
-        # only on one core: the kernels take turns if their values do not fit in the cache, and a loop starts where the one before it stopped
-        cores = 1 if name in ("esp_rows", "esp_attn") else 2
+        cores = 1 if name in ("esp_rows", "esp_attn") else 2  # only on one core a loop starts where the one before it stopped
         no_cache = patch("extra.esp32s3.export_esp32s3.CACHE", 0)  # the large weights are copied to PSRAM
-        patches = {"esp_rows": [no_cache, patch.multiple("extra.esp32s3.row_schedule", IN_CACHE=1, START=0, START_BIAS=0, START_TABLE=0)],
+        # the kernels take turns if their values do not fit in the cache
+        rows = [no_cache, patch.multiple("extra.esp32s3.row_schedule", IN_CACHE=1, START=0, START_BIAS=0, START_TABLE=0)]
+        patches = {"esp_rows": rows, "esp_rows_smp": [patch("tinygrad.renderer.esp32s3.MULTICORE_MIN_WORK", 1), *rows],
                    "esp_pieces": [no_cache],
                    "esp_attn": [patch("tinygrad.renderer.esp32s3.DCACHE_BYTES", 256)]}.get(name, [])
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
           for p in patches: stack.enter_context(p)
           info = export_esp32s3_component(fn, Tensor(np.zeros_like(x_test)), out_dir=td, model_name=name, cores=cores)
           src_txt = info["source"].read_text()
-          if name == "esp_rows":
+          if name in ("esp_rows", "esp_rows_smp"):
             # a value between two kernels is a ring of rows, and a kernel gets the number of its row
             self.assertRegex(src_txt, r"%\d+\)|&\d+\)")
             self.assertRegex(src_txt, r"row\[\d+\]\+\+")
           self.assertIn(check_tok, src_txt)
           self.assertEqual("__esp32s3_qsplit(" in src_txt, name in ("esp_wide", "esp_pieces", "esp_bias"), name)
-          self.assertEqual("  _tg_copy(" in src_txt, name in ("esp_rows", "esp_pieces"))
+          self.assertEqual("  _tg_copy(" in src_txt, name in ("esp_rows", "esp_rows_smp", "esp_pieces"))
           self.assertEqual("ee.srcmb.s8" in src_txt, name in lanes)
           self.assertEqual("ee.srcmb.s16" in src_txt, name in ("esp_int16", "esp_first"))
           if name == "esp_first": self.assertEqual(len(re.findall(r"^ +__esp32s3_qout16", src_txt, re.M)), 2)

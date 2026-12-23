@@ -2,7 +2,7 @@
 from __future__ import annotations
 import pathlib, sys
 from dataclasses import replace
-from typing import Any
+from typing import Any, Callable
 from tinygrad import Context, Tensor, dtypes
 from tinygrad.codegen import create_linear, to_program
 from tinygrad.dtype import AddrSpace, DType
@@ -64,13 +64,13 @@ static void _tg_copy(void *o, const void *a, int n) {
 }
 #endif"""
 
-def _in_turns(calls:list[tuple[str, list[str]]]) -> str:
+def _in_turns(calls:list[tuple[str, list[str]]], call:Callable[[str, list[str]], str]) -> str:
   """kernels that take turns to do one row each. Every kernel counts its own rows: that is its last argument, if it needs the number"""
   buffers = [(fn, *[x for x in args if not x.isdigit()]) for fn, args in calls]
   order = [(kernels:=dedup(buffers)).index(x) for x in buffers]
   assert all(args[-1] == str(order[:i].count(order[i])) for i, (_, args) in enumerate(calls) if args[-1].isdigit())
   numbered = {order[i] for i, (_, args) in enumerate(calls) if args[-1].isdigit()}
-  cases = "".join(f"      case {i}: {fn}({', '.join([*args, *([f'row[{i}]++'] if i in numbered else [])])}); break;\n"
+  cases = "".join(f"      case {i}: {call(fn, [*args, *([f'row[{i}]++'] if i in numbered else [])])} break;\n"
                   for i, (fn, *args) in enumerate(kernels))
   return (f"  {{\n    static const unsigned char order[{len(order)}] = {{{','.join(map(str, order))}}};\n"
           + (f"    int row[{len(kernels)}] = {{0}};\n" if numbered else "")
@@ -96,10 +96,10 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
                                 for u in linear.toposort() if u.op is Ops.ALLOC or u.op is Ops.EXTERN and u.arg.name is None})
     linked = link_linear(linear, repl)
   ren, out_bufs = ESP32S3Renderer(Target("NULL", "ESP32S3", arch, props="aot=1")), [o.uop.base.buffer for o in outs]
-  linked, turns = ren.prepare_model(linked, ()), []
+  linked = ren.prepare_model(linked, ())
   num_kernels = len(linked.src)
   def helpers(body:UOp) -> set[str]: return {h.kind for h in called_helpers(to_program(body, ren).src[1].src)}
-  if ren.global_max[0] == 1: linked, turns = interleave_rows(linked, out_bufs, helpers)
+  linked, turns = interleave_rows(linked, out_bufs, helpers)
   functions, statements, bufs, weights = compile_net(linked, out_bufs, renderer=ren)
   ins, outs_n, syms = [f"input{i}" for i in range(len(inputs))], [f"output{i}" for i in range(len(out_bufs))], {}
   io_info = {**{f"input{i}": (t.nbytes(), t.dtype) for i, t in enumerate(in_ts)},
@@ -141,23 +141,22 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
       return f"_TG_NEAR({at}, (void*)(uintptr_t){a}_flash)" if a in copies else at
     if a in weights: return f"(void*)(uintptr_t){a}_flash"
     return f"(void*)(uintptr_t){a}" if a in ins else f"(void*){a}" if a in outs_n else a
-  wrappers: dict[str, str] = {}
+  wrappers: dict[str, str] = {}  # of the kernels for two cores
+  def call(fn:str, args:list[str]) -> str:
+    if fn not in wrappers: return f"{fn}({', '.join(args)});"
+    return f"_tg_run2(_tg_w_{fn}, (const uintptr_t[]){{{', '.join(f'(uintptr_t)({a})' for a in args)}}});"
   calls: list[str] = []
   written_outs: set[str] = set()
   for kfn, kargs, gs, _ in statements:
     if kargs and kargs[0] in outs_n: written_outs.add(kargs[0])
     if gs[0] > 1:
-      if kfn not in wrappers:
-        uargs = ", ".join(f"(void*)a[{i}]" if a in bufs else f"({ctype(syms[a]) if a in syms else 'int'})a[{i}]" for i, a in enumerate(kargs))
-        wrappers[kfn] = f"static void _tg_w_{kfn}(const uintptr_t *a, int g) {{ {kfn}({uargs}, g); }}"
-      vals = ", ".join(f"(uintptr_t)({arg(a)})" for a in kargs)
-      calls.append(f"  _tg_run2(_tg_w_{kfn}, (const uintptr_t[]){{{vals}}});\n")
-    else:
-      calls.append(f"  {kfn}({', '.join(map(arg, kargs))});\n")
+      uargs = ", ".join(f"(void*)a[{i}]" if a in bufs else f"({ctype(syms[a]) if a in syms else 'int'})a[{i}]" for i, a in enumerate(kargs))
+      wrappers[kfn] = f"static void _tg_w_{kfn}(const uintptr_t *a, int g) {{ {kfn}({uargs}, g); }}"
+    calls.append(f"  {call(kfn, [arg(a) for a in kargs])}\n")
   def copy(step:int) -> str: return "".join(f"  _tg_copy({arg(a)}, {a}_flash, {bufs[a][0]});\n" for a, at in copies.items() if at == step)
   calls = [copy(i) + c for i, c in enumerate(calls)]
   for at, n in reversed(turns):
-    calls[at:at+n] = [copy(at) + _in_turns([(kfn, [arg(a) for a in kargs]) for kfn, kargs, _, _ in statements[at:at+n]])]
+    calls[at:at+n] = [copy(at) + _in_turns([(kfn, [arg(a) for a in kargs]) for kfn, kargs, _, _ in statements[at:at+n]], call)]
   for i, o in enumerate(outs):
     if (on:=f"output{i}") not in written_outs and o.uop.base in in_uops:
       src_in = f"input{in_uops.index(o.uop.base)}"
