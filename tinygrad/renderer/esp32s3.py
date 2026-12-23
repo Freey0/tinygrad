@@ -491,26 +491,38 @@ class Run(NamedTuple):
 def _and(a:UOp, b:UOp) -> UOp: return graph_rewrite(a & b, sym)
 def _simplify(x:UOp, at:dict[UOp, UOp]) -> UOp: return graph_rewrite(graph_rewrite(x.substitute(at), sym), pm_gate)
 
-class Lanes:
-  """Lowers integer expressions to PIE calls for consecutive steps of an axis: 16 of them have int8 vectors, 8 have int16 vectors. The calls are done
-  in the order in which they were added, every value is a vector in memory. Raises NoLanes if an expression has no lowering"""
-  def __init__(self, ctx:LayoutCtx, lane:UOp, loops:Iterable[UOp], count:UOp|None=None):
-    self.ctx, self.lane, self.zero, self.loops = ctx, lane, {lane: lane.const_like(0)}, tuple(loops)
+class Calls:
+  """Calls of helpers that are one statement of the kernel, in the order in which they are added. The accumulator belongs to one statement"""
+  def __init__(self): self.lines, self.args, self.ops = list[str](), list[UOp](), 0
+  def call(self, name:str, *args:UOp|int, gate:UOp=_TRUE, unless:UOp|None=None, ops:int=0) -> None:
+    def text(x:UOp|int) -> str:
+      if isinstance(x, int): return str(x)
+      self.args.append(x)
+      return f"{{{len(self.args)-1}}}"
+    line = f"__esp32s3_{name}({', '.join(map(text, args))});"
+    if gate is not _TRUE: line = f"if ({text(gate)}) {line}"
+    # a test of its own: the compiler jumps over all calls that have the same one
+    if unless is not None: line = f"if (!({text(unless)})) {line}"
+    self.lines.append(line)
+    self.ops += ops
+  def done(self) -> UOp: return _ncall("\n".join(self.lines), *self.args, ops=self.ops)
+
+class Lanes(Calls):
+  """Lowers integer expressions to PIE calls for consecutive steps of an axis: 16 of them have int8 vectors, 8 have int16 vectors. Every value is a
+  vector in memory. Raises NoLanes if an expression has no lowering"""
+  def __init__(self, ctx:LayoutCtx, lane:UOp):
+    super().__init__()
+    self.ctx, self.lane, self.zero = ctx, lane, {lane: lane.const_like(0)}
     self.n, self.dt, self.kind, self.most = (8, dtypes.int16, "16", (1<<39)-1) if _rlen(lane) == 8 else (LANES, dtypes.int8, "", LANE_MAX)
     self.lo, self.hi = int(self.dt.min), int(self.dt.max)
-    self.count = count  # so many lanes are used, None if it is always all of them. The others can have any value
-    self.state, self.last = UOp.alloc((self.n,), self.dt, addrspace=AddrSpace.REG), ()  # type: tuple[UOp, tuple[UOp, ...]]
-    self.done: dict[tuple[UOp, UOp], UOp] = {}
+    self.count: UOp|None = None  # so many lanes are used, None if it is always all of them. The others can have any value
+    self.values: dict[tuple[UOp, UOp], UOp] = {}
 
-  def call(self, code:str, *args:UOp, gate:UOp=_TRUE, unless:UOp|None=None, ops:int=0) -> None:
-    if gate is not _TRUE: code, args = f"if ({{{len(args)+1}}}) {code}", (*args, gate)
-    # a test of its own: the compiler jumps over all calls that have the same one
-    if unless is not None: code, args = f"if (!({{{len(args)+1}}})) {code}", (*args, unless)
-    self.last = (_ncall(code, self.state.after(*self.loops, *self.last), *args, ops=ops),)
   def temp(self, n:int|None=None, dtype:DType|None=None) -> UOp:
     return _at(UOp.alloc((n or self.n,), dtype or self.dt, addrspace=AddrSpace.REG), UOp.const(0, dtypes.weakint))
-  def splat(self, val:int) -> UOp:
-    return _at(_once(self.ctx, ("splat", self.dt, val), (self.n,), self.dt, lambda i: UOp.const(val, self.dt)), UOp.const(0, dtypes.weakint))
+  def splat(self, val:int, dtype:DType|None=None) -> UOp:
+    dt, n = dtype or self.dt, self.n if dtype is None else LANES
+    return _at(_once(self.ctx, ("splat", dt, val), (n,), dt, lambda i: UOp.const(val, dt)), UOp.const(0, dtypes.weakint))
 
   def select(self, u:UOp) -> UOp:
     """the vector sat(u) as instructions"""
@@ -523,9 +535,9 @@ class Lanes:
     if v.op is not Ops.CALL: return v
     if v.src[0].arg.code[0] == "splat": return self.splat(v.src[0].arg.code[1])
     for g in (_TRUE, gate):
-      if (v, g) in self.done: return self.done[(v, g)]
+      if (v, g) in self.values: return self.values[(v, g)]
     self.emit(v, t:=self.temp(), gate)
-    self.done[(v, gate)] = t
+    self.values[(v, gate)] = t
     return t
 
   def into(self, u:UOp, dst:UOp, gate:UOp=_TRUE) -> None: self.emit(self.select(u), dst, gate)
@@ -533,62 +545,47 @@ class Lanes:
     """dst = v where gate"""
     if gate.op is Ops.CONST and not gate.val: return
     match (v.src[0].arg.code if v.op is Ops.CALL else ("splat",)), v.src[1:]:
-      case ("splat", *_), _: self.call("__esp32s3_vcopy({1}, {2});", dst, self.value(v, gate), gate=gate)
+      case ("splat", *_), _: self.call("vcopy", dst, self.value(v, gate), gate=gate)
       case ("if",), (cond, a, b):
         self.emit(a, dst, _and(gate, cond))
         self.emit(b, dst, _and(gate, cond.logical_not()))
       case ("pool",), steps:
-        self.call("__esp32s3_vcopy({1}, {2});", dst, self.splat(self.lo), gate=gate)
+        self.call("vcopy", dst, self.splat(self.lo), gate=gate)
         for cond, x in zip(steps[::2], steps[1::2]):
           if (g:=_and(gate, cond)).op is Ops.CONST and not g.val: continue
-          self.call(f"__esp32s3_vmax{self.kind}({{1}}, {{1}}, {{2}});", dst, self.value(x, g), gate=g)
+          self.call(f"vmax{self.kind}", dst, dst, self.value(x, g), gate=g)
       case ("muls", add, shift), factors:
         muls = [self.value(x, gate) for x in factors]
-        self.call("__esp32s3_qinit({1});", self.packed([UOp.const(add, dtypes.int32)]), gate=gate)
-        for a, b in zip(muls[::2], muls[1::2]): self.call(f"__esp32s3_qtaps{self.kind}_1({{1}}, {{2}}, 0);", a, b, gate=gate, ops=2*self.n)
-        self.call(f"__esp32s3_qout{self.kind}({{1}}, {shift});", dst, gate=gate)
+        self.call("qinit", self.packed([UOp.const(add, dtypes.int32)]), gate=gate)
+        for a, b in zip(muls[::2], muls[1::2]): self.call(f"qtaps{self.kind}_1", a, b, 0, gate=gate, ops=2*self.n)
+        self.call(f"qout{self.kind}", dst, shift, gate=gate)
       case ("dot", shift, steps), (r, *rest): self.dot(r, rest, shift, steps, dst, gate)
-      case code, args: self.call(code, dst, *[self.value(x, gate) for x in args], gate=gate)
+      case ("ins", name, *imm), args: self.call(name, dst, *[self.value(x, gate) for x in args], *imm, gate=gate)
 
   def fits(self, u:UOp) -> bool: return self.lo <= (l:=value_bounds(u, {}))[0] and l[1] <= self.hi
   def limit(self, u:UOp) -> int: return min(self.most, int(u.dtype.max))  # what an exact sum with the dtype of u can be
 
-  def addend(self, rest:list[UOp]) -> tuple[UOp|None, int]:
-    """what is added to a sum: an int32 INDEX, or nothing, and a constant"""
-    loads, consts = partition(rest, lambda u: _cval(u) is None)
-    loads = [u.src[0] if u.op is Ops.CAST and u.dtype == dtypes.int64 else u for u in loads]
-    if len(loads) > 1 or any(u.op is not Ops.INDEX or u.dtype != dtypes.int32 or _stride(u.src[1].get_idx(), self.lane) != 1 for u in loads):
-      raise NoLanes("addend")
-    if self.count is not None and any(u.src[0].max_numel() % self.n != 0 for u in loads): raise NoLanes("the addend has no padding")
-    return loads[0] if loads else None, sum(unwrap(_cval(c)) for c in consts)
-
-  def once(self, code:str, size:int, *args:UOp) -> UOp:
-    """memory of so many words that a helper fills once per kernel"""
-    if (key:=("once", code, *args)) not in self.ctx.cache:
-      new, zero = UOp.alloc((size,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.const(0, dtypes.weakint)
-      self.ctx.cache[key] = new.after(_ncall(f"__esp32s3_{code}({', '.join(f'{{{i}}}' for i in range(len(args)+1))});", _at(new, zero), *args))
-    return _at(self.ctx.cache[key], UOp.const(0, dtypes.weakint))
-
-  def packed(self, rest:list[UOp], code:str="", size:int=12) -> UOp:
-    """the addend as LANE_BITS wide lanes. All of them are packed once per kernel, by a helper that makes so many words of 16 values"""
-    load, add = self.addend(rest)
-    groups = [] if load is None else [r for r in load.ranges if r is not self.lane]
-    if not all(map(_is_const_rng, groups)): raise NoLanes("addend")
-    if (key:=("packed", code, load, add)) not in self.ctx.cache:
+  def once(self, name:str, size:int, *args:UOp|int, groups:Sequence[UOp]=(), gate:UOp=_TRUE) -> UOp:
+    """memory that a helper fills once per kernel, so many words for every step of the groups"""
+    if (key:=("once", name, gate, *args)) not in self.ctx.cache:
       new = {r: UOp.range(_rlen(r), next(self.ctx.axis)) for r in groups}
-      table = UOp.alloc((_size(groups)*size,), dtypes.uint32, addrspace=AddrSpace.REG)
-      args = [_at(table, _flat_index(list(new.values()))*size), self.zeros()]
-      if load is not None:
-        idx, valid = [graph_rewrite(u.substitute(self.zero | new), sym) for u in (load.src[1].get_idx(), load.src[1].get_valid())]
-        args = [args[0], load.src[0].index(idx)] + ([] if valid is _TRUE else [valid])
-      fill = _ncall(("if ({2}) " if len(args) == 3 else "") + f"__esp32s3_{code or 'qbias'+self.kind}({{0}}, {{1}}, {add});", *args)
-      self.ctx.cache[key] = table.after(fill.end(*new.values()))
+      table, fill = UOp.alloc((_size(groups)*size,), dtypes.uint32, addrspace=AddrSpace.REG), Calls()
+      args = tuple(graph_rewrite(x.substitute(self.zero | new), sym) if isinstance(x, UOp) else x for x in args)
+      fill.call(name, _at(table, _flat_index(list(new.values()))*size), *args, gate=graph_rewrite(gate.substitute(new), sym))
+      self.ctx.cache[key] = table.after(fill.done().end(*new.values()))
     return _at(self.ctx.cache[key], _flat_index(groups)*size)
 
-  def used(self, size:int=1) -> UOp: return UOp.const(self.n*size, dtypes.int32) if self.count is None else self.count*size
-  def zeros(self) -> UOp:
-    return _at(_once(self.ctx, ("zeros",), (LANES,), dtypes.int32, lambda i: UOp.const(0, dtypes.int32)), UOp.const(0, dtypes.weakint))
+  def packed(self, rest:list[UOp], name:str="", size:int=12) -> UOp:
+    """what is added to a sum, an int32 INDEX or nothing and a constant, as LANE_BITS wide lanes: a helper makes so many words of 16 values"""
+    loads, consts = partition([u.src[0] if u.op is Ops.CAST and u.dtype == dtypes.int64 else u for u in rest], lambda u: _cval(u) is None)
+    name, add = name or "qbias"+self.kind, sum(unwrap(_cval(c)) for c in consts)
+    if not loads: return self.once(name, size, self.splat(0, dtypes.int32), add)
+    groups = [r for r in loads[0].ranges if r is not self.lane]
+    if len(loads) > 1 or (load:=loads[0]).op is not Ops.INDEX or load.dtype != dtypes.int32 or _stride(load.src[1].get_idx(), self.lane) != 1 or \
+       not all(map(_is_const_rng, groups)) or (self.count is not None and load.src[0].max_numel() % self.n != 0): raise NoLanes("addend")
+    return self.once(name, size, load.src[0].index(load.src[1].get_idx()), add, groups=groups, gate=load.src[1].get_valid())
 
+  def used(self, size:int=1) -> UOp: return UOp.const(self.n*size, dtypes.int32) if self.count is None else self.count*size
   def dot(self, r:UOp, rest:list[UOp], shift:int, steps:int|None, dst:UOp, gate:UOp) -> None:
     """(sum(a*w) + rest) >> shift, saturated: w has the values for consecutive lanes in one vector"""
     if self.n == 8:
@@ -620,13 +617,13 @@ class Lanes:
       inside, merged = _TRUE.uand(*dict.fromkeys(x.gate for x in runs)), None
       if sum(x.gate is not _TRUE for x in runs) > 1: merged = self.runs(a, w, ks, own, inside=True)
       start = self.packed(rest, *(("qstart", 20) if steps else ()))
-      self.call("__esp32s3_qinit({1});", start, gate=gate)
+      self.call("qinit", start, gate=gate)
       if steps and not runs: raise NoLanes("a sum of nothing")
       pieces = (self.temp(LANES, dtypes.int16), start.src[0].index(start.src[1] + 12), self.once(f"qwide_{shift}", 24)) if steps else None
       if merged is not None: self.add(merged, own, steps, pieces, _and(gate, inside))
       self.add(runs, own, steps, pieces, gate, None if merged is None else inside)
-      if pieces is None: return self.call(f"__esp32s3_qout{self.kind}({{1}}, {shift});", dst, gate=gate)
-      return self.call(f"__esp32s3_qjoin_{shift}({{1}}, {{2}}, {{3}});", dst, pieces[0], pieces[2], gate=gate)
+      if pieces is None: return self.call(f"qout{self.kind}", dst, shift, gate=gate)
+      return self.call(f"qjoin_{shift}", dst, pieces[0], pieces[2], gate=gate)
     raise NoLanes("no factor has consecutive values for the lanes")
 
   def add(self, runs:list[Run], own:bool, steps:int, pieces:tuple[UOp, UOp, UOp]|None, gate:UOp, unless:UOp|None=None) -> None:
@@ -639,57 +636,51 @@ class Lanes:
     first = True
     g = 1 if own else next(g for g in (self.n, self.n//2, 1) if g == 1 or grouped(g))
     for i, x in enumerate(runs):
-      by = x.step * self.dt.itemsize
-      if not own and x.step == 1 and g == 1 and 3 <= x.n <= 48: code = f"__esp32s3_qrowu{self.kind}_{x.n}({{1}}, {{2}});"
-      elif not own and x.step == 1 and g > 1 and x.n//g <= 2: code = f"__esp32s3_qrow{self.kind}_{g}_{x.n//g}({{1}}, {{2}});"
-      elif not own and x.step == 1: code = f"__esp32s3_qrow{self.kind}_{g}({{1}}, {{2}}, {x.n//g});"
-      elif not own: code = f"__esp32s3_qcol{self.kind}({{1}}, {{2}}, {x.n}, {by});"
-      elif x.step % self.n == 0 and x.a.src[1].divides(self.n) is not None: code = f"__esp32s3_qtaps{self.kind}_{x.n}({{1}}, {{2}}, {by});"
-      else: code = f"__esp32s3_qtapsu{self.kind}({{1}}, {{2}}, {by}, {x.n}, {{3}});"
-      used = [self.used(self.dt.itemsize)] if "{3}" in code else []
-      self.call(code, x.a, x.w, *used, gate=_and(gate, x.gate), unless=unless, ops=2*self.n*x.n)
+      by, more = x.step * self.dt.itemsize, tuple[UOp|int, ...]()
+      if own and x.step % self.n == 0 and x.a.src[1].divides(self.n) is not None: name, more = f"qtaps{self.kind}_{x.n}", (by,)
+      elif own: name, more = f"qtapsu{self.kind}", (by, x.n, self.used(self.dt.itemsize))
+      elif x.step != 1: name, more = f"qcol{self.kind}", (x.n, by)
+      elif g == 1 and 3 <= x.n <= 48: name = f"qrowu{self.kind}_{x.n}"
+      elif g > 1 and x.n//g <= 2: name = f"qrow{self.kind}_{g}_{x.n//g}"
+      else: name, more = f"qrow{self.kind}_{g}", (x.n//g,)
+      self.call(name, x.a, x.w, *more, gate=_and(gate, x.gate), unless=unless, ops=2*self.n*x.n)
       # qjoin splits the last piece, but it reads the high sums from where the first split has put them
       if pieces is not None and (runs[i+1].pos // steps != x.pos // steps if i < len(runs)-1 else first):
-        self.call("__esp32s3_qsplit({1}, {2}, {3});", pieces[0], pieces[1 if first else 0], pieces[2], gate=gate, unless=unless)
+        self.call("qsplit", pieces[0], pieces[1 if first else 0], pieces[2], gate=gate, unless=unless)
         first = False
 
   def total(self, r:UOp) -> UOp:
     """a pointer to 16 int32 sums of int8 values"""
-    ks, x, loops = list(r.src[1:]), _strip(r.src[0]), self.loops
+    ks, x = list(r.src[1:]), _strip(r.src[0])
     if self.n != LANES or not self.fits(x) or not all(map(_is_const_rng, ks)): raise NoLanes("not a sum of int8")
     if (n:=_size(ks))*max(map(abs, value_bounds(x, {}))) > self.most: raise NoLanes("the sum can leave the lanes")
-    if (p:=self.select(x)).op is Ops.INDEX and not any(k in p.src[0].ranges for k in ks) and \
+    if (p:=self.select(x)).op is Ops.INDEX and not any(k in p.src[0].ranges for k in ks) and _size(ks[:-1]) <= 64 and \
        (by:=_stride(p.src[1], ks[-1])) is not None and by % self.n == 0:
-      a, n, loops = _at(p.src[0], p.src[1].substitute({ks[-1]: ks[-1].const_like(0)})), _rlen(ks[-1]), (*loops, *ks[:-1])
+      n, rows = _rlen(ks[-1]), [_at(p.src[0], p.src[1].substitute({k: k.const_like(v) for k, v in zip(ks, (*vals, 0))}))
+                                for vals in itertools.product(*(range(_rlen(k)) for k in ks[:-1]))]
     else:  # it is calculated, and that needs the accumulator too: all values are stored first
       if n > 128: raise NoLanes("too many values for the stack")
-      lanes, row, by = Lanes(self.ctx, self.lane, (*loops, *ks)), UOp.alloc((n*self.n,), self.dt, addrspace=AddrSpace.REG), self.n
+      lanes, row, by = Lanes(self.ctx, self.lane), UOp.alloc((n*self.n,), self.dt, addrspace=AddrSpace.REG), self.n
       lanes.into(x, _at(row, _flat_index(ks)*self.n))
-      a, self.last = _at(row, UOp.const(0, dtypes.weakint)), (lanes.last[0].end(*ks),)
-    self.call("__esp32s3_zero({1}, 4);", t:=self.temp(LANES, dtypes.int32))
-    self.call("__esp32s3_qinit({1});", self.packed([]))
-    outer, self.loops = self.loops, loops
-    self.call(f"__esp32s3_qadd({{1}}, {{2}}, {n}, {by});", a, self.splat(1), ops=2*self.n*n)
-    if len(loops) > len(outer): self.last = (self.last[0].end(*loops[len(outer):]),)
-    self.loops = outer
-    self.call("__esp32s3_qflush({1});", t)
+      rows = [_at(row.after(lanes.done().end(*ks)), UOp.const(0, dtypes.weakint))]
+    self.call("zero", t:=self.temp(LANES, dtypes.int32), 4)
+    self.call("qinit", self.packed([]))
+    for a in rows: self.call("qadd", a, self.splat(1), n, by, ops=2*self.n*n)
+    self.call("qflush", t)
     return t
 
   def computed(self, a:UOp, w:UOp, ks:list[UOp], own:bool, gate:UOp) -> UOp:
     """a is not in memory as it is: the values that one output needs are stored first, in the order of w. All output channels share them, so without
     own the loop over these is not around it"""
     ks = sorted(ks, key=lambda r: -abs(_stride(w.src[1].get_idx(), r) or 0))
-    lanes, k, outer = (self, self.lane, ks) if own else (Lanes(self.ctx, r0:=UOp.range(self.n, next(self.ctx.axis), AxisType.UPCAST),
-                                                               [r for r in self.loops if r in a.ranges]), r0, ks[:-1])
+    lanes, outer = (self, ks) if own else (Lanes(self.ctx, UOp.range(self.n, next(self.ctx.axis), AxisType.UPCAST)), ks[:-1])
     if not own and _rlen(ks[-1]) % self.n != 0: raise NoLanes("a is not in memory, its rows are no vectors")
     n = 1 if own else _rlen(ks[-1]) // self.n
     row = UOp.alloc((_size(outer)*n*self.n,), self.dt, addrspace=AddrSpace.REG)
     for i, vals in enumerate(itertools.product(*(range(_rlen(r)) for r in outer), range(n))):
-      at = {r: r.const_like(v) for r, v in zip(outer, vals)} | ({} if own else {ks[-1]: k + vals[-1]*self.n})
+      at = {r: r.const_like(v) for r, v in zip(outer, vals)} | ({} if own else {ks[-1]: lanes.lane + vals[-1]*self.n})
       lanes.into(_simplify(a, at), _at(row, UOp.const(i*self.n, dtypes.weakint)), gate if own else _TRUE)
-    # both use the accumulator, so the next sum starts after the row is ready
-    if not own: self.last = (*self.last, *lanes.last)
-    return row.index(_flat_index(ks + [k] if own else ks))
+    return row.index(_flat_index([*ks, self.lane])) if own else row.after(lanes.done()).index(_flat_index(ks))
 
   def runs(self, a:UOp, w:UOp, ks:list[UOp], own:bool, inside:bool=False) -> list[Run]:
     """the sum as runs that read a with a constant step and w consecutively. inside: all the gates of a are true"""
@@ -741,7 +732,7 @@ def _is_vec(*src:UPat, op:Ops|tuple[Ops, ...]|None=None, dtype=None, name:str="u
   return UPat(Ops.CALL, src=(UPat.native("vec"), UPat(op, dtype, src or None, name=name, **kwargs)))
 def _ins(name:str, *args:UOp, imm:tuple[int, ...]=()) -> UOp:
   """a helper that writes one vector: its arguments are vectors, pointers and numbers"""
-  return UOp.native(f"__esp32s3_{name}({', '.join([*(f'{{{i+1}}}' for i in range(len(args)+1)), *map(str, imm)])});").call(*args)
+  return UOp.native(("ins", name, *imm)).call(*args)
 
 def _strip(u:UOp) -> UOp:
   """without casts that change nothing: what is left is int8 or int16, or wider and saturated"""
@@ -852,8 +843,7 @@ def lane_count(x:UOp) -> int:
 
 def _lanes(ctx:LayoutCtx, rngs:Iterable[UOp]) -> Lanes|None:
   """one of the axes has the steps for a vector. The calls are not expanded: all other axes have to be loops"""
-  steps, loops = partition(rngs, lambda r: _is_const_rng(r) and r.axis_type is AxisType.UPCAST)
-  return Lanes(ctx, steps[0], loops) if len(steps) == 1 and _rlen(steps[0]) in (LANES // 2, LANES) else None
+  return Lanes(ctx, up[0]) if len(up:=_const_rngs(AxisType.UPCAST, rngs)) == 1 and _rlen(up[0]) in (LANES // 2, LANES) else None
 
 def _lane_store(ctx:LayoutCtx, end:UOp, o:UOp, x:UOp) -> UOp|None:
   """a whole kernel: 16 steps of the axis that is consecutive in the output, or 8 if it calculates with int16"""
@@ -870,8 +860,8 @@ def _lane_store(ctx:LayoutCtx, end:UOp, o:UOp, x:UOp) -> UOp|None:
   whole = lanes.count is None and same and dst.src[1].divides(lanes.n) is not None
   try: lanes.into(x, t:=dst if whole else lanes.temp(), gate)
   except NoLanes: return None
-  if not whole: lanes.call(f"__esp32s3_{'vput' if same else 'vnarrow'}({{1}}, {{2}}, {{3}});", dst, t, lanes.used(o.dtype.itemsize), gate=gate)
-  return lanes.last[0].end(*lanes.loops) if lanes.last else None
+  if not whole: lanes.call("vput" if same else "vnarrow", dst, t, lanes.used(o.dtype.itemsize), gate=gate)
+  return lanes.done().end(*[r for r in end.src[1:] if r is not lane]) if lanes.lines else None
 
 def _lane_value(ctx:LayoutCtx, u:UOp) -> UOp|None:
   """a clamped sum, or a sum of int8 values like for a mean, in any other kernel"""
@@ -881,7 +871,7 @@ def _lane_value(ctx:LayoutCtx, u:UOp) -> UOp|None:
     elif lanes.fits(u): lanes.into(u, t:=lanes.temp())
     else: return None  # a vector saturates to its own type
   except NoLanes: return None
-  return t.src[0].after(*lanes.last).index(lanes.lane).cast(u.dtype)
+  return t.src[0].after(lanes.done()).index(lanes.lane).cast(u.dtype)
 
 _STORE = UPat(Ops.END, src=(UPat(Ops.STORE, src=(UPat(Ops.INDEX, (dtypes.int8, dtypes.uint8, dtypes.int16), name="o"), UPat.var("x"))),),
               allow_any_len=True, name="end")
@@ -1099,9 +1089,7 @@ class ESP32S3Renderer(ClangRenderer):
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
     called = [n for u in uops if u.op is Ops.CALL and u.body.op is Ops.NATIVE for n in re.findall(r"__esp32s3_(\w+)\(", str(u.body.arg.code))]
-    names, sums = set(called), "".join(n[1] for n in called if re.match("qinit|qout|qflush|qjoin", n))
-    if "qstart" in names: names.add("qbias")
-    if "ii" in sums: raise RuntimeError(f"{function_name}: two sums use the accumulator at the same time")
+    if "qstart" in (names:=set(called)): names.add("qbias")
     hdr = [*(prefix or []), *(_helper_def(n, self.target.interface == "MOCK") for n in sorted(names))]
     self.extra_args = ["int __gidx0"] if any(u.op is Ops.SPECIAL for u in uops) else []
     return super().render_kernel(function_name, kernel, bufs, uops, hdr or None)
