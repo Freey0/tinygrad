@@ -699,6 +699,11 @@ class TestSchedule(unittest.TestCase):
     check_schedule(table[idx] + idx, 2)           # it is needed for something else
     check_schedule(table[idx[0]].expand(4, 16) + x[:, :1], 2)  # the result is stored, or every row looks it up again
 
+  def test_lookup_of_the_best(self):
+    # what is looked up and the index into it come from the same sum
+    x = Tensor.empty(1, 3, 10, 10).conv2d(Tensor.empty(84, 3, 3, 3), padding=1).reshape(84, 100)
+    x[:4].permute(1, 0)[x[4:].max(0).topk(20)[1]].schedule_linear()
+
   def test_lookup_of_floats(self):
     # softmax of int8 with a table for exp: the maximum, the sum, and the result. The floats are not stored between them
     x = Tensor.empty(8, 32, dtype=dtypes.int8)

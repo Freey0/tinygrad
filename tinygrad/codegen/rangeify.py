@@ -5,7 +5,7 @@ from tinygrad.uop.ops import PatternMatcher, UOp, UPat, GroupOp, Ops, graph_rewr
 from tinygrad.uop.ops import AxisType, rewrite_group, SENTINEL, StageOpts
 from tinygrad.uop.symbolic import symbolic, invalid_pat
 from tinygrad.uop.spec import type_verify, spec_kernel_graph
-from tinygrad.codegen.simplify import pm_load_collapse, pm_reduce_simplify
+from tinygrad.codegen.simplify import pm_reduce_simplify, reduce_load_collapse
 from tinygrad.device import Device
 from tinygrad.dtype import can_lossless_cast, dtypes
 from tinygrad.helpers import dedup, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
@@ -119,20 +119,27 @@ def split_graph(src:UOp, device=None) -> UOp:
 
 def buffer_limit(d:str|tuple[str, ...]|None) -> int: return MAX_KERNEL_BUFFERS.value or {'WEBGPU':8}.get(str(to_tuple(d)[0]).split(":")[0], 0)
 
-def count_srcs(ctx, op, src):
+def is_lookup(red:UOp) -> bool:
+  # an index into a table is a REDUCE over its entries until codegen
+  return red.arg == (Ops.ADD, 0) and reduce_load_collapse(red, red.src[0]) is not None
+
+def count_srcs(ctx, x, src):
   buffers, reduce = [], False
   for s in src:
     if kernel_boundary(s) or s.is_variable: buffers.append(s)
     else: buffers, reduce = buffers + ctx[s][0], reduce or ctx[s][1]
-  return dedup(buffers), reduce or (op is Ops.REDUCE and buffers)
+  # a float is faster to look up again than to load, if it is wider than what it is looked up by
+  if x.op is Ops.REDUCE and buffers and not reduce and x.dtype in dtypes.floats and any(b.dtype.itemsize < x.dtype.itemsize for b in buffers):
+    return dedup(buffers), not is_lookup(x)
+  return dedup(buffers), reduce or (x.op is Ops.REDUCE and buffers)
 
 def count_buffers(ctx, x:UOp):
-  buffers, reduce = count_srcs(ctx, x.op, (prev_src:=x.src_without_body))
+  buffers, reduce = count_srcs(ctx, x, (prev_src:=x.src_without_body))
   if x.op is Ops.STAGE and x.arg is not None and (len(buffers) > 3 or reduce):
     x = x.replace(arg=replace(x.arg, removable=False))
   if x.op in GroupOp.Elementwise|{Ops.STACK} and len(buffers) >= buffer_limit(x.device) > 0:
     x = x.replace(src=tuple(split_graph(s) if s.op in GroupOp.Elementwise|{Ops.STACK} and not s.is_virtual else s for s in x.src))
-    buffers, reduce = count_srcs(ctx, x.op, tuple(ss if ss is sp else ss.buf_uop for ss,sp in zip(x.src, prev_src)))
+    buffers, reduce = count_srcs(ctx, x, tuple(ss if ss is sp else ss.buf_uop for ss,sp in zip(x.src, prev_src)))
   ctx[x] = (buffers, reduce)
   return x
 
@@ -200,23 +207,17 @@ def remove_invariant_axes(ind, st, x):
   return x.stage(*varying, arg=st.arg).index(*[sr if sr.op is Ops.CONST else ir for ir,sr in zip(ind.src[1:], varying)])
 
 def fuse_lookup(ctx:Counter[tuple[UOp, ...]], t:UOp, x:UOp) -> UOp|None:
-  # an index into a table was a REDUCE over its entries, and the value that is looked up was staged because of that. It is not needed anymore
-  # if this is the only one that reads it, once for each element. ctx: how often the STAGE with these axes is read
-  uops = x.toposort(gate=lambda u: u.op is not Ops.STAGE and not kernel_boundary(u))
-  reads = [u for u in uops if u.op is Ops.INDEX]
-  tables = [u for u in reads if any(s.op_in_backward_slice_with_self(Ops.INDEX) for s in u.src[1:])]
-  if any(u.op is Ops.REDUCE for u in uops) or not tables: return None
+  # the value that is looked up was staged because every entry of the table is compared with it. That is not needed if this is the only one
+  # that reads it, once for each element. ctx: how often the STAGE with these axes is read
+  reduces = [u for u in x.toposort(gate=lambda u: u.op is not Ops.STAGE and not kernel_boundary(u)) if u.op is Ops.REDUCE]
   loops = {r for s in (t if t.op is Ops.STAGE else t.src[0]).src[1:] for r in s.ranges}
-  for ind in reads:
+  for ind in dedup(u for r in reduces for u in r.src[0].toposort(gate=lambda u: u.op is not Ops.STAGE) if u.op is Ops.INDEX):
     st, axes = ind.src[0], [r for r in ind.src[1:] if r.op is not Ops.CONST]
     if st.op is not Ops.STAGE or st.arg is None or not st.arg.removable or ctx[st.src[1:]] != 1: continue
-    if len(axes) != len(loops) or set(axes) != loops: continue
+    if len(axes) != len(loops) or set(axes) != loops or not all(is_lookup(r) for r in reduces): continue
     value = st.src[0].substitute(dict(zip(st.src[1:], ind.src[1:])), extra_pm=pm_gate_ranges)
     return t.replace(src=tuple(x.substitute({ind: value}) if s is x else s for s in t.src))
-  # a float is faster to look up again than to load, if it is wider than what it is looked up by
-  if x.dtype in dtypes.floats and any(u.dtype.itemsize < x.dtype.itemsize and loops <= set(u.ranges) for u in reads if u not in tables): return None
-  # the others are still as slow as a REDUCE to repeat
-  return t.replace(arg=replace(t.arg, removable=False)) if t.op is Ops.STAGE and t.arg is not None and t.arg.removable else None
+  return None
 
 pm_fuse_lookup = PatternMatcher([
   (UPat(Ops.STAGE, src=(UPat.var("x"),), allow_any_len=True, name="t"), fuse_lookup),
@@ -292,7 +293,6 @@ def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_push_ranges, bottom_up=True, name="push ranges")
   tsink = graph_rewrite(tsink, pm_simplify_graph+pm_views+symbolic+pm_reduce_simplify, name="simplify graph")
 
-  tsink = graph_rewrite(tsink, pm_load_collapse, name="collapse loads")
   reads = Counter(u.src[0].src[1:] for u in tsink.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.STAGE)
   tsink = graph_rewrite(tsink, pm_fuse_lookup, ctx=reads, name="fuse lookups")
   tsink = graph_rewrite(tsink, pm_stage_storage, ctx={}, name="stage storage")
