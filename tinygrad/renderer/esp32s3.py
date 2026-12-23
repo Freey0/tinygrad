@@ -60,10 +60,7 @@ def _lane_helpers(wide:bool) -> list[Helper]:
          '"+r"(a), "+r"(w), "+r"(n), "=&r"(t)', '"r"(s), "r"(e - 1)', wide=wide, decl="int t;\n  "),
     # n vectors of a, s bytes apart, each times the vector w
     _asm("qadd", "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,0", "ee.vld.128.xp q0,%0,%3", "loopgtz %2,1f",
-         "ee.vmulas.s8.qacc.ld.xp q0,%0,%3,q0,q1", "1:", "ee.vmulas.s8.qacc q0,q1"], '"+r"(a)', f'"r"(w), {n1}', wide=wide),
-    # n values of a, s bytes apart, each times its own vector of w
-    _asm("qcol", "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,16", "loopgtz %2,1f", ld:=f"ee.vldbc.{8*size}.xp q0,%0,%3",
-         "ee.vmulas.s8.qacc.ld.ip q1,%1,16,q0,q1", "1:", ld, "ee.vmulas.s8.qacc q0,q1"], '"+r"(a), "+r"(w)', n1, wide=wide)]
+         "ee.vmulas.s8.qacc.ld.xp q0,%0,%3,q0,q1", "1:", "ee.vmulas.s8.qacc q0,q1"], '"+r"(a)', f'"r"(w), {n1}', wide=wide)]
 
 def _qtaps(n:int, wide:bool) -> Helper:
   """n vectors of a, s bytes apart, each times its own vector of w"""
@@ -72,6 +69,13 @@ def _qtaps(n:int, wide:bool) -> Helper:
     if i + 2 < n: lines += [f"ee.vmulas.s8.qacc.ld.xp q{i%2},%0,%2,q{i%2},q{2+i%2}", f"ee.vld.128.ip q{2+i%2},%1,16"]
     else: lines.append(f"ee.vmulas.s8.qacc q{i%2},q{2+i%2}")
   return _asm("qtaps", "const void *a, const void *w, int s", lines, '"+r"(a), "+r"(w)', '"r"(s)', n, wide=wide)
+
+def _qcol(odd:bool, wide:bool) -> Helper:
+  """2*n + 2 values of a, or one less, s bytes apart, each times its own vector of w. A value is not used right after it is loaded, that would take a
+  cycle more: two registers have them in turn"""
+  one, two = [[f"ee.vldbc.{8 << wide}.xp q{i},%0,%3", f"ee.vmulas.s8.qacc.ld.ip q1,%1,16,q{3-i},q1"] for i in (0, 3)]
+  return _asm("qcol", "const void *a, const void *w, int n, int s", [two[0], "ee.vld.128.ip q1,%1,16", "loopgtz %2,1f", *one, *two, "1:",
+    *([] if odd else one), f"ee.vmulas.s8.qacc q{3*odd},q1"], '"+r"(a), "+r"(w)', '"r"(n), "r"(s)', int(odd), wide=wide)
 
 def _qrowu(n:int, wide:bool) -> Helper:
   """n values from any address of a, each times its own vector of w. Long rows are a loop, except for the last values"""
@@ -88,16 +92,12 @@ def _qrowu(n:int, wide:bool) -> Helper:
 def _qrow(g:int, n:int|None, wide:bool) -> Helper:
   """n groups of g values of a, each value times its own vector of w. Without n that is an argument, and the groups are a loop"""
   size = 1 + wide
-  if g == 1:
-    ld = f"ee.vldbc.{8*size}.ip q0,%0,{size}"
-    lines = ["ee.vld.128.ip q1,%1,16", "loopgtz %2,1f", ld, "ee.vmulas.s8.qacc.ld.ip q1,%1,16,q0,q1", "1:", ld, "ee.vmulas.s8.qacc q0,q1"]
-  else:
-    ld, w = f"ee.vld.{'128' if g*size == 16 else 'l.64'}.ip q0,%0,{g*size}", ["ee.vld.128.ip q1,%1,16", "ee.vld.128.ip q2,%1,16"]
-    mac = [f"ee.vsmulas.s8.qacc.ld.incp q{1+i%2},%1,q{1+i%2},q0,{i}" for i in range(g)]
-    # the last step can load the next values of a, so that they are not used right after the load: that would take a cycle more
-    group = [*mac[:-1], f"ee.vsmulas.s8.qacc.ld.incp q0,%0,q2,q0,{g-1}", w[1]] if g*size == 16 else [*mac, ld]
-    lines = [ld, *w, *(["loopgtz %2,1f", *group, "1:"] if n is None else group*(n-1)), *mac[:-2],
-             *[f"ee.vsmulas.s8.qacc q{1+i%2},q0,{i}" for i in (g-2, g-1)]]
+  ld, w = f"ee.vld.{'128' if g*size == 16 else 'l.64'}.ip q0,%0,{g*size}", ["ee.vld.128.ip q1,%1,16", "ee.vld.128.ip q2,%1,16"]
+  mac = [f"ee.vsmulas.s8.qacc.ld.incp q{1+i%2},%1,q{1+i%2},q0,{i}" for i in range(g)]
+  # the last step can load the next values of a, so that they are not used right after the load
+  group = [*mac[:-1], f"ee.vsmulas.s8.qacc.ld.incp q0,%0,q2,q0,{g-1}", w[1]] if g*size == 16 else [*mac, ld]
+  lines = [ld, *w, *(["loopgtz %2,1f", *group, "1:"] if n is None else group*(n-1)), *mac[:-2],
+           *[f"ee.vsmulas.s8.qacc q{1+i%2},q0,{i}" for i in (g-2, g-1)]]
   if n is not None: return _asm("qrow", "const void *a, const void *w", lines, '"+r"(a), "+r"(w)', "", g, n, wide=wide)
   return _asm("qrow", "const void *a, const void *w, int n", lines, '"+r"(a), "+r"(w)', '"r"(n - 1)', g, wide=wide)
 
@@ -673,11 +673,10 @@ pm_mac = PatternMatcher([
   (_run("vectors"), lambda ctx,u,a,n,by: _mac(ctx, u, _qtaps(n.val, ctx.wide), by.val*ctx.size)
    if by.val % ctx.n == 0 and a.src[1].divides(ctx.n) is not None else None),
   (_run("vectors"), lambda ctx,u,a,n,by: _mac(ctx, u, "qtapsu"+ctx.kind, by.val*ctx.size, n, ctx.used(ctx.size))),
-  # a value of a for every step: they are apart, or next to each other in aligned groups or at any address
-  (_run("values"), lambda ctx,u,a,n,by: _mac(ctx, u, "qcol"+ctx.kind, n, by.val*ctx.size) if n.val > 1 and by.val != 1 else None),
-  (_run("values"), lambda ctx,u,a,n,by: _mac_groups(ctx, u, a, n.val)),
-  (_run("values"), lambda ctx,u,a,n,by: _mac(ctx, u, _qrowu(n.val, ctx.wide)) if n.val > 2 else None),
-  (_run("values"), lambda ctx,u,a,n,by: _mac(ctx, u, _qrow(1, None, ctx.wide), n)),
+  # a value of a for every step: they are next to each other, in aligned groups or at any address, or apart
+  (_run("values"), lambda ctx,u,a,n,by: _mac_groups(ctx, u, a, n.val) if by.val == 1 else None),
+  (_run("values"), lambda ctx,u,a,n,by: _mac(ctx, u, _qrowu(n.val, ctx.wide)) if by.val == 1 and n.val > 2 else None),
+  (_run("values"), lambda ctx,u,a,n,by: _mac(ctx, u, _qcol(bool(n.val % 2), ctx.wide), (n.val-1) // 2, by.val*ctx.size)),
 ])
 
 # ***** where a selected vector goes: put(dst, v, gate) stands for dst = v where gate *****

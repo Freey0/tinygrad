@@ -257,9 +257,9 @@ class TestESP32S3(unittest.TestCase):
 
   def test_helpers_do_not_move_the_stack_pointer(self):
     """the compiler can give any pointer that is only an input in the stack pointer. If the helper moves it, an interrupt overwrites the stack"""
-    from tinygrad.renderer.esp32s3 import _HELPERS, _qjoin, _qrow, _qrowu, _qstart, _qtaps, _qwide, qemu_code
+    from tinygrad.renderer.esp32s3 import _HELPERS, _qcol, _qjoin, _qrow, _qrowu, _qstart, _qtaps, _qwide, qemu_code
     made = [h(*args, wide) for wide in (False, True) for h, args in [(_qtaps, (1,)), (_qtaps, (5,)), (_qrowu, (3,)), (_qrowu, (99,)),
-                                                                     (_qrow, (8, None)), (_qrow, (8, 2))]]
+                                                                     (_qcol, (True,)), (_qrow, (8, None)), (_qrow, (8, 2))]]
     found = 0
     for h in [*_HELPERS.values(), *made, _qjoin(7, 2, 0), _qjoin(9, 3, 1), _qstart(1), _qwide(9)]:
       for code in (h.code, qemu_code(h)):
@@ -729,9 +729,9 @@ class TestESP32S3(unittest.TestCase):
         ("esp_fuse", i8fuse, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qjoin_"),
         ("esp_odd", i8odd, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vput("),
         ("esp_table", i8table, rng.integers(-128, 128, (1, 4, 16, 16), dtype=np.int8), np.int8, "__esp32s3_vlut("),
-        ("esp_attn", i8attn, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qcol("),
+        ("esp_attn", i8attn, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qcol_"),
         ("esp_int16", i16conv, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vlut16("),
-        ("esp_first", i16first, rng.integers(-128, 128, (9, 16), dtype=np.int8), np.int64, "__esp32s3_qcol16("),
+        ("esp_first", i16first, rng.integers(-128, 128, (9, 16), dtype=np.int8), np.int64, "__esp32s3_qcol16_"),
         ("esp_rows", i8rows, rng.integers(-128, 128, (1, 12, 10, 16), dtype=np.int8), np.int8, "switch (order[i])"),
         ("esp_u8", u8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.uint8, "esp_u8_forward("),
         ("esp_wrap", i8wrap, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.vmulas.s8.accx"),
