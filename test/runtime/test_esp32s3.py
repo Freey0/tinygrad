@@ -117,30 +117,13 @@ class TestESP32S3(unittest.TestCase):
       upat_compile(pat, fxn)
       self.assertLess(time.perf_counter() - st, 1.0, f"pattern at {pat.location} compiles slowly")
 
-  def test_beam_samples_outer_loop(self):
-    # BEAM shrinks the outermost output loop when total loop work exceeds max_work, and scales the time by n/m
+  def test_loop_opts(self):
+    from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
     from tinygrad.codegen.opt.postrange import Scheduler
-    from tinygrad.codegen.opt.search import _sample_outer_loop
-    from tinygrad.uop.ops import Ops, AxisType
+    from tinygrad.uop.ops import AxisType, KernelInfo, UOp
     with Context(DEV="NULL:ESP32S3"):
       ren = Device["NULL"].renderer
-      t = E(1, 12, 20, 16).permute(0, 3, 1, 2).pad(((0, 0), (0, 0), (1, 1), (1, 1)), value=-110)
-      ast = t.conv2d(E(8, 3, 3, 16).permute(0, 3, 1, 2), dtype=dtypes.int32).schedule_linear().src[0].body
-      oast = ren.optimize(Scheduler(ast, ren)).get_optimized_ast(name_override="test")
-      sampled, factor = _sample_outer_loop(oast, 65536)
-      reduced = {r.arg for u in oast.toposort() if u.op is Ops.REDUCE for r in u.src[1:]}
-      before, after = ({r.arg: r.src[0].arg for r in a.toposort() if r.op is Ops.RANGE} for a in (oast, sampled))
-      changed = [k for k in before if before[k] != after[k]]
-      self.assertEqual(len(changed), 1)
-      self.assertNotIn(changed[0], reduced)
-      self.assertEqual(changed[0], min(k for k in before if k not in reduced and k[0] in (AxisType.WEAK, AxisType.LOOP) and before[k] > 1))
-      self.assertEqual(factor, before[changed[0]] / after[changed[0]])
-      self.assertGreater(factor, 1.0)
-      self.assertIn("ee.vmulas.s8.accx", to_program(sampled, ren).src[2].arg)
-      self.assertEqual(_sample_outer_loop(oast, 0), (oast, 1.0))
-      # Triangular/dependent outer loops must reject OptOps.SWAP and must not be shrunk by _sample_outer_loop
-      from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
-      from tinygrad.uop.ops import KernelInfo, UOp
+      # a loop whose size depends on another one can not be swapped with it
       i, p_out, p_in = UOp.range(8, 0, AxisType.WEAK), UOp.param(0, dtypes.float32, 64), UOp.param(1, dtypes.float32, 64)
       j = UOp.range(i + 1, 1, AxisType.WEAK)
       tri_ast = UOp.sink(p_out.index(i * 8 + j).store(p_in.index(i * 8 + j)).end(i, j), arg=KernelInfo(name="tri"))
@@ -148,9 +131,6 @@ class TestESP32S3(unittest.TestCase):
       k_rect = UOp.range(8, 1, AxisType.WEAK)
       rect_ast = UOp.sink(p_out.index(i * 8 + k_rect).store(p_in.index(i * 8 + k_rect)).end(i, k_rect), arg=KernelInfo(name="rect"))
       Scheduler(rect_ast, ren).apply_opt(Opt(OptOps.SWAP, 0, 1))
-      s_tri, f_tri = _sample_outer_loop(tri_ast, 4)
-      self.assertIs(s_tri, tri_ast)
-      self.assertEqual(f_tri, 1.0)
       # Multi-output kernel with bare scalar STORE must not split into dual-core GLOBAL(2)
       r0 = UOp.range(65536, 0, AxisType.WEAK)
       mo_ast = UOp.sink(UOp.param(0, dtypes.float32, 65536).index(r0).store(UOp.param(2, dtypes.float32, 65536).index(r0) + 1.0).end(r0),
@@ -249,6 +229,24 @@ class TestESP32S3(unittest.TestCase):
               self.assertRegex(kinds[int(a[1:])] if a[1:].isdigit() else "+", r"[+=a]", f"{h.name}: {line}")
               found += 1
     self.assertGreater(found, 100)
+
+  def test_beam_has_vectors(self):
+    """a step of 16 is one of the actions of BEAM. Which one is the fastest is not tested: QEMU needs much longer for vector code"""
+    from tinygrad.codegen.opt.postrange import Scheduler
+    from tinygrad.codegen.opt.search import get_kernel_actions
+    with Context(DEV="NULL:ESP32S3"):
+      ren = Device["NULL"].renderer
+      k = Scheduler((E(32, 32).matmul(E(32, 32), dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8).schedule_linear().src[0].body, ren)
+      srcs = [to_program(x.get_optimized_ast(), ren).src[2].arg for x in (ren.optimize(k), *get_kernel_actions(k).values())]
+    self.assertIn("ee.vmulas.s8.qacc", srcs[0])
+    self.assertIn(srcs[0], srcs[1:])
+
+  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  def test_beam(self):
+    a, w = np.random.default_rng(0).integers(-20, 20, (2, 32, 32), dtype=np.int8)
+    with open_esp32s3(_target_dev()), Context(BEAM=1, IGNORE_BEAM_CACHE=1):
+      out = (Tensor(a).matmul(Tensor(w), dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8).numpy()
+    np.testing.assert_array_equal(out, np.clip((a.astype(int) @ w) >> 6, -128, 127))
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_vector_values(self):

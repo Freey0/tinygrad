@@ -45,28 +45,12 @@ def _time_program(prg:UOp, var_vals:dict[str, int], args:list[UOp], early_stop:f
     if early_stop is not None and early_stop < min(tms): break
   return tms
 
-def _sample_outer_loop(ast:UOp, max_work:int) -> tuple[UOp, float]:
-  # where global axes are loops in the kernel (no launch dims to shrink, see get_test_global_size), shrink the outermost
-  # output loop when total loop work exceeds max_work and scale the measured time back up
-  if max_work <= 0 or not ast.src or not all(s.op is Ops.END for s in ast.src): return ast, 1.0
-  all_rngs = [r for r in ast.backward_slice if r.op is Ops.RANGE and r.src[0].op is Ops.CONST and r.src[0].arg > 1]
-  ends = [s.src[1:] for s in ast.src]
-  total = max((prod(r.src[0].arg for r in s.backward_slice if r.op is Ops.RANGE and r.src[0].op is Ops.CONST and r.src[0].arg > 1)
-               for s in ast.src), default=0)
-  reduced = {r for u in ast.backward_slice if u.op is Ops.REDUCE for r in u.src[1:]}
-  dep = {d for r in ast.backward_slice if r.op is Ops.RANGE for d in r.src[0].ranges}
-  loops = [r for r in all_rngs if r not in reduced and r not in dep and r.arg[0] in (AxisType.WEAK, AxisType.LOOP) and all(r in e for e in ends)]
-  if total <= max_work or (r:=min(loops, key=lambda r: r.arg, default=None)) is None: return ast, 1.0
-  n = r.src[0].arg
-  m = max(2 if n > 2 else 1, min(n - 1, n * max_work // total))
-  return ast.substitute({r: r.replace(src=(r.src[0].replace(arg=m), *r.src[1:]))}), n / m
-
 class TimeoutException(Exception): pass
 def timeout_handler(signum, frame):
   if DEBUG >= 2: print("*** BEAM COMPILE TIMEOUT")
   raise TimeoutException()
 
-def _try_compile(x:tuple[int,Scheduler,int]) -> tuple[int, tuple[UOp, float, float]|None]:
+def _try_compile(x:tuple[int,Scheduler]) -> tuple[int, tuple[UOp, float]|None]:
   if hasattr(signal, "alarm"):
     old_handler = signal.signal(getattr(signal, 'SIGALRM'), timeout_handler)
     # set timeout
@@ -75,7 +59,6 @@ def _try_compile(x:tuple[int,Scheduler,int]) -> tuple[int, tuple[UOp, float, flo
   try:
     st = time.perf_counter()
     ast, dev = x[1].get_optimized_ast(name_override="test"), x[1].ren.target.device
-    ast, factor = _sample_outer_loop(ast, x[2])
     prg = to_program(ast.substitute({p: p.replace(arg=replace(p.arg, device=dev)) for p in ast.toposort()
                                      if p.op is Ops.PARAM and p.addrspace is not AddrSpace.ALU}), x[1].ren)
     et = time.perf_counter() - st
@@ -83,7 +66,7 @@ def _try_compile(x:tuple[int,Scheduler,int]) -> tuple[int, tuple[UOp, float, flo
     if len(uops) >= (uops_max:=getenv("BEAM_UOPS_MAX", 3000)) > 0:
       if getenv("BEAM_LOG_SURPASS_MAX"): print(f"too many uops. {len(uops)=}, {uops_max=}")
       raise RuntimeError("too many uops")
-    ret = (prg, et, factor)
+    ret = (prg, et)
   except RuntimeError:
     if DEBUG >= 4: traceback.print_exc()
   except Exception as e:
@@ -98,10 +81,10 @@ def _try_compile(x:tuple[int,Scheduler,int]) -> tuple[int, tuple[UOp, float, flo
 
 # get dictionary of all possible actions
 def get_kernel_actions(s:Scheduler, include_0=True, max_up:int|None=None) -> dict[int, Scheduler]:
-  acted, max_lcl = {0:s} if include_0 else {}, getenv("BEAM_LOCAL_MAX", 1024)
-  if max_up is None: max_up = getenv("BEAM_UPCAST_MAX", 4096 if s.ren.pre_expand_matcher.patterns else 256)
-  extra = [] if s.ren.has_local else [Opt(op=OptOps.SPLIT, axis=axis, arg=(amt, AxisType.UPCAST)) for amt in [8, 16] for axis in range(10)]
-  for i,a in enumerate(actions + extra):
+  acted, max_up, max_lcl = {0:s} if include_0 else {}, getenv("BEAM_UPCAST_MAX", 256) if max_up is None else max_up, getenv("BEAM_LOCAL_MAX", 1024)
+  # without locals there are vectors: their size is a step of an axis
+  steps = [] if s.ren.has_local else [Opt(op=OptOps.SPLIT, axis=axis, arg=(amt, AxisType.UPCAST)) for amt in [8, 16] for axis in range(10)]
+  for i,a in enumerate(actions + steps):
     if a.axis is not None and a.op is not OptOps.TC:
       if (a.axis >= s.shape_len) or (a.op is OptOps.SPLIT and isinstance(arg:=a.arg, tuple) and s.full_shape[a.axis] == arg[0]
                                      and replace(a, arg=(0,)+arg[1:]) in actions): continue
@@ -147,36 +130,24 @@ def beam_search(s:Scheduler, amt:int, allow_test_size=True):
       args[i] = UOp.const(var_vals[p.expr], p.dtype) if p.addrspace is AddrSpace.ALU else UOp.new_buffer(s.ren.target.device, p.max_numel(), p.dtype)
     exiting, st = False, time.perf_counter()
     dev = Device[s.ren.target.device]
-    max_work = getenv("BEAM_MAX_LOOP_WORK", -1) if allow_test_size else 0
-    if max_work < 0:
-      max_work = 0
-      if not s.ren.has_local and (probe:=_try_compile((0, s, 65536))[1]) is not None:
-        # On slow no-local devices (>50 ms estimated baseline run), scale outer loop sampling to ~50 ms/candidate
-        try:
-          t_est = min(_time_program(probe[0], var_vals, args, cnt=1, allow_test_size=False, clear_l2=hasattr(dev, 'invalidate_caches'))) * probe[2]
-          if t_est > 0.05:
-            total = max((prod(r.src[0].arg for r in st_u.backward_slice if r.op is Ops.RANGE and r.src[0].op is Ops.CONST and r.src[0].arg > 1)
-                         for st_u in s.ast.src), default=0)
-            max_work = max(1, int(total * 0.05 / t_est))
-        except Exception: pass
     while not exiting:
       candidates: list[Scheduler] = flatten([get_kernel_actions(si, include_0=False).values() for si,_ in beam])
       timed: list[tuple[Scheduler, float]] = []
       least_compute_ops = math.inf
-      for i, proc in ((map if pool is None else pool.imap_unordered)(_try_compile, ((i, c, max_work) for i, c in enumerate(candidates)))):
+      for i, proc in ((map if pool is None else pool.imap_unordered)(_try_compile, enumerate(candidates))):
         if proc is None: continue
-        prg, compile_et, factor = proc
+        prg, compile_et = proc
         if (lib:=prg.src[3].arg) in seen_libs: continue
         # filter out kernels that use 1000x more compute than the smallest
         estimates = prg.src[0].arg.estimates
-        least_compute_ops = min(this_compute_ops:=sym_infer(estimates.ops if estimates is not None else 0, var_vals)*factor, least_compute_ops)
+        least_compute_ops = min(this_compute_ops:=sym_infer(estimates.ops if estimates is not None else 0, var_vals), least_compute_ops)
         if least_compute_ops*1000 < this_compute_ops:
           if getenv("BEAM_LOG_SURPASS_MAX"): print(f"too much compute. {this_compute_ops} when least is {least_compute_ops}")
           continue
         seen_libs.add(lib)
-        try: tms = [t*factor for t in _time_program(prg, var_vals, args, early_stop=beam[0][1]*3/factor,
-                                                    allow_test_size=allow_test_size, clear_l2=hasattr(dev, 'invalidate_caches'),
-                                                    dev_timeout=getenv("BEAM_DEV_TIMEOUT", 1))]
+        try: tms = _time_program(prg, var_vals, args, early_stop=beam[0][1]*3,
+                                 allow_test_size=allow_test_size, clear_l2=hasattr(dev, 'invalidate_caches'),
+                                 dev_timeout=getenv("BEAM_DEV_TIMEOUT", 1))
         except Exception as e:
           if BEAM_DEBUG: print(f"BEAM failed for opts: {candidates[i].applied_opts}\n{e}")
           if isinstance(e, RuntimeError): continue
