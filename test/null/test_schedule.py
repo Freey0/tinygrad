@@ -704,6 +704,15 @@ class TestSchedule(unittest.TestCase):
     x = Tensor.empty(1, 3, 10, 10).conv2d(Tensor.empty(84, 3, 3, 3), padding=1).reshape(84, 100)
     x[:4].permute(1, 0)[x[4:].max(0).topk(20)[1]].schedule_linear()
 
+  def test_lookup_of_floats(self):
+    # softmax of int8 with a table for exp: the maximum, the sum, and the result. The floats are not stored between them
+    x = Tensor.empty(8, 32, dtype=dtypes.int8)
+    def softmax(table:Tensor) -> Tensor:
+      e = table[(x.max(axis=1, keepdim=True).int() - x.int()).cast(dtypes.uint8)]
+      return e * e.sum(axis=1, keepdim=True)
+    check_schedule(softmax(Tensor.empty(256)), 3)
+    check_schedule(softmax(Tensor.empty(256, dtype=dtypes.int16)), 4)  # integers are stored, as vector code loads them faster
+
   def test_arange_fuse_grouped_children(self):
     X = Tensor.empty(4, 4).realize()
     r = (X+Tensor.arange(16).reshape(4, 4)).sum()
