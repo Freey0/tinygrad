@@ -1,4 +1,5 @@
 import unittest
+import numpy as np
 from tinygrad import Tensor, dtypes, Variable
 from tinygrad.helpers import Context, DEBUG
 from tinygrad.uop.ops import UOp
@@ -46,6 +47,19 @@ class TestRangeifyEdgeCase(unittest.TestCase):
     self.assertEqual(Tensor(Tensor([[1, 2, 3]]).realize().expand(4, 3).uop.index(Variable("r", 0, 3).bind(2))).tolist(), [1, 2, 3])
     self.assertEqual(Tensor((Tensor([[1, 2, 3], [4, 5, 6]]).realize().uop + 1).index(Variable("w", 0, 1).bind(1))).tolist(), [5, 6, 7])
     self.assertEqual(Tensor(Tensor([7]).realize().expand(3).uop.index(Tensor([2, 0]).realize().uop)).tolist(), [7, 7])
+
+  def test_index_with_shaped_index(self):
+    # the axes of each index come first, and then the ones that are not indexed
+    a, b, i, j = np.arange(8)*3, np.arange(24).reshape(4, 6), np.array([2, 0, 3]), np.array([[1, 3, 0], [2, 2, 1]])
+    ta, tb, ti, tj = [Tensor(x).realize() for x in (a, b, i, j)]
+    def index(x:Tensor, *idxs) -> Tensor: return Tensor(x.uop.index(*[y.uop if isinstance(y, Tensor) else y for y in idxs]))
+    np.testing.assert_equal(index(ta, ti).numpy(), a[i])
+    np.testing.assert_equal(index(ta*2, tj+1).permute(1, 0).numpy(), (a*2)[j+1].T)
+    np.testing.assert_equal(index(ta, tj).sum(0).numpy(), a[j].sum(0))
+    np.testing.assert_equal(index(tb, tj).numpy(), b[j])
+    np.testing.assert_equal(index(tb, 1, ti).numpy(), b[1, i])
+    np.testing.assert_equal(index(tb, ti, 2).numpy(), b[i, 2])
+    np.testing.assert_equal(index(tb, tj, ti).numpy(), b[j][..., i])
 
   def test_reshape_keeps_nested_index_gate(self):
     # a reshape drops clauses only from its own index's gate, a read inside the index keeps its gate

@@ -110,6 +110,11 @@ def _round_shift(x:Tensor, shift:int, bits:int=8) -> Tensor:
   if shift >= 8*x.dtype.itemsize: return x.zeros_like().cast(out)  # every x is less than half of 2**shift
   return ((x + (1 << (shift-1))) >> shift if shift > 0 else x << -shift).clamp(-lim, lim - 1).cast(out)
 
+def _lookup(table:Tensor, x:Tensor) -> Tensor:
+  """table[x] as one load for each value: the kernel that calculates x can do it too. For table[x], x is compared with the position of every entry,
+  so it has to be stored first"""
+  return Tensor(table.uop.index(x.uop))
+
 def _filters(w:Value, groups:int) -> np.ndarray:
   """The file has HWC filters in groups of 16 (int16: 8) output channels, interleaved. The rest that fills no group is one filter after another."""
   h, wd, c, n = w.dims if len(w.dims) == 4 else (1, 1, *w.dims)
@@ -122,6 +127,7 @@ def _filters(w:Value, groups:int) -> np.ndarray:
   return np.concatenate(out, 3).transpose(3, 2, 0, 1)  # OIHW
 
 VIEWS = ("Reshape", "Transpose", "Slice", "Split", "Concat", "Flatten", "Squeeze", "Unsqueeze", "Resize", "StreamingCache")
+TABLES = ("Swish", "Sigmoid", "LUT")
 class Graph:
   """Call it with the inputs by name, it returns the outputs by name. A streaming model also keeps something for its next run: that is in `states`,
   zeros at first, and comes in with the inputs and leaves with the outputs."""
@@ -136,12 +142,14 @@ class Graph:
   def __call__(self, inputs:dict[str, Tensor]) -> dict[str, Tensor]:
     # the slices of a value are different parts of it, that is like one reader
     vals, readers = dict(inputs), Counter(i for i, _ in {(i, n.op if n.op == "Slice" else n.name) for n in self.m.nodes for i in n.inputs})
+    # what more than one operator reads is stored. So are the parts of a concat that come from tables: one loop can not do them, each has its own table
+    parts = {i for n in self.m.nodes if n.op == "Concat" for i in n.inputs}
+    stored = {i for i, c in readers.items() if c > 1} | {o for n in self.m.nodes if n.op in TABLES for o in n.outputs if o in parts}
     for n in self.m.nodes:
       if (fxn:=getattr(self, "op_" + n.op, None)) is None: raise NotImplementedError(f"ESP-DL operator {n.op}")
       # an input that is not computed here is a constant, the operator gets its name
       ret = fxn(n, *[vals.get(i, i) for i in n.inputs], *([vals[n.name + ".state"]] if n.name + ".state" in self.states else []))
-      # what more than one operator reads is stored
-      vals.update((o, r.contiguous() if readers[o] > 1 and n.op not in VIEWS else r)
+      vals.update((o, r.contiguous() if o in stored and n.op not in VIEWS else r)
                   for o, r in zip([*n.outputs, n.name + ".state"], ret if isinstance(ret, list) else [ret]))
     for o in [*self.m.outputs, *self.states.values()]: assert vals[o.name].shape == o.dims, f"{o.name}: {vals[o.name].shape} is not {o.dims}"
     return {o.name: vals[o.name] for o in [*self.m.outputs, *self.states.values()]}
@@ -231,13 +239,13 @@ class Graph:
     else:
       real = np.arange(-128, 128).astype(np.float32) * np.float32(2.0**self.exp(n.inputs[0]))
       t = np.clip(np.floor(fxn(real) * np.float32(2.0**-self.exp(n.outputs[0])) + 0.5), -128, 127).astype(np.int8)
-    return self.param(n.name + ".lut", np.roll(t, 128))[x.bitcast(dtypes.uint8)]
+    return _lookup(self.param(n.name + ".lut", np.roll(t, 128)), x.bitcast(dtypes.uint8))
   def op_Swish(self, n:Node, x:Tensor, *_) -> Tensor: return self._int8_table(n, x, lambda v: v / (1 + np.exp(-v)))
   def op_Sigmoid(self, n:Node, x:Tensor, *_) -> Tensor: return self._int8_table(n, x, lambda v: 1 / (1 + np.exp(-v)))
   def op_LUT(self, n:Node, x:Tensor, *_) -> Tensor:  # int16: a table of every step-th value, the nearest entry
     t = (lut if isinstance(lut:=n.attrs["lut"], Value) else self.m.weights[lut]).const().reshape(-1)
     step = 65536 // (t.size - 1)
-    return self.param(n.name + ".lut", t)[(x.cast(dtypes.int32) + 32768 + step // 2) // step]
+    return _lookup(self.param(n.name + ".lut", t), (x.cast(dtypes.int32) + 32768 + step // 2) // step)
   def op_PRelu(self, n:Node, x:Tensor, alpha:str) -> Tensor:
     wide, a = x.cast(dtypes.int32), self.param(alpha, self.const(alpha).reshape(-1))
     neg = self.rescale(n, wide * a, self.exp(n.inputs[0]) + self.exp(alpha))
@@ -249,7 +257,7 @@ class Graph:
     axis = n.attrs["axis"]
     if x.dtype == dtypes.int8:
       t, wide = self.param(n.name + ".exp", np.exp(-np.arange(256, dtype=np.float32) * np.float32(2.0**self.exp(n.inputs[0])))), x.cast(dtypes.int32)
-      p = t[(wide.max(axis, keepdim=True) - wide).cast(dtypes.uint8)]
+      p = _lookup(t, (wide.max(axis, keepdim=True).contiguous() - wide).cast(dtypes.uint8))
     else:
       real = x if dtypes.is_float(x.dtype) else x.float() * 2.0**self.exp(n.inputs[0])
       p = (real - real.max(axis, keepdim=True)).exp().contiguous()
@@ -259,7 +267,7 @@ class Graph:
 
   def op_StreamingCache(self, n:Node, x:Tensor, state:Tensor) -> list[Tensor]:  # the last frames of the runs before come first
     self.moves(n, n.inputs)
-    y = state.cat(x, dim=(axis:=n.attrs["frame_axis"]))
+    y = state.cat(x.contiguous(), dim=(axis:=n.attrs["frame_axis"])).contiguous()
     return [y, y.shrink(tuple((d - (n.attrs["window_size"] - 1), d) if i == axis else None for i, d in enumerate(y.shape)))]
   def op_GRU(self, n:Node, x:Tensor, w:str, r:str, b:str, _lengths:str, h0:str, state:Tensor) -> list[Tensor]:
     hidden, gate, y = n.attrs["hidden_size"], n.attrs["gate_exponent"], self.m.values[n.outputs[0]]
@@ -267,7 +275,7 @@ class Graph:
     def table(name:str, end:float, fxn):  # a float for each value that a gate's input can have, constant outside of -end to end
       last = int(end / 2.0**gate) + 1
       t = self.param(f"gru.{name}{gate}", fxn(np.arange(-last, last + 1) * 2.0**gate).astype(np.float32))
-      return lambda i: t[i.clamp(-last, last) + last]
+      return lambda i: _lookup(t, i.clamp(-last, last) + last)
     def np_sigmoid(v:np.ndarray) -> np.ndarray:
       pos = (1 / (1 + np.exp(-np.abs(v)))).astype(np.float32)
       return np.where(v < 0, 1 - pos, pos)
@@ -326,7 +334,8 @@ class Graph:
     return y[:, :h*sh - (sh-1) + oh, :w*sw - (sw-1) + ow]
   def op_Concat(self, n:Node, *xs:Tensor) -> Tensor:
     self.moves(n, n.inputs)
-    return xs[0].cat(*xs[1:], dim=n.attrs["axis"])
+    y = xs[0].cat(*xs[1:], dim=n.attrs["axis"])
+    return y.contiguous() if len(xs) > 3 else y  # a kernel with more inputs than that is not merged with the next one: what it stores is int8
   def op_Split(self, n:Node, x:Tensor, sizes:str) -> list[Tensor]:
     self.moves(n, n.inputs[:1])
     return list(x.split(self.ints(sizes), dim=n.attrs["axis"]))

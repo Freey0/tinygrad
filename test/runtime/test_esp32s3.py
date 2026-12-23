@@ -63,6 +63,7 @@ def open_esp32s3(dev:str):
 def E(*shape, dt=dtypes.int8) -> Tensor: return Tensor.empty(*shape, dtype=dt)
 def conv(x:Tensor, w:Tensor, pad=-110, **kw) -> Tensor:  # an NHWC 3x3 conv, padded with the input zero point
   return x.permute(0, 3, 1, 2).pad(((0, 0), (0, 0), (1, 1), (1, 1)), value=pad).conv2d(w, dtype=dtypes.int32, **kw).permute(0, 2, 3, 1)
+def lookup(table:Tensor, x:Tensor) -> Tensor: return Tensor(table.uop.index(x.uop))
 def assert_mm(a:Tensor, b:Tensor):
   np.testing.assert_array_equal(a.matmul(b, dtype=dtypes.int32).numpy(), a.numpy().astype(np.int32) @ b.numpy().astype(np.int32))
 
@@ -484,7 +485,7 @@ class TestESP32S3(unittest.TestCase):
     with Context(DEV="CPU"):
       w, table = [Tensor(rng.integers(-32, 32, s, dtype=np.int8)).realize() for s in ((16, 16), (256,))]
       def conv(x:Tensor) -> Tensor: return (x.matmul(w, dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8)
-      def look(y:Tensor) -> Tensor: return table[y.bitcast(dtypes.uint8)]
+      def look(y:Tensor) -> Tensor: return lookup(table, y.bitcast(dtypes.uint8))
       def with_values(x:Tensor):  # the values before the table are an output of the model
         y = conv(x).contiguous()
         return y, look(y)
@@ -526,7 +527,7 @@ class TestESP32S3(unittest.TestCase):
       def f(x:Tensor):
         a, b = req(x.int().permute(0, 3, 1, 2).conv2d(w), 6).permute(0, 2, 3, 1).contiguous().split(16, dim=3)
         y = req(a.int() * 4, 1).cat(req(b.int() * 4, 1), x, dim=3)
-        return table[req(y.int().permute(0, 3, 1, 2).conv2d(v), 7).permute(0, 2, 3, 1).bitcast(dtypes.uint8)]
+        return lookup(table, req(y.int().permute(0, 3, 1, 2).conv2d(v), 7).permute(0, 2, 3, 1).bitcast(dtypes.uint8))
       _, src, _ = export_esp32s3(f, Tensor(np.zeros((1, 6, 5, 16), dtype=np.int8)))
     self.assertEqual(len(re.findall(r"void r_\w+\(", src)), 2)
     self.assertNotIn("ee.vmulas.s8.accx", src)
@@ -566,7 +567,7 @@ class TestESP32S3(unittest.TestCase):
       def req(y:Tensor, n:int) -> Tensor: return ((y + (1 << n-1)) >> n).clip(-128, 127).cast(dtypes.int8)
       def f(x:Tensor):
         y = req(req(x.int().permute(0, 3, 1, 2).conv2d(w1, bias), 5).int().conv2d(w2, bias, groups=32, padding=1), 6)
-        y = table[y.bitcast(dtypes.uint8)].contiguous()
+        y = lookup(table, y.bitcast(dtypes.uint8)).contiguous()
         return ((y.float() * 0.05).softmax(1) * 127).round().cast(dtypes.int8).int().mul(y).sum((2, 3)).contiguous()
       return f
     def kernels(src:str) -> set[str]: return set(re.findall(r"void [rE]_\w+(\(.*?^\})", src, re.M | re.S))
@@ -646,7 +647,7 @@ class TestESP32S3(unittest.TestCase):
         a, b = channels_last(((x.int().permute(0, 3, 1, 2).conv2d(wg, bias) + 16) >> 5).clip(-128, 127).cast(dtypes.int8)).split(16, dim=1)
         pool = channels_last(b.max_pool2d((3, 3), 1, 1, 1))
         both = (a.int() + pool).clip(-128, 127).cast(dtypes.int8)
-        return a.cat(table[both.bitcast(dtypes.uint8)], pool, dim=1).permute(0, 2, 3, 1)
+        return a.cat(lookup(table, both.bitcast(dtypes.uint8)), pool, dim=1).permute(0, 2, 3, 1)
       # the vectors are signed: uint8 values above 127 are not compared with them
       def u8ops(x:Tensor):
         y = x.bitcast(dtypes.uint8)
@@ -673,9 +674,9 @@ class TestESP32S3(unittest.TestCase):
       def i8table(x:Tensor):
         # the width is the number of channels: axes of the same size must not be mixed up
         y = ((x.int().permute(0, 3, 1, 2).conv2d(wf, bias[:16], groups=16, padding=1) + 32) >> 6).clip(-128, 127).cast(dtypes.int8)
-        y = table[y.permute(0, 2, 3, 1).bitcast(dtypes.uint8)].int().permute(0, 3, 1, 2)
+        y = lookup(table, y.permute(0, 2, 3, 1).bitcast(dtypes.uint8)).int().permute(0, 3, 1, 2)
         z = ((y.conv2d(wg, bias) + 16) >> 5).clip(-128, 127).cast(dtypes.int8).permute(0, 2, 3, 1)
-        return table[z.bitcast(dtypes.uint8)] + z.flip(1) // 2
+        return lookup(table, z.bitcast(dtypes.uint8)) + z.flip(1) // 2
       # 11) data times data, like Q times K, scaled by one value, and then times V: factors are stored for 16 lanes first, one is read by columns
       scale = Tensor(np.array([45], dtype=np.int8)).realize()
       def i8attn(x:Tensor):
@@ -695,7 +696,7 @@ class TestESP32S3(unittest.TestCase):
           y = x.int().permute(0, 3, 1, 2).conv2d(sw[i].int(), dtype=dtypes.int64, **kwargs) + sb[i].reshape(1, -1, 1, 1)
           return ((y + (1 << (n-1))) >> n).clip(lo, hi).permute(0, 2, 3, 1)
         y = conv(conv(x, 0, 10).cast(dtypes.int16), 1, 13, groups=20, padding=1).cast(dtypes.int16)
-        return conv(stable[(y.int() + 32784) // 32], 2, 17, -128, 127, padding=1).cast(dtypes.int8)
+        return conv(lookup(stable, (y.int() + 32784) // 32), 2, 17, -128, 127, padding=1).cast(dtypes.int8)
       # 13) channel first, like in DOANet: a matmul whose output is not consecutive for its channels, a table and floats behind it in the same kernel,
       # and the channels as two axes of the output
       cw, cv = [Tensor(rng.integers(-3000, 3001, n, dtype=np.int16)).realize() for n in ((40, 16), (32, 40))]
@@ -703,7 +704,7 @@ class TestESP32S3(unittest.TestCase):
       def i16first(x:Tensor):
         def req(y:Tensor) -> Tensor: return ((y + (1 << 9)) >> 10).clip(-32768, 32767)
         y = (x.int() * 77).cast(dtypes.int16).permute(1, 0).contiguous()  # 16 channels, 9 steps
-        z = stable[(req(cw.int().matmul(y.int(), dtype=dtypes.int64) + cb) + 32784) // 32]
+        z = lookup(stable, (req(cw.int().matmul(y.int(), dtype=dtypes.int64) + cb) + 32784) // 32)
         z = ((z.float() * 0.1 + cs) + 0.5).floor().clip(-32768, 32767).cast(dtypes.int16).contiguous()
         u = req(cv.int().matmul(z.int(), dtype=dtypes.int64)) + 1  # not int16 anymore
         return u.reshape(8, 4, 9).permute(1, 0, 2).contiguous()
@@ -713,7 +714,7 @@ class TestESP32S3(unittest.TestCase):
       def i8rows(x:Tensor):
         def req(y:Tensor, n:int) -> Tensor: return channels_last(((y + (1 << (n-1))) >> n).clip(-128, 127).cast(dtypes.int8))
         a = req(x.int().permute(0, 3, 1, 2).conv2d(rw[0]), 5)
-        b = table[req(a.int().conv2d(rw[1], groups=48, padding=1), 6).bitcast(dtypes.uint8)]
+        b = lookup(table, req(a.int().conv2d(rw[1], groups=48, padding=1), 6).bitcast(dtypes.uint8))
         c = req(b.int().conv2d(rw[2]), 6)
         d = (c.int() + x.permute(0, 3, 1, 2)).clip(-128, 127).cast(dtypes.int8)
         return req(d.cat(c, dim=1).int().conv2d(rw[3], stride=2, padding=1), 7).permute(0, 2, 3, 1)

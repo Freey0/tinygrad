@@ -710,7 +710,7 @@ pm_vec = PatternMatcher([
    _sel("if", c, _vec(a.cast(u.dtype)), _vec(b.cast(u.dtype))) if ctx.lane not in c.ranges else None),
   # memory
   (_is_vec(op=Ops.INDEX, dtype=(dtypes.int8, dtypes.uint8, dtypes.int16)), _vec_load),
-  (_is_vec(UPat.var("buf"), UPat.var("x", dtypes.uint8).cast(), op=Ops.INDEX, dtype=(dtypes.int8, dtypes.uint8)), lambda ctx,u,buf,x:
+  (_is_vec(UPat.var("buf"), UPat.var("x", dtypes.uint8).or_casted(), op=Ops.INDEX, dtype=(dtypes.int8, dtypes.uint8)), lambda ctx,u,buf,x:
    _sel("vlut" if ctx.n == LANES else "vlutx", ctx.once("vwide", 256, _at(buf, UOp.const(0, dtypes.weakint))), _vec(x))
    if (ctx.n == LANES or u.dtype == dtypes.int8) and buf.max_numel() == 256 else None),
   (_is_vec(UPat.var("buf"), UPat.var("x"), op=Ops.INDEX, dtype=dtypes.int16), lambda ctx,u,buf,x: _vec_table(ctx, buf, x)),

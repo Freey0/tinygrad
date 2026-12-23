@@ -1,12 +1,11 @@
 import itertools, sys
-from collections import Counter
 from dataclasses import dataclass, field, replace
 from tinygrad.uop.ops import PatternMatcher, UOp, UPat, GroupOp, Ops, graph_rewrite, KernelInfo, BottomUpGate, resolve, sint, AddrSpace
 from tinygrad.uop.ops import AxisType, rewrite_group, SENTINEL, StageOpts
 from tinygrad.uop.symbolic import symbolic, invalid_pat
 from tinygrad.uop.spec import type_verify, spec_kernel_graph
-from tinygrad.codegen.simplify import pm_reduce_simplify, reduce_load_collapse
-from tinygrad.dtype import can_lossless_cast, dtypes
+from tinygrad.codegen.simplify import pm_reduce_simplify
+from tinygrad.dtype import can_lossless_cast
 from tinygrad.helpers import dedup, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
 from tinygrad.codegen.prepare import pm_views
 from tinygrad.codegen.indexing import apply_movement_op
@@ -44,6 +43,11 @@ def convert_index_to_where(ind:UOp, x:UOp) -> UOp:
   if x.op is not Ops.PAD: return gate_index(tuple(s.simplify() for s in ind.src[1:]), ind)
   return gate_index(axes:=apply_movement_op(x.op, x.src[0].shape, x.marg, ind.src[1:]), x.src[0].index(*axes))
 
+def index_index(i:UOp, j:UOp, x:UOp) -> UOp:
+  # the axes of an INDEX are those of its indices, and then the ones that are left
+  rngs = iter(i.src[1:])
+  return x.index(*[s.index(*itertools.islice(rngs, len(s.shape))) if s.shape else s for s in j.src[1:]], *rngs)
+
 def fold_invalid_after(x:UOp, ind:UOp, e:UOp, i:UOp) -> UOp|None:
   covered = all(r in UOp.sink(*ind.src[1:]).ranges for r in e.src[1:])
   return i if covered and resolve(UOp.const(1).uprod(*[r.src[0] for r in e.src[1:]]).eq(x.numel()), default=False) else None
@@ -56,7 +60,7 @@ pm_push_ranges = PatternMatcher([
   (UPat(Ops.PAD, name="x").index(name="ind", allow_any_len=True), convert_index_to_where),
   (UPat.var("x").after(UPat.var("x").index(name="ind", allow_any_len=True).store(invalid_pat).end(allow_any_len=True, name="e"))
   .index(allow_any_len=True), fold_invalid_after),
-  (UPat.var("x").index(name="j", allow_any_len=True).index(name="i", allow_any_len=True), lambda i, j, x: x.index(*j.src[1:], *i.src[1:])),
+  (UPat.var("x").index(name="j", allow_any_len=True).index(name="i", allow_any_len=True), index_index),
   (UPat(GroupOp.Elementwise, name="x").index(name="ind", allow_any_len=True),
   lambda ind, x: x.replace(src=tuple(s if s.op is Ops.CONST else s.index(*broadcast_ranges(x, s, ind.src[1:])) for s in x.src))),
   (UPat.var("x").reduce(name="r", allow_any_len=True).index(name="ind", allow_any_len=True),
@@ -73,22 +77,16 @@ def call_arg(x:UOp) -> bool:
   if x.op is Ops.RANGE: return x.axis_type is AxisType.DEVICE
   return kernel_boundary(x) or ((p:=x.without_after).op in {Ops.PARAM,Ops.EXTERN} and p.arg.addrspace is AddrSpace.ALU)
 
-def is_storage(x:UOp) -> bool:
-  # a concat is a STACK with its axis moved to the right place
-  if x.op is Ops.PERMUTE: return x.src[0].op is Ops.STACK
-  # a cast that keeps every value is not staged, its source is: that has the smaller dtype, and it is cast again where it is read
-  return x.op in GroupOp.Elementwise|{Ops.REDUCE,Ops.SHRINK} and not (x.op is Ops.CAST and can_lossless_cast(x.src[0].dtype, x.dtype))
-
 def count_uses(tsink:UOp) -> dict[UOp, UOp]:
   uses: dict[UOp, UOp] = {tsink:tsink}
   stages: dict[UOp, UOp] = {}
   for x in reversed(tsink.toposort()):
-    if (use:=uses[x]) is SENTINEL and is_storage(x) and not x.is_virtual:
+    # the source of a cast that keeps every value is staged instead of the cast, it is smaller
+    if (use:=uses[x]) is SENTINEL and x.op in GroupOp.Elementwise|{Ops.REDUCE,Ops.SHRINK,Ops.INDEX} and not x.is_virtual and \
+       not (x.op is Ops.CAST and can_lossless_cast(x.src[0].dtype, x.dtype)):
       stages.setdefault(x, x.stage(arg=StageOpts(device=x.device or tsink.device, removable=True)))
     # A kernel, a movement op, or a REDUCE are all distinct uses. If a uop receives >1 distinct use, it gets staged.
-    # A concat is not a use of its own, so its parts are staged too.
-    if x in stages and x.op is not Ops.PERMUTE or kernel_boundary(x) or x.op is Ops.CALL or \
-       x.op in GroupOp.Movement|{Ops.REDUCE} and use is not SENTINEL: use = x
+    if x in stages or kernel_boundary(x) or x.op is Ops.CALL or x.op in GroupOp.Movement|{Ops.REDUCE} and use is not SENTINEL: use = x
     for s in x.src:
       src_use = SENTINEL if x.op in GroupOp.Broadcastable|{Ops.EXPAND} and x.max_numel() >= 2*s.max_numel() else use
       if uses.setdefault(s, src_use) is not src_use: uses[s] = SENTINEL
@@ -111,27 +109,20 @@ def split_graph(src:UOp, device=None) -> UOp:
 
 def buffer_limit(d:str|tuple[str, ...]|None) -> int: return MAX_KERNEL_BUFFERS.value or {'WEBGPU':8}.get(str(to_tuple(d)[0]).split(":")[0], 0)
 
-def is_lookup(red:UOp) -> bool:
-  # an index into a table is a REDUCE over its entries until codegen
-  return red.arg == (Ops.ADD, 0) and reduce_load_collapse(red, red.src[0]) is not None
-
-def count_srcs(ctx, x, src):
+def count_srcs(ctx, op, src):
   buffers, reduce = [], False
   for s in src:
     if kernel_boundary(s) or s.is_variable: buffers.append(s)
     else: buffers, reduce = buffers + ctx[s][0], reduce or ctx[s][1]
-  # a float is faster to look up again than to load, if it is wider than what it is looked up by
-  if x.op is Ops.REDUCE and buffers and not reduce and x.dtype in dtypes.floats and any(b.dtype.itemsize < x.dtype.itemsize for b in buffers):
-    return dedup(buffers), not is_lookup(x)
-  return dedup(buffers), reduce or (x.op is Ops.REDUCE and buffers)
+  return dedup(buffers), reduce or (op is Ops.REDUCE and buffers)
 
 def count_buffers(ctx, x:UOp):
-  buffers, reduce = count_srcs(ctx, x, (prev_src:=x.src_without_body))
+  buffers, reduce = count_srcs(ctx, x.op, (prev_src:=x.src_without_body))
   if x.op is Ops.STAGE and x.arg is not None and (len(buffers) > 3 or reduce):
     x = x.replace(arg=replace(x.arg, removable=False))
   if x.op in GroupOp.Elementwise|{Ops.STACK} and len(buffers) >= buffer_limit(x.device) > 0:
     x = x.replace(src=tuple(split_graph(s) if s.op in GroupOp.Elementwise|{Ops.STACK} and not s.is_virtual else s for s in x.src))
-    buffers, reduce = count_srcs(ctx, x, tuple(ss if ss is sp else ss.buf_uop for ss,sp in zip(x.src, prev_src)))
+    buffers, reduce = count_srcs(ctx, x.op, tuple(ss if ss is sp else ss.buf_uop for ss,sp in zip(x.src, prev_src)))
   ctx[x] = (buffers, reduce)
   return x
 
@@ -198,24 +189,6 @@ def remove_invariant_axes(ind, st, x):
   varying = [r if r in x.ranges else UOp.const(0) for r in st.src[1:]]
   return x.stage(*varying, arg=st.arg).index(*[sr if sr.op is Ops.CONST else ir for ir,sr in zip(ind.src[1:], varying)])
 
-def fuse_lookup(ctx:Counter[tuple[UOp, ...]], t:UOp, x:UOp) -> UOp|None:
-  # the value that is looked up was staged because every entry of the table is compared with it. That is not needed if this is the only one
-  # that reads it, once for each element. ctx: how often the STAGE with these axes is read
-  reduces = [u for u in x.toposort(gate=lambda u: u.op is not Ops.STAGE and not kernel_boundary(u)) if u.op is Ops.REDUCE]
-  loops = {r for s in (t if t.op is Ops.STAGE else t.src[0]).src[1:] for r in s.ranges}
-  for ind in dedup(u for r in reduces for u in r.src[0].toposort(gate=lambda u: u.op is not Ops.STAGE) if u.op is Ops.INDEX):
-    st, axes = ind.src[0], [r for r in ind.src[1:] if r.op is not Ops.CONST]
-    if st.op is not Ops.STAGE or st.arg is None or not st.arg.removable or ctx[st.src[1:]] != 1: continue
-    if len(axes) != len(loops) or set(axes) != loops or not all(is_lookup(r) for r in reduces): continue
-    value = st.src[0].substitute(dict(zip(st.src[1:], ind.src[1:])), extra_pm=pm_gate_ranges)
-    return t.replace(src=tuple(x.substitute({ind: value}) if s is x else s for s in t.src))
-  return None
-
-pm_fuse_lookup = PatternMatcher([
-  (UPat(Ops.STAGE, src=(UPat.var("x"),), allow_any_len=True, name="t"), fuse_lookup),
-  (UPat(Ops.STORE, src=(UPat(Ops.INDEX), UPat.var("x")), name="t"), fuse_lookup),
-])
-
 pm_simplify_graph = PatternMatcher([
   (UPat.var("x").stage(name="st", allow_any_len=True).index(name="ind", allow_any_len=True), remove_invariant_axes),
   (UPat(Ops.RESHAPE, src=(UPat(GroupOp.Defines, name="x"), UPat(Ops.STACK, src=()))), lambda x: x),
@@ -232,8 +205,6 @@ def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_push_ranges, bottom_up=True, name="push ranges")
   tsink = graph_rewrite(tsink, pm_simplify_graph+pm_views+symbolic+pm_reduce_simplify, name="simplify graph")
 
-  reads = Counter(u.src[0].src[1:] for u in tsink.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.STAGE)
-  tsink = graph_rewrite(tsink, pm_fuse_lookup, ctx=reads, name="fuse lookups")
   tsink = graph_rewrite(tsink, pm_count_buffers, ctx={}, walk=True, name="count buffers")
   tsink = graph_rewrite(tsink, pm_stage_to_store+pm_views+pm_push_ranges, ctx=next(UOp.unique_num), bottom_up=True, name="stage to store")
   tsink = graph_rewrite(tsink, pm_split_kernels, bottom_up=True, name="split kernels")
