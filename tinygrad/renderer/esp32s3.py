@@ -1,4 +1,5 @@
-import functools, itertools, math, re
+import itertools, math, re
+from dataclasses import replace
 from typing import Callable, Iterable, Iterator, NamedTuple, Sequence
 from tinygrad.codegen.decomp.op import pm_trunc_decomp
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
@@ -468,39 +469,17 @@ def _cval(u:UOp) -> int|None:
   while u.op is Ops.CAST: u = u.src[0]
   return int(u.val) if u.op is Ops.CONST and isinstance(u.val, int) else None
 
-def _min_args(u:UOp) -> tuple[UOp, UOp]|None:
-  """(a < b).where(a, b)"""
-  return u.src[1:] if u.op is Ops.WHERE and u.src[0].op is Ops.CMPLT and u.src[0].src == u.src[1:] else None  # type: ignore[return-value]
+def _max_bounds(r:UOp, x:UOp) -> UOp:
+  """a maximum has the bounds of its values. In a pool the padding is not one of them, if the step in the middle of the window is never padding"""
+  if x.op is Ops.WHERE and _cval(x.src[2]) is not None and all(map(_is_const_rng, r.src[1:])) and \
+     graph_rewrite(x.src[0].substitute({k: k.const_like(_rlen(k) // 2) for k in r.src[1:]}), sym) is _TRUE: return x.src[1].maximum(x.src[2])
+  return x
+pm_bounds = pm_forget_fits + PatternMatcher([(UPat(Ops.REDUCE, arg=(Ops.MAX, 0), src=(UPat.var("x"),), allow_any_len=True, name="r"), _max_bounds)])
 
 def value_bounds(u:UOp, known:dict[UOp, tuple[int, int]]) -> tuple[int, int]:
-  """The least and the largest value of an integer expression: tighter than vmin and vmax for clamps. known: the same for the values of buffers"""
-  @functools.cache
-  def go(x:UOp) -> tuple[int, int]:
-    lo, hi = int(x.vmin), int(x.vmax)
-    if x.op is Ops.INDEX and x.src[0] in known:
-      lo, hi = known[x.src[0]]
-      return (lo, hi) if x.src[1].get_valid() is _TRUE else (min(lo, 0), max(hi, 0))
-    if x.op is Ops.CAST: b = go(x.src[0]) if x.src[0].dtype in dtypes.ints else (lo, hi)
-    elif x.op is Ops.CALL and len(x.src) == 2 and _fits_steps(x.src[0]) is not None: b = go(x.src[1])
-    elif x.op is Ops.MAX: b = max(go(x.src[0])[0], go(x.src[1])[0]), max(go(x.src[0])[1], go(x.src[1])[1])
-    elif (m:=_min_args(x)) is not None: b = min(go(m[0])[0], go(m[1])[0]), min(go(m[0])[1], go(m[1])[1])
-    elif x.op is Ops.WHERE: b = min(go(x.src[1])[0], go(x.src[2])[0]), max(go(x.src[1])[1], go(x.src[2])[1])
-    elif x.op is Ops.ADD: b = go(x.src[0])[0] + go(x.src[1])[0], go(x.src[0])[1] + go(x.src[1])[1]
-    elif x.op is Ops.MUL: b = min(p:=[i*j for i in go(x.src[0]) for j in go(x.src[1])]), max(p)
-    elif x.op is Ops.SHR and (s:=_cval(x.src[1])) is not None: b = go(x.src[0])[0] >> s, go(x.src[0])[1] >> s
-    elif x.op is Ops.SHL and (s:=_cval(x.src[1])) is not None: b = go(x.src[0])[0] << s, go(x.src[0])[1] << s
-    elif x.op is Ops.REDUCE and x.arg[0] is Ops.MAX:
-      b = go(v:=x.src[0])
-      # the padding of a pool is less than its values, but not every step of the window can be padding
-      if v.op is Ops.WHERE and _cval(v.src[2]) is not None and all(map(_is_const_rng, x.src[1:])) and _size(x.src[1:]) <= 64:
-        for vals in itertools.product(*(range(_rlen(r)) for r in x.src[1:])):
-          if graph_rewrite(v.src[0].substitute({r: r.const_like(i) for r,i in zip(x.src[1:], vals)}), sym) is _TRUE:
-            b = max(b[0], go(v.src[1])[0]), b[1]
-            break
-    else: return lo, hi
-    # what does not fit in the dtype wraps around
-    return b if lo <= b[0] and b[1] <= hi else (max(lo, b[0]), min(hi, b[1])) if x.op is not Ops.CAST else (lo, hi)
-  return go(u)
+  """The least and the largest value of an integer expression. known: the same for the values of buffers"""
+  u = graph_rewrite(u.substitute({p: p.replace(arg=replace(p.arg, vmin_vmax=b)) for p, b in known.items()}), pm_bounds)
+  return int(u.vmin), int(u.vmax)
 
 class NoLanes(Exception): pass
 
