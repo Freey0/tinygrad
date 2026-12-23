@@ -187,8 +187,7 @@ class Graph:
   # *** products and sums ***
 
   def op_MatMul(self, n:Node, x:Tensor, y:Tensor|str) -> Tensor:
-    x = x.contiguous()
-    if isinstance(y, str): return self.op_Gemm(n, x, y)
+    if isinstance(y, str): return self.op_Gemm(n, x.contiguous(), y)
     *batch, k, c = y.shape
     lanes = 16 // y.dtype.itemsize
     # ESP-DL multiplies with its convolution: "packed" says that y is laid out like the filters
@@ -197,6 +196,7 @@ class Graph:
       if full: parts.append(y[:, :k*full].reshape(-1, full//lanes, k, lanes).permute(0, 2, 1, 3).reshape(-1, k, full))
       if c > full: parts.append(y[:, k*full:].reshape(-1, c - full, k).transpose(1, 2))
       y = parts[0].cat(*parts[1:], dim=2).reshape(*batch, k, c)
+    else: x = x.contiguous()
     # a product reads the rows of x and the columns of y, or 8 or 16 columns at a time if they are shorter than that
     y = y.transpose(-1, -2).contiguous().transpose(-1, -2) if k >= lanes else y.contiguous()
     acc = dtypes.int32 if self.m.values[n.inputs[0]].dims[-1] << (8*(x.dtype.itemsize + y.dtype.itemsize) - 2) < 2**31 else dtypes.int64
@@ -322,7 +322,7 @@ class Graph:
   def op_InsertZeros(self, n:Node, x:Tensor) -> Tensor:
     self.moves(n, n.inputs[:1])
     (_, h, w, c), (sh, sw), (oh, ow) = x.shape, n.attrs["stride"], n.attrs["output_padding"]
-    y = x.reshape(1, h, 1, w, 1, c).pad((None, None, (0, sh-1), None, (0, sw-1), None)).reshape(1, h*sh, w*sw, c)
+    y = x.contiguous().reshape(1, h, 1, w, 1, c).pad((None, None, (0, sh-1), None, (0, sw-1), None)).reshape(1, h*sh, w*sw, c)
     return y[:, :h*sh - (sh-1) + oh, :w*sw - (sw-1) + ow]
   def op_Concat(self, n:Node, *xs:Tensor) -> Tensor:
     self.moves(n, n.inputs)

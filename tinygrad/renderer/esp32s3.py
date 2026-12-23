@@ -942,13 +942,13 @@ def _floor_clamp(x:UOp, lo:UOp, hi:UOp, out:UOp) -> UOp|None:
 
 def _turns(uops:list[UOp]) -> list[UOp]:
   """The loops that start where the last one of them stopped, in this kernel or in the one before: what was used last is still in the data cache.
-  They are outermost or read a buffer again for every step of the loop around them, and use more than the cache keeps. Not loops with many small
-  steps: to calculate the addresses in both directions takes some 25 cycles for each"""
+  They are outermost or read a buffer again for every step of the loop around them, and use more than the cache keeps. A table is not read in the
+  order of a loop. Not loops with many small steps: to calculate the addresses in both directions takes some 25 cycles for each"""
   nest, ret, uses = list[UOp](), list[UOp](), dict[UOp, set[UOp]]()
   if any(u.op is Ops.PARAM and u.addrspace is AddrSpace.ALU for u in uops): return ret  # one row of a kernel, the next one is another kernel's
   for u in uops:
     if u.op is Ops.INDEX and u.src[0].buf_uop.op is Ops.PARAM:
-      rngs = {r for x in UOp.sink(u.src[1]).toposort(lambda x: x.op is not Ops.RANGE) for r in x.src if r.op is Ops.RANGE}
+      rngs = {r for x in UOp.sink(u.src[1]).toposort(lambda x: x.op not in {Ops.RANGE, Ops.LOAD}) for r in x.src if r.op is Ops.RANGE}
       uses[u.src[0].buf_uop] = uses.get(u.src[0].buf_uop, set()) | rngs
   for u in uops:
     if u.op in {Ops.END, Ops.BACKEDGE}: nest.pop()

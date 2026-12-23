@@ -6,7 +6,7 @@ from tinygrad.uop.ops import AxisType, rewrite_group, SENTINEL, StageOpts
 from tinygrad.uop.symbolic import symbolic, invalid_pat
 from tinygrad.uop.spec import type_verify, spec_kernel_graph
 from tinygrad.codegen.simplify import pm_reduce_simplify, reduce_load_collapse
-from tinygrad.dtype import can_lossless_cast, dtypes
+from tinygrad.dtype import can_lossless_cast
 from tinygrad.helpers import dedup, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
 from tinygrad.codegen.prepare import pm_views
 from tinygrad.codegen.indexing import apply_movement_op
@@ -74,15 +74,10 @@ def call_arg(x:UOp) -> bool:
   return kernel_boundary(x) or ((p:=x.without_after).op in {Ops.PARAM,Ops.EXTERN} and p.arg.addrspace is AddrSpace.ALU)
 
 def is_storage(x:UOp) -> bool:
-  # where a value can be staged. A view is staged instead of what it is a view of if that is larger
-  if x.op is Ops.SHRINK:
-    s = x
-    while s.op in GroupOp.Movement: s = s.src[0]
-    return s.max_numel() > x.max_numel()
   # a concat is a STACK with its axis moved to the right place
   if x.op is Ops.PERMUTE: return x.src[0].op is Ops.STACK
   # a cast that keeps every value is not staged, its source is: that has the smaller dtype, and it is cast again where it is read
-  return x.op in GroupOp.Elementwise|{Ops.REDUCE} and not (x.op is Ops.CAST and can_lossless_cast(x.src[0].dtype, x.dtype))
+  return x.op in GroupOp.Elementwise|{Ops.REDUCE,Ops.SHRINK} and not (x.op is Ops.CAST and can_lossless_cast(x.src[0].dtype, x.dtype))
 
 def count_uses(tsink:UOp) -> dict[UOp, UOp]:
   uses: dict[UOp, UOp] = {tsink:tsink}
@@ -120,23 +115,20 @@ def is_lookup(red:UOp) -> bool:
   # an index into a table is a REDUCE over its entries until codegen
   return red.arg == (Ops.ADD, 0) and reduce_load_collapse(red, red.src[0]) is not None
 
-def count_srcs(ctx, x, src):
+def count_srcs(ctx, op, src):
   buffers, reduce = [], False
   for s in src:
     if kernel_boundary(s) or s.is_variable: buffers.append(s)
     else: buffers, reduce = buffers + ctx[s][0], reduce or ctx[s][1]
-  # a float is faster to look up again than to load, if it is wider than what it is looked up by
-  if x.op is Ops.REDUCE and buffers and not reduce and x.dtype in dtypes.floats and any(b.dtype.itemsize < x.dtype.itemsize for b in buffers):
-    return dedup(buffers), not is_lookup(x)
-  return dedup(buffers), reduce or (x.op is Ops.REDUCE and buffers)
+  return dedup(buffers), reduce or (op is Ops.REDUCE and buffers)
 
 def count_buffers(ctx, x:UOp):
-  buffers, reduce = count_srcs(ctx, x, (prev_src:=x.src_without_body))
+  buffers, reduce = count_srcs(ctx, x.op, (prev_src:=x.src_without_body))
   if x.op is Ops.STAGE and x.arg is not None and (len(buffers) > 3 or reduce):
     x = x.replace(arg=replace(x.arg, removable=False))
   if x.op in GroupOp.Elementwise|{Ops.STACK} and len(buffers) >= buffer_limit(x.device) > 0:
     x = x.replace(src=tuple(split_graph(s) if s.op in GroupOp.Elementwise|{Ops.STACK} and not s.is_virtual else s for s in x.src))
-    buffers, reduce = count_srcs(ctx, x, tuple(ss if ss is sp else ss.buf_uop for ss,sp in zip(x.src, prev_src)))
+    buffers, reduce = count_srcs(ctx, x.op, tuple(ss if ss is sp else ss.buf_uop for ss,sp in zip(x.src, prev_src)))
   ctx[x] = (buffers, reduce)
   return x
 
