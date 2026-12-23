@@ -48,9 +48,11 @@ _HELPERS: dict[str, tuple[str, str]] = {
     "    s[0] += (int)(a << 12) >> 12; s[1] += (int)((a >> 20 | b << 12) << 12) >> 12; s[2] += (int)(b << 4) >> 12;\n"
     "    s[3] += (int)((b >> 28 | c << 4) << 12) >> 12; s[4] += (int)((c >> 16 | d << 16) << 12) >> 12; s[5] += (int)(d << 8) >> 12;\n"
     "    s[6] += (int)((d >> 24 | e << 8) << 12) >> 12; s[7] += (int)e >> 12;\n  }"),
-  "qsum": ("void __esp32s3_qsum(void *d, const int *s, const int *b, int add, int shift)",
-    "signed char *o = (signed char*)d;\n"
-    "  for (int i = 0; i < 16; i++) { int x = (s[i] + b[i] + add) >> shift; o[i] = x < -128 ? -128 : x > 127 ? 127 : x; }"),
+  # the start of a sum in pieces: the low bits of what is added to it for the lanes, and 16 int16 with the rest. If that is too large, 64 pieces
+  # cannot bring the sum back into the range of the output
+  "qstart": ("void __esp32s3_qstart(unsigned *o, const int *b, int add)", "int l[16]; short *g = (short*)(o + 12);\n"
+    "  for (int i = 0; i < 16; i++) {\n    int x = b[i] + add, h = x >> 12;\n"
+    "    l[i] = x & 4095; g[i] = h > 24575 ? 24575 : h < -24575 ? -24575 : h;\n  }\n  __esp32s3_qbias(o, l, 0);"),
   # a table of 256 bytes: vwide makes words of it, because a vector can be the index of a load, but only of words
   "vwide": ("void __esp32s3_vwide(void *o, const void *t)", 'int n = 16;\n  __asm__ volatile("' + "\\n".join([
     "loopgtz %2,1f", "ee.vld.128.ip q0,%1,16", *[f"ee.zero.q q{i}" for i in (1, 2, 3)], "ee.vzip.8 q0,q1", "ee.vzip.16 q0,q2", "ee.vzip.16 q1,q3",
@@ -133,6 +135,40 @@ _VECTOR_OPS: dict[str, tuple[int, list[str]]] = {
   "vsel": (4, ["ee.vcmp.lt.s8 q0,q0,q1", "ee.andq q2,q2,q0", "ee.notq q0,q0", "ee.andq q0,q0,q3", "ee.orq q0,q0,q2"])}  # a < b ? c : d
 
 _QACC_OPS = ("qinit", "qout", "qtaps", "qtapsu", "qadd", "qrow", "qrowu", "qcol")
+# a sum that leaves the lanes: after every piece, what is above LOW_BITS goes to 16 int16 sums, and only the rest stays in the lanes
+LOW_BITS = 12
+
+def _pie_pieces(kind:str, shift:int) -> str:
+  """qsplit: *o = *g + (lanes >> LOW_BITS), the lanes keep the rest. qjoin: *o = (*g << LOW_BITS + lanes) >> shift, saturated to int8.
+  qwide makes the vectors that they need: two masks for the rest, the limits of int8, and the factors for *g and for the rest"""
+  below = shift < LOW_BITS
+  if kind == "qwide":
+    mask = sum(((1 << LOW_BITS)-1) << LANE_BITS*i for i in range(8))
+    m = [mask >> 32*i & 0xffffffff for i in range(5)]
+    factors = [(1 << LOW_BITS-shift)*0x01010101, 0x01010101] if below else [0x00010001, 0]
+    words = [*m[:4], m[4], m[4], 0, 0, *[x for v in (0x007f007f, 0xff80ff80, *factors) for x in [v]*4]]
+    return _cdef(f"{kind}_{shift}", f"void __esp32s3_{kind}_{shift}(unsigned *o)", "\n  ".join(f"o[{i}] = {x:#x}u;" for i, x in enumerate(words)))
+  split = ["ee.st.qacc_l.l.128.ip %0,16", "ee.st.qacc_h.l.128.ip %0,16", "ee.st.qacc_l.h.32.ip %0,4", "ee.st.qacc_h.h.32.ip %0,-36",
+           f"movi.n %4,{LOW_BITS}", "ee.srcmb.s8.qacc q0,%4,0", "ee.zero.q q1", "ee.vcmp.lt.s8 q1,q0,q1", "ee.vzip.8 q0,q1",
+           "ee.vld.128.ip q2,%2,16", "ee.vld.128.ip q3,%2,0", "ee.vadds.s16 q2,q2,q0", "ee.vadds.s16 q3,q3,q1"]
+  by = (16, 16, -32)
+  rest = ["ee.vld.128.ip q4,%3,16", "ee.vld.128.ip q5,%3,16", *[f"ee.vld.128.ip q{i},%0,{by[i]}" for i in range(3)],
+          "ee.andq q0,q0,q4", "ee.andq q1,q1,q4", "ee.andq q2,q2,q5", *[f"ee.vst.128.ip q{i},%0,{by[i]}" for i in range(3)],
+          "ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,16", "ee.ld.qacc_l.h.32.ip %0,4", "ee.ld.qacc_h.h.32.ip %0,0"]
+  narrow = [*[f"ee.v{op}.s16 q{i},q{i},q{by}" for op, by in (("min", 6), ("max", 7)) for i in (2, 3)], "ee.vunzip.8 q2,q3"]
+  if kind == "qsplit": lines = [*split, "ee.vst.128.ip q2,%1,16", "ee.vst.128.ip q3,%1,0", *rest]
+  elif below:  # (int8(*g) << LOW_BITS-shift) + (rest >> shift): the lanes add and saturate them
+    lines = [*split, "addi %3,%3,32", "ee.vld.128.ip q6,%3,16", "ee.vld.128.ip q7,%3,-48", *narrow, "mv.qr q3,q2", *rest, f"movi.n %4,{shift}",
+             "ee.srcmb.s8.qacc q0,%4,0", "addi %3,%3,32", "ee.vld.128.ip q4,%3,16", "ee.vld.128.ip q5,%3,0", "ee.zero.qacc",
+             "ee.vmulas.s8.qacc q3,q4", "ee.vmulas.s8.qacc q0,q5", "movi.n %4,0", "ee.srcmb.s8.qacc q0,%4,0", "ee.vst.128.ip q0,%1,0"]
+  else:
+    more = ["ee.vld.128.ip q5,%3,0", f"ssai {shift-LOW_BITS}", "ee.vmul.s16 q2,q2,q5", "ee.vmul.s16 q3,q3,q5"] if shift > LOW_BITS else []
+    lines = [*split, "addi %3,%3,32", "ee.vld.128.ip q6,%3,16", "ee.vld.128.ip q7,%3,16", *more, *narrow, "ee.vst.128.ip q2,%1,0"]
+  name, code = kind if kind == "qsplit" else f"{kind}_{shift}", "\\n".join(lines)
+  return _cdef(name, f"void __esp32s3_{name}(void *o, const void *g, const void *c)",
+    f'unsigned v[12] __attribute__((aligned(16))), *p = v; int t;\n  __asm__ volatile("{code}"\n'
+    '                   : "+r"(p), "+r"(o), "+r"(g), "+r"(c), "=&r"(t) : : "memory");')
+
 def _pie_lanes(kind:str, args:list[str]) -> str:
   """QACC has 16 sums of 20 bits, one for each lane of an int8 vector, or 8 of 40 bits for int16: these helpers end with 16"""
   s16 = "16" if (wide:=kind.endswith("16")) else ""
@@ -416,6 +452,7 @@ pm_pie = PatternMatcher([(_INT_DOT, _lower_dot)])
 
 LANES, LANE_BITS = SIMD_BYTES, 20
 LANE_MAX = (1 << LANE_BITS-1) - 1
+PIECE_MAX = LANE_MAX - (1 << LOW_BITS) + 1  # the rest of the pieces before is in the lanes too
 
 def fits_lanes(acc:UOp, steps:int=0) -> UOp:
   """The identity, with a statement from who knows the constants, like the exporter: no partial sum of acc leaves LANE_BITS. With steps: this is so
@@ -563,16 +600,9 @@ class Lanes:
       else: raise NoLanes(f"a load of {buf.dtype}")
     elif self.n == 8 and buf.dtype == dtypes.int16: self.table(buf, idx, dst, gate)
     elif self.n == LANES and idx.op is Ops.CAST and idx.src[0].dtype == dtypes.uint8 and u.src[0].max_numel() == 256:
-      self.call("__esp32s3_vlut({1}, {2}, {3});", dst, self.wide(buf), self.value(idx.src[0], gate), gate=gate)
+      table = self.once("vwide", 256, _at(buf, UOp.const(0, dtypes.weakint)))
+      self.call("__esp32s3_vlut({1}, {2}, {3});", dst, table, self.value(idx.src[0], gate), gate=gate)
     else: raise NoLanes("the values are not consecutive in memory")
-
-  def wide(self, buf:UOp) -> UOp:
-    """a table of 256 bytes as words. It is done once per kernel"""
-    zero = UOp.const(0, dtypes.weakint)
-    if (key:=("wide", buf)) not in self.ctx.cache:
-      new = UOp.alloc((256,), dtypes.uint32, addrspace=AddrSpace.REG)
-      self.ctx.cache[key] = new.after(_ncall("__esp32s3_vwide({0}, {1});", _at(new, zero), _at(buf, zero)))
-    return _at(self.ctx.cache[key], zero)
 
   def table(self, buf:UOp, idx:UOp, dst:UOp, gate:UOp) -> None:
     """dst = buf[(v + add) >> shift]"""
@@ -644,21 +674,28 @@ class Lanes:
     if self.count is not None and any(u.src[0].max_numel() % self.n != 0 for u in loads): raise NoLanes("the addend has no padding")
     return loads[0] if loads else None, sum(unwrap(_cval(c)) for c in consts)
 
-  def packed(self, rest:list[UOp]) -> UOp:
-    """the addend as LANE_BITS wide lanes. All of them are packed once per kernel"""
+  def once(self, code:str, size:int, *args:UOp) -> UOp:
+    """memory of so many words that a helper fills once per kernel"""
+    if (key:=("once", code, *args)) not in self.ctx.cache:
+      new, zero = UOp.alloc((size,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.const(0, dtypes.weakint)
+      self.ctx.cache[key] = new.after(_ncall(f"__esp32s3_{code}({', '.join(f'{{{i}}}' for i in range(len(args)+1))});", _at(new, zero), *args))
+    return _at(self.ctx.cache[key], UOp.const(0, dtypes.weakint))
+
+  def packed(self, rest:list[UOp], code:str="", size:int=12) -> UOp:
+    """the addend as LANE_BITS wide lanes. All of them are packed once per kernel, by a helper that makes so many words of 16 values"""
     load, add = self.addend(rest)
     groups = [] if load is None else [r for r in load.ranges if r is not self.lane]
     if not all(map(_is_const_rng, groups)): raise NoLanes("addend")
-    if (key:=("packed", load, add)) not in self.ctx.cache:
+    if (key:=("packed", code, load, add)) not in self.ctx.cache:
       new = {r: UOp.range(_rlen(r), next(self.ctx.axis)) for r in groups}
-      table = UOp.alloc((_size(groups)*12,), dtypes.uint32, addrspace=AddrSpace.REG)
-      args = [_at(table, _flat_index(list(new.values()))*12), self.zeros()]
+      table = UOp.alloc((_size(groups)*size,), dtypes.uint32, addrspace=AddrSpace.REG)
+      args = [_at(table, _flat_index(list(new.values()))*size), self.zeros()]
       if load is not None:
         idx, valid = [graph_rewrite(u.substitute(self.zero | new), sym) for u in (load.src[1].get_idx(), load.src[1].get_valid())]
         args = [args[0], load.src[0].index(idx)] + ([] if valid is _TRUE else [valid])
-      fill = _ncall(("if ({2}) " if len(args) == 3 else "") + f"__esp32s3_qbias{self.kind}({{0}}, {{1}}, {add});", *args)
+      fill = _ncall(("if ({2}) " if len(args) == 3 else "") + f"__esp32s3_{code or 'qbias'+self.kind}({{0}}, {{1}}, {add});", *args)
       self.ctx.cache[key] = table.after(fill.end(*new.values()))
-    return _at(self.ctx.cache[key], _flat_index(groups)*12)
+    return _at(self.ctx.cache[key], _flat_index(groups)*size)
 
   def used(self, size:int=1) -> UOp: return UOp.const(self.n*size, dtypes.int32) if self.count is None else self.count*size
   def zeros(self) -> UOp:
@@ -679,8 +716,8 @@ class Lanes:
     prods = [i*j for i in value_bounds(m["a"], {}) for j in value_bounds(m["b"], {})]
     lo, hi = [sum(int(x) for x in v) + _size(ks)*f(0, *prods) for f, v in ((min, [u.vmin for u in rest]), (max, [u.vmax for u in rest]))]
     # so many steps fit with any values, that is at least 31
-    if steps is None: steps = 0 if -(most:=self.limit(r)) <= lo and hi <= most else self.most // max(map(abs, prods)) // LANES * LANES
-    if steps and self.n == 8: raise NoLanes("the sum can leave the lanes")
+    if steps is None: steps = 0 if -(most:=self.limit(r)) <= lo and hi <= most else PIECE_MAX // max(map(abs, prods)) // LANES * LANES
+    if steps and (self.n == 8 or not 6 <= shift <= 18 or _size(ks) > 64*steps): raise NoLanes("the sum can leave the lanes")
     def ungated(u:UOp) -> UOp:
       while u.op is Ops.WHERE and _implies(gate, u.src[0]): u = u.src[1]
       return u
@@ -694,25 +731,24 @@ class Lanes:
       # where all of a padded window is inside, the gates do not cut its rows into pieces: most outputs are there
       inside, merged = _TRUE.uand(*dict.fromkeys(x.gate for x in runs)), None
       if sum(x.gate is not _TRUE for x in runs) > 1: merged = self.runs(a, w, ks, own, inside=True)
-      if steps:
-        total, load_add = self.temp(LANES, dtypes.int32), self.addend(rest)
-        self.call("__esp32s3_zero({1}, 4);", total, gate=gate)
-        self.call("__esp32s3_qinit({1});", self.packed([]), gate=gate)
-      else: self.call("__esp32s3_qinit({1});", self.packed(rest), gate=gate)
-      if merged is not None: self.add(merged, own, steps, total if steps else None, _and(gate, inside))
-      self.add(runs, own, steps, total if steps else None, gate, None if merged is None else inside)
-      if not steps: return self.call(f"__esp32s3_qout{self.kind}({{1}}, {shift});", dst, gate=gate)
-      at = self.zeros() if (load:=load_add[0]) is None else _at(load.src[0], load.src[1].get_idx().substitute(self.zero))
-      return self.call(f"__esp32s3_qsum({{1}}, {{2}}, {{3}}, {load_add[1]}, {shift});", dst, total, at, gate=gate)
+      start = self.packed(rest, *(("qstart", 20) if steps else ()))
+      self.call("__esp32s3_qinit({1});", start, gate=gate)
+      if steps and not runs: raise NoLanes("a sum of nothing")
+      pieces = (self.temp(LANES, dtypes.int16), start.src[0].index(start.src[1] + 12), self.once(f"qwide_{shift}", 24)) if steps else None
+      if merged is not None: self.add(merged, own, steps, pieces, _and(gate, inside))
+      self.add(runs, own, steps, pieces, gate, None if merged is None else inside)
+      if pieces is None: return self.call(f"__esp32s3_qout{self.kind}({{1}}, {shift});", dst, gate=gate)
+      return self.call(f"__esp32s3_qjoin_{shift}({{1}}, {{2}}, {{3}});", dst, pieces[0], pieces[2], gate=gate)
     raise NoLanes("no factor has consecutive values for the lanes")
 
-  def add(self, runs:list[Run], own:bool, steps:int, total:UOp|None, gate:UOp, unless:UOp|None=None) -> None:
-    """adds the products of the runs to the accumulator, or if they are too many for it, to total after every so many steps"""
-    if total is not None:  # cut into pieces
+  def add(self, runs:list[Run], own:bool, steps:int, pieces:tuple[UOp, UOp, UOp]|None, gate:UOp, unless:UOp|None=None) -> None:
+    """adds the products of the runs to the accumulator. If they are too many for it, it is split after every so many steps"""
+    if pieces is not None:
       runs = [Run(x.gate, _at(x.a.src[0], x.a.src[1] + i*x.step), _at(x.w.src[0], x.w.src[1] + i*self.n),
                   min(steps - (x.pos+i) % steps, x.n - i), x.step, x.pos+i)
               for x in runs for i in range(x.n) if i == 0 or (x.pos + i) % steps == 0]
     def grouped(g:int) -> bool: return all(x.n % g == 0 and x.step == 1 and x.a.src[1].divides(g) is not None for x in runs)
+    first = True
     g = 1 if own else next(g for g in (self.n, self.n//2, 1) if g == 1 or grouped(g))
     for i, x in enumerate(runs):
       by = x.step * self.dt.itemsize
@@ -724,8 +760,10 @@ class Lanes:
       else: code = f"__esp32s3_qtapsu{self.kind}({{1}}, {{2}}, {by}, {x.n}, {{3}});"
       used = [self.used(self.dt.itemsize)] if "{3}" in code else []
       self.call(code, x.a, x.w, *used, gate=_and(gate, x.gate), unless=unless, ops=2*self.n*x.n)
-      if total is not None and (i == len(runs)-1 or runs[i+1].pos // steps != x.pos // steps):
-        self.call("__esp32s3_qflush({1});", total, gate=gate, unless=unless)
+      # qjoin splits the last piece, but it reads the high sums from where the first split has put them
+      if pieces is not None and (runs[i+1].pos // steps != x.pos // steps if i < len(runs)-1 else first):
+        self.call("__esp32s3_qsplit({1}, {2}, {3});", pieces[0], pieces[1 if first else 0], pieces[2], gate=gate, unless=unless)
+        first = False
 
   def total(self, r:UOp) -> UOp:
     """a pointer to 16 int32 sums of int8 values"""
@@ -892,6 +930,7 @@ def _helper_def(name:str, mock:bool) -> str:
   if kind == "qld": return _pie_qld(int(args[0]), int(args[1]))
   if kind in ("qdot", "qdotz"): return _pie_qdot(kind, args[0], int(args[1]), int(args[2]), mock)
   if kind.removesuffix("16") in (*_QACC_OPS, "vget", "vdup", *_VECTOR_OPS): return _pie_lanes(kind, args)
+  if kind in ("qsplit", "qjoin", "qwide"): return _pie_pieces(kind, int(args[0]) if args else 0)
   if kind in ("rint", "floor"): return _rint_clamp_def(kind, args[0], *[int(a.replace("m", "-")) for a in args[1:]])
   # QEMU's ee.ldxq.32 loads the word before the one that the chip loads
   if kind == "vlut" and mock: return _cdef("VLUT", (vlut:=_HELPERS["vlut"])[0], vlut[1].replace('("', '("addi.n %1,%1,4\\n', 1))
@@ -1082,7 +1121,8 @@ class ESP32S3Renderer(ClangRenderer):
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
     called = [n for u in uops if u.op is Ops.CALL and u.body.op is Ops.NATIVE for n in re.findall(r"__esp32s3_(\w+)\(", str(u.body.arg.code))]
-    names, sums = set(called), "".join(n[1] for n in called if re.match("qinit|qout|qflush", n))
+    names, sums = set(called), "".join(n[1] for n in called if re.match("qinit|qout|qflush|qjoin", n))
+    if "qstart" in names: names.add("qbias")
     if "ii" in sums: raise RuntimeError(f"{function_name}: two sums use the accumulator at the same time")
     hdr = [*(prefix or []), *(_helper_def(n, self.target.interface == "MOCK") for n in sorted(names))]
     self.extra_args = ["int __gidx0"] if any(u.op is Ops.SPECIAL for u in uops) else []

@@ -12,7 +12,7 @@ from tinygrad.device import Buffer
 from tinygrad.dtype import DType, _to_np_dtype, can_lossless_cast
 from tinygrad.engine.realize import link_linear
 from tinygrad.helpers import Target, dedup, partition, prod, round_up, unwrap
-from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_MAX, LANES, fits_lanes, lane_count, value_bounds
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_MAX, LANES, PIECE_MAX, fits_lanes, lane_count, value_bounds
 from tinygrad.uop.ops import GroupOp, Ops, PatternMatcher, UOp, graph_rewrite
 from tinygrad.uop.symbolic import invalid_gate, sym
 from extra.export_model import compile_net, iter_kernel_calls
@@ -340,7 +340,7 @@ def _fitting_steps(shr:UOp, args:list[UOp], written:set[int], known:dict[UOp, tu
   for parts in range(2, 17):
     n = round_up(-(-total // parts), 16 if total % 16 == 0 else 1)
     at = [*range(0, total, n), total]
-    if all(max(-(neg[:, j] - neg[:, i]).min(), (pos[:, j] - pos[:, i]).max()) <= LANE_MAX for i, j in zip(at, at[1:])): return n
+    if all(max(-(neg[:, j] - neg[:, i]).min(), (pos[:, j] - pos[:, i]).max()) <= PIECE_MAX for i, j in zip(at, at[1:])): return n
   return None
 
 def split_axes(linear:UOp) -> UOp:

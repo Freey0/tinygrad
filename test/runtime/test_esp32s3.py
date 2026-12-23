@@ -470,6 +470,10 @@ class TestESP32S3(unittest.TestCase):
       wk = Tensor(rng.integers(-32, 32, (16, 32, 1, 1), dtype=np.int8)).realize()
       wi = Tensor(rng.integers(64, 128, (16, 128, 1, 1), dtype=np.int8)).realize()
       def i8wide(x:Tensor): return ((x.int().permute(0, 3, 1, 2).conv2d(wi) + 64) >> 7).clip(-128, 127).cast(dtypes.int8).permute(0, 2, 3, 1)
+      wp = Tensor(rng.integers(-128, 128, (32, 64, 3, 3), dtype=np.int8)).realize()
+      pb = Tensor(rng.integers(-2**18, 2**18, (32,), dtype=np.int32)).realize()
+      def i8pieces(x:Tensor):
+        return ((x.int().permute(0, 3, 1, 2).conv2d(wp, pb, padding=1) + 512) >> 10).clip(-128, 127).cast(dtypes.int8).permute(0, 2, 3, 1)
       def i8wrap(x:Tensor): return (x.int().permute(0, 3, 1, 2).conv2d(wg) >> 3).cast(dtypes.int8).permute(0, 2, 3, 1)
       # 7) the int8 operations between the convs, 16 values at a time: concat, sum, max pool, table, and a cast that must not wrap
       table = Tensor(rng.integers(-128, 128, 256, dtype=np.int8)).realize()
@@ -537,12 +541,13 @@ class TestESP32S3(unittest.TestCase):
         z = ((z.float() * 0.1 + cs) + 0.5).floor().clip(-32768, 32767).cast(dtypes.int16).contiguous()
         u = req(cv.int().matmul(z.int(), dtype=dtypes.int64)) + 1  # not int16 anymore
         return u.reshape(8, 4, 9).permute(1, 0, 2).contiguous()
-      lanes = {"esp_lanes", "esp_ops", "esp_fuse", "esp_odd", "esp_table", "esp_attn"}
+      lanes = {"esp_wide", "esp_pieces", "esp_lanes", "esp_ops", "esp_fuse", "esp_odd", "esp_table", "esp_attn"}
       cases = [
         ("esp_lanes", i8lanes, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.srcmb.s8.qacc"),
-        ("esp_wide", i8wide, np.full((1, 2, 2, 128), 127, dtype=np.int8), np.int8, "__esp32s3_qsum("),
+        ("esp_wide", i8wide, np.full((1, 2, 2, 128), 127, dtype=np.int8), np.int8, "__esp32s3_qjoin_7("),
+        ("esp_pieces", i8pieces, rng.integers(-128, 128, (1, 5, 6, 64), dtype=np.int8), np.int8, "__esp32s3_qjoin_10("),
         ("esp_ops", i8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vlut("),
-        ("esp_fuse", i8fuse, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qflush("),
+        ("esp_fuse", i8fuse, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qsplit("),
         ("esp_odd", i8odd, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vput("),
         ("esp_table", i8table, rng.integers(-128, 128, (1, 4, 16, 16), dtype=np.int8), np.int8, "__esp32s3_vlut("),
         ("esp_attn", i8attn, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qcol("),
