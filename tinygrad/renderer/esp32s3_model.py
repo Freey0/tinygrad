@@ -8,6 +8,7 @@ from typing import Any, Callable, Container, Iterable, NamedTuple, Sequence, cas
 import numpy as np
 from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.codegen import simplify_axes
+from tinygrad.codegen.simplify import pm_flatten_range
 from tinygrad.device import Buffer
 from tinygrad.dtype import DType, _to_np_dtype, dtypes
 from tinygrad.helpers import partition, prod, unwrap
@@ -51,34 +52,19 @@ def _reads(load:UOp, axes:Sequence[UOp]) -> tuple[np.ndarray, np.ndarray]|None:
   if (idx:=evaluate(load.src[1].get_idx(), at)) is None or (valid:=evaluate(load.src[1].get_valid(), at)) is None: return None
   return np.broadcast_to(idx, shape), np.broadcast_to(valid, shape)
 
-def _single_store(body:UOp) -> tuple[UOp, UOp, UOp]|None:
-  """A kernel that is one loop nest with one store: its END, STORE and the index of the STORE"""
-  if len(body.src) != 1 or (end:=body.src[0]).op is not Ops.END or (st:=end.src[0]).op is not Ops.STORE or st.src[0].op is not Ops.INDEX: return None
-  if st.src[0].src[0].op is not Ops.PARAM or st.src[0].src[1].get_valid() is not UOp.const(True): return None
-  return (end, st, st.src[0].src[1].get_idx()) if all(r.op is Ops.RANGE and r.src[0].op is Ops.CONST for r in end.src[1:]) else None
-
-def split_concats(linear:UOp) -> UOp:
+def split_concat(c:UOp, const:ConstData) -> list[UOp]:
   """A concat along the consecutive axis whose parts are no whole vectors, like 48, 24 and 24 channels: a kernel for each part, up to where the
   next one starts at a multiple of 16 from its own start"""
-  parts: dict[UOp, list[UOp]] = {}
-  for c in linear.src:
-    if (found:=_single_store(c.body)) is None or found[1].src[0].dtype not in _SMALL: continue
-    (end, st, idx), n = found, lane_count(c.body)
-    for o in end.src[1:]:
-      if index_step(idx, o) != 1: continue
-      conds = [u for u in st.src[1].toposort() if u.op is Ops.CMPLT and u.src[0] is o and u.src[1].op is Ops.CONST]
-      cuts = [0]
-      for at in sorted({int(u.src[1].val) for u in conds if 0 < u.src[1].val <= o.vmax}):
-        if (at - cuts[-1]) % n != 0: cuts.append(at)
-      if len(cuts) == 1: continue
-      bodies = []
-      for lo, hi in itertools.pairwise([*cuts, int(o.vmax) + 1]):
-        part = o.replace(src=(o.src[0].const_like(hi - lo),))
-        store = graph_rewrite(st.substitute({o: part + lo}), sym, name="part of a concat")
-        bodies.append(c.body.replace(src=(end.replace(src=(store, *[part if r is o else r for r in end.src[1:]])),)))
-      parts[c] = [c.replace(src=(b, *c.src[1:])) for b in bodies]
-      break
-  return linear.replace(src=tuple(y for x in linear.src for y in parts.get(x, [x])))
+  if len(ends:=c.body.src) != 1 or (st:=ends[0].src[0]).op is not Ops.STORE or st.src[0].dtype not in _SMALL: return [c]
+  for o in ends[0].ended_ranges:
+    if index_step(st.src[0].src[1], o) != 1: continue
+    starts, cuts = {u.src[1].val for u in st.toposort() if u.op is Ops.CMPLT and u.src[0] is o and u.src[1].op is Ops.CONST}, [0]
+    for at in sorted(x for x in starts if 0 < x <= o.vmax):
+      if (at - cuts[-1]) % lane_count(c.body) != 0: cuts.append(at)
+    if len(cuts) > 1: return [c.replace(src=(graph_rewrite(c.body.substitute({o: o.replace(src=(o.src[0].const_like(hi - lo),)) + lo}),
+                                                           sym+pm_flatten_range, name="part of a concat"), *c.src[1:]))
+                              for lo, hi in itertools.pairwise([*cuts, int(o.vmax) + 1])]
+  return [c]
 
 def _resized(load:UOp, idx:UOp, size:int, dtype:DType|None=None) -> UOp:
   p = load.src[0]
@@ -252,7 +238,7 @@ def prepare_model(ren:ESP32S3Renderer, linear:UOp, inputs:Container[UOp]) -> UOp
       if a not in read: read[a] = np.frombuffer(cast(Buffer, a.buffer).as_memoryview(), _to_np_dtype(a.dtype))
       return read[a]
     return linear.replace(src=tuple(y for c in linear.src for y in step(c, partial(const, c.src[1:]))))
-  linear = split_concats(each_kernel(linear, narrow_constants))
+  linear = each_kernel(each_kernel(linear, narrow_constants), split_concat)
   linear = linear.replace(src=tuple(c.replace(src=(simplify_axes(c.body), *c.src[1:])) for c in linear.src))
   linear = each_kernel(linear, partial(lay_out, ren, {}))
   return each_kernel(linear, partial(share_constants, {}))
