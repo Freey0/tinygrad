@@ -222,7 +222,8 @@ _QEMU: dict[str, list[tuple[str, str]]] = {
 def qemu_code(h:Helper) -> str: return functools.reduce(lambda code, r: code.replace(*r), _QEMU.get(h.kind, []), h.code)
 
 def called_helpers(uops:Iterable[UOp]) -> list[Helper]:
-  return sorted({Helper(*h) for u in uops if u.op is Ops.CALL and u.body.op is Ops.NATIVE for h in u.body.arg.defs})
+  return sorted({Helper(*h) for u in uops if u.op is Ops.CALL and u.body.op is Ops.NATIVE and isinstance(u.body.arg.code, tuple)
+                 for h in u.body.arg.code[1:]})
 
 def _is_const_rng(u:UOp) -> bool: return u.op is Ops.RANGE and u.src[0].op is Ops.CONST
 def _rlen(u:UOp) -> int: return int(u.vmax) + 1
@@ -230,9 +231,9 @@ def _const_rngs(ax:AxisType, rngs:Iterable[UOp], *excl:Iterable[UOp]) -> list[UO
   return sorted([u for u in rngs if _is_const_rng(u) and u.axis_type is ax and not any(u in e for e in excl)], key=lambda u: u.arg)
 def _factor(n, most:int) -> int: return max(d for d in range(1, min(most, n)+1) if n % d == 0) if isinstance(n, int) and n > 0 else 1
 def _ncall(code:str, *args:UOp, helpers:Iterable[Helper]=(), dtype:DType=dtypes.void, ops:int=0, inline:bool=False) -> UOp:
+  """C code and the helpers in it"""
   # plain tuples, because UOps go to the disk cache: an older version that finds one of its own classes missing there fails
-  defs = tuple(map(tuple, dedup(helpers)))
-  return UOp.native(code, dtype=dtype, fmt=True, ops=ops, read_only=True, defs=defs).call(*args, inline=inline)
+  return UOp.native((code, *map(tuple, dedup(helpers))), dtype=dtype, fmt=True, ops=ops).call(*args, inline=inline)
 
 _I_OP = (dtypes.int8, dtypes.int16)
 def _size(rngs:Iterable[UOp]) -> int: return prod(_rlen(r) for r in rngs)
@@ -353,7 +354,7 @@ def fits_lanes(acc:UOp, cuts:tuple[int, ...]=()) -> UOp:
   """The identity, with a statement from who knows the constants, like the exporter: lanes of LANE_BITS are enough for acc, as they saturate at every
   step, if acc is shifted and saturated to int8 afterwards. With cuts: no partial sum leaves them, if only LOW_BITS stay there after so many steps.
   What is added to the sum is there first. The steps are counted in the order in which the constant factor has them in memory"""
-  return UOp.native(("fits", cuts), dtype=acc.dtype, read_only=True).call(acc)
+  return UOp.native(("fits", cuts), dtype=acc.dtype).call(acc)
 pm_forget_fits = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="how"), UPat.var("acc"))), lambda how,acc: acc if how.arg.code[0] == "fits" else None)])
 
@@ -968,7 +969,9 @@ class ESP32S3Renderer(ClangRenderer):
     f"({{ float _x = {x}; __builtin_fabsf(_x) < 8388608.0f ? __builtin_copysignf((float)(int)_x, _x) : _x; }})"}
   string_rewrite = PatternMatcher([(UPat(Ops.RANGE, name="x"), lambda ctx,x: None if x not in ctx.turns else
     f"for (int {ctx[x]}_by = (__turn ^= 1) ? 1 : -1, {ctx[x]} = {ctx[x]}_by > 0 ? 0 : {_rlen(x)-1}; (unsigned){ctx[x]} < {_rlen(x)}; "
-    f"{ctx[x]} += {ctx[x]}_by) {{")]) + TCCRenderer.string_rewrite
+    f"{ctx[x]} += {ctx[x]}_by) {{"),
+    (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="f"),), allow_any_len=True, name="x"), lambda ctx,x,f:
+     f.arg.code[0].format(*[ctx[y] for y in x.src[1:]]) if isinstance(f.arg.code, tuple) else None)]) + TCCRenderer.string_rewrite
   pre_expand_matcher = PatternMatcher([
     (UPat(Ops.REDUCE, arg=(Ops.ADD, 0), src=(UPat(Ops.REDUCE, arg=(Ops.ADD, 0), name="inner"),), allow_any_len=True, name="outer"),
      lambda inner, outer: inner.replace(src=inner.src + outer.src[1:]) if inner.dtype == outer.dtype else None),

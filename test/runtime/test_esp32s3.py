@@ -230,6 +230,13 @@ class TestESP32S3(unittest.TestCase):
               found += 1
     self.assertGreater(found, 100)
 
+  def test_output_of_vector_code(self):
+    """nothing but the calls writes the output of such a kernel. It is one of the outputs of the program all the same"""
+    with Context(DEV="NULL:ESP32S3"):
+      prg = to_program(E(8, 32, 16).maximum(3).schedule_linear().src[0].body, Device["NULL"].renderer)
+    self.assertIn("ee.vmax.s8", prg.src[2].arg)
+    self.assertIn(0, prg.arg.outs)
+
   def test_beam_has_vectors(self):
     """a step of 16 is one of the actions of BEAM. Which one is the fastest is not tested: QEMU needs much longer for vector code"""
     from tinygrad.codegen.opt.postrange import Scheduler

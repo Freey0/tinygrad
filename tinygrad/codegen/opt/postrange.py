@@ -145,8 +145,8 @@ class Scheduler:
         if u.op in GroupOp.Effect|{Ops.BACKEDGE} and rng in u.ranges:
           if u.op is Ops.STORE and u.src[0].op is Ops.INDEX: replaces[u] = u.replace(src=(gate(u.src[0]),)+u.src[1:])
           elif u.op is Ops.BACKEDGE: replaces[u] = u.replace(src=u.src[:2]+(valid&u.src[2],))
-          # a native call that only reads has no effect
-          else: check(u.op is Ops.BARRIER or getattr(u.src[0].arg, "read_only", False), f"cannot gate {u.op} in a padded range")
+          # a call that returns a value is part of what is stored or added
+          else: check(u.op is Ops.BARRIER or u.dtype is not dtypes.void, f"cannot gate {u.op} in a padded range")
       for r in self.reduceops:
         if rng in r.src[1:]:
           replaces[r] = r.replace(src=(valid.where(r.src[0], UOp.const(identity_element(r.arg[0], r.dtype), r.dtype)),)+r.src[1:])
