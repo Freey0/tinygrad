@@ -110,16 +110,16 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
   for step, (_, args, _, _) in enumerate(statements):
     for a in args:
       if a in bufs: life[a] = [life.get(a, [step, step])[0], step]
-  placed, sram_bytes, _ = _pack_tier([(k, round_up(bufs[k][0], 16), *life[k]) for k in inter if k in life],
+  placed, sram_bytes, _ = _pack_tier([(k, round_up(bufs[k][0], 64), *life[k]) for k in inter if k in life],
                                                sram_budget if sram_budget >= 0 else sys.maxsize)
   # a weight that is used while more data than the cache holds goes by is loaded again and again, and flash takes four times as long as PSRAM:
   # it is copied there before its first use, or before the kernels that take turns with this one. This does not move the other values
   far = {a for _, args, _, _ in statements for a in args if a in weights and bufs[a][0] > 1024
          and sum(bufs[x][0] for x in {*args} - {a} if x in bufs and (x not in placed or placed[x][0] == "psram")) > 3*CACHE//2}
   copies = {a: next((at for at, n in turns if at <= life[a][0] < at + n), life[a][0]) for a in weights if a in far}
-  pool = [(off, off + round_up(bufs[k][0], 16), *life[k]) for k, (tier, off) in placed.items() if tier == "psram"]
+  pool = [(off, off + round_up(bufs[k][0], 64), *life[k]) for k, (tier, off) in placed.items() if tier == "psram"]
   for a in sorted(copies, key=lambda a: -bufs[a][0]):
-    placed[a] = ("psram", unwrap(_place(pool, round_up(bufs[a][0], 16), copies[a], life[a][1])))
+    placed[a] = ("psram", unwrap(_place(pool, round_up(bufs[a][0], 64), copies[a], life[a][1])))
   psram_bytes = max((b for _, b, _, _ in pool), default=0)
   flash_bytes, pfx = sum(b.nbytes for b in weights.values()), model_name.upper()
 
@@ -169,7 +169,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
             f"#ifdef __cplusplus\n}}\n#endif\n#endif\n")
   arenas = [
     *([f"static unsigned char {model_name}_arena[{sram_bytes}] {pfx}_ARENA_ATTR __attribute__((aligned(16)));"] if sram_bytes else []),
-    *([f"static unsigned char {model_name}_psram_arena[{psram_bytes}] {pfx}_PSRAM_ATTR __attribute__((aligned(16)));"] if psram_bytes else []),
+    *([f"static unsigned char {model_name}_psram_arena[{psram_bytes}] {pfx}_PSRAM_ATTR __attribute__((aligned(64)));"] if psram_bytes else []),
   ]
   source = "\n\n".join([
     f'#include "{model_name}.h"\n#ifndef {pfx}_ARENA_ATTR\n#define {pfx}_ARENA_ATTR\n#endif\n'
@@ -179,7 +179,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
     *([_SMP_HELPER] if wrappers else []),
     *([_COPY_HELPER] if copies else []),
     *functions.values(),
-    *(f"static const unsigned char {k}_flash[{b.nbytes}] {pfx}_WEIGHT_ATTR __attribute__((aligned(16))) = "
+    *(f"static const unsigned char {k}_flash[{b.nbytes}] {pfx}_WEIGHT_ATTR __attribute__((aligned(64))) = "
       f"{{\n{_hexdump(bytes(b.as_memoryview()))}\n}};" for k, b in weights.items()),
     *arenas, *wrappers.values(), f"{fwd} {{\n{check}" + "".join(calls) + "}\n"])
   return header, source, {"flash_weight_bytes": flash_bytes, "sram_arena_bytes": sram_bytes, "psram_arena_bytes": psram_bytes,
