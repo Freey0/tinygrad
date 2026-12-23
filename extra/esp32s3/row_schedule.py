@@ -1,0 +1,285 @@
+"""Kernels that follow each other are done row by row in turns, so the values between them never leave the data cache.
+
+A value between two kernels that is larger than the cache goes over the PSRAM bus three times: a store fills the cache line first, the
+line is written back, and the next kernel reads it. If every kernel of a group calculates one row of its output at a time, as soon as the
+rows that it needs are there, only a few rows of such a value are used at once. They are kept in a small ring buffer: row y is at y % rows."""
+from __future__ import annotations
+import re
+from dataclasses import dataclass
+from typing import Callable
+import numpy as np
+from tinygrad.device import Buffer
+from tinygrad.helpers import dedup, prod
+from tinygrad.dtype import AddrSpace, dtypes
+from tinygrad.uop.ops import Ops, UOp, graph_rewrite
+from tinygrad.uop.symbolic import sym
+
+CACHE = 64 << 10     # bytes of the data cache. A new line replaces the one that came first, also if that is still used
+LINE = 64            # bytes of a cache line
+IN_CACHE = 20 << 10  # a buffer up to this size is still there when the next kernel reads it, and nothing of one with twice the size
+MAX_GROUP = 12       # kernels
+# microseconds, measured on the board with the PSRAM at 80 MHz
+LOAD = 0.5           # a line that is loaded: the kernel waits for it
+STORE = 0.95, 0.42   # a line that is stored, less this part of the time to calculate it, which goes on while an old line is written back
+LOST = 0.7           # a line of a ring that has left the cache is written back and loaded again
+TAP, VECTOR = 0.005, 0.18  # to calculate 16 values: every product that is added, and every time that they are scaled
+START = 1.5          # the start of a kernel for one row
+START_BIAS = 0.025   # and for every value of a bias, they are packed at the start
+START_TABLE = 1.2    # and for a table of 256 bytes, which becomes one of words
+
+_ALU: dict[Ops, Callable] = {
+  Ops.ADD: np.add, Ops.MUL: np.multiply, Ops.SUB: np.subtract, Ops.MAX: np.maximum, Ops.MOD: np.mod, Ops.DIV: np.floor_divide, Ops.TRUNCMOD: np.fmod,
+  Ops.TRUNCDIV: lambda a, b: np.trunc(a / b).astype(np.int64), Ops.CMPLT: np.less, Ops.CMPEQ: np.equal, Ops.CMPNE: np.not_equal,
+  Ops.AND: np.bitwise_and, Ops.OR: np.bitwise_or, Ops.XOR: np.bitwise_xor, Ops.SHL: np.left_shift, Ops.SHR: np.right_shift, Ops.WHERE: np.where}
+
+def _evaluate(u:UOp, at:dict[UOp, np.ndarray]) -> np.ndarray|None:
+  """an index or a condition for all values of its axes"""
+  done: dict[UOp, np.ndarray] = {}
+  for x in u.toposort():
+    if x in at: done[x] = at[x]
+    elif x.is_invalid: return None
+    elif x.op is Ops.CONST: done[x] = np.asarray(x.val)
+    elif x.op is Ops.CAST: done[x] = done[x.src[0]]
+    elif x.op in _ALU and all(s in done for s in x.src): done[x] = _ALU[x.op](*[done[s] for s in x.src])
+    elif x.op is not Ops.RANGE: return None
+  return done.get(u)
+
+def _terms(u:UOp, by:int=1) -> list[tuple[UOp, int]]:
+  """u*by as a sum of terms that are multiplied by constants"""
+  if u.op is Ops.ADD: return [t for s in u.src for t in _terms(s, by)]
+  if u.op is Ops.MUL and u.src[1].op is Ops.CONST: return _terms(u.src[0], by*int(u.src[1].val))
+  if u.op is Ops.CONST and not u.is_invalid: return [(u.const_like(1), by*int(u.val))]
+  return [(u, by)]
+
+def _sum(terms:list[tuple[UOp, int]]) -> UOp:
+  return graph_rewrite(UOp.const(0, dtypes.weakint).usum(*[u*by for u, by in terms]) if terms else UOp.const(0, dtypes.weakint), sym)
+
+@dataclass(frozen=True)
+class Rows:
+  """an access to a buffer, for one row of the output: idx is row*size + col, and it is in the rows lo[y] to hi[y]"""
+  row: UOp
+  col: UOp
+  size: int
+  lo: np.ndarray
+  hi: np.ndarray
+
+def _rows(index:UOp, y:UOp, size:int) -> Rows|None:
+  """splits an INDEX into rows of so many elements. None if it is not certain that this is the same"""
+  idx, valid = index.src[1].get_idx(), index.src[1].get_valid()
+  total = index.src[0].max_numel()
+  if total % size != 0: return None
+  axes = list(dict.fromkeys([y, *idx.ranges, *valid.ranges]))
+  if not all(r.op is Ops.RANGE and r.src[0].op is Ops.CONST for r in axes): return None
+  # an axis like the channels, that is only multiplied and added, needs only its first and last step
+  other = {r for u, _ in _terms(idx) if u.op is not Ops.RANGE for r in u.ranges} | set(valid.ranges) | {y}
+  steps = [np.arange(int(r.vmax)+1) if r in other else np.array([0, int(r.vmax)]) for r in axes]
+  if prod(len(s) for s in steps) > 1 << 23: return None
+  at = {r: s.reshape([-1 if i == j else 1 for j in range(len(axes))]) for i, (r, s) in enumerate(zip(axes, steps))}
+  shape = tuple(len(s) for s in steps)
+  if (flat:=_evaluate(idx, at)) is None or (ok:=_evaluate(valid, at)) is None: return None
+  flat, ok = np.broadcast_to(flat, shape), np.broadcast_to(ok, shape)
+  if not ok.any(): return None
+  # an index of a padded input is (x + total - pad) % total: without the modulo where it is valid
+  plain = idx.substitute({m: m.src[0] - (m.src[0].vmax // m.src[1].val)*m.src[1].val for m in idx.toposort()
+                          if m.op is Ops.MOD and m.src[1].op is Ops.CONST and total % m.src[1].val == 0 and y in m.ranges})
+  parts = _terms(plain)
+  const, parts = sum(by for u, by in parts if u.op is Ops.CONST), [(u, by) for u, by in parts if u.op is not Ops.CONST]
+  one, crow = UOp.const(1, dtypes.weakint), (const + size//2) // size
+  row = _sum([(u, by//size) for u, by in parts if by % size == 0] + [(one, crow)])
+  col = _sum([(u, by) for u, by in parts if by % size != 0] + [(one, const - crow*size)])
+  if (r:=_evaluate(row, at)) is None or (c:=_evaluate(col, at)) is None or y in col.ranges: return None
+  r, c = np.broadcast_to(r, shape), np.broadcast_to(c, shape)
+  if not (r*size + c == flat)[ok].all() or not ((0 <= c) & (c < size))[ok].all(): return None
+  rest = tuple(range(1, len(axes)))
+  # a row of the output that needs nothing: the same as the row before, or as the first one that needs something
+  lo, hi = np.where(ok, r, 1<<40).min(axis=rest), np.where(ok, r, -1).max(axis=rest)
+  return Rows(row, col, size, lo, hi)
+
+@dataclass(frozen=True)
+class RowKernel:
+  """a kernel that can calculate one row of its output at a time"""
+  call: UOp
+  end: UOp                                # the loops, with y as one of them
+  y: UOp                                  # the row
+  out: Rows
+  loads: tuple[tuple[UOp, Rows|None], ...]  # of buffers that other kernels write, None if its rows are not known
+  consts: int                             # bytes of all constants
+  start: float                            # microseconds for the start of one row
+  work: float                             # and for all products and sums, without the memory
+  stored: int                             # bytes of its output
+  @property
+  def count(self) -> int: return int(self.y.vmax) + 1
+
+Key = int|tuple[str, int]
+def _base(a:UOp) -> Buffer:
+  assert isinstance(a.buffer, Buffer)
+  return a.buffer.base
+def _key(a:UOp) -> Key: return id(_base(a)) if a.op is Ops.BUFFER else ("input", a.arg.slot)
+def _slot(index:UOp) -> int: return index.src[0].arg.slot
+
+def _by_rows(c:UOp, sizes:dict[Key, int], written:set[Key]) -> RowKernel|None:
+  """sizes: the elements in a row of the buffers that are already known"""
+  if len(c.body.src) != 1 or (end:=c.body.src[0]).op is not Ops.END or (st:=end.src[0]).op is not Ops.STORE: return None
+  if st.src[0].op is not Ops.INDEX or st.src[0].src[0].op is not Ops.PARAM: return None
+  if not all(r.op is Ops.RANGE and r.src[0].op is Ops.CONST for r in end.src[1:]): return None
+  if not all(a.op is Ops.PARAM or (a.op is Ops.BUFFER and a.buffer is _base(a)) for a in c.src[1:]): return None
+  steps = {u: by for u, by in _terms(st.src[0].src[1].get_idx()) if u.op is Ops.RANGE}
+  if not steps or min(steps.values()) < 1 or set(steps) != set(end.src[1:]): return None
+  top, by = max(steps.items(), key=lambda x: x[1])
+  indexes = [u for u in end.src[0].src[1].toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM]
+  loads = [u for u in indexes if _key(c.src[1+_slot(u)]) in written]
+  consts = [a for a in dedup(c.src[1+_slot(u)] for u in indexes) if _key(a) not in written]
+  start = START + START_BIAS*sum(a.max_numel() for a in consts if a.dtype == dtypes.int32) + \
+          START_TABLE*sum(a.max_numel()*a.dtype.itemsize == 256 for a in consts)
+  taps = sum(prod(int(r.vmax)+1 for r in u.src[1:]) for u in end.src[0].src[1].toposort() if u.op is Ops.REDUCE)
+  stored = prod(int(r.vmax)+1 for r in end.src[1:])*c.src[1].dtype.itemsize  # of a concat only a part
+  scaled = sum(u.op is Ops.SHR for u in end.src[0].src[1].toposort())
+  work = stored/16*(taps*TAP + max(scaled, 1)*VECTOR)
+  # an axis that is all pixels, or all values: as many of its steps are a row as the kernel that writes the input has in a row
+  ways = [1]
+  for u in loads:
+    if (size:=sizes.get(_key(c.src[1+_slot(u)]))) is not None:
+      ways += [size//k for t, k in _terms(u.src[1].get_idx()) if t is top and size % k == 0 and (int(top.vmax)+1) % (size//k) == 0]
+  best: RowKernel|None = None
+  free = max(r.arg[1] for r in end.toposort() if r.op is Ops.RANGE) + 1
+  for n in dedup(ways):
+    y, new = top, end
+    if n > 1:
+      y, x = [top.replace(src=(top.src[0].const_like(m),), arg=(top.arg[0], free+i)) for i, m in enumerate(((int(top.vmax)+1)//n, n))]
+      axes = [z for r in end.src[1:] for z in ((y, x) if r is top else (r,))]
+      new = end.replace(src=(graph_rewrite(end.src[0].substitute({top: y*n + x}), sym), *axes))
+    if (out:=_rows(new.src[0].src[0], y, by*n)) is None or not (out.lo == np.arange(int(y.vmax)+1)).all() or not (out.hi == out.lo).all(): continue
+    ins = [u for u in new.src[0].src[1].toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM]
+    ins = [u for u in ins if _key(c.src[1+_slot(u)]) in written]
+    rows = tuple((u, None if (size:=sizes.get(_key(c.src[1+_slot(u)]))) is None else _rows(u, y, size)) for u in ins)
+    k = RowKernel(c, new, y, out, rows, sum(a.max_numel()*a.dtype.itemsize for a in consts), start, work, stored)
+    if best is None or sum(r is not None for _, r in k.loads) > sum(r is not None for _, r in best.loads): best = k
+  return best
+
+@dataclass(frozen=True)
+class Group:
+  gain: float               # microseconds
+  order: tuple[int, ...]    # the kernel that does its next row
+  rings: dict[Key, int]     # the rows of the buffers that are only used in the group
+
+def _group(ks:list[RowKernel], uses:dict[Key, int], kept:set[Key]) -> Group|None:
+  """how to do these kernels in turns. uses: how many kernels of the model read a buffer"""
+  outs = [_key(k.call.src[1]) for k in ks]
+  elems = {_key(a): a.max_numel()*a.dtype.itemsize for k in ks for a in k.call.src[1:]}
+  read = [{_key(k.call.src[1+_slot(u)]) for u, _ in k.loads} for k in ks]
+  def missing(size:int) -> float: return min(max(size/IN_CACHE - 1, 0), 1)  # the part that is not in the cache
+  lines = {key: n/LINE*missing(n) for key, n in elems.items()}
+  def time(k:RowKernel, loaded:set[Key], ring:bool=False) -> float:
+    store = 0 if ring else max(STORE[0]*k.stored/LINE - STORE[1]*k.work, 0)*missing(k.stored)
+    return k.work + store + LOAD*sum(lines[key] for key in loaded)
+  before, start = sum(time(k, r) for k, r in zip(ks, read)), sum(k.start*k.count for k in ks)
+  if before - sum(k.work for k in ks) <= start: return None
+  size = {key: k.out.size*k.call.src[1].dtype.itemsize for key, k in zip(outs, ks)}
+  readers: dict[Key, list[tuple[int, np.ndarray, np.ndarray]]] = {}
+  for i, k in enumerate(ks):
+    for u, r in k.loads:
+      key = _key(k.call.src[1+_slot(u)])
+      if key in outs[i:]: return None  # it is written again after it was read
+      if r is None:
+        if key in outs: return None
+        continue
+      size[key] = r.size*u.dtype.itemsize
+      # rows that nothing needs anymore, for this and all later rows of the output
+      readers.setdefault(key, []).append((i, np.minimum.accumulate(r.lo[::-1])[::-1], r.hi))
+  for a, b in ((a, b) for i, a in enumerate(ks) for b in ks[i+1:] if a.call.src[1] is b.call.src[1]):
+    # parts of a concat
+    (a0, a1), (b0, b1) = [(int(k.out.col.vmin), int(k.out.col.vmax)) for k in (a, b)]
+    if a.out.size != b.out.size or not (a1 < b0 or b1 < a0): return None
+  done, order = [0]*len(ks), list[int]()
+  def ready(i:int) -> bool:
+    return done[i] < ks[i].count and all(done[p] > hi[done[i]] or done[p] == ks[p].count
+                                         for key, rs in readers.items() for j, _, hi in rs if j == i for p, o in enumerate(outs) if o == key)
+  # the last one that can go on does its next row: like this the first ones are never far ahead
+  live = dict.fromkeys(readers, 0)
+  while any(can:=[ready(i) for i in range(len(ks))]):
+    order.append(i:=max(n for n, ok in enumerate(can) if ok))
+    for key, rs in readers.items():
+      oldest = min([int(lo[done[j]]) for j, lo, _ in rs if done[j] < ks[j].count], default=1<<40)
+      newest = max([done[p] for p, o in enumerate(outs) if o == key and p == i] + [int(hi[done[i]]) for j, _, hi in rs if j == i], default=-1)
+      live[key] = max(live[key], newest - oldest + 1)
+    done[i] += 1
+  if any(d != k.count for d, k in zip(done, ks)): return None
+  rings = {key: live[key] for key in dedup(outs) if key in readers and key not in kept and live[key]*size[key] < elems[key]
+           and uses[key] == len({j for j, _, _ in readers[key]})}
+  window = {key: n*size[key] for key, n in live.items()} | {key: size[key] for key in outs if key not in live}
+  keep = sum(window.values()) + sum(k.consts for k in ks)
+  if keep >= CACHE: return None
+  # an input that several of them read is loaded once
+  outside = [{key for key in r if key not in outs and not any(key in x for x in read[:i])} for i, r in enumerate(read)]
+  streams = sum(lines[key] for r in outside for key in r) + sum(k.stored/LINE for k, o in zip(ks, outs) if o not in rings)
+  lost = streams * (part:=keep/CACHE)*(1 - part/2)/(1 - part)
+  gain = before - sum(time(k, r, o in rings) for k, r, o in zip(ks, outside, outs)) - LOST*lost - start
+  return Group(gain, tuple(order), rings) if gain > 0 else None
+
+def _in_ring(u:UOp, r:Rows, rows:int, p:UOp) -> UOp:
+  """the INDEX u in a buffer that has only so many rows"""
+  first = r.row + max(0, -int(r.row.vmin) + rows - 1)//rows*rows
+  idx = (first % rows)*r.size + r.col
+  return p.index(idx if (ok:=u.src[1].get_valid()) is UOp.const(True) else idx.valid(ok))
+
+def _one_row(k:RowKernel, rings:dict[Key, int], new:dict[Key, UOp]) -> UOp:
+  """the call for one row, without its last argument: the number of the row"""
+  row = UOp.param(len(k.call.src) - 1, dtypes.int32, None, vmin_vmax=(0, int(k.y.vmax)), name="row", addrspace=AddrSpace.ALU).cast(dtypes.weakint)
+  st, args = k.end.src[0], [new.get(_key(a), a) if a.op is Ops.BUFFER else a for a in k.call.src[1:]]
+  moved = {}
+  for u, r in ((st.src[0], k.out), *k.loads):
+    if (key:=_key(k.call.src[1+_slot(u)])) not in rings: continue
+    assert r is not None
+    moved[u] = _in_ring(u, r, rings[key], u.src[0].replace(src=(u.src[0].src[0].const_like(rings[key]*r.size), *u.src[0].src[1:])))
+  st = graph_rewrite(st.substitute(moved, walk=True).substitute({k.y: row}), sym, name="one row")
+  return k.call.replace(src=(k.call.body.replace(src=(k.end.replace(src=(st, *[r for r in k.end.src[1:] if r is not k.y])),)), *args))
+
+def interleave_rows(linear:UOp, outputs:list[Buffer], code:Callable[[UOp], str]) -> tuple[UOp, list[tuple[int, int]]]:
+  """code: compiles a kernel. Also returns the parts of the new list of calls that are done in turns, as their first call and their number"""
+  calls = list(linear.src)
+  if any(c.op is not Ops.CALL or c.body.op is not Ops.SINK for c in calls): return linear, []
+  written, kept = {_key(c.src[1]) for c in calls}, set[Key](id(b.base) for b in outputs)
+  written |= {_key(a) for c in calls for a in c.src[1:] if a.op is Ops.PARAM}
+  uses: dict[Key, int] = {}
+  for c in calls:
+    for key in {_key(c.src[1+u.arg.slot]) for u in c.body.src[0].src[0].src[1].toposort() if u.op is Ops.PARAM}: uses[key] = uses.get(key, 0) + 1
+  sizes: dict[Key, int] = {}
+  ks: list[RowKernel|None] = []
+  for c in calls:
+    ks.append(k:=_by_rows(c, sizes, written))
+    if k is not None: sizes[_key(c.src[1])] = k.out.size
+  def helpers(body:UOp) -> set[str]: return set(re.findall(r"__esp32s3_([a-z]+)", code(body)))
+  while True:
+    best: list[tuple[float, int, Group|None]] = [(0, 0, None)]  # up to a kernel: the gain, and where its last group starts
+    for j in range(1, len(ks)+1):
+      best.append((best[j-1][0], j-1, None))
+      for i in reversed(range(max(0, j-MAX_GROUP), j)):
+        if (k:=ks[i]) is None: break
+        if i < j-1 and (g:=_group([x for x in ks[i:j] if x is not None], uses, kept)) is not None and best[i][0] + g.gain > best[j][0]:
+          best[j] = (best[i][0] + g.gain, i, g)
+    bad: int|None = None
+    blocks: list[list[UOp]] = []
+    j = len(ks)
+    while j > 0:
+      _, i, g = best[j]
+      if g is None: blocks.append([calls[i]])
+      else:
+        group = [x for x in ks[i:j] if x is not None]
+        new = {_key(k.call.src[1]): UOp.new_buffer(k.call.src[1].device, g.rings[key]*k.out.size, k.call.src[1].dtype)
+               for k in group if (key:=_key(k.call.src[1])) in g.rings}
+        rows = [_one_row(k, g.rings, new) for k in group]
+        # it has to be as good as the kernel for all rows
+        if (bad:=next((i+n for n, (k, c) in enumerate(zip(group, rows)) if helpers(c.body) != helpers(k.call.body)), None)) is not None: break
+        done = [0]*len(group)
+        blocks.append([])
+        for n in g.order:
+          blocks[-1].append(rows[n].replace(src=(*rows[n].src, UOp.const(done[n], dtypes.weakint))))
+          done[n] += 1
+      j = i
+    if bad is None: break
+    ks[bad] = None
+  ret, parts = list[UOp](), list[tuple[int, int]]()
+  for b in reversed(blocks):
+    if len(b) > 1: parts.append((len(ret), len(b)))
+    ret += b
+  return linear.replace(src=tuple(ret)), parts

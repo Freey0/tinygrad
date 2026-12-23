@@ -15,6 +15,7 @@ from tinygrad.helpers import Target, dedup, partition, prod, round_up, unwrap
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_MAX, LANES, PIECE_MAX, fits_lanes, lane_count, value_bounds
 from tinygrad.uop.ops import GroupOp, Ops, PatternMatcher, UOp, graph_rewrite
 from tinygrad.uop.symbolic import invalid_gate, sym
+from extra.esp32s3.row_schedule import interleave_rows
 from extra.export_model import compile_net, iter_kernel_calls
 
 def ctype(dt:DType) -> str: return "float" if dt == dtypes.float32 else f"{'' if dt in dtypes.sints else 'u'}int{8*dt.itemsize}_t"
@@ -436,6 +437,18 @@ def store_repeated_values(fn:UOp) -> UOp:
 
 _SMP_HELPER = (pathlib.Path(__file__).with_name("esp32s3_smp.h")).read_text().strip()
 
+def _in_turns(calls:list[tuple[str, list[str]]]) -> str:
+  """kernels that take turns to do one row each. Every kernel counts its own rows: that is its last argument, if it needs the number"""
+  buffers = [(fn, *[x for x in args if not x.isdigit()]) for fn, args in calls]
+  order = [(kernels:=dedup(buffers)).index(x) for x in buffers]
+  assert all(args[-1] == str(order[:i].count(order[i])) for i, (_, args) in enumerate(calls) if args[-1].isdigit())
+  numbered = {order[i] for i, (_, args) in enumerate(calls) if args[-1].isdigit()}
+  cases = "".join(f"      case {i}: {fn}({', '.join([*args, *([f'row[{i}]++'] if i in numbered else [])])}); break;\n"
+                  for i, (fn, *args) in enumerate(kernels))
+  return (f"  {{\n    static const unsigned char order[{len(order)}] = {{{','.join(map(str, order))}}};\n"
+          + (f"    int row[{len(kernels)}] = {{0}};\n" if numbered else "")
+          + f"    for (int i = 0; i < {len(order)}; i++) switch (order[i]) {{\n{cases}    }}\n  }}\n")
+
 def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budget:int=196608) -> tuple[str, str, dict[str, int]]:
   """The model as C (header, source, stats): Flash weights, 16B-aligned SRAM/PSRAM arenas (sram_budget=0 spills all to PSRAM, <0 unlimited),
   and zero-malloc dual-core dispatch."""
@@ -455,7 +468,9 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
     linked = link_linear(linear, repl)
   ren, out_bufs = ESP32S3Renderer(Target("NULL", "ESP32S3", "xtensa-lx7-pie", props="aot=1")), [o.uop.base.buffer for o in outs]
   linked = pad_vectors(state_narrow_sums(split_axes(split_concats(fuse_elementwise(narrow_constants(linked), out_bufs)))))
-  linked = share_constants(pack_factors(reorder_weights(linked, ren), ren))
+  linked, turns = share_constants(pack_factors(reorder_weights(linked, ren), ren)), []
+  num_kernels = len(linked.src)
+  if ren.global_max[0] == 1: linked, turns = interleave_rows(linked, out_bufs, lambda body: to_program(body, ren).src[2].arg)
   functions, statements, bufs, weights = compile_net(linked, out_bufs, renderer=ren)
   ins, outs_n, syms = [f"input{i}" for i in range(len(inputs))], [f"output{i}" for i in range(len(out_bufs))], {}
   io_info = {**{f"input{i}": (t.nbytes(), t.dtype) for i, t in enumerate(in_ts)},
@@ -500,6 +515,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
       calls.append(f"  _tg_run2(_tg_w_{kfn}, (const uintptr_t[]){{{vals}}});\n")
     else:
       calls.append(f"  {kfn}({', '.join(map(arg, kargs))});\n")
+  for at, n in reversed(turns): calls[at:at+n] = [_in_turns([(kfn, [arg(a) for a in kargs]) for kfn, kargs, _, _ in statements[at:at+n]])]
   for i, o in enumerate(outs):
     if (on:=f"output{i}") not in written_outs and o.uop.base in in_uops:
       src_in = f"input{in_uops.index(o.uop.base)}"
@@ -525,7 +541,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
       for k, b in weights.items()),
     *arenas, *wrappers.values(), f"{fwd} {{\n{check}" + "".join(calls) + "}\n"])
   return header, source, {"flash_weight_bytes": flash_bytes, "sram_arena_bytes": sram_bytes, "psram_arena_bytes": psram_bytes,
-                          "num_kernels": len(statements)}
+                          "num_kernels": num_kernels}
 
 def export_esp32s3_component(model:Any, *inputs:Tensor, out_dir:str|pathlib.Path, model_name:str="model", sram_budget:int=196608) -> dict[str, Any]:
   header, source, stats = export_esp32s3(model, *inputs, model_name=model_name, sram_budget=sram_budget)

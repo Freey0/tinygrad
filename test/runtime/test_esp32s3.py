@@ -1,11 +1,11 @@
 import ctypes, itertools, os, pathlib, re, socket, struct, subprocess, tempfile, threading, time, unittest
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, Variable, dtypes
 from tinygrad.codegen import to_program
 from tinygrad.engine.realize import runtime_cache
-from tinygrad.helpers import DEV, round_up
+from tinygrad.helpers import DEV, getenv, round_up
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.ops_esp32s3 import (CAP_DATA, CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE,
                                           ESP32S3RPCClient, _xtensa_gcc, rpc_pack, rpc_read)
@@ -541,7 +541,17 @@ class TestESP32S3(unittest.TestCase):
         z = ((z.float() * 0.1 + cs) + 0.5).floor().clip(-32768, 32767).cast(dtypes.int16).contiguous()
         u = req(cv.int().matmul(z.int(), dtype=dtypes.int64)) + 1  # not int16 anymore
         return u.reshape(8, 4, 9).permute(1, 0, 2).contiguous()
-      lanes = {"esp_wide", "esp_pieces", "esp_lanes", "esp_ops", "esp_fuse", "esp_odd", "esp_table", "esp_attn"}
+      # 14) kernels that take turns to do a row each, with a few rows of the values between them: an inverted residual, a window with a stride,
+      # a concat, a table, and the residual that is used later
+      rw = [Tensor(rng.integers(-32, 32, s, dtype=np.int8)).realize() for s in ((48, 16, 1, 1), (48, 1, 3, 3), (16, 48, 1, 1), (32, 32, 3, 3))]
+      def i8rows(x:Tensor):
+        def req(y:Tensor, n:int) -> Tensor: return ((y + (1 << (n-1))) >> n).clip(-128, 127).cast(dtypes.int8)
+        a = req(x.int().permute(0, 3, 1, 2).conv2d(rw[0]), 5)
+        b = table[req(a.int().conv2d(rw[1], groups=48, padding=1), 6).bitcast(dtypes.uint8)]
+        c = req(b.int().conv2d(rw[2]), 6)
+        d = (c.int() + x.permute(0, 3, 1, 2)).clip(-128, 127).cast(dtypes.int8)
+        return req(d.cat(c, dim=1).int().conv2d(rw[3], stride=2, padding=1), 7).permute(0, 2, 3, 1)
+      lanes = {"esp_wide", "esp_pieces", "esp_lanes", "esp_ops", "esp_fuse", "esp_odd", "esp_table", "esp_attn", "esp_rows"}
       cases = [
         ("esp_lanes", i8lanes, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.srcmb.s8.qacc"),
         ("esp_wide", i8wide, np.full((1, 2, 2, 128), 127, dtype=np.int8), np.int8, "__esp32s3_qjoin_7("),
@@ -553,6 +563,7 @@ class TestESP32S3(unittest.TestCase):
         ("esp_attn", i8attn, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qcol("),
         ("esp_int16", i16conv, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vlut16("),
         ("esp_first", i16first, rng.integers(-128, 128, (9, 16), dtype=np.int8), np.int64, "__esp32s3_qcol16("),
+        ("esp_rows", i8rows, rng.integers(-128, 128, (1, 12, 10, 16), dtype=np.int8), np.int8, "switch (order[i])"),
         ("esp_u8", u8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.uint8, "esp_u8_forward("),
         ("esp_wrap", i8wrap, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.vmulas.s8.accx"),
         ("esp_conv", i8conv, rng.integers(-64, 64, (1, 6, 5, 16), dtype=np.int8), np.int32, "__esp32s3_qdotz_s8_4_16("),
@@ -563,9 +574,17 @@ class TestESP32S3(unittest.TestCase):
       ]
       for name, fn, x_test, out_dt, check_tok in cases:
         y_ref = fn(Tensor(x_test)).numpy()
-        with tempfile.TemporaryDirectory() as td:
+        # the kernels take turns only on one core, and only if their values do not fit in the cache
+        rows = [patch("tinygrad.renderer.esp32s3.getenv", lambda k, d=0: 1 if k == "ESP32S3_CORES" else getenv(k, d)),
+                patch.multiple("extra.esp32s3.row_schedule", IN_CACHE=1, START=0, START_BIAS=0, START_TABLE=0)] if name == "esp_rows" else []
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+          for p in rows: stack.enter_context(p)
           info = export_esp32s3_component(fn, Tensor(np.zeros_like(x_test)), out_dir=td, model_name=name)
           src_txt = info["source"].read_text()
+          if name == "esp_rows":
+            # a value between two kernels is a ring of rows, and a kernel gets the number of its row
+            self.assertRegex(src_txt, r"%\d+\)|&\d+\)")
+            self.assertRegex(src_txt, r"row\[\d+\]\+\+")
           self.assertIn(check_tok, src_txt)
           self.assertEqual("ee.srcmb.s8" in src_txt, name in lanes)
           self.assertEqual("ee.srcmb.s16" in src_txt, name in ("esp_int16", "esp_first"))
