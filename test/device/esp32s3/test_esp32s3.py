@@ -653,6 +653,21 @@ class TestESP32S3(unittest.TestCase):
         ref = np.clip((ref + x.astype(int) * 3) >> 1, -128, 127)
         np.testing.assert_array_equal(g(Tensor(x).realize()).numpy(), ref * 2)
 
+  def test_prune_keeps_state(self):
+    # of the official JIT: a kernel that reads or writes state is not the same in each call, also if it does not use the input
+    with Context(DEV="CPU"):
+      for prune in (False, True):
+        n, a, b = [Tensor(np.full(4, v, dtype=np.float32)).realize() for v in (0, 1, 2)]
+        def f(x:Tensor) -> Tensor:
+          n.assign(n + 1).realize()
+          Tensor.realize(na:=b + x, nb:=a * 0.5)
+          Tensor.realize(a.assign(na), b.assign(nb))
+          return (x * n + a - b).realize()
+        jit, state = TinyJit(f, prune=prune), (0, 1, 2)
+        for i in range(5):
+          state = (state[0] + 1, state[2] + i, state[1] * 0.5)
+          self.assertEqual(jit(Tensor(np.full(4, i, dtype=np.float32)).realize()).tolist(), [i * state[0] + state[1] - state[2]] * 4)
+
   def test_aot_export_compile_and_run(self):
     from extra.esp32s3.export_esp32s3 import esp32s3_program, export_esp32s3_component
     rng = np.random.default_rng(123)
