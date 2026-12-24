@@ -111,7 +111,7 @@ def main():
   if not dev.startswith("ESP32S3"): sys.exit("run: DEV=SERIAL+ESP32S3:::port=/dev/cu.usbmodemXXXX")
   # both sides get the same number of cores and the same memory, whatever DEV says
   arch, sram_max = "xtensa-lx7-pie" + ("" if args.dual_core else ",1c"), {"psram": 0, "hybrid": 131072, "auto": 512 << 10}[args.mem]
-  DEV.value = replace(t:=DEV.target("ESP32S3"), arch=arch, props=f"{t.props},sram_max={sram_max}")
+  DEV.value = [replace(t:=DEV.value[0], arch=arch, props=f"{t.props},sram_max={sram_max}"), *DEV.value[1:]]
   rpc = Device[dev].iface
   try: info = rpc.call(CMD_NN_INFO).decode()
   except RuntimeError as e: sys.exit(f"esp-nn unavailable ({e}): flash extra/esp32s3/espnn_bench first")
