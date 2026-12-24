@@ -728,14 +728,15 @@ _SAT = UPat(Ops.SHR, (dtypes.int32, dtypes.int64)).maximum(UPat.cvar())
 
 STORE_MAX = 2048  # bytes on the stack
 def _to_store(u:UOp) -> tuple[UOp, UOp, list[UOp]]|None:
-  """(w, a, axes) if only w is consecutive in memory, like the weights of a convolution: a is stored first in that order, for all sums that use it"""
+  """(w, a, axes) if only w has whole vectors in memory, like the weights of a convolution: a is stored first in that order, for all sums of it"""
   if (mul:=_strip(u.src[0])).op is not Ops.MUL or not all(map(_is_const_rng, u.src[1:])): return None
   for w, a in itertools.permutations(map(_strip, mul.src)):
     if w.op is not Ops.INDEX or w.src[1].get_valid() is not _TRUE or a.dtype != w.dtype or a.dtype not in _I_OP: continue
     ks = sorted(u.src[1:], key=lambda k: -abs(index_step(w.src[1], k) or 0))
     if (size:=_size(ks)*w.dtype.itemsize) % SIMD_BYTES == 0 and size <= STORE_MAX and {*a.ranges} - {*ks} < {*u.ranges} and \
        [index_step(w.src[1], k) for k in ks] == [_size(ks[i+1:]) for i in range(len(ks))] and \
-       ((la:=_load_at(a, {})) is None or la[2].op is Ops.CONST or index_step(la[2].src[1], ks[-1]) != 1): return w, a, ks
+       ((la:=_load_at(a, {})) is None or la[2].op is Ops.CONST or index_step(la[2].src[1], ks[-1]) != 1 or
+        _rlen(ks[-1])*w.dtype.itemsize % SIMD_BYTES != 0): return w, a, ks
   return None
 
 DOT_VECTORS, DOT_CALLS = 8, 16  # so many vectors are one call, and so many calls have no loop

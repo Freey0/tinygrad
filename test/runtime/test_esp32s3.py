@@ -393,14 +393,17 @@ class TestESP32S3(unittest.TestCase):
     # the weights are not laid out again: the window is stored in their order, once for all output channels
     rng = np.random.default_rng(3)
     xn, wn = rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), rng.integers(-128, 128, (20, 16, 3, 3), dtype=np.int8)
-    def conv(x:Tensor, w:Tensor) -> Tensor: return (x.int().permute(0, 3, 1, 2).conv2d(w.int(), padding=1) >> 12).cast(dtypes.int8)
-    with Context(DEV="CPU"): ref = conv(Tensor(xn), Tensor(wn)).numpy()
-    with open_esp32s3(_target_dev()):
-      x, w = Tensor(xn).realize(), Tensor(wn).realize()
-      np.testing.assert_array_equal(conv(x, w).numpy(), ref)
-      src = to_program(conv(x, w).schedule_linear().src[-1].body, Device[Device.DEFAULT].renderer).src[2].arg
-    # the loop over the output channels, that are shared by two cores, starts after the window is stored
-    self.assertRegex(kernel_body(src), r"(?s)\*\(buf0\+[^;]*;[ \n}]*for \(int (\w+) = 0; \1 < [12]0; \1\+\+\) \{[^}]*__esp32s3_qdot_3\(\(buf0")
+    def nchw(x:Tensor, w:Tensor) -> Tensor: return x.int().conv2d(w.int(), padding=1)
+    def nhwc(x:Tensor, w:Tensor) -> Tensor: return (nchw(x.permute(0, 3, 1, 2), w) >> 12).cast(dtypes.int8)
+    # the rows of an input with the channels first are consecutive too, but the 3 steps of the kernel are no vector
+    for conv, xl in ((nhwc, xn), (nchw, xn.transpose(0, 3, 1, 2).copy())):
+      with Context(DEV="CPU"): ref = conv(Tensor(xl), Tensor(wn)).numpy()
+      with open_esp32s3(_target_dev()):
+        x, w = Tensor(xl).realize(), Tensor(wn).realize()
+        np.testing.assert_array_equal(conv(x, w).numpy(), ref)
+        src = to_program(conv(x, w).schedule_linear().src[-1].body, Device[Device.DEFAULT].renderer).src[2].arg
+      # the loop over the output channels, that are shared by two cores, starts after the window is stored
+      self.assertRegex(kernel_body(src), r"(?s)\*\(buf0\+[^;]*;[ \n}]*for \(int (\w+) = 0; \1 < [12]0; \1\+\+\) \{[^}]*__esp32s3_qdot_3\(\(buf0")
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_ops_pie_dtypes_trunc_var_and_sram(self):
