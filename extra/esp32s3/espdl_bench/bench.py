@@ -281,7 +281,7 @@ def run_model(name:str, cores:int, engine:str, port:str, iters:int) -> None:
 
 def run(names:list[str], cores:int, engines:list[str], port:str, iters:int) -> None:
   # as in a firmware of its own: the code of a model runs from flash, and no tensor is in internal SRAM
-  os.environ.update(ESP32S3_FLASH="1", ESP32S3_PSRAM="1")
+  os.environ.update(ESP32S3_FLASH="1", ESP32S3_SRAM_MAX="0")
   for engine in engines:
     for n in names:
       if engine == "tinygrad" and not (folder(n, cores) / "program.pkl").exists(): continue  # report says why

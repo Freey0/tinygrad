@@ -80,7 +80,7 @@ def bench_layer(L:tuple[int, ...], count:int, rng:np.random.Generator, iters:int
 
   params = []
   for a in (bias_np, mult, shift):
-    params.append(rpc.alloc(a.nbytes, Device[dev].psram))
+    params.append(rpc.alloc(a.nbytes, psram=a.nbytes > Device[dev].sram_max))
     rpc.write(params[-1], a.tobytes())
   try:
     rpc.write(yb, b"\x5a" * oh * ow * co)
@@ -111,8 +111,7 @@ def main():
   if not args.dual_core: DEV.value = replace(DEV.value[0], arch="xtensa-lx7-pie,1c")
   if not dev.startswith("ESP32S3"): sys.exit("run: DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodemXXXX")
   rpc = Device[dev].iface
-  Device[dev].psram = args.mem == "psram"
-  Device[dev].sram_max = 131072 if args.mem == "hybrid" else 0
+  if args.mem != "auto": Device[dev].sram_max = {"psram": 0, "hybrid": 131072}[args.mem]
   try: info = rpc.call(CMD_NN_INFO).decode()
   except RuntimeError as e: sys.exit(f"esp-nn unavailable ({e}): flash extra/esp32s3/espnn_bench first")
 

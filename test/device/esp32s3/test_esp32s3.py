@@ -11,11 +11,13 @@ from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.ops_esp32s3 import (CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE,
                                           RPC_VERSION, SRAM_TO_CODE, RPCIface, SERIALIface, _xtensa_gcc, rpc_pack, rpc_read)
 
+PSRAM = 0x3D000000  # its addresses are below the ones of the internal memory
+
 class MockBoard:
   """the RPC firmware's (extra/esp32s3/rpc_firmware) buffers, served by a thread over a socket pair: everything but running kernels"""
   def __init__(self):
     self.sock, self.srv = socket.socketpair()
-    self.bufs, self.top = dict[int, bytearray](), 0x3FC90000  # by address
+    self.bufs, self.top = dict[int, bytearray](), [0x3FC90000, PSRAM]  # by address, the next one in the internal memory and in PSRAM
     threading.Thread(target=self._serve, daemon=True).start()
   def transport(self): return self.sock.recv, self.sock.sendall, self.sock.close
   def stop(self):
@@ -35,8 +37,9 @@ class MockBoard:
     if cmd == CMD_PING: return struct.pack("<6I", RPC_VERSION, 512*1024, 0, 0, 0, 240)
     if cmd == CMD_RESET: self.bufs.clear()
     elif cmd == CMD_ALLOC:
-      at, sz = self.top, round_up(struct.unpack_from("<I", p)[0], 16)
-      self.bufs[at], self.top = bytearray(sz), at + sz
+      sz, _, psram = struct.unpack("<3I", p)
+      at, sz = self.top[psram], round_up(sz, 16)
+      self.bufs[at], self.top[psram] = bytearray(sz), at + sz
       return struct.pack("<I", at)
     elif cmd == CMD_FREE: self.bufs.pop(struct.unpack("<I", p)[0])
     elif cmd == CMD_WRITE:
@@ -942,6 +945,18 @@ class TestESP32S3(unittest.TestCase):
         a = np.arange(5000, dtype=np.float32)
         np.testing.assert_equal(Tensor(a).numpy(), a)
     finally: board.stop()
+
+  def test_sram_max(self):
+    self.addCleanup(getenv.cache_clear)
+    for env, in_psram in (({}, [False, False]), ({"ESP32S3_SRAM_MAX": "4096"}, [False, True]), ({"ESP32S3_SRAM_MAX": "0"}, [True, True])):
+      getenv.cache_clear()
+      board = MockBoard()
+      try:
+        with patch("tinygrad.runtime.ops_esp32s3._open_tcp", return_value=board.transport()), \
+             patch.dict(os.environ, {"ESP32S3_ADDR": "mock:1", **env}), open_esp32s3("TCP+ESP32S3"):
+          addrs = [Tensor(np.zeros(n, dtype=np.uint8)).realize().uop.buffer._buf for n in (4096, 4097)]
+        self.assertEqual([x < 0x3F000000 for x in addrs], in_psram, env)
+      finally: board.stop()
 
   def test_board_lock(self):
     """who opens the serial port has the board until it is closed. Another one fails at once, it does not wait"""

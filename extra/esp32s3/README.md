@@ -122,8 +122,7 @@ run = Device["ESP32S3"].runtime(esp32s3_program(header, source, stats["signature
 seconds = run(*[buf._buf for buf in buffers], wait=True)  # inputs, then outputs
 ```
 
-To keep every board buffer in PSRAM (instead of internal SRAM first), set `ESP32S3_PSRAM=1`. To keep only the buffers over N bytes there, set
-`ESP32S3_SRAM_MAX=N`.
+Buffers are in internal SRAM as long as there is some. With `ESP32S3_SRAM_MAX=N` the ones over N bytes are in PSRAM, with `ESP32S3_SRAM_MAX=0` all of them.
 
 ## 4. Benchmark: YOLOv8 int8 convolutions vs esp-nn (real hardware)
 
