@@ -40,7 +40,7 @@ def rpc_read(read_fn:Callable[[int], bytes]) -> tuple[int, int, int, bytes]:
 # macOS has two names for one port: cu.usbmodem101 and tty.usbmodem101
 def lock_name(port:str) -> str: return f"esp32s3_{pathlib.Path(port).name.split('.')[-1]}.lock"
 
-def _open_serial(port:str, baud:int, timeout:float=10.0):
+def _open_serial(port:str, baud:int, timeout:float=Compiled.wait_timeout_ms/1000):
   import termios as T
   fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
   try:
@@ -62,7 +62,7 @@ def _open_serial(port:str, baud:int, timeout:float=10.0):
       mv = mv[os.write(fd, mv):]
   return read, write, lambda: os.close(fd)
 
-def _open_tcp(addr:str, timeout:float=10.0):
+def _open_tcp(addr:str, timeout:float=Compiled.wait_timeout_ms/1000):
   host, port = addr.rsplit(":", 1)
   sock = socket.create_connection((host, int(port)), timeout=timeout)
   sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -79,8 +79,9 @@ class RPCIface:
     with self._lock:
       seq, self._seq = self._seq, (self._seq + 1) & 0xFFFF
       self._send(rpc_pack(cmd, payload, 0, seq))
-      rcmd, rflags, rseq, rpayload = rpc_read(self._recv)
-      if (rcmd, rseq) != (cmd, seq): raise RuntimeError(f"ESP32S3 RPC framing mismatch: cmd={rcmd}/{cmd} seq={rseq}/{seq}")
+      rcmd = rseq = -1
+      # a command that took longer than we wait, maybe one of an earlier program, is still answered: that is not for us
+      while (rcmd, rseq) != (cmd, seq): rcmd, rflags, rseq, rpayload = rpc_read(self._recv)
       if rflags: raise RuntimeError(f"ESP32S3 RPC error {rflags} on cmd 0x{cmd:02x}: {rpayload.decode('utf-8', 'replace')}")
       return rpayload
 

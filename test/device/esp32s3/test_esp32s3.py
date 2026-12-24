@@ -974,6 +974,23 @@ class TestESP32S3(unittest.TestCase):
     for iface, opt in ((SERIALIface, "port"), (TCPIface, "addr")):
       with Context(DEV="ESP32S3"), self.assertRaisesRegex(RuntimeError, f"no {opt} for ESP32S3: set it in DEV"): iface(None, 0)
 
+  def test_late_answer(self):
+    """a command that takes longer than we wait fails, the next one does not: the late answer still comes, and is not taken for its own"""
+    board, done = MockBoard(), threading.Event()
+    def slow_echo(cmd:int, p:bytes) -> bytes: return p if done.wait(10) else b""
+    try:
+      with patch.object(board, "_dispatch", slow_echo):
+        cli = RPCIface(*board.transport())
+        # the program goes on, or it was stopped and the next one counts its commands from 0 again
+        for after in (cli, RPCIface(*board.transport())):
+          done.clear()
+          board.sock.settimeout(0.1)
+          with self.assertRaises(TimeoutError): cli.call(CMD_EXEC, b"late")
+          board.sock.settimeout(10)
+          done.set()
+          self.assertEqual(after.call(CMD_EXEC, b"next"), b"next")
+    finally: board.stop()
+
   def test_board_lock(self):
     """who opens the serial port has the board until it is closed. Another one fails at once, it does not wait"""
     def use(port:str) -> SERIALIface:
