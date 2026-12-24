@@ -5,7 +5,7 @@ from typing import Any
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import Target
 from tinygrad.renderer import TinyELF
-from tinygrad.runtime.ops_esp32s3 import CMD_PING, ESP32S3Compiler, ESP32S3Device, MOCKIface, RPCIface
+from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, ESP32S3Device, RPCIface
 
 # a[0]: memory, a[1]: loops, a[2]: passes. The clock of the board counts microseconds: 32 KB of the internal memory are only 9
 def _probe(name:str, asm:str) -> TinyELF:
@@ -33,16 +33,18 @@ def calibrate_board(iface:RPCIface, iters:int=5) -> dict[str, Any]:
   # the flash partition is always mapped, what is in it does not matter
   mbs = {n: round(speed(read, at, size // 16, 16, passes) / 1e6, 1)
          for n, at, size, passes in (("sram", sram, 32768, 64), ("psram", psram, 524288, 1), ("flash", dev.flash.base, 524288, 1))}
-  return {"cpu_mhz": iface.ping()[5], "firmware": firmware(iface), "pie_gmac_s": round(speed(mac, sram, 200_000, 64) / 1e9, 3), "mb_s": mbs}
+  return {"cpu_mhz": iface.ping()[5], "pie_gmac_s": round(speed(mac, sram, 200_000, 64) / 1e9, 3), "mb_s": mbs}
 
-def firmware(iface:RPCIface) -> str:
-  """What the board runs: the sha256 of its ELF, espdl_bench compares that too"""
-  return "qemu" if isinstance(iface, MOCKIface) else iface.call(CMD_PING, b"sha").hex()[:16]
+def by_memory(kernels:list[dict[str, Any]], weights:str, copied:int=0) -> dict[str, int]:
+  """The bytes that these kernels use, by the memory that they are in. weights: where these are. copied: the ones that go from flash to PSRAM first"""
+  where = {k: sum(x["bytes"].get(k, 0) for x in kernels) for k in ("sram", "psram", "io", "copied", "weights")}
+  ret = {"sram": where["sram"], "psram": where["psram"] + where["io"] + where["copied"], "flash": 0}
+  ret[weights] += where["weights"]
+  return ret if weights == "psram" else {**ret, "psram": ret["psram"] + copied, "flash": ret["flash"] + copied}
 
-def roofline(macs:int, used:dict[str, int], us:float, cores:int, cal:dict[str, Any]) -> dict[str, Any]:
-  """How much of the time the products and each memory need at least, in percent. A byte counts once for each kernel that uses it: one whose data does
-  not fit in the cache can read it more often"""
-  us = max(us, 1e-9)
-  pct = {"compute": macs / (cal["pie_gmac_s"] * 1e3 * cores) / us * 100, **{m: n / cal["mb_s"][m] / us * 100 for m, n in used.items()}}
-  return {"gmac_s": round(macs / us / 1e3, 3), "mb_s": round(sum(used.values()) / us, 1), "percent": {k: round(v, 1) for k, v in pct.items()},
-          "bound": max(pct, key=lambda k: pct[k])}
+def roofline(kernels:list[dict[str, Any]], weights:str, copied:int, us:float, cores:int, cal:dict[str, Any]) -> tuple[str, float]:
+  """What needs the largest part of the time at least, the products or a memory, and how many percent. A byte counts once for each kernel that uses it:
+  one whose data does not fit in the cache can read it more often"""
+  need = {"compute": sum(k["macs"] for k in kernels) / (cal["pie_gmac_s"] * 1e3 * cores),
+          **{m: n / cal["mb_s"][m] for m, n in by_memory(kernels, weights, copied).items()}}
+  return (most:=max(need, key=lambda k: need[k])), need[most] / max(us, 1e-9) * 100

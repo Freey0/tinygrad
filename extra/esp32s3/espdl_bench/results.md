@@ -197,7 +197,7 @@ all but the YOLO11n models, where they never were.
 
 ## With internal memory for the intermediates, one core, BEAM=0 (2026-12-24)
 
-Measured with [`bench`](../README.md) after 4023830b8: the median of 9 runs after the first, of 4 with ESP-DL. The profiles give both engines nothing, 64 KB
+Measured after 4023830b8, with what is now `bench.py run --profile`: the median of 9 runs after the first, of 4 with ESP-DL. The profiles give both engines nothing, 64 KB
 or 192 KB of internal memory for the intermediates. `*`: it runs, but needs more than the profile allows in all. The outputs of all of them are the same as
 on the CPU, only DOANet is off, by 1.9% of the largest value at most, with ESP-DL by 1.19%. SRAM: ESP-DL / tinygrad, the most that was in use, with
 `standalone`.

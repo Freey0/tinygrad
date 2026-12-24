@@ -756,9 +756,8 @@ class TestESP32S3(unittest.TestCase):
           # an export does not change the model
           if make is not jitted: self.assertEqual(export_esp32s3(model, Tensor(x), cores=CORES)[1], src)
         if HAS_TARGET and _xtensa_gcc() is not None:
-          from test.mockgpu.esp32s3.qemu import qemu_code
           with open_esp32s3(TARGET):
-            prg = Device["ESP32S3"].runtime(esp32s3_program(header, qemu_code(src) if IS_MOCK else src, stats["signature"]))
+            prg = Device["ESP32S3"].runtime(esp32s3_program(header, src, stats["signature"], mock=IS_MOCK))
             outs = [Tensor(np.full(y.shape, 77, y.dtype), device="ESP32S3").realize() for y in want[0]]
             for i in range(3):
               prg(*[t.uop.base.buffer._buf for t in (Tensor(x + i, device="ESP32S3").realize(), *outs)])
@@ -997,13 +996,11 @@ class TestESP32S3(unittest.TestCase):
               self.assertEqual(ps.returncode, 0, ps.stderr.decode())
           if HAS_TARGET and (xt:=_xtensa_gcc()) is not None:
             # the whole export as one program of the runtime, on QEMU or the board
-            from test.mockgpu.esp32s3.qemu import qemu_code
-            if IS_MOCK: src_txt = qemu_code(src_txt)
             with open_esp32s3(TARGET):
               xin, yout = [Buffer("ESP32S3", dt.itemsize * shape[0]).allocate() for _, _, dt, shape in info["signature"]]
               xin.copy_from(Buffer("NPY", x_test.nbytes, opaque=memoryview(bytearray(x_test.tobytes()))))
               for weights in ("psram", "flash"):  # with the weights in flash, the code is there too
-                prg = Device["ESP32S3"].runtime(esp32s3_program(info["header"].read_text(), src_txt, info["signature"], name, weights))
+                prg = Device["ESP32S3"].runtime(esp32s3_program(info["header"].read_text(), src_txt, info["signature"], name, weights, IS_MOCK))
                 yout.copy_from(Buffer("NPY", y_ref.nbytes, opaque=memoryview(bytearray(y_ref.nbytes))))
                 prg(xin._buf, yout._buf)
                 y_out = np.frombuffer(yout.as_memoryview(), dtype=out_dt).reshape(y_ref.shape)
