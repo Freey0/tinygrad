@@ -30,23 +30,22 @@ def _place(pool:list[tuple[int, int, int, int]], sz:int, lo:int, hi:int, limit:i
   return None
 
 def _pack_tier(items:list[tuple[str, int, int, int]], budget:int) -> tuple[dict[str, tuple[str, int]], int, int]:
-  """First-fit 16B-aligned lifetime packer: hot/small intermediates in internal SRAM (up to budget), overflow in PSRAM."""
+  """First-fit lifetime packer: hot/small intermediates in internal SRAM (up to budget), overflow in PSRAM."""
   sram_pool: list[tuple[int, int, int, int]] = []
   placed: dict[str, tuple[str, int]] = {}
   for name, sz, lo, hi in (small_first:=sorted(items, key=lambda x: (x[1], x[2]))):
     if (off:=_place(sram_pool, sz, lo, hi, budget)) is not None: placed[name] = ("sram", off)
+  tries: list[tuple[int, dict[str, tuple[str, int]]]] = []
   # no order is always the best one. What ends highest is placed first in the next try
-  rest, best = [x for x in small_first if x[0] not in placed], (0, {}) if len(placed) == len(items) else (sys.maxsize, {})
-  least = max((sum(sz for _, sz, lo, hi in rest if lo <= step <= hi) for _, _, step, _ in rest), default=0)
-  for key in (lambda x: (x[1], x[2]), lambda x: (-x[1], x[2]), lambda x: (-x[1], -x[3]), lambda x: (-x[1]*(x[3]-x[2]+1), x[2])):
-    order = sorted(rest, key=key)
+  for order in (small_first, sorted(items, key=lambda x: (-x[1], x[2]))):
+    rest = [x for x in order if x[0] not in placed]
     for _ in range(32):
-      if best[0] <= least: break
       pool: list[tuple[int, int, int, int]] = []
-      offs = {name: ("psram", unwrap(_place(pool, sz, lo, hi))) for name, sz, lo, hi in order}
-      if (size:=max(b for _, b, _, _ in pool)) < best[0]: best = size, offs
-      order.insert(0, order.pop(max(range(len(order)), key=lambda i: offs[order[i][0]][1] + order[i][1])))
-  return placed | best[1], max((b for _, b, _, _ in sram_pool), default=0), best[0]
+      offs = {name: ("psram", unwrap(_place(pool, sz, lo, hi))) for name, sz, lo, hi in rest}
+      tries.append((size:=max((b for _, b, _, _ in pool), default=0), offs))
+      rest.sort(key=lambda x: offs[x[0]][1] + x[1] < size)
+  psram_bytes, best = min(tries, key=lambda x: x[0])
+  return placed | best, max((b for _, b, _, _ in sram_pool), default=0), psram_bytes
 
 _SMP_HELPER = (pathlib.Path(__file__).with_name("esp32s3_smp.h")).read_text().strip()
 
@@ -107,7 +106,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
   for _, args, _, _ in statements:  # a symbolic Variable is a scalar arg of the forward function
     for j, v in enumerate(args):
       if isinstance(v, UOp): syms[v.expr], args[j] = v.dtype, v.expr
-  inter = {k for k in bufs if k not in {*weights, *ins, *outs_n}}
+  inter = [k for k in bufs if k not in {*weights, *ins, *outs_n}]
   life: dict[str, list[int]] = {}
   for step, (_, args, _, _) in enumerate(statements):
     for a in args:
