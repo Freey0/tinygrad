@@ -676,7 +676,8 @@ class TestRuntime(unittest.TestCase):
         iface.alloc(1 << 20, psram=True)
         iface.telemetry()
       iface.reset()
-      iface.alloc(iface.ping()[2], psram=True)
+      # not all of it: ESP-IDF sorts free blocks by size in steps of up to 1/32, and only takes one from a step where all are large enough
+      iface.alloc(iface.ping()[2] * 31 // 32, psram=True)
       iface.reset()
 
 if __name__ == "__main__":
