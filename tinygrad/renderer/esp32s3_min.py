@@ -131,7 +131,8 @@ pm_clamp = PatternMatcher([
 def _sel_vec(ctx:MinCtx, u:UOp) -> UOp|None:
   u = _strip(u)
   if u.op is Ops.CALL and u.body.op is Ops.NATIVE and isinstance(u.body.arg.code, PIEOps): return u
-  if u.op is Ops.INDEX:
+  if (c:=_cval(u)) is not None and ctx.fits(u): return UOp(Ops.NOOP).ins(PIEOps.VZERO, dtype=ctx.dt) if c == 0 else ctx.const_vec(c)
+  if u.op is Ops.INDEX and u.src[1].get_valid() is UOp.const(True) and _index_step(u.src[1].get_idx(), ctx.lane) == 1:
     return _at(u.src[0], u.src[1].get_idx().substitute(ctx.zero)).ins(PIEOps.VLD, dtype=ctx.dt)
   v = graph_rewrite(u, pm_emit, ctx=ctx, bottom_up=True, name="emit_sub")
   return v if v.op is Ops.CALL and v.body.op is Ops.NATIVE and isinstance(v.body.arg.code, PIEOps) else None
@@ -266,6 +267,11 @@ pm_emit = PatternMatcher([
    lambda ctx,c,a,b,t,f: _emit_prelu(ctx, a, t, f) if _cval(b) == 0 and (ctx.lane in c.ranges or _strip(a).op is Ops.CALL) else None),
   (UPat((Ops.SHR, Ops.ADD), (*_I_OP, dtypes.int32, dtypes.int64), name="u"),
    lambda ctx,u: _emit_dot_reduce(ctx, u) if ctx.lane in u.ranges else None),
+  (UPat(Ops.ADD, _I_OP, src=(_A, UPat(Ops.MUL, src=(_B, _C)))),
+   lambda ctx,a,b,c: _bin(ctx, PIEOps.VSUBS, a, b) if _cval(c) == -1 else None),
+  (UPat(Ops.ADD, _I_OP, src=(UPat(Ops.MUL, src=(_B, _C)), _A)),
+   lambda ctx,a,b,c: _bin(ctx, PIEOps.VSUBS, a, b) if _cval(c) == -1 else None),
+  (UPat(Ops.ADD, _I_OP, src=(_A, _B)), lambda ctx,a,b: _bin(ctx, PIEOps.VADDS, a, b)),
   (UPat(Ops.MAX, _I_OP, src=(_A, _B)), lambda ctx,a,b: _bin(ctx, PIEOps.VMAX, a, b)),
   (UPat(Ops.MAX, _I_OP, src=(_A ^ -1, _B ^ -1)) ^ -1, lambda ctx,a,b: _bin(ctx, PIEOps.VMIN, a, b)),
   (UPat(Ops.AND, _I_OP, src=(_A, _B)), lambda ctx,a,b: _bin(ctx, PIEOps.VAND, a, b)),
