@@ -25,7 +25,7 @@ from tinygrad.runtime.ops_esp32s3 import CMD_PING, ESP32S3Compiler, ESP32S3Devic
 from tinygrad.runtime.support.system import System
 from extra.bench_log import bench_log
 from extra.esp32s3.espdl_bench.audit import PROFILES, Audit, audit
-from extra.esp32s3.espdl_bench.calibrate import calibrate_board, roofline
+from extra.esp32s3.espdl_bench.calibrate import calibrate_board, roofline, traffic
 from extra.esp32s3.espdl_bench.espdl_to_tinygrad import INT8, NP_DTYPE, Graph, Model
 from extra.esp32s3.export_esp32s3 import esp32s3_program, export_esp32s3_component
 
@@ -367,13 +367,13 @@ def build_target(name:str, s:Setup, iters:int, kernels:bool) -> Built:
     work, prg, stats = compile_target(name, s, "model")
     return Built(prg, stats, *work[1:], reference(work, iters), compile_target(name, s, "timed", profile_kernels=True)[1] if kernels else None)
 
-def print_kernels(name:str, b:Built, cycles:np.ndarray, cores:int, cal:dict[str, Any]) -> None:
+def print_kernels(name:str, kernels:list[dict[str, Any]], moved:list[dict[str, int]], cycles:np.ndarray, cores:int, cal:dict[str, Any]) -> None:
   print(f"\n{name}\n")
   table_head("kernel", "us", "%", "calls", "GMAC/s", "bound")
   us = cycles / cal["cpu_mhz"]
-  for t, k in sorted(zip(us, b.stats["kernels"]), key=lambda x: -x[0]):
-    bound, percent = roofline([k], weights_in(name), 0, t, cores, cal)
-    table_row(k["name"], f"{t:.1f}", f"{t/us.sum()*100:.1f}", k["calls"], f"{k['macs']/t/1e3:.2f}", f"{bound} {percent:.0f}%")
+  for t, k, m in sorted(zip(us, kernels, moved), key=lambda x: -x[0]):
+    bound, percent = roofline([k], [m], t, cores, cal)
+    table_row(k["name"], f"{t:.1f}", f"{t/us.sum()*100:.1f}", k["calls"], f"{sum(k['macs'].values())/t/1e3:.2f}", f"{bound} {percent:.0f}%")
 
 def run(names:list[str], s:Setup, engines:list[str], port:str, iters:int, jobs:int, kernels:bool) -> int:
   p, built, tables, cal, bad = PROFILES[s.profile], dict[str, Built](), list[Callable[[], None]](), dict[str, Any](), 0
@@ -402,8 +402,9 @@ def run(names:list[str], s:Setup, engines:list[str], port:str, iters:int, jobs:i
           b = built[n]
           cal = cal or calibrate_board(iface)
           m = measure_tinygrad(iface, b.prg, b.inputs, b.n_states, s, iters)
-          if b.timed: tables.append(functools.partial(print_kernels, n, b, measure_tinygrad(iface, b.timed, b.inputs, b.n_states, s, 2).outs[-1],
-                                                      s.cores, cal))
+          moved = traffic(b.stats["kernels"], weights_in(n), b.stats["signature"])
+          if b.timed: tables.append(functools.partial(print_kernels, n, b.stats["kernels"], moved,
+                                                      measure_tinygrad(iface, b.timed, b.inputs, b.n_states, s, 2).outs[-1], s.cores, cal))
     except (OSError, RuntimeError, MemoryError) as e:
       bad += failed(engine, n, e)
       continue
@@ -413,7 +414,7 @@ def run(names:list[str], s:Setup, engines:list[str], port:str, iters:int, jobs:i
     status, wrong, bound = p.over(sram=m.sram, psram=m.psram), "-", "-"  # ESP-DL is compared in the report
     if engine == "tinygrad":
       most, part = wrong_by(m.outs, b.ref)
-      wrong, (bound, percent) = str(most), roofline(b.stats["kernels"], weights_in(n), b.stats["copied_bytes"], best(m.us), s.cores, cal)
+      wrong, (bound, percent) = str(most), roofline(b.stats["kernels"], moved, best(m.us), s.cores, cal)
       if part > TOLERANCE.get(n, 0): status = f"WRONG, by {part:.2%} of the largest value. {status}"
       bound += f" {percent:.0f}%"
       bad += bool(status)

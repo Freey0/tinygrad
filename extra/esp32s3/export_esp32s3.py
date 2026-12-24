@@ -2,7 +2,7 @@
 from __future__ import annotations
 import itertools, pathlib, re, sys
 from dataclasses import replace
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from tinygrad import Context, Device, Tensor, dtypes
 from tinygrad.codegen import create_linear, to_program
 from tinygrad.dtype import AddrSpace, DType
@@ -101,6 +101,23 @@ def _in_turns(calls:list[tuple[str, list[str]]], call:Callable[[str, list[str]],
           + (f"    int row[{len(kernels)}] = {{0}};\n" if numbered else "")
           + f"    for (int i = 0; i < {len(order)}; i++) switch (order[i]) {{\n{cases}    }}\n  }}\n")
 
+def _products(body:UOp) -> Iterator[tuple[str, int]]:
+  """how many values each sum of a kernel adds up, nearly all are products, and the type that the factors fit in"""
+  for u in body.toposort():
+    if u.op is not Ops.REDUCE or u.arg[0] is not Ops.ADD: continue
+    x = u.src[0]
+    while x.op is Ops.CAST: x = x.src[0]
+    small = all(-128 <= f.vmin and f.vmax <= 127 for f in (x.src if x.op is Ops.MUL else (x,)))
+    yield "float" if dtypes.is_float(x.dtype) else "int8" if small else "int16", prod(int(r.vmax)+1 for r in (*u.src[1:], *u.ranges))
+
+def _accesses(body:UOp) -> Iterator[tuple[int, int, int, bool]]:
+  """each access of a kernel to memory: the slot of the buffer, the first byte, the bytes of all steps of its loops, and if it writes them"""
+  stores = {u.src[0] for u in body.toposort() if u.op is Ops.STORE}
+  for u in body.toposort():
+    if u.op is not Ops.INDEX or (b:=u.buf_uop).op is not Ops.PARAM: continue
+    steps = prod(int(r.vmax)+1 for r in dedup([r for i in u.src[1:] for r in i.toposort() if r.op is Ops.RANGE]))
+    yield b.arg.slot, max(0, int(u.src[1].vmin))*b.dtype.itemsize, steps*b.dtype.itemsize, u in stores
+
 def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_budget:int=196608, cores:int=2,
                    profile_kernels:bool=False) -> tuple[str, str, dict[str, Any]]:
   """The model as C (header, source, stats): Flash weights, 16B-aligned SRAM/PSRAM arenas (sram_budget=0 spills all to PSRAM, <0 unlimited),
@@ -172,20 +189,26 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
       return f"_TG_NEAR({at}, (void*)(uintptr_t){a}_flash)" if a in copies else at
     if a in weights: return f"(void*)(uintptr_t){a}_flash"
     return f"(void*)(uintptr_t){a}" if a in ins else f"(void*){a}" if a in outs_n else a
-  # what each kernel does. One that takes turns with others has one entry for all of its rows. bytes: of its buffers, by where they are
+  # what each kernel does, in their order. One that takes turns with others has one entry for all of its rows. bufs: the memory of each buffer (weights:
+  # that is not known here), the array and the offset there where the kernel starts, the bytes that it needs at most, and if it writes them.
+  # copied: the weights that go to PSRAM before it, and their offset there. swings: it goes through its data the other way than the last one that swings
+  def place(a:str) -> tuple[str, str, int]:
+    if a in placed: return (tier:=placed[a][0]), tier, placed[a][1]
+    return "weights" if a in weights else "psram", a, 0
   kernels: dict[tuple, dict[str, Any]] = {}
   turn = {step: at for at, n in turns for step in range(at, at + n)}
   for step, ((kfn, kargs, _, _), k) in enumerate(zip(statements, iter_kernel_calls(linked))):
-    used = dedup([a for a in kargs if a in bufs])
-    where: dict[str, int] = {}
-    for a in used:
-      tier = "copied" if a in copies else "weights" if a in weights else placed[a][0] if a in placed else "io"
-      where[tier] = where.get(tier, 0) + bufs[a][0]
-    rec = kernels.setdefault((kfn, turn.get(step, -1 - step), *map(arg, used)), {"name": kfn, "calls": 0, "macs": 0, "bytes": where,
-                                                                                "interleaved": step in turn})
+    rec = kernels.setdefault((kfn, turn.get(step, -1 - step), *(arg(a) for a in kargs if a in bufs)), {
+      "name": kfn, "calls": 0, "macs": {"int8": 0, "int16": 0, "float": 0}, "bufs": {}, "turn": turn.get(step), "swings": "__turn[" in functions[kfn],
+      "copied": [(a, placed[a][1], bufs[a][0]) for a, at in copies.items() if at == step]})
     rec["calls"] += 1
-    # the values that it adds up, most of them are products
-    rec["macs"] += sum(prod(int(r.vmax)+1 for r in (*u.src[1:], *u.ranges)) for u in k.body.toposort() if u.op is Ops.REDUCE and u.arg[0] is Ops.ADD)
+    names = {p.arg.slot: a for a, p in zip(kargs, to_program(k.body, ren).kernel_params) if a in bufs}
+    for slot, begin, need, writes in _accesses(k.body):
+      tier, array, off = place(a:=names[slot])
+      _, _, start, had, was = rec["bufs"].get(a, (tier, array, off + begin, 0, False))
+      start = min(start, off + begin)
+      rec["bufs"][a] = (tier, array, start, min(had + need, off + bufs[a][0] - start), was or writes)
+    for fits, count in _products(k.body): rec["macs"][fits] += count
   if profile_kernels:
     outs_n.append("kernel_cycles")
     io_info["kernel_cycles"] = (4*len(kernels), dtypes.uint32)
@@ -248,7 +271,6 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
     *arenas, *wrappers.values(), f"{fwd} {{\n{check}{body}}}\n"])
   return header, source, {"flash_weight_bytes": flash_bytes, "sram_arena_bytes": sram_bytes, "psram_arena_bytes": psram_bytes,
                           "num_kernels": num_kernels, "kernels": list(kernels.values()), "io_bytes": sum(io_info[n][0] for n in ins + outs_n),
-                          "copied_bytes": sum(bufs[a][0] for a in copies),
                           "signature": (*((n, AddrSpace.GLOBAL, io_info[n][1], (io_info[n][0] // io_info[n][1].itemsize,)) for n in ins),
                                         *((n, AddrSpace.ALU, dt, ()) for n, dt in syms.items()),
                                         *((n, AddrSpace.GLOBAL, io_info[n][1], (io_info[n][0] // io_info[n][1].itemsize,)) for n in outs_n))}

@@ -8,7 +8,7 @@ from tinygrad.renderer import TinyELF
 from tinygrad.runtime.ops_esp32s3 import CMD_EXEC, CMD_TELEMETRY, ESP32S3Compiler, ESP32S3Device, MOCKIface, _xtensa_gcc
 from extra.esp32s3.espdl_bench import bench
 from extra.esp32s3.espdl_bench.audit import PROFILES, audit, disassemble_functions, find_kernel, parse_objdump
-from extra.esp32s3.espdl_bench.calibrate import by_memory, roofline
+from extra.esp32s3.espdl_bench.calibrate import roofline, traffic
 from extra.esp32s3.espdl_bench.espdl_to_tinygrad import INT8
 from extra.esp32s3.export_esp32s3 import esp32s3_program, export_esp32s3
 from test.mockgpu.esp32s3.qemu import qemu
@@ -56,18 +56,70 @@ class TestRules(unittest.TestCase):
     # a function that calls itself counts once
     self.assertEqual(parse_objdump(OBJDUMP.replace("10 <helper>", "20 <r_16_64$constprop$0>"))["r_16_64$constprop$0"]["depth_bytes"], 256)
 
-  def test_bytes_by_memory(self):
-    kernels = [{"bytes": {"io": 1, "sram": 10, "psram": 100}}, {"bytes": {"weights": 1000, "copied": 10000}}]
-    self.assertEqual(by_memory(kernels, "psram"), {"sram": 10, "psram": 11101, "flash": 0})
-    # the copy reads the flash once and writes the PSRAM
-    self.assertEqual(by_memory(kernels, "flash", 10000), {"sram": 10, "psram": 20101, "flash": 11000})
+  def test_traffic(self):
+    signature = (("input0", None, dtypes.int8, (4096,)), ("output0", None, dtypes.int8, (4096,)))
+    def kernel(*bufs:tuple, turn:int|None=None, copied:tuple=(), swings:bool=False) -> dict:
+      return {"bufs": dict(enumerate(bufs)), "turn": turn, "copied": copied, "swings": swings}
+    def moved(*kernels:dict, weights:str="psram") -> list[tuple[int, ...]]:
+      return [tuple(x[m] for m in ("sram", "psram", "back", "flash")) for x in traffic(list(kernels), weights, signature)]
+    big, small = 128 << 10, 4096
+    ends = kernel(("psram", "output0", 0, small, True), ("psram", "input0", 0, small, False), ("weights", "w", 0, small, False),
+                  ("sram", "sram", 0, 100, True))
+    # a small model finds all in the cache, what is in the internal memory does not go through it
+    self.assertEqual(moved(ends), [(100, 0, 0, 0)])
+    # a value that is larger than the cache is loaded to be written, goes back, and is loaded again to be read. The last 64 KB go back meanwhile
+    write, read = kernel(("psram", "psram", 0, big, True)), kernel(("psram", "psram", 0, big, False))
+    self.assertEqual(moved(write, read), [(0, big, big//2, 0), (0, big, big//2, 0)])
+    # the kernels do a row each: the second one finds what the first one has written. Not if these are two groups. The input was read before the run,
+    # and what it has pushed out does not count for a kernel
+    self.assertEqual(moved({**write, "turn": 0}, {**read, "turn": 0}), [(0, big, big - small, 0), (0, 0, 0, 0)])
+    self.assertEqual(moved({**write, "turn": 0}, {**read, "turn": 1})[1], (0, big, big//2, 0))
+    # two kernels that go through the same data, one forward and one back: half of it is still there each time, but for what the input has pushed out
+    self.assertEqual(moved(*[kernel(("weights", "w", 0, big, False), swings=True)]*2), [(0, big//2 + small, 0, 0), (0, big//2, 0, 0)])
+    # weights in flash are loaded from there, or copied first
+    far = kernel(("weights", "w", 0, big, False))
+    self.assertEqual([moved(far, weights=w) for w in ("psram", "flash")], [[(0, big, 0, 0)], [(0, 0, 0, big)]])
+    copy = kernel(("psram", "psram", 0, big, False), copied=(("w", 0, big),))
+    self.assertEqual(moved(copy, weights="flash"), [(0, 2*big, big, big)])
+    self.assertEqual(moved(copy), [(0, big, 0, 0)])
 
   def test_roofline(self):
-    cal = {"pie_gmac_s": 4.0, "mb_s": {"sram": 1000.0, "psram": 100.0, "flash": 50.0}}
-    def kernel(macs:int, **where:int) -> list: return [{"macs": macs, "bytes": {"sram": 100000, **where}}]
-    self.assertEqual(roofline(kernel(2_000_000, io=1000), "psram", 0, 1000, 1, cal), ("compute", 50.0))
-    self.assertEqual(roofline(kernel(2_000_000, io=1000), "psram", 0, 1000, 2, cal), ("compute", 25.0))
-    self.assertEqual(roofline(kernel(2_000, io=90000), "psram", 0, 1000, 1, cal), ("psram", 90.0))
+    cal = {"gmac_s": {"int8": 4.0, "int16": 2.0, "float": 0.25}, "mb_s": {"sram": 1000.0, "psram": 100.0, "psram write": 50.0, "flash": 50.0}}
+    def bound(cores:int=1, moved:dict={}, **macs:int) -> tuple[str, float]:
+      return roofline([{"macs": macs}], [{"sram": 0, "psram": 0, "back": 0, "flash": 0, **moved}], 1000, cores, cal)
+    # a product of int16 takes two times as long as one of int8, one of float 16 times
+    self.assertEqual([bound(**{x: 200_000}) for x in ("int8", "int16", "float")], [("compute", 5.0), ("compute", 10.0), ("compute", 80.0)])
+    self.assertEqual(bound(2, int8=2_000_000, int16=1_000_000), ("compute", 50.0))
+    # to write is to load it and to write it back
+    self.assertEqual([bound(moved=x) for x in ({"psram": 50000}, {"psram": 50000, "back": 50000}, {"flash": 25000})],
+                     [("psram", 50.0), ("psram", 100.0), ("flash", 50.0)])
+
+  @Context(DEV="CPU")
+  def test_what_a_kernel_does(self):
+    def macs(f, *shapes:tuple, dtype=dtypes.int8) -> dict:
+      xs = [Tensor.ones(*s, dtype=dtype).contiguous().realize() for s in shapes]
+      k, = export_esp32s3(f, *xs, sram_budget=0, cores=1)[2]["kernels"]
+      self.assertEqual(sorted(x[-1] for x in k["bufs"].values()), [*[False]*len(xs), True])  # it only writes its output
+      return {t: n for t, n in k["macs"].items() if n}
+    def mul(a:Tensor, b:Tensor) -> Tensor: return a.matmul(b, dtype=dtypes.int32)
+    self.assertEqual(macs(mul, (8, 16), (16, 32)), {"int8": 8*16*32})
+    self.assertEqual(macs(lambda a, b: mul(a.int(), b.int()), (8, 16), (16, 32)), {"int8": 8*16*32})  # the type of the sum does not matter
+    self.assertEqual(macs(mul, (8, 16), (16, 32), dtype=dtypes.int16), {"int16": 8*16*32})
+    self.assertEqual(macs(lambda a, b: a @ b, (8, 16), (16, 32), dtype=dtypes.float32), {"float": 8*16*32})
+    self.assertEqual(macs(lambda a: a.sum(1, dtype=dtypes.int32), (8, 16)), {"int8": 8*16})  # as many steps as with a product
+    self.assertEqual(macs(lambda a: (a.int()*3 + 1), (8, 16)), {})
+
+  @Context(DEV="CPU")
+  def test_what_a_kernel_reads(self):
+    def reads(f, *xs:Tensor) -> list[tuple[int, int]]:  # the first byte and how many
+      k, = export_esp32s3(f, *[x.contiguous().realize() for x in xs], sram_budget=0, cores=1)[2]["kernels"]
+      return sorted(x[2:4] for x in k["bufs"].values() if not x[-1])
+    a, table, at = Tensor.ones(64, 256, dtype=dtypes.int16), Tensor.ones(4096, dtype=dtypes.int16), Tensor.ones(32, dtype=dtypes.int32)
+    self.assertEqual(reads(lambda a: a + 1, a), [(0, 64*256*2)])
+    self.assertEqual(reads(lambda a: a[8:16] + 1, a), [(8*256*2, 8*256*2)])  # a part of it
+    self.assertEqual(reads(lambda a: a[:, 16:32] + 1, a), [(16*2, 64*16*2)])
+    self.assertEqual(reads(lambda t, i: t[i], table, at), [(0, 32*2), (0, 32*4)])  # a table: not more than it looks up
+    self.assertEqual(reads(lambda a: a[1:] + a[:-1], a), [(0, 64*256*2)])  # not more than there is
 
   def test_numbers(self):
     self.assertEqual([bench.best(us) for us in ([900, 7, 5, 6], [900])], [5, 900])
@@ -285,10 +337,10 @@ class TestKernelTimes(unittest.TestCase):
     with patch.multiple("extra.esp32s3.row_schedule", IN_CACHE=1, START=0, START_BIAS=0, START_TABLE=0), Context(CCACHE=0):
       plain, timed = [export_esp32s3(model, Tensor(x), sram_budget=0, cores=1, profile_kernels=p) for p in (False, True)]
     self.assertNotIn("kernel_cycles", plain[0] + plain[1])
-    self.assertEqual(sum(k["macs"] for k in timed[2]["kernels"]), 120*(48*16 + 48*9 + 16*48))
+    self.assertEqual(sum(k["macs"]["int8"] for k in timed[2]["kernels"]), 120*(48*16 + 48*9 + 16*48))
     kernels, sig = timed[2]["kernels"], timed[2]["signature"]
     self.assertEqual([k["macs"] for k in kernels], [k["macs"] for k in plain[2]["kernels"]])
-    self.assertTrue(any(k["interleaved"] and k["calls"] == 12 for k in kernels), kernels)
+    self.assertTrue(any(k["turn"] is not None and k["calls"] == 12 for k in kernels), kernels)
     self.assertEqual(sig[-1][0::3], ("kernel_cycles", (len(kernels),)))
     # the time of all rows
     self.assertEqual(sorted(map(int, re.findall(r"kernel_cycles\[(\d+)\] \+=", timed[1]))), list(range(len(kernels))))

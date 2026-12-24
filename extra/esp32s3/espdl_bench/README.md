@@ -58,7 +58,8 @@ compile for this computer.
 python3 $bench build                                                          # both firmwares, again after a change of rpc_firmware
 python3 $bench run --port /dev/cu.usbmodem101 yolo11n_320 face_detect         # without names: all models
 python3 $bench report
-python3 $bench calibrate --port /dev/cu.usbmodem101                           # only what the board can do at most, run measures that too
+python3 $bench calibrate --port /dev/cu.usbmodem101                           # only what the board can do at most, run measures that too: products
+                                                                              # by type, and each memory
 #   --only tinygrad     one side, after a change of the compiler: what was measured with ESP-DL stays
 #   --cores 2           both cores for both sides (default: one, like the times that Espressif publishes)
 #   --profile           how much memory a model may use, see below
@@ -89,8 +90,10 @@ What the numbers mean:
 - **SRAM, PSRAM** of a run: the most that was in use at once, with the stack of the first core. `check` adds up the stack frames instead, a `*` says that
   `alloca` takes some more, in the MobileNetV2 it is 4 KB.
 - **wrong by**: tinygrad against the same model on the CPU of this computer. The report compares the outputs of both engines.
-- **GMAC/s**: the values that the kernels add up, nearly all are products. **bound** is what needs the largest part of the time, these products or a memory,
-  at the most that the board can do. A small number means that the time goes somewhere else, more than 100% that the data was in the cache. The most is
-  for `int8`, `int16` can reach half of it and `float` nearly nothing. Kernels that take turns to do a row each have one line for all of their rows.
+- **GMAC/s**: the values that the kernels add up, nearly all are products. Kernels that take turns to do a row each have one line for all of their rows.
+- **bound**: what needs the largest part of the time at least, these products or a memory, at the most that the board can do. A small number means that the
+  time goes somewhere else, also to calculate what is no sum. `int8`, `int16` and `float` have their own speed. The traffic of PSRAM and flash is
+  calculated from what the loops access, with a cache of 64 KB that forgets first what came first: what is there already is not loaded again, and what was
+  written goes back later. That is no exact copy of the chip, so a few kernels are over 100%.
 
 To keep the times over many commits set `BENCHMARK_LOG` and `INFLUXDB_HOST`, see `extra/bench_log.py`.

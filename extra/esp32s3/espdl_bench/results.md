@@ -232,4 +232,5 @@ nearly nothing is left for their intermediates.
 | yolo26n_640_s8_s3 | 2112.6 | 2070.6* | 2018.0 | 3776.7* | 3776.7* | 3776.7 | 0.53x | 211 / 154 |
 | doanet_int16_no_stft_streaming_mf1536 | 212.3 | 190.5 | 183.1 | 356.3* | 355.8* | 357.0 | 0.51x | 211 / 108 |
 
-The board can do at most 3.84 G int8 products per second (PIE, one core), and read 3813 MB/s from SRAM, 89.7 from PSRAM and 32.4 from flash.
+The board can do at most 3.84 G int8 products per second, 1.92 G of int16 (both PIE) and 0.24 G of float (one core). It can read 3813 MB/s from SRAM,
+89.7 from PSRAM and 32.4 from flash, and write 49.4 to PSRAM.
