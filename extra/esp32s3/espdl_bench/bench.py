@@ -20,13 +20,12 @@ from tinygrad.renderer import TinyELF
 from tinygrad.runtime import ops_esp32s3
 from tinygrad.runtime.ops_esp32s3 import CMD_PING, ESP32S3Compiler, RPCIface, _open_serial, lock_name
 from tinygrad.runtime.support.system import System
-from extra.bench_log import WallTimeEvent, bench_log
 from extra.esp32s3.espdl_bench.espdl_to_tinygrad import INT8, NP_DTYPE, Graph, Model
 from extra.esp32s3.export_esp32s3 import esp32s3_program, export_esp32s3_component
 
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE / "build"
-os.environ.setdefault("BENCHMARK_LOG_FILE", f"{cache_dir}/esp32s3_board.jsonl")  # one for all checkouts, usage reads it
+LOG = pathlib.Path(cache_dir) / "esp32s3_board.jsonl"  # what the board did, for usage. One for all checkouts
 PSRAM_MB = 8.34  # there are 8.39 MB, but the heap finds no place for a block that fits only just
 CMD_LOAD, CMD_RUN, CMD_SET, CMD_GET, CMD_FLASH_CRC, CMD_FLASH_WRITE = range(0x50, 0x56)  # firmware_espdl
 CHUNK = 4096
@@ -166,11 +165,21 @@ def check(names:list[str], cores:int, jobs:int) -> None:
 
 # *** run ***
 
+def log(field:str, seconds:float) -> None:  # one line per event, of all processes. It is there at once, also if this one is killed later
+  with LOG.open("a") as f:
+    f.write(json.dumps({"time": time.time(), "field": field, "value": seconds, "pid": os.getpid(), "cwd": os.getcwd()}) + "\n")
+
+@contextlib.contextmanager
+def timed(field:str) -> Iterator[None]:
+  start = time.perf_counter()
+  try: yield
+  finally: log(field, time.perf_counter() - start)
+
 @contextlib.contextmanager
 def board(port:str, limit:float=1800) -> Iterator[None]:
   """The board, from the flash to the last answer: nothing would notice that somebody else has flashed it in between. This waits for its turn. A
   program that opens the port itself (DEV=SERIAL+ESP32S3) does not wait, it fails, also inside of this"""
-  with WallTimeEvent("board_wait"):
+  with timed("board_wait"):
     end, said = time.time() + limit, False
     while True:
       try: fd = System.flock_acquire(lock_name(port))
@@ -181,13 +190,13 @@ def board(port:str, limit:float=1800) -> Iterator[None]:
         time.sleep(0.1)
       else: break
   try:
-    with WallTimeEvent("board"): yield
+    with timed("board"): yield
   finally:
     os.close(fd)
     time.sleep(0.3)  # who waits looks every 0.1 s: without this, a run of many models would never let anybody in
 
 def flash(port:str, image:pathlib.Path) -> None:
-  with WallTimeEvent("board_flash"):
+  with timed("board_flash"):
     r = idf_python("-m", "esptool", "--chip", "esp32s3", "-p", port, "-b", "921600", "write_flash", "0", image)
   if r.returncode: raise RuntimeError(f"esptool: {(r.stdout + r.stderr).strip().splitlines()[-1]}")
 
@@ -251,7 +260,7 @@ def measure_tinygrad(rpc:RPCIface, name:str, m:Model, cores:int, iters:int) -> t
                     (("data", AddrSpace.GLOBAL, dtypes.uint8, (1,)), ("size", AddrSpace.ALU, dtypes.uint32, ())))
     # the weights and the intermediates are one large block: it goes first, a heap that is almost full has no place for it after the others
     model = dev.runtime(prg)
-    with WallTimeEvent("board_weights"): model._load()
+    with timed("board_weights"): model._load()
     size = [dt.itemsize * shape[0] for _, _, dt, shape in prg.signature]
     bufs = [dev.allocator.alloc(n).buf for n in size]
     n_in, n_out = len(m.inputs), len(m.outputs)
@@ -274,7 +283,7 @@ def run_model(name:str, cores:int, engine:str, port:str, iters:int) -> None:
   m = Model(model_file(name))
   try: us, psram, outs = (measure_espdl if engine == "espdl" else measure_tinygrad)(connect(port, OUT / f"{engine}.bin"), name, m, cores, iters)
   except (OSError, RuntimeError, MemoryError) as e: return failed(name, cores, engine, e)
-  bench_log("board_model", sum(us) / 1e6)
+  log("board_model", sum(us) / 1e6)
   folder(name, cores).mkdir(parents=True, exist_ok=True)
   np.savez(folder(name, cores) / f"{engine}.npz", us=us, psram=psram,
            out=np.concatenate([np.frombuffer(o, NP_DTYPE[x.dt]) for o, x in zip(outs, sorted(m.outputs, key=lambda x: x.name))]))
@@ -305,8 +314,7 @@ def report(names:list[str], cores:int) -> None:
 
 def usage() -> None:
   hours:dict[str, dict[str, float]] = collections.defaultdict(lambda: collections.defaultdict(float))
-  log = pathlib.Path(os.environ["BENCHMARK_LOG_FILE"])
-  for x in map(json.loads, log.read_text().splitlines() if log.exists() else []):
+  for x in map(json.loads, LOG.read_text().splitlines() if LOG.exists() else []):
     end, left = x["time"], x["value"]
     while left > 0:  # a long use counts for each hour that it was in
       part = min(left, end % 3600 or 3600)

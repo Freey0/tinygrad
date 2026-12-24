@@ -1,4 +1,4 @@
-import io, itertools, json, os, pathlib, re, socket, struct, subprocess, tempfile, threading, time, unittest
+import io, itertools, json, pathlib, re, socket, struct, subprocess, tempfile, threading, time, unittest
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 from unittest.mock import patch
@@ -980,9 +980,10 @@ class TestESP32S3(unittest.TestCase):
 
   def test_board_queue(self):
     """bench.py waits for its turn, not without end, and writes down how long the board was in use"""
+    from extra.esp32s3.espdl_bench import bench
+    board = bench.board
     with tempfile.TemporaryDirectory() as td, patch("tempfile.tempdir", td), patch("sys.stderr", new_callable=io.StringIO) as err, \
-         patch.dict(os.environ, {"BENCHMARK_LOG_FILE": f"{td}/log"}):
-      from extra.esp32s3.espdl_bench.bench import board
+         patch.object(bench, "LOG", pathlib.Path(td, "log")):
       order = []
       def other():
         with board("port"): order.append("other")
