@@ -1,13 +1,14 @@
 # DEV=MOCK+ESP32S3: the board is Espressif's QEMU, running the RPC firmware. Kernels take the board's whole path: the Xtensa compiler, the flat binary
 # linked at its load address, the RPC protocol and the PIE assembly
 import atexit, functools, pathlib, re, shutil, socket, subprocess, tempfile
-from tinygrad.helpers import getenv, unwrap
+from tinygrad.helpers import unwrap
 from tinygrad.renderer import Compiler
 from tinygrad.runtime import ops_esp32s3
 
 FIRMWARE = pathlib.Path(__file__).parents[3] / "extra/esp32s3/rpc_firmware/main"
 HEADERS = ["sdkconfig.h", "freertos/FreeRTOS.h", "esp_heap_caps.h", "esp_timer.h", "esp_rom_crc.h", "driver/uart.h",
            "esp_partition.h", "soc/ext_mem_defs.h"]
+PSRAM_MB = 32
 LINKER_SCRIPT = """ENTRY(_start)
 MEMORY { iram (rwx) : ORIGIN = 0x40378000, LENGTH = 0x18000 dram (rw) : ORIGIN = 0x3FCA0000, LENGTH = 0x60000 }
 SECTIONS {
@@ -43,7 +44,7 @@ def build_firmware(out:pathlib.Path) -> pathlib.Path:
     (out / h).touch()
   (out / "link.ld").write_text(LINKER_SCRIPT)
   subprocess.run([unwrap(ops_esp32s3._xtensa_gcc()), "-O2", "-ffreestanding", "-nostartfiles", "-mlongcalls", f"-I{out}", f"-I{FIRMWARE}",
-                  f"-DPSRAM_SIZE={getenv('MOCK_PSRAM_MB', 32) << 20}", "-Wl,--no-warn-rwx-segments", f"-T{out}/link.ld",
+                  f"-DPSRAM_SIZE={PSRAM_MB << 20}", "-Wl,--no-warn-rwx-segments", f"-T{out}/link.ld",
                   str(pathlib.Path(__file__).with_name("esp_idf_shim.c")), "-lgcc", "-lc", "-o", str(out / "firmware.elf")], check=True)
   return out / "firmware.elf"
 
@@ -52,7 +53,7 @@ def start_qemu(timeout:float=60.0):
   sock: socket.socket|None = None
   with tempfile.TemporaryDirectory() as td, socket.create_server(("127.0.0.1", 0)) as srv:
     srv.settimeout(timeout)
-    proc = subprocess.Popen([exe, "-M", "esp32s3", "-m", f"{getenv('MOCK_PSRAM_MB', 32)}M",
+    proc = subprocess.Popen([exe, "-M", "esp32s3", "-m", f"{PSRAM_MB}M",
                              "-display", "none", "-monitor", "none", "-semihosting", "-serial", f"tcp:127.0.0.1:{srv.getsockname()[1]}",
                              "-kernel", str(build_firmware(pathlib.Path(td)))], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE)
