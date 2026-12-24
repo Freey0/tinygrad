@@ -110,7 +110,7 @@ when its process ends, also after a crash.
 python3 extra/hcq/hcq_smi.py esp32s3 pids                                     # who uses the board
 python3 extra/esp32s3/espdl_bench/bench.py usage                              # how much it was in use, by hour
 lockf -k "$TMPDIR/esp32s3_usbmodem101.lock" idf.py flash                      # other programs, macOS. Linux: flock /tmp/esp32s3_ttyACM0.lock ..
-lockf -k "$TMPDIR/esp32s3_usbmodem101.lock" true && DEV=SERIAL+ESP32S3 ..     # start when the board is free
+lockf -k "$TMPDIR/esp32s3_usbmodem101.lock" true && DEV=SERIAL+ESP32S3:::port=/dev/cu.usbmodem101 ..  # start when the board is free
 ```
 
 Do not put `lockf` around a program that takes the lock itself: it fails, and `bench.py run` waits for half an hour before it does. In Python, use
@@ -157,6 +157,8 @@ PYTHONPATH=. DEV=SERIAL+ESP32S3:::port=/dev/cu.usbmodem101 python3 extra/esp32s3
 #   --only "k3 s2"      regex over the layer names, to run a subset
 #   --json out.json     per-layer results
 ```
+
+`--dual-core` and `--mem` decide the number of cores and the memory, `,1c` and `sram_max` in `DEV` have no effect here: both sides get the same.
 
 ## 5. Benchmark: whole models vs ESP-DL (real hardware)
 
