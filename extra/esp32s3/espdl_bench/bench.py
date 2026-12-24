@@ -21,7 +21,7 @@ from tinygrad import Context, Tensor
 from tinygrad.dtype import AddrSpace, _to_np_dtype, dtypes
 from tinygrad.helpers import PARALLEL, Target, cache_dir, fetch, prod, unwrap
 from tinygrad.renderer import TinyELF
-from tinygrad.runtime.ops_esp32s3 import CMD_PING, ESP32S3Compiler, ESP32S3Device, ESP32S3Program, MOCKIface, RPCIface, _open_serial, lock_name
+from tinygrad.runtime.ops_esp32s3 import CMD_PING, ESP32S3Compiler, ESP32S3Device, ESP32S3Program, RPCIface, _open_serial, lock_name
 from tinygrad.runtime.support.system import System
 from extra.bench_log import bench_log
 from extra.esp32s3.espdl_bench.audit import PROFILES, Audit, audit
@@ -123,7 +123,11 @@ def compile_target(name:str, s:Setup, sub:str, **kwargs) -> tuple[Workload, Tiny
   fn, inputs, n_states = work = L1[name]() if name in L1 else whole_model(name)
   dst = s.folder(name) / sub
   stats = export_esp32s3_component(fn, *map(Tensor, inputs), out_dir=dst, sram_budget=PROFILES[s.profile].sram_budget, cores=s.cores, **kwargs)
-  prg = esp32s3_program(stats["header"].read_text(), stats["source"].read_text(), stats["signature"], weights=weights_in(name), mock=s.qemu)
+  compiler = None
+  if s.qemu:
+    from test.mockgpu.esp32s3.qemu import QEMUCompiler
+    compiler = QEMUCompiler()
+  prg = esp32s3_program(stats["header"].read_text(), stats["source"].read_text(), stats["signature"], weights=weights_in(name), compiler=compiler)
   (dst / "program.pkl").write_bytes(pickle.dumps((prg, stats)))
   return work, prg, stats
 
@@ -265,7 +269,10 @@ def u32(b:bytes) -> int: return struct.unpack("<I", b)[0]
 def open_board(port:str, engine:str) -> Iterator[RPCIface]:
   """The board with the firmware for this engine. Nobody else has it until this ends"""
   with contextlib.nullcontext() if port == "qemu" else board(port):
-    iface = MOCKIface(None, 0) if port == "qemu" else connect(port, OUT / f"{engine}.bin")  # type: ignore[arg-type]
+    if port == "qemu":
+      from test.mockgpu.esp32s3.qemu import MOCKIface
+      iface: RPCIface = MOCKIface()
+    else: iface = connect(port, OUT / f"{engine}.bin")
     close, iface.device_fini = iface.device_fini, lambda: None  # who fails on the way closes it too, and that would hide the error
     try:
       try: iface.telemetry()

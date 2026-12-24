@@ -46,8 +46,9 @@ class ExportTest(unittest.TestCase):
     want = [outputs(x) for x in xs]
     header, src, stats = ret = export_esp32s3(again or model, Tensor(xs[0]), **{"cores": self.cores, **kwargs})
     if _xtensa_gcc() is None: return ret
+    with Context(DEV=self.dev): compiler = Device["ESP32S3"].compiler if RUNS else None
     for w in weights:
-      prg = esp32s3_program(header, src, stats["signature"], weights=w, mock=self.dev[0].interface == "MOCK")
+      prg = esp32s3_program(header, src, stats["signature"], weights=w, compiler=compiler)
       self.assertLessEqual((a:=audit(prg, stats, PROFILES["standalone"])).sums - a.pie, scalar, [k["name"] for k in stats["kernels"]])
       if not RUNS: continue
       with Context(DEV=self.dev):
@@ -469,7 +470,7 @@ class TestInterface(ExportTest):
     w = self.w(32, 16)
     header, src, stats = export_esp32s3(lambda x: x.matmul(w, dtype=dtypes.int32), Tensor(self.ints(4, 32)), cores=self.cores)
     with another_device(self.dev[0]):
-      f = Device["ESP32S3"].runtime(esp32s3_program(header, src, stats["signature"], mock=True))
+      f = (dev:=Device["ESP32S3"]).runtime(esp32s3_program(header, src, stats["signature"], compiler=dev.compiler))
       x, out = [Tensor(np.zeros(256, np.int8)).realize().uop.buffer._buf for _ in range(2)]
       f(x, out)
       with self.assertRaisesRegex(RuntimeError, "QEMU ended with code"): f(x + 4, out)

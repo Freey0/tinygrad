@@ -10,7 +10,7 @@ from tinygrad.dtype import AddrSpace, DType
 from tinygrad.engine.jit import JitError, _TinyJit
 from tinygrad.engine.realize import link_linear
 from tinygrad.helpers import Target, cpu_profile, dedup, prod, round_up, unwrap
-from tinygrad.renderer import TinyELF
+from tinygrad.renderer import Compiler, TinyELF
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer, called_helpers
 from tinygrad.uop.ops import Ops, UOp
 from extra.esp32s3.row_schedule import CACHE, interleave_rows, writes
@@ -293,9 +293,10 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
                                         *((n, AddrSpace.ALU, dt, ()) for n, dt in syms.items()),
                                         *((n, AddrSpace.GLOBAL, io_info[n][1], (io_info[n][0] // io_info[n][1].itemsize,)) for n in outs_n))}
 
-def esp32s3_program(header:str, source:str, signature:tuple, model_name:str="model", weights:str="flash", mock:bool=False) -> TinyELF:
+def esp32s3_program(header:str, source:str, signature:tuple, model_name:str="model", weights:str="flash",
+                    compiler:Compiler|None=None) -> TinyELF:
   """An export as one program for the board, without ESP-IDF: Device["ESP32S3"].runtime(program)(*buffers, wait=True) runs it and gives the seconds.
-  weights: flash, as in a firmware, or psram. mock: for QEMU"""
+  weights: flash, as in a firmware, or psram. compiler: the one of the device, QEMU has its own"""
   from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler
   assert weights in ("flash", "psram")
   pfx, include = model_name.upper(), f'#include "{model_name}.h"\n'
@@ -307,7 +308,7 @@ def esp32s3_program(header:str, source:str, signature:tuple, model_name:str="mod
          + ("#define CONFIG_SPIRAM_RODATA 1\n" if weights == "psram" else "") + header + smp + source.removeprefix(include) +
          '__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int g) { (void)g; '
          + (f"_tg_run2 = (void*)a[{len(signature)}]; " if smp else "") + f"{model_name}_forward({args}); }}\n")
-  return TinyELF(ESP32S3Compiler(mock).compile_cached(src), model_name, Target("ESP32S3"), signature)
+  return TinyELF((compiler or ESP32S3Compiler()).compile_cached(src), model_name, Target("ESP32S3"), signature)
 
 def export_esp32s3_component(model:Any, *inputs:Tensor|UOp, out_dir:str|pathlib.Path, model_name:str="model", sram_budget:int=196608,
                              cores:int=2, profile_kernels:bool=False) -> dict[str, Any]:

@@ -5,13 +5,13 @@ from unittest.mock import Mock, patch
 import numpy as np
 from tinygrad import Context, Tensor, dtypes
 from tinygrad.renderer import TinyELF
-from tinygrad.runtime.ops_esp32s3 import CMD_EXEC, CMD_TELEMETRY, ESP32S3Compiler, ESP32S3Device, MOCKIface, _xtensa_gcc
+from tinygrad.runtime.ops_esp32s3 import CMD_EXEC, CMD_TELEMETRY, ESP32S3Compiler, ESP32S3Device, _xtensa_gcc
 from extra.esp32s3.espdl_bench import bench
 from extra.esp32s3.espdl_bench.audit import PROFILES, audit, disassemble_functions, find_kernel, parse_objdump
 from extra.esp32s3.espdl_bench.calibrate import roofline, traffic
 from extra.esp32s3.espdl_bench.espdl_to_tinygrad import INT8
 from extra.esp32s3.export_esp32s3 import esp32s3_program, export_esp32s3
-from test.mockgpu.esp32s3.qemu import qemu
+from test.mockgpu.esp32s3.qemu import MOCKIface, QEMUCompiler, qemu
 
 needs_qemu = unittest.skipIf(qemu() is None, "needs Espressif's qemu-system-xtensa")
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -349,9 +349,9 @@ class TestKernelTimes(unittest.TestCase):
     self.assertTrue(any(k["turn"] is not None and k["calls"] == n for k in kernels), kernels)
     self.assertEqual(sig[-1][0::3], ("kernel_cycles", (len(kernels),)))
     # the board gets the array as one output more
-    iface = MOCKIface(None, 0)
+    iface = MOCKIface()
     self.addCleanup(iface.device_fini)
-    prg = ESP32S3Device("ESP32S3", iface).runtime(esp32s3_program(*timed[:2], sig, mock=True))
+    prg = ESP32S3Device("ESP32S3", iface).runtime(esp32s3_program(*timed[:2], sig, compiler=QEMUCompiler()))
     x_buf, out, cycles = iface.alloc(x.nbytes), iface.alloc(ref.nbytes), iface.alloc(4*len(kernels))
     iface.write(x_buf, x.tobytes())
     prg(x_buf, out, cycles, wait=True)

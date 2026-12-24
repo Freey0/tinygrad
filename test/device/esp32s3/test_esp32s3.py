@@ -120,7 +120,8 @@ class TestCodegen(unittest.TestCase):
 
   def test_target(self):
     # the results of BEAM are not the same for QEMU and the chip, and for one core and two
-    self.assertEqual([ESP32S3Renderer(Target("ESP32S3", "ESP32S3", f"xtensa-lx7-pie{cores}", interface=iface)).suffix
+    from test.mockgpu.esp32s3.qemu import MockESP32S3Renderer
+    self.assertEqual([MockESP32S3Renderer(Target("ESP32S3", "", f"xtensa-lx7-pie{cores}", interface=iface)).suffix
                       for cores, iface in (("", ""), (",1c", ""), ("", "MOCK"))], ["2c", "1c", "MOCK_2c"])
     # a typo does not mean two cores
     for arch in ("1c", "xtensa-lx7-pie,1C", "xtensa-lx7-pie, 1c", "xtensa-lx7-pie,1core"):

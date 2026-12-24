@@ -2,8 +2,9 @@
 # linked at its load address, the RPC protocol and the PIE assembly
 import atexit, contextlib, functools, hashlib, os, pathlib, re, shutil, socket, subprocess, tempfile
 from tinygrad.device import Compiled
-from tinygrad.helpers import diskcache, system, temp, unwrap
-from tinygrad.runtime import ops_esp32s3
+from tinygrad.helpers import Target, diskcache, system, temp, unwrap
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer
+from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, ESP32S3Device, RPCIface, _xtensa_gcc
 
 ROOT = pathlib.Path(__file__).parents[3]
 SOURCES = ["test/mockgpu/esp32s3/esp_idf_shim.c", "extra/esp32s3/rpc_firmware/main/tinygrad_rpc.c", "extra/esp32s3/esp32s3_smp.h"]
@@ -46,7 +47,7 @@ def build_firmware(cmd:str, files:dict[str, str]) -> bytes:
     return pathlib.Path(td, "firmware.elf").read_bytes()
 
 def firmware() -> str:
-  cmd = (f"{unwrap(ops_esp32s3._xtensa_gcc())} -O2 -ffreestanding -nostartfiles -mlongcalls -I. -Iextra/esp32s3/rpc_firmware/main "
+  cmd = (f"{unwrap(_xtensa_gcc())} -O2 -ffreestanding -nostartfiles -mlongcalls -I. -Iextra/esp32s3/rpc_firmware/main "
          f"-DPSRAM_SIZE={PSRAM_MB << 20} -Wl,--no-warn-rwx-segments -Tlink.ld {SOURCES[0]} -lgcc -lc")
   elf = build_firmware(cmd, {**dict.fromkeys(HEADERS, ""), "link.ld": LINKER_SCRIPT, **{f: (ROOT / f).read_text() for f in SOURCES}})
   # it stays there: QEMU reads it some time after it was started, and other processes use it too
@@ -77,3 +78,17 @@ def start_qemu():
     with proc: proc.kill()
     atexit.unregister(proc.kill)
   return recv, send, close
+
+class QEMUCompiler(ESP32S3Compiler):
+  def compile_cached(self, src:str) -> bytes: return super().compile_cached(qemu_code(src))
+
+class MockESP32S3Renderer(ESP32S3Renderer):
+  def __init__(self, target:Target):
+    super().__init__(target)
+    # a process with DEV=MOCK can compile for the board too. The results of BEAM are not the same for both, the suffix is in the key of its cache
+    if target.interface == "MOCK": self.compiler, self.suffix = QEMUCompiler(), f"MOCK_{self.suffix}"
+
+class MOCKIface(RPCIface):
+  def __init__(self, dev:ESP32S3Device|None=None, device_id:int=0): super().__init__(*start_qemu())
+
+ESP32S3Device.ifaces, ESP32S3Device.renderers = [*ESP32S3Device.ifaces, MOCKIface], [MockESP32S3Renderer]

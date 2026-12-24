@@ -125,16 +125,7 @@ def xtensa_relocate(elf:bytes, addrs:dict[str, int]) -> tuple[int, dict[str, byt
   return addrs[".text"] + libc.Elf32_Ehdr.from_buffer_copy(elf).e_entry, {n: bytes(out[start:start+size]) for start, size, n in found}
 
 class ESP32S3Compiler(Compiler):
-  def __init__(self, mock:bool=False):
-    self.mock = mock
-    super().__init__("compile_esp32s3_qemu" if mock else "compile_esp32s3_elf")
-
-  def compile_cached(self, src:str) -> bytes:
-    if self.mock:
-      from test.mockgpu.esp32s3.qemu import qemu_code
-      src = qemu_code(src)
-    return super().compile_cached(src)
-
+  def __init__(self): super().__init__("compile_esp32s3_elf")
   def compile(self, src:str) -> bytes:
     if (cc:=_xtensa_gcc()) is None: raise CompileError("xtensa-esp32s3-elf-gcc not found")
     with tempfile.TemporaryDirectory() as td:
@@ -214,13 +205,8 @@ class TCPIface(RPCIface):
   def __init__(self, dev:ESP32S3Device, device_id:int):
     super().__init__(*_open_tcp(DEV.target("ESP32S3").get("addr")))
 
-class MOCKIface(RPCIface):
-  def __init__(self, dev:ESP32S3Device, device_id:int):
-    from test.mockgpu.esp32s3.qemu import start_qemu
-    super().__init__(*start_qemu())
-
 class ESP32S3Device(Compiled):
-  ifaces = [SERIALIface, TCPIface, MOCKIface]
+  ifaces = [SERIALIface, TCPIface]
   renderers = [ESP32S3Renderer]
   def __init__(self, device:str="", iface:RPCIface|None=None):
     # flash=1: every program runs from flash. sram_max: a larger buffer is in PSRAM, the chip has 512 KB of internal memory
@@ -245,3 +231,5 @@ class ESP32S3Device(Compiled):
     for addr in bufs: self.iface.free(addr)
 
   def synchronize(self, timeout:int|None=None): pass
+
+if DEV.target("ESP32S3").interface == "MOCK": import test.mockgpu.esp32s3.qemu  # noqa: E402,F401  # pylint: disable=unused-import

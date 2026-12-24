@@ -935,8 +935,8 @@ class ESP32S3Renderer(ClangRenderer):
       raise RuntimeError(f"ESP32S3Renderer only supports xtensa-lx7-pie, or xtensa-lx7-pie,1c for one core, got {target.arch}")
     self.target = target
     self.global_max = (cores, 0, 0)
-    self.suffix = f"{'MOCK_' if target.interface == 'MOCK' else ''}{self.global_max[0]}c"
-    self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler(mock=target.interface == "MOCK")
+    self.suffix = f"{self.global_max[0]}c"
+    self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler()
     # NULL loads nothing: there a kernel is a function for the C file of a model, and it has no entry
     if target.device == "NULL": self.kernel_typedef = "static __attribute__((noinline)) void"
 
