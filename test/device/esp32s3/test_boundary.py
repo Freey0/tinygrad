@@ -39,7 +39,7 @@ class TestBoundary(unittest.TestCase):
                          {"ESP32S3Renderer", "Helper", "Lanes", "LayoutCtx", "NoLanes", "Factor"})
     self.assertLessEqual(names(RUNTIME),
                          {"ESP32S3Compiler", "ESP32S3Allocator", "ESP32S3Program", "ESP32S3Device", "RPCIface", "SERIALIface", "TCPIface",
-                          "MOCKIface", "rpc_pack", "rpc_read", "lock_name", "_open_serial", "_open_tcp", "_xtensa_gcc", "_run", "xtensa_relocate"})
+                          "MOCKIface", "rpc_pack", "rpc_read", "lock_name", "_open_serial", "_open_tcp", "_xtensa_gcc", "xtensa_relocate"})
 
   def test_imports(self):
     for path, extra in ((RENDERER, set()), (MODEL, {"numpy"})):
