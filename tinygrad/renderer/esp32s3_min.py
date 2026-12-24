@@ -266,18 +266,23 @@ def _emit_prelu(ctx:MinCtx, x:UOp, neg:UOp, pos:UOp) -> UOp|None:
 def _emit_max_reduce(ctx:MinCtx, r:UOp) -> UOp|None:
   """REDUCE(MAX, INDEX(x), *ks) -> acc_buf loop using VLD/VMAX/VST (zero new PIEOps)."""
   if r.arg[0] is not Ops.MAX or ctx.lane not in r.ranges: return None
-  x, ks = _strip(r.src[0]), list(r.src[1:])
+  x, ks, cond = _strip(r.src[0]), list(r.src[1:]), None
+  if x.op is Ops.WHERE and _cval(x.src[2]) == ctx.lo:
+    cond, x = x.src[0], _strip(x.src[1])
+    if x.op is Ops.WHERE and _cval(x.src[2]) == 0 and x.src[1].op is Ops.INDEX:
+      cond, x = (cond if cond is x.src[0] else cond & x.src[0]), x.src[1]
   if x.op is not Ops.INDEX or not all(map(_is_const_rng, ks)): return None
   if _index_step(x.src[1].get_idx(), ctx.lane) != 1: return None
-  valid = x.src[1].get_valid()
-  if valid is not UOp.const(True): return None
+  if (valid:=x.src[1].get_valid()) is not UOp.const(True): cond = valid if cond is None else (cond if cond is valid else cond & valid)
+  if cond is not None and ctx.lane in cond.ranges: return None
   sub = dict(zip(ks, (UOp.range(_rlen(k), next(ctx.axis)) for k in ks)))
   acc_buf = UOp.alloc((ctx.lanes,), ctx.dt, next(ctx.slot), AddrSpace.REG)
   acc_ptr = acc_buf.index(UOp.const(0, dtypes.weakint))
   xdep = x.src[1].get_idx().substitute(ctx.zero).substitute({k: k.const_like(0) for k in ks})
-  init = acc_ptr.ins(PIEOps.VST, ctx.const_vec(ctx.lo), xdep, dtype=dtypes.void)
+  vlo = ctx.const_vec(ctx.lo)
+  init = acc_ptr.ins(PIEOps.VST, vlo, xdep, dtype=dtypes.void)
   xi = x.src[1].get_idx().substitute(ctx.zero).substitute(sub)
-  vx = _at(x.src[0], xi).ins(PIEOps.VLD, dtype=ctx.dt)
+  vx = _at(x.src[0], xi).ins(PIEOps.VLD, dtype=ctx.dt) if cond is None else _at(x.src[0], xi).ins(PIEOps.VLD, cond.substitute(sub), vlo, dtype=ctx.dt)
   va = acc_buf.after(init, *sub.values()).index(UOp.const(0, dtypes.weakint)).ins(PIEOps.VLD, dtype=ctx.dt)
   st = acc_ptr.ins(PIEOps.VST, va.ins(PIEOps.VMAX, vx, dtype=ctx.dt), dtype=dtypes.void)
   for kr in sub.values(): st = st.end(kr)
@@ -376,8 +381,14 @@ def _qinit_asm(u:UOp, a:dict[int, str]) -> str:
           '_o[8+_h] = (_v6 >> 8 & 0xfffu) | _v7 << 12; }} '
           f'{ld} }}}}')
 
+def _vld_asm(u:UOp, a:dict[int, str]) -> str:
+  ld = _asm(f"ee.vld.128.ip {_q(u)}, %0, 0", f'"r"({a[0]})')
+  if 1 not in a: return ld
+  else_ins = _asm(f"ee.orq {_q(u)}, {_q(u.src[3])}, {_q(u.src[3])}") if len(u.src) > 3 else _asm(f"ee.zero.q {_q(u)}")
+  return f'if ({a[1]}) {{{{ {ld} }}}} else {{{{ {else_ins} }}}}'
+
 ASM = {
-  PIEOps.VLD:    lambda u, a: _asm(f"ee.vld.128.ip {_q(u)}, %0, 0", f'"r"({a[0]})') if 1 not in a else f'if ({a[1]}) {{{{ {_asm(f"ee.vld.128.ip {_q(u)}, %0, 0", f"\"r\"({a[0]})")} }}}} else {{{{ {_asm(f"ee.zero.q {_q(u)}")} }}}}',
+  PIEOps.VLD:    _vld_asm,
   PIEOps.VLD_U:  lambda u, a: _asm(f"ee.vld.128.ip {_q(u)}, %0, 0", f'"r"({a[0]})'),
   PIEOps.VLDBC:  lambda u, a: _asm(f"ee.vldbc.{8*u.dtype.itemsize}.ip {_q(u)}, %0, 0", f'"r"({a[0]})') if 1 not in a else f'if ({a[1]}) {{{{ {_asm(f"ee.vldbc.{8*u.dtype.itemsize}.ip {_q(u)}, %0, 0", f"\"r\"({a[0]})")} }}}} else {{{{ {_asm(f"ee.zero.q {_q(u)}")} }}}}',
   PIEOps.VST:    lambda u, a: _asm(f"ee.vst.128.ip {_q(u.src[2])}, %0, 0", f'"r"({a[0]})'),
