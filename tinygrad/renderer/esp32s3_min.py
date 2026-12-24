@@ -40,11 +40,13 @@ class PIEOps(FastEnum):
   VCMPLT = auto(); VCMPEQ = auto(); VAND = auto(); VOR = auto(); VXOR = auto(); VNOT = auto()  # noqa: E702
   # QACC lifecycle (7)
   QZERO = auto(); QINIT = auto(); QMAC_V = auto(); QMAC_B = auto(); QREAD = auto(); QSPLIT = auto(); QJOIN = auto()  # noqa: E702
+  # ACCX scalar dot-product lifecycle (3, 40-bit exact int32 sum)
+  AZERO = auto(); AMAC = auto(); AREAD = auto()  # noqa: E702
 
 Q_DEF_OPS = {PIEOps.VLD, PIEOps.VLD_U, PIEOps.VLDBC, PIEOps.VZERO, PIEOps.VSCRATCH, PIEOps.VADDS, PIEOps.VSUBS,
              PIEOps.VMIN, PIEOps.VMAX, PIEOps.VCMPLT, PIEOps.VCMPEQ, PIEOps.VAND, PIEOps.VOR,
              PIEOps.VXOR, PIEOps.VNOT, PIEOps.QREAD, PIEOps.QJOIN}
-QACC_DEF_OPS = {PIEOps.QZERO, PIEOps.QINIT, PIEOps.QMAC_V, PIEOps.QMAC_B, PIEOps.QSPLIT}
+QACC_DEF_OPS = {PIEOps.QZERO, PIEOps.QINIT, PIEOps.QMAC_V, PIEOps.QMAC_B, PIEOps.QSPLIT, PIEOps.AZERO, PIEOps.AMAC, PIEOps.AREAD}
 
 Q = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG) for i in range(8))
 QACC = UOp.placeholder((1,), dtypes.uint64, 8, AddrSpace.REG)
@@ -370,6 +372,9 @@ ASM = {
   PIEOps.QREAD:  lambda u, a: _asm(f"ee.srcmb.{_s(u.dtype)}.qacc {_q(u)}, %0, 0", f'"r"({a[1]})'),
   PIEOps.QSPLIT: _qsplit_asm,
   PIEOps.QJOIN:  _qjoin_asm,
+  PIEOps.AZERO:  lambda u, a: _asm("ee.zero.accx"),
+  PIEOps.AMAC:   lambda u, a: _asm(f"ee.vmulas.{_s(u.src[2].dtype)}.accx {_q(u.src[2])}, {_q(u.src[3])}"),
+  PIEOps.AREAD:  lambda u, a: f'{{{{ int _v; __asm__ volatile("rur.accx_0 %0" : "=r"(_v) : : "memory"); *{a[1]} = _v; }}}}',
 }
 
 def _emit_pie(ctx:set[UOp], x:UOp) -> tuple[UOp, list[UOp]]|None:
@@ -399,6 +404,40 @@ def _optimize_min(k):
   return hand_coded_optimizations(k)
 
 
+def _emit_accx_dot(ctx:dict, end:UOp, o:UOp, x_raw:UOp, lane:UOp) -> UOp|None:
+  """Fallback scalar 40-bit ACCX dot product when both MUL sides are unit-stride along a
+  reduction axis k_in divisible by LANES (e.g. OHWI Conv2d, transposed Matmul)."""
+  reduces = [u for u in x_raw.toposort() if u.op is Ops.REDUCE and u.arg[0] is Ops.ADD]
+  if len(reduces) != 1: return None
+  r = reduces[0]
+  mul, ks = _strip(r.src[0]), list(r.src[1:])
+  if mul.op is not Ops.MUL or not all(map(_is_const_rng, ks)): return None
+  f0, f1 = (_strip(s) for s in mul.src)
+  if f0.op is not Ops.INDEX or f1.op is not Ops.INDEX or f0.dtype != f1.dtype or f0.dtype not in _I_OP: return None
+  k_in = next((k for k in ks if _rlen(k) % LANES == 0 and _index_step(f0.src[1].get_idx(), k) == 1 and _index_step(f1.src[1].get_idx(), k) == 1), None)
+  if k_in is None: return None
+  dt = f0.dtype
+  v0, v1 = (f.src[1].get_valid() for f in (f0, f1))
+  c0, c1 = (v if v is not UOp.const(True) else None for v in (v0, v1))
+  if (c0 is not None and k_in in c0.ranges) or (c1 is not None and k_in in c1.ranges): return None
+  loop_lane = UOp.range(LANES, next(ctx["axis"]))
+  outer_ks = [k for k in ks if k is not k_in]
+  sub_k = {k_in: (kv:=UOp.range(_rlen(k_in) // LANES, next(ctx["axis"]))) * LANES}
+  sub = {lane: loop_lane, **{k: UOp.range(_rlen(k), next(ctx["axis"])) for k in outer_ks}} | sub_k
+  acc_buf = UOp.alloc((1,), dtypes.int32, next(ctx["slot"]), AddrSpace.REG)
+  qdep = UOp.group(loop_lane, f0.src[1].get_idx().substitute(sub | {k: k.const_like(0) for k in outer_ks} | {k_in: UOp.const(0, dtypes.int32)}))
+  mac = qdep.ins(PIEOps.AZERO, dtype=dtypes.void)
+  a_idx, b_idx = f0.src[1].get_idx().substitute(sub), f1.src[1].get_idx().substitute(sub)
+  va = _at(f0.src[0], a_idx).ins(PIEOps.VLD, dtype=dt) if c0 is None else _at(f0.src[0], a_idx).ins(PIEOps.VLD, c0.substitute(sub), dtype=dt)
+  vb = _at(f1.src[0], b_idx).ins(PIEOps.VLD, dtype=dt) if c1 is None else _at(f1.src[0], b_idx).ins(PIEOps.VLD, c1.substitute(sub), dtype=dt)
+  mac = mac.ins(PIEOps.AMAC, va, vb, dtype=dtypes.void)
+  for kr in (kv, *(sub[k] for k in outer_ks)): mac = mac.end(kr)
+  aread = mac.ins(PIEOps.AREAD, acc_buf.index(UOp.const(0, dtypes.weakint)), dtype=dtypes.void)
+  nx = x_raw.substitute({r: acc_buf.after(aread).index(UOp.const(0, dtypes.weakint)), lane: loop_lane})
+  no = o.substitute({lane: loop_lane})
+  rem = [loop_lane, *(rr for rr in end.src[1:] if rr is not lane)]
+  return no.store(nx).end(*rem)
+
 def _lower_store(ctx:dict, end:UOp, o:UOp, x:UOp) -> UOp|None:
   ups = [r for r in end.src[1:] if r.op is Ops.RANGE and r.arg[0] == AxisType.UPCAST and r.src[0].op is Ops.CONST and _rlen(r) == LANES]
   if len(ups) != 1: return None
@@ -406,9 +445,10 @@ def _lower_store(ctx:dict, end:UOp, o:UOp, x:UOp) -> UOp|None:
   idx = graph_rewrite(o.src[1].get_idx(), sym, name="idx")
   if _index_step(idx, lane) != 1: return None
   mctx = MinCtx(lane, o.dtype, ctx["axis"], ctx["slot"])
-  x = graph_rewrite(graph_rewrite(graph_rewrite(x, pm_canon, name="canon"), sym, name="fold_canon"), pm_clamp, ctx=mctx, name="clamp")
-  if (vx:=pm_emit.rewrite(x, mctx)) is None: vx = graph_rewrite(x, pm_emit, ctx=mctx, bottom_up=True, name="emit")
-  if not (vx.op is Ops.CALL and vx.body.op is Ops.NATIVE and isinstance(vx.body.arg.code, PIEOps)): return None
+  x_c = graph_rewrite(graph_rewrite(graph_rewrite(x, pm_canon, name="canon"), sym, name="fold_canon"), pm_clamp, ctx=mctx, name="clamp")
+  if (vx:=pm_emit.rewrite(x_c, mctx)) is None: vx = graph_rewrite(x_c, pm_emit, ctx=mctx, bottom_up=True, name="emit")
+  if not (vx.op is Ops.CALL and vx.body.op is Ops.NATIVE and isinstance(vx.body.arg.code, PIEOps)):
+    return _emit_accx_dot(ctx, end, o, x, lane)
   out_ptr = _at(o.src[0], idx.substitute(mctx.zero))
   st = out_ptr.ins(PIEOps.VST, vx, dtype=dtypes.void)
   rem = [r for r in end.src[1:] if r is not lane]
