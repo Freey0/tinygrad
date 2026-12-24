@@ -58,9 +58,8 @@ def split_concat(c:UOp, const:ConstData) -> list[UOp]:
                               for lo, hi in itertools.pairwise([*cuts, int(o.vmax) + 1])]
   return [c]
 
-def _resized(load:UOp, idx:UOp, size:int, dtype:DType|None=None) -> UOp:
-  p = load.src[0]
-  return p.replace(src=(p.src[0].const_like(size), *p.src[1:]), arg=replace(p.arg, dtype=dtype or p.dtype)).index(idx)
+def _resized(p:UOp, size:int, dtype:DType) -> UOp:
+  return p.replace(src=(p.src[0].const_like(size), *p.src[1:]), arg=replace(p.arg, dtype=dtype))
 
 class Factor(NamedTuple):
   f: UOp
@@ -119,7 +118,7 @@ def lay_out(ren:ESP32S3Renderer, bounds:dict[Buffer, tuple[int, int]], c:UOp, co
         pos, size = _layout(x, lane, n, lo, hi)
         # int8 weights of int16 data are stored as int16
         dt = dtypes.int16 if n == 8 and x.f.dtype == dtypes.int8 and x.ks else x.f.dtype
-        new = _resized(x.f, graph_rewrite(pos.valid(x.f.src[1].get_valid()), sym), size, dt)
+        new = _resized(params[0], size, dt).index(graph_rewrite(pos.valid(x.f.src[1].get_valid()), sym))
         if new is x.f: continue
         data[slot], moved[x.f] = (values:=np.zeros(size, _to_np_dtype(dt))), new
         values[unwrap(_reads(new, axes))[0][reads[1]]] = old[idx]
@@ -128,7 +127,7 @@ def lay_out(ren:ESP32S3Renderer, bounds:dict[Buffer, tuple[int, int]], c:UOp, co
         if any(u.op is Ops.REDUCE for u in x.f.toposort()) or all(const(u.arg.slot) is not None for u in params): continue
         pos, size = _layout(x, lane, n)
         if x.f.op is Ops.INDEX and x.f.src[1] is (pos:=graph_rewrite(pos, sym)): continue
-        p = params[0].replace(src=(params[0].src[0].const_like(size), *params[0].src[1:]), arg=replace(params[0].arg, dtype=dtypes.int8))
+        p = _resized(params[0], size, dtypes.int8)
         moved[x.f], data[len(args)] = p.replace(arg=replace(p.arg, slot=len(args))).index(pos), None
         value = x.f.substitute({u: u.replace(arg=replace(u.arg, slot=i+1)) for i, u in enumerate(params)}, walk=True)
         store = p.replace(arg=replace(p.arg, slot=0)).index(pos).store(value).end(*axes)
@@ -179,15 +178,6 @@ def _fitting_cuts(shr:UOp, const:ConstData, lanes:int) -> tuple[int, ...]|None:
     at.append(ends[-1])
   return tuple(at[1:-1])
 
-def narrow_constants(c:UOp, const:ConstData) -> list[UOp]:
-  """int64 constants, like the biases of int16 convolutions, are stored as int32 if all their values fit"""
-  subs, args = {}, list(c.src[1:])
-  for u in _loads(c.body):
-    if u.dtype != dtypes.int64 or (d:=const(slot:=u.src[0].arg.slot)) is None or d.min() < dtypes.int32.min or d.max() > dtypes.int32.max: continue
-    subs[u] = _resized(u, u.src[1], d.size, dtypes.int32).cast(dtypes.int64)
-    args[slot] = _buffer(d.astype(np.int32), args[slot])
-  return [c.replace(src=(c.body.substitute(subs, walk=True), *args))]
-
 def state_bounds(bounds:dict[Buffer, tuple[int, int]], body:UOp, args:list[UOp], const:ConstData) -> UOp:
   """The weights and biases are known here, and from them the values that every buffer can have, which bounds collects. What the kernel reads is told
   to it as the range of a parameter, and also which sums fit in the narrow lanes of the vector accumulator"""
@@ -227,7 +217,7 @@ def prepare_model(ren:ESP32S3Renderer, linear:UOp, inputs:Container[UOp]) -> UOp
       if a not in read: read[a] = np.frombuffer(cast(Buffer, a.buffer).as_memoryview(), _to_np_dtype(a.dtype))
       return read[a]
     return linear.replace(src=tuple(y for c in linear.src for y in step(c, partial(const, c.src[1:]))))
-  linear = each_kernel(each_kernel(linear, narrow_constants), split_concat)
+  linear = each_kernel(linear, split_concat)
   linear = linear.replace(src=tuple(c.replace(src=(simplify_axes(c.body), *c.src[1:])) for c in linear.src))
   linear = each_kernel(linear, partial(lay_out, ren, {}))
   return each_kernel(linear, partial(share_constants, {}))

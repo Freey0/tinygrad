@@ -173,7 +173,7 @@ class Graph:
     b = None if bias is None else self.const(bias).reshape(-1).astype(np.int64)
     wide = top + (0 if b is None else int(np.abs(b).max())) >= 2**31
     layer.weight = self.param(n.inputs[1], w)
-    layer.bias = None if bias is None or b is None else self.param(bias, b if wide else b.astype(np.int32))
+    layer.bias = None if bias is None or b is None else self.param(bias, b.astype(np.int32) if np.abs(b).max() < 2**31 else b)
     x = x.cast(dtypes.int64 if wide else dtypes.int32)
     y = layer(x.permute(0, 3, 1, 2)).permute(0, 2, 3, 1) if isinstance(layer, nn.Conv2d) else layer(x)  # ESP-DL has NHWC
     y = self.rescale(n, y, self.exp(n.inputs[0]) + self.exp(n.inputs[1]))

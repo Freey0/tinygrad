@@ -715,9 +715,9 @@ class TestESP32S3(unittest.TestCase):
         # one value for all: of a constant it is known, the other one is loaded
         a = ((((a * scale.int() + 32) >> 6).clip(-128, 127) * y[0, :1].int() + 32) >> 6).clip(-128, 127).cast(dtypes.int8).contiguous()
         return ((a.permute(1, 0).int().matmul(y.int()) + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
-      # 12) int16: 8 lanes of 40 bits, with int64 sums and biases, a table between two convs, int8 weights and an int8 output, 20 channels
+      # 12) int16: 8 lanes of 40 bits, with int64 sums and int32 biases, a table between two convs, int8 weights and an int8 output, 20 channels
       sw = [Tensor(rng.integers(-2000, 2000, n, dtype=np.int16)).realize() for n in ((20, 16, 1, 1), (20, 1, 3, 3))]
-      sb = [Tensor(rng.integers(-10**8, 10**8, (n,), dtype=np.int64)).realize() for n in (20, 20, 16)]
+      sb = [Tensor(rng.integers(-10**8, 10**8, (n,), dtype=np.int32)).realize() for n in (20, 20, 16)]
       sw.append(Tensor(rng.integers(-128, 128, (16, 20, 3, 3), dtype=np.int8)).realize())
       stable = Tensor(rng.integers(-32768, 32768, (2049,), dtype=np.int16)).realize()
       def i16conv(x:Tensor):
@@ -729,7 +729,7 @@ class TestESP32S3(unittest.TestCase):
       # 13) channel first, like in DOANet: a matmul whose output is not consecutive for its channels, a table and floats behind it in the same kernel,
       # and the channels as two axes of the output
       cw, cv = [Tensor(rng.integers(-3000, 3001, n, dtype=np.int16)).realize() for n in ((40, 16), (32, 40))]
-      cs, cb = Tensor(rng.normal(0, 9, (40, 1)).astype(np.float32)).realize(), Tensor(rng.integers(-10**8, 10**8, (40, 1), dtype=np.int64)).realize()
+      cs, cb = Tensor(rng.normal(0, 9, (40, 1)).astype(np.float32)).realize(), Tensor(rng.integers(-10**8, 10**8, (40, 1), dtype=np.int32)).realize()
       def i16first(x:Tensor):
         def req(y:Tensor) -> Tensor: return ((y + (1 << 9)) >> 10).clip(-32768, 32767)
         y = (x.int() * 77).cast(dtypes.int16).permute(1, 0).contiguous()  # 16 channels, 9 steps

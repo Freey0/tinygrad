@@ -91,6 +91,8 @@ prepares the kernels in the same way as for an export (`tinygrad/renderer/esp32s
 read. The kernels are the same, only what needs all calls in one function is left to the export: where the buffers are in SRAM and PSRAM, and kernels that
 take turns to do a row each. Do not change a weight after the second call, the kernels may read a copy of it.
 
+Biases have to be `int32`, also where the sum of an `int16` layer is `int64`: there are no vectors for a sum with an `int64` buffer.
+
 **Sharing the board.** A program with `ESP32S3_PORT` has the board for itself until it ends. If somebody else uses the board it fails at once, as with a
 GPU. `espdl_bench/bench.py run` waits for its turn instead, for one model at a time and for half an hour at most. Each port has its own lock, it is free
 when its process ends, also after a crash.
