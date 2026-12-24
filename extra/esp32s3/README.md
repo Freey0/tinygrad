@@ -163,3 +163,57 @@ PYTHONPATH=. DEV=SERIAL+ESP32S3:::port=/dev/cu.usbmodem101 python3 extra/esp32s3
 ## 5. Benchmark: whole models vs ESP-DL (real hardware)
 
 See [`espdl_bench`](espdl_bench/README.md).
+
+## 6. Benchmark: time, memory and machine code, with a gate against a baseline
+
+`espdl_bench` says how fast whole models are. `bench` says why, if they fit a budget of memory, and if a change made something worse, for a part of
+that also without a board. Its targets are four small `int8` kernels (`l1_..`, nothing is downloaded) and the models of `espdl_bench`.
+
+```bash
+run="python3 -m extra.esp32s3.bench.run"; export PYTHONPATH=.
+# no board: memory, stack, kernels with the vector multiply-add, time to compile
+$run check --out base                      # before a change
+$run check --out new                       # after it
+$run gate --baseline base --current new    # ends with 1 if something is worse
+$run diff base new
+# on the board
+$run run --port /dev/cu.usbmodem101 --profile coexist --kernels l1 face_detect_mnp
+$run run --port /dev/cu.usbmodem101 --engine espdl face_detect_mnp       # FLASHES ESP-DL's firmware
+$run report
+$run calibrate --port /dev/cu.usbmodem101  # only what the board can do at most, run measures that too
+# all of it in QEMU, only the times mean nothing. Its flash has 1 MB: the YOLO11n, whose weights stay there, need a board
+$run run --port qemu --out qemu
+```
+
+The board needs `rpc_firmware` of this checkout, and `run` says so if it has an older one or ESP-DL's. `espdl_bench/bench.py build` makes the images of
+both, `--fw extra/esp32s3/espdl_bench/build/tinygrad.bin` flashes ours again. That needs the environment of ESP-IDF (`export.sh`). If it brings a `clang`
+of its own, set `CC=/usr/bin/clang`: that one can not compile for this computer. A run waits until nobody else uses the board, for one target at a time.
+
+| profile | intermediates in SRAM | SRAM | PSRAM | code |
+|---|---|---|---|---|
+| `psram_only` | none, as `espdl_bench` | 32 KB | 8.34 MB | 1 MB |
+| `coexist`, for a firmware that also has Wi-Fi or a camera | 64 KB | 96 KB | 4 MB | 512 KB |
+| `standalone` | 192 KB | 256 KB | 8.34 MB | 2 MB |
+
+SRAM is `.data` of the program, that has the intermediates, and the stack. PSRAM has the other intermediates, the inputs and outputs, and the weights if
+they are not read from flash. ESP-DL gets the same internal memory for its intermediates, or as much of it as is left in one piece, in steps of 16 KB:
+its constants and lists are there too, with every profile. The times of all models: [results](espdl_bench/results.md).
+
+**`gate` fails** if a target is over its budget, is wrong, does not compile, is missing or was not measured any more; if a kernel with a sum lost the
+vector multiply-add; if other results in the folder are from newer code; and if times are from another clock, or only one of them from QEMU. **It warns**
+if the code grew by 15%, the stack or the time to compile by 25%, the median by 5%, and if the firmware is another one. Results are only compared with the
+same engine, profile and number of cores, and times to compile with the same `--jobs`.
+
+What the numbers mean:
+
+- **cold**: nothing of the model is in the caches, with ESP-DL it is the first run after the load. The other runs find the inputs in the cache as far as
+  they fit.
+- **SRAM, PSRAM** of a run: the most that was in use at once, with the stack of the first core. `check` adds up the stack frames instead, a `*` says that
+  `alloca` takes some more, in the MobileNetV2 it is 4 KB.
+- **GMAC/s**: the values that the kernels add up, nearly all are products. **bound** is what needs the largest part of the time, these products or a memory,
+  at the most that the board can do. A small number means that the time goes somewhere else, more than 100% that the data was in the cache. The most is
+  for `int8`, `int16` can reach half of it and `float` nearly nothing.
+- **`--kernels`** runs a second program with the cycle counter around every kernel, the other times stay as they are. Kernels that take turns to do a row
+  each have one line for all of their rows.
+- **wrong by**: against the same model on the CPU of this computer. All of it has to be the same, only in DOANet a tensor may be off by 4% of its largest
+  value, see [`espdl_bench`](espdl_bench/README.md).

@@ -3,7 +3,7 @@ import contextlib, functools, os, pathlib, select, shutil, socket, struct, subpr
 from typing import Callable
 from tinygrad.device import Allocator, BufferSpec, BufferStorage, Compiled, Program
 from tinygrad.dtype import AddrSpace
-from tinygrad.helpers import DEV, round_up, suppress_finalizing, unwrap
+from tinygrad.helpers import DEV, cpu_objdump, round_up, suppress_finalizing, unwrap
 from tinygrad.renderer import CompileError, Compiler, TinyELF
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.autogen import libc
@@ -11,7 +11,7 @@ from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator
 
 RPC_HDR = struct.Struct("<2sBBHI")
-CMD_PING, CMD_ALLOC, CMD_FREE, CMD_WRITE, CMD_READ, CMD_EXEC, CMD_RESET = range(1, 8)
+CMD_PING, CMD_ALLOC, CMD_FREE, CMD_WRITE, CMD_READ, CMD_EXEC, CMD_RESET, CMD_TELEMETRY = range(1, 9)
 RPC_VERSION = 2
 # a program runs from 64 KB of the internal memory, or from flash: that is slower, but large. Both have a second address for instructions, so far away
 CODE_BYTES, FLASH_BLOCK = 65536, 65536
@@ -87,6 +87,9 @@ class RPCIface:
 
   def ping(self) -> tuple[int, ...]: return struct.unpack("<6I", self.call(CMD_PING))
   def reset(self) -> None: self.call(CMD_RESET)
+  # since the last time: bytes of the stack that were in use at most and that were left, the least that was free in the internal memory and in PSRAM.
+  # After it, nothing is in the caches
+  def telemetry(self) -> tuple[int, ...]: return struct.unpack("<4I", self.call(CMD_TELEMETRY))
   def alloc(self, sz:int, psram:bool=False, align:int=64) -> int:
     # PSRAM has a cache with lines of 64 bytes: a model whose tensors start in the middle of one is up to 7% slower
     return struct.unpack("<I", self.call(CMD_ALLOC, struct.pack("<3I", sz, align, psram)))[0]
@@ -139,6 +142,8 @@ class ESP32S3Compiler(Compiler):
       return _run([cc, "-x", "c", "-O2", "--param=inline-unit-growth=1000", "-ffreestanding", "-nostdlib", "-mlongcalls",
                    f"-T{td}/k.ld", "-Wl,--gc-sections,--emit-relocs,--no-check-sections", "-", "-x", "none", "-lgcc", "-lc",
                    "-o", f"{td}/k.elf"], src)
+
+  def disassemble(self, lib:bytes): cpu_objdump(lib, unwrap(_xtensa_gcc()).removesuffix("gcc") + "objdump")
 
 class ESP32S3Allocator(Allocator['ESP32S3Device']):
   def _alloc(self, size:int, options:BufferSpec):
@@ -210,10 +215,10 @@ class MOCKIface(RPCIface):
 class ESP32S3Device(Compiled):
   ifaces = [SERIALIface, TCPIface, MOCKIface]
   renderers = [ESP32S3Renderer]
-  def __init__(self, device:str=""):
+  def __init__(self, device:str="", iface:RPCIface|None=None):
     # flash=1: every program runs from flash. sram_max: a larger buffer is in PSRAM, the chip has 512 KB of internal memory
     self.flash_code, self.sram_max = (t:=DEV.target("ESP32S3")).get("flash", 0), t.get("sram_max", 512 << 10)
-    self.iface: RPCIface = self._select_iface(device)
+    self.iface: RPCIface = iface or self._select_iface(device)
     try:
       self.iface.reset()
       version, _, _, flash, flash_size, _ = self.iface.ping()

@@ -4,8 +4,10 @@
 #include <string.h>
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "../../esp32s3_smp.h"
 #include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
 #include "esp_timer.h"
 #include "esp_rom_crc.h"
 #if defined(__has_include) && __has_include("esp_cache.h")
@@ -41,7 +43,7 @@ static void io_init(void) {
 }
 #endif
 
-enum { CMD_PING = 1, CMD_ALLOC, CMD_FREE, CMD_WRITE, CMD_READ, CMD_EXEC, CMD_RESET };
+enum { CMD_PING = 1, CMD_ALLOC, CMD_FREE, CMD_WRITE, CMD_READ, CMD_EXEC, CMD_RESET, CMD_TELEMETRY };
 enum { VERSION = 2, RPC_MAX_PAYLOAD = 4200, SECTOR = 4096, BLOCK = 65536, MAX_BUFS = 1024, MAX_ARGS = 64 };
 
 typedef struct __attribute__((packed)) { uint8_t m[2], cmd, flags; uint16_t seq; uint32_t len; } rpc_hdr_t;
@@ -109,12 +111,34 @@ static int flash_write(uint32_t at, const uint8_t *buf, uint32_t len) {
   flash_forget((uint8_t *)at, SECTOR);
   return !memcmp(now, buf, len);
 }
+/* the next run finds nothing in the caches: neither the flash partition nor a buffer in PSRAM, whatever was asked for when it was allocated */
+static int forget_all(void) {
+  int ok = 1;
+  for (uint32_t off = 0, size = flash_map(); off < size; off += BLOCK) flash_forget(g_flash + off, BLOCK);
+  for (int i = 0; i < MAX_BUFS; i++) if (g_bufs[i] && esp_ptr_external_ram(g_bufs[i]))
+    ok &= esp_cache_msync(g_bufs[i], heap_caps_get_allocated_size(g_bufs[i]),
+                          ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE | ESP_CACHE_MSYNC_FLAG_UNALIGNED) == ESP_OK;
+  return ok;
+}
 #else
 static uint8_t *g_flash;
 static uint32_t flash_map(void) { return 0; }
 static int is_flash(uint32_t at) { (void)at; return 0; }
 static int flash_write(uint32_t at, const uint8_t *buf, uint32_t len) { (void)at; (void)buf; (void)len; return 0; }
+static int forget_all(void) { return 0; }
 #endif
+
+/* FreeRTOS fills a new stack with 0xA5 and counts how much of that is left: the least that was ever free, since the start. Filled again, it is the least
+ * since then. The 128 bytes below the stack pointer stay, the registers of the caller are saved there */
+static uint8_t *g_stack_top;
+static void stack_usage(uint32_t out[2]) {
+  uint8_t *low = pxTaskGetStackStart(NULL), *sp;
+  uint32_t unused = uxTaskGetStackHighWaterMark(NULL);
+  out[0] = (uint32_t)(g_stack_top - low) - unused;
+  out[1] = unused;
+  __asm__ volatile("mov %0, a1" : "=r"(sp));
+  for (volatile uint8_t *p = low; p < sp - 128; p++) *p = 0xA5;
+}
 
 static void free_buf(void **b) {
   heap_caps_free(*b);
@@ -193,6 +217,17 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
       send_frame(cmd, 0, seq, &us, sizeof(us));
       return;
     }
+    /* since the last time: bytes of the stack that were in use at most and that were left, and the least that was free in the internal memory and in
+     * PSRAM. Then it empties the caches */
+    case CMD_TELEMETRY: {
+      uint32_t info[4] = {0, 0, (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                          (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM)};
+      stack_usage(info);
+      heap_caps_monitor_local_minimum_free_size_start();  /* again from what is free now */
+      if (!forget_all()) { send_err(cmd, seq, 9, "telemetry"); return; }
+      send_frame(cmd, 0, seq, info, sizeof(info));
+      return;
+    }
     default: {
       uint32_t rlen = 0;
       int st = tinygrad_rpc_ext(cmd, p, len, RPC_TX_BODY, RPC_MAX_PAYLOAD, &rlen);
@@ -203,6 +238,9 @@ static void handle_cmd(uint8_t cmd, uint16_t seq, const uint8_t *p, uint32_t len
 }
 
 void app_main(void) {
+  g_stack_top = __builtin_frame_address(0);
+  /* it keeps some memory for itself. Later that would be behind a model, and stay there: no place for a large one is left */
+  heap_caps_monitor_local_minimum_free_size_start();
   io_init();
   for (;;) {
     g_rx[0] = g_rx[1] = 0;

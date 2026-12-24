@@ -11,11 +11,12 @@ MODEL is a regex over the names. Both sides get the same model, input, board set
 model in one call that the chip times. build and run need the environment of ESP-IDF >= 5.4 (export.sh)."""
 import argparse, collections, concurrent.futures, contextlib, json, multiprocessing, os, pathlib, pickle, re, shutil, struct, subprocess, sys, time
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from typing import Any
 import numpy as np
 from tinygrad import Context, Tensor
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.helpers import Target, cache_dir, fetch
+from tinygrad.helpers import Target, cache_dir, fetch, prod
 from tinygrad.renderer import TinyELF
 from tinygrad.runtime import ops_esp32s3
 from tinygrad.runtime.ops_esp32s3 import CMD_PING, ESP32S3Compiler, RPCIface, _open_serial, lock_name
@@ -71,18 +72,22 @@ def make_inputs(m:Model) -> list[np.ndarray]:
   return [rng.integers(-128, 128, x.dims, np.int8) if x.dt == INT8 else rng.integers(-2000, 2000, x.dims, np.int16)
           for x in sorted(m.inputs, key=lambda x: x.name)]
 
-# *** build ***
-
-def export(name:str, cores:int, sub:str) -> None:
-  m, dst = Model(model_file(name)), folder(name, cores) / sub
-  graph, ins, outs = Graph(m), sorted(x.name for x in m.inputs), sorted(x.name for x in m.outputs)
-  # what a streaming model keeps for its next run goes in and out
+def whole_model(name:str) -> tuple[Callable[..., tuple[Tensor, ...]], list[np.ndarray], int]:
+  """The model as a function, its inputs, and how many of these are states: what a streaming model keeps for its next run goes in and out"""
+  graph = Graph(m:=Model(model_file(name)))
+  ins, outs = sorted(x.name for x in m.inputs), sorted(x.name for x in m.outputs)
   states = [np.zeros(x.dims, NP_DTYPE[x.dt]) for x in graph.states.values()]
   def forward(*xs:Tensor) -> tuple[Tensor, ...]:
     ret = graph(dict(zip([*ins, *graph.states], xs)))
     return tuple(ret[k] for k in [*outs, *graph.states])
+  return forward, make_inputs(m) + states, len(states)
+
+# *** build ***
+
+def export(name:str, cores:int, sub:str) -> None:
+  (forward, inputs, _), dst = whole_model(name), folder(name, cores) / sub
   with Context(DEV="CPU", BEAM=0):  # there is no chip here on which BEAM could time anything
-    stats = export_esp32s3_component(forward, *map(Tensor, make_inputs(m) + states), out_dir=dst, sram_budget=0, cores=cores)
+    stats = export_esp32s3_component(forward, *map(Tensor, inputs), out_dir=dst, sram_budget=0, cores=cores)
   if sub == "check": return
   prg = esp32s3_program((dst / "model.h").read_text(), (dst / "model.c").read_text(), stats["signature"], weights=weights_in(name))
   (folder(name, cores) / "program.pkl").write_bytes(pickle.dumps(prg))
@@ -135,7 +140,8 @@ def failed(name:str, cores:int, engine:str, e:BaseException) -> None:
 def vector_kernels(c:str) -> tuple[int, int]:
   """How many kernels with a sum (tinygrad calls them r_..) use the vector multiply-add, in their own code or in a function that they call, and all"""
   fxns = {m[1]: x for x in re.split(r"^(?=static )", c, flags=re.M) if (m:=re.search(r"\b(\w+)\([^()]*\) *\{", x))}
-  asm = re.compile("|".join([r"ee\.vmulas", *(rf"\b{n}\(" for n, x in fxns.items() if not n.startswith("r_") and "ee.vmulas" in x)]))
+  mac = r"ee\.vs?mulas"  # vector by vector, vector by one value
+  asm = re.compile("|".join([mac, *(rf"\b{n}\(" for n, x in fxns.items() if not n.startswith("r_") and re.search(mac, x))]))
   kernels = [x for n, x in fxns.items() if n.startswith("r_")]
   return sum(asm.search(x) is not None for x in kernels), len(kernels)
 
@@ -227,12 +233,12 @@ def connect(port:str, image:pathlib.Path) -> RPCIface:
 
 def u32(b:bytes) -> int: return struct.unpack("<I", b)[0]
 
-def measure_espdl(rpc:RPCIface, name:str, m:Model, cores:int, iters:int) -> tuple[list[int], int, list[bytes]]:
+def measure_espdl(rpc:RPCIface, name:str, m:Model, cores:int, iters:int, sram:int=0) -> tuple[list[int], int, list[bytes]]:
   data = model_file(name).read_bytes()
   try:
     if u32(rpc.call(CMD_FLASH_CRC, struct.pack("<I", len(data)))) != zlib.crc32(data):
       for o in range(0, len(data), CHUNK): rpc.call(CMD_FLASH_WRITE, struct.pack("<I", o) + data[o:o+CHUNK])
-    psram, us = u32(rpc.call(CMD_LOAD, struct.pack("<3I", len(data), 0, weights_in(name) == "psram"))), []
+    psram, us = u32(rpc.call(CMD_LOAD, struct.pack("<3I", len(data), sram, weights_in(name) == "psram"))), []
     for _ in range(iters):
       for i, a in enumerate(make_inputs(m)):  # ESP-DL uses the memory of its inputs again
         raw = a.tobytes()
@@ -248,32 +254,34 @@ TOUCH = """__attribute__((section(".text.entry"), used)) void __tiny_entry(const
   for (unsigned int o = 0; o < a[1]; o += 64) (void)*((volatile unsigned char *)a[0] + o);
 }"""
 
+def run_program(model:ops_esp32s3.ESP32S3Program, signature:tuple, inputs:list[np.ndarray], n_states:int, iters:int,
+                start:Callable[[], Any]=lambda: None) -> tuple[list[int], list[tuple[int, int]]]:
+  """The microseconds of each run, and where the outputs of the last one are, with their size: then the states, and the cycles of the kernels.
+  model: it is loaded. Its weights and intermediates are one large block: a heap that is almost full has no place for it after the others.
+  inputs: the last ones are the states. start: before the first run"""
+  iface, touch = model.dev.iface, model.dev.runtime(TinyELF(ESP32S3Compiler().compile_cached(TOUCH), "touch", Target("ESP32S3"), (
+    ("data", AddrSpace.GLOBAL, dtypes.uint8, (1,)), ("size", AddrSpace.ALU, dtypes.uint32, ()))))
+  bufs = [(iface.alloc(sz:=dt.itemsize * prod(shape), psram=True), sz) for _, _, dt, shape in signature]
+  for (buf, _), x in zip(bufs, inputs): iface.write(buf, np.ascontiguousarray(x).tobytes())
+  n, end, us = len(inputs), len(bufs) - (signature[-1][0] == "kernel_cycles"), list[int]()
+  old, new = slice(n - n_states, n), slice(end - n_states, end)
+  for i in range(iters):
+    for x in bufs[:n-n_states]: touch(*x, wait=True)
+    if i == 0: start()
+    us.append(round(model(*[buf for buf, _ in bufs], wait=True) * 1e6))
+    bufs[old], bufs[new] = bufs[new], bufs[old]
+  return us, [*bufs[n:new.start], *bufs[old], *bufs[end:]]
+
 def measure_tinygrad(rpc:RPCIface, name:str, m:Model, cores:int, iters:int) -> tuple[list[int], int, list[bytes]]:
-  # the port that is open already, and locked since before the flash
-  class ESP32S3Device(ops_esp32s3.ESP32S3Device):
-    def _select_iface(self, device:str): return rpc
-  # as in a firmware of its own: the code of a model runs from flash, and no tensor is in internal SRAM
-  with Context(DEV="ESP32S3:::flash=1,sram_max=0"): dev, us = ESP32S3Device("ESP32S3"), []
+  # the port that is open already, and locked since before the flash. As in a firmware of its own: the code of a model runs from flash, and no tensor
+  # is in internal SRAM
+  with Context(DEV="ESP32S3:::flash=1,sram_max=0"): dev = ops_esp32s3.ESP32S3Device("ESP32S3", rpc)
   try:
-    prg = pickle.loads((folder(name, cores) / "program.pkl").read_bytes())
-    touch = TinyELF(ESP32S3Compiler().compile_cached(TOUCH), "touch", Target("ESP32S3"),
-                    (("data", AddrSpace.GLOBAL, dtypes.uint8, (1,)), ("size", AddrSpace.ALU, dtypes.uint32, ())))
-    # the weights and the intermediates are one large block: it goes first, a heap that is almost full has no place for it after the others
-    model = dev.runtime(prg)
+    states = [np.zeros(x.dims, NP_DTYPE[x.dt]) for x in Graph(m).states.values()]
+    model = dev.runtime(prg:=pickle.loads((folder(name, cores) / "program.pkl").read_bytes()))
     with timed("board_weights"): model._load()
-    size = [dt.itemsize * shape[0] for _, _, dt, shape in prg.signature]
-    bufs = [dev.allocator.alloc(n).buf for n in size]
-    n_in, n_out = len(m.inputs), len(m.outputs)
-    n_states = (len(bufs) - n_in - n_out) // 2
-    ins, states, outs, new_states = [[bufs.pop(0) for _ in range(n)] for n in (n_in, n_states, n_out, n_states)]
-    for buf, a in zip(ins + states, make_inputs(m) + [np.zeros(n, np.uint8) for n in size[n_in:n_in+n_states]]):
-      dev.allocator._copyin(buf, memoryview(a.tobytes()))
-    warm, psram = dev.runtime(touch), (8 << 20) - rpc.ping()[2]
-    for _ in range(iters):
-      for buf, n in zip(ins, size): warm(buf, n, wait=True)
-      us.append(round(model(*ins, *states, *outs, *new_states, wait=True) * 1e6))
-      states, new_states = new_states, states
-    return us, psram, [rpc.read(buf, n) for buf, n in zip(outs, size[n_in+n_states:])]
+    us, outs = run_program(model, prg.signature, make_inputs(m) + states, len(states), iters)
+    return us, (8 << 20) - rpc.ping()[2], [rpc.read(*x) for x in outs[:len(m.outputs)]]
   finally: dev.finalize()  # closes the port
 
 def best(us) -> int: return int(min(us[1:] if len(us) > 1 else us))  # the first run fills the caches

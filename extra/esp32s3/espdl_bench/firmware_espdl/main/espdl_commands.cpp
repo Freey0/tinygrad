@@ -75,6 +75,13 @@ extern "C" void tinygrad_rpc_ext_reset(void) {
   g_model = nullptr;
   if (g_file) esp_partition_munmap(g_map);
   g_file = nullptr;
+  static void *guard = nullptr;
+  if (!guard) {  // ESP-DL's kernels read beyond the end of a buffer, and nothing is mapped after the PSRAM: keep its last 4 KB out of use.
+                 // Here and not in CMD_LOAD: for a moment nothing is free, that is not what the first model takes
+    void *low = heap_caps_malloc(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) - 4096, MALLOC_CAP_SPIRAM);
+    guard = heap_caps_malloc(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM), MALLOC_CAP_SPIRAM);
+    heap_caps_free(low);
+  }
 }
 
 extern "C" int tinygrad_rpc_ext(uint8_t cmd, const uint8_t *p, uint32_t len, uint8_t *resp, uint32_t cap, uint32_t *rlen) {
@@ -103,12 +110,6 @@ extern "C" int tinygrad_rpc_ext(uint8_t cmd, const uint8_t *p, uint32_t len, uin
     return 0;
   }
   if (cmd == CMD_LOAD) {  // file size, bytes of internal RAM for the intermediates, copy the weights to PSRAM -> PSRAM in use
-    static void *guard = nullptr;
-    if (!guard) {  // ESP-DL's kernels read beyond the end of a buffer, and nothing is mapped after the PSRAM: keep its last 4 KB out of use
-      void *low = heap_caps_malloc(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) - 4096, MALLOC_CAP_SPIRAM);
-      guard = heap_caps_malloc(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM), MALLOC_CAP_SPIRAM);
-      heap_caps_free(low);
-    }
     tinygrad_rpc_ext_reset();
     if (esp_partition_mmap(part, 0, u[0], ESP_PARTITION_MMAP_DATA, &g_file, &g_map) != ESP_OK) return fail(resp, cap, rlen, "flash mmap");
     dl::module::ModuleCreator::get_instance()->register_dl_modules();

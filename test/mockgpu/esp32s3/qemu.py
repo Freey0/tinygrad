@@ -6,8 +6,8 @@ from tinygrad.renderer import Compiler
 from tinygrad.runtime import ops_esp32s3
 
 FIRMWARE = pathlib.Path(__file__).parents[3] / "extra/esp32s3/rpc_firmware/main"
-HEADERS = ["sdkconfig.h", "freertos/FreeRTOS.h", "esp_heap_caps.h", "esp_timer.h", "esp_rom_crc.h", "driver/uart.h",
-           "esp_partition.h", "soc/ext_mem_defs.h"]
+HEADERS = ["sdkconfig.h", "freertos/FreeRTOS.h", "freertos/task.h", "esp_heap_caps.h", "esp_memory_utils.h", "esp_timer.h", "esp_rom_crc.h",
+           "driver/uart.h", "esp_partition.h", "soc/ext_mem_defs.h"]
 PSRAM_MB = 32
 LINKER_SCRIPT = """ENTRY(_start)
 MEMORY { iram (rwx) : ORIGIN = 0x40378000, LENGTH = 0x18000 dram (rw) : ORIGIN = 0x3FCA0000, LENGTH = 0x60000 }

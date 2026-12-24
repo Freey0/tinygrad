@@ -60,6 +60,8 @@ static size_t heap_caps_get_free_size(uint32_t caps) {
   for (int i = 0; i < MAX_BLOCKS; i++) if (g_blocks[i].size && g_blocks[i].at >= lo && g_blocks[i].at < hi) n -= g_blocks[i].size;
   return n;
 }
+static uint32_t g_min_free[2] = {~0u, ~0u}; /* internal, PSRAM */
+static size_t heap_caps_get_minimum_free_size(uint32_t caps) { return g_min_free[!!(caps & MALLOC_CAP_SPIRAM)]; }
 static void *heap_caps_aligned_alloc(size_t align, size_t size, uint32_t caps) {
   uint32_t lo, hi, at, next;
   int slot = 0;
@@ -70,18 +72,47 @@ static void *heap_caps_aligned_alloc(size_t align, size_t size, uint32_t caps) {
     for (int i = 0; i < MAX_BLOCKS; i++)
       if (g_blocks[i].size && at < g_blocks[i].at + g_blocks[i].size && g_blocks[i].at < at + size && g_blocks[i].at + g_blocks[i].size > next)
         next = g_blocks[i].at + g_blocks[i].size;
-    if (next == at) { g_blocks[slot].at = at; g_blocks[slot].size = size; return (void *)at; }
+    if (next == at) {
+      g_blocks[slot].at = at;
+      g_blocks[slot].size = size;
+      uint32_t now = heap_caps_get_free_size(caps), *least = &g_min_free[!!(caps & MALLOC_CAP_SPIRAM)];
+      if (now < *least) *least = now;
+      return (void *)at;
+    }
   }
   return NULL;
 }
+static int heap_caps_monitor_local_minimum_free_size_start(void) {
+  static void *mem;
+  if (!mem) mem = heap_caps_aligned_alloc(64, 64, MALLOC_CAP_SPIRAM);  /* like the chip */
+  for (int i = 0; i < 2; i++) g_min_free[i] = heap_caps_get_free_size(i ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL);
+  return 0;
+}
 static void heap_caps_free(void *p) { for (int i = 0; i < MAX_BLOCKS; i++) if (g_blocks[i].size && g_blocks[i].at == (uint32_t)p) g_blocks[i].size = 0; }
+
+static size_t heap_caps_get_allocated_size(void *p) {
+  for (int i = 0; i < MAX_BLOCKS; i++) if (g_blocks[i].size && g_blocks[i].at == (uint32_t)p) return g_blocks[i].size;
+  return 0;
+}
+/* esp_memory_utils.h */
+static int esp_ptr_external_ram(const void *p) { return (uint32_t)p - PSRAM_BASE < PSRAM_SIZE; }
+
+/* freertos/task.h: the stack is the 32 KB after .bss, see qemu.py */
+extern uint8_t _bss_end[], _stack[];
+static uint8_t *pxTaskGetStackStart(void *task) { return _bss_end; }
+static uint32_t uxTaskGetStackHighWaterMark(void *task) {
+  uint32_t n = 0;
+  while (_bss_end + n < _stack && ((volatile uint8_t *)_bss_end)[n] == 0xA5) n++;
+  return n;
+}
 
 /* esp_partition.h, esp_cache.h, soc/ext_mem_defs.h: the flash is a part of the PSRAM. QEMU has that at a second address for instructions, like the chip */
 #define SOC_DRAM0_CACHE_ADDRESS_LOW PSRAM_BASE
 #define SOC_IRAM0_CACHE_ADDRESS_LOW 0x42000000u
 #define FLASH_AT (PSRAM_BASE + PSRAM_SIZE - FLASH_SIZE)
 enum { ESP_OK, ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, ESP_PARTITION_MMAP_INST };
-enum { ESP_CACHE_MSYNC_FLAG_DIR_M2C, ESP_CACHE_MSYNC_FLAG_TYPE_INST, ESP_CACHE_MSYNC_FLAG_TYPE_DATA };
+enum { ESP_CACHE_MSYNC_FLAG_DIR_M2C, ESP_CACHE_MSYNC_FLAG_TYPE_INST, ESP_CACHE_MSYNC_FLAG_TYPE_DATA, ESP_CACHE_MSYNC_FLAG_DIR_C2M,
+       ESP_CACHE_MSYNC_FLAG_INVALIDATE, ESP_CACHE_MSYNC_FLAG_UNALIGNED };
 typedef struct { uint32_t size; } esp_partition_t;
 typedef int esp_partition_mmap_handle_t;
 static const esp_partition_t *esp_partition_find_first(int type, int subtype, const char *name) {
@@ -148,8 +179,8 @@ static void *shim_memcpy(void *to, const void *from, size_t n) {
 #include "tinygrad_rpc.c"
 
 __attribute__((used)) static void shim_main(void) {
-  extern char _bss_start[], _bss_end[];
-  for (char *p = _bss_start; p < _bss_end; p++) *(volatile char *)p = 0;
+  extern uint8_t _bss_start[];
+  for (uint8_t *p = _bss_start; p < _bss_end; p++) *(volatile uint8_t *)p = 0;
   for (uint32_t i = 0; i < PSRAM_SIZE >> 16; i++) REG(0x600C5000 + 4 * i) = 1 << 15 | i;  /* MMU: 64 KB pages of PSRAM */
   app_main();
 }

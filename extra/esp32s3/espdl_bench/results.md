@@ -194,3 +194,42 @@ all but the YOLO11n models, where they never were.
 | yolo26n_512_s8_s3 | 2336.6 | 1367.3 | 0.59x | 5.58 / 6.32 | same |
 | yolo26n_640_s8_s3 | 3777.2 | 2190.5 | 0.58x | 7.06 / 8.30 | same |
 | doanet_int16_no_stft_streaming_mf1536 | 358.6 | 228.1 | 0.64x | 4.28 / 4.11 | 138 of 3240 differ, by at most 3 (float) |
+
+## With internal memory for the intermediates, one core, BEAM=0 (2026-12-24)
+
+Measured with [`bench`](../README.md) after 4023830b8: the median of 9 runs after the first, of 4 with ESP-DL. The profiles give both engines nothing, 64 KB
+or 192 KB of internal memory for the intermediates. `*`: it runs, but needs more than the profile allows in all. The outputs of all of them are the same as
+on the CPU, only DOANet is off, by 1.9% of the largest value at most, with ESP-DL by 1.19%. SRAM: ESP-DL / tinygrad, the most that was in use, with
+`standalone`.
+
+tinygrad takes 0.31x to 0.67x of the time of ESP-DL. With 192 KB it is 3% to 18% faster than with nothing. ESP-DL has its constants and lists in the internal
+memory too, with every profile, up to 211 KB. So it is over the first two budgets with most models, and 8 models do not get faster with a larger one:
+nearly nothing is left for their intermediates.
+
+| model | tinygrad ms: `psram_only` | `coexist` | `standalone` | ESP-DL ms: `psram_only` | `coexist` | `standalone` | tinygrad / ESP-DL, `standalone` | SRAM KB |
+|---|---|---|---|---|---|---|---|---|
+| human_face_detect_msr_s8_v1 | 9.8 | 9.2 | 9.2 | 30.9 | 29.7 | 26.4 | 0.35x | 191 / 56 |
+| human_face_detect_mnp_s8_v1 | 3.1 | 2.7 | 2.7 | 5.2 | 4.5 | 4.5 | 0.59x | 192 / 43 |
+| person_reid_feat_osn_s8_v1 | 40.7 | 35.6 | 33.8 | 94.7* | 87.6* | 87.6 | 0.39x | 194 / 167 |
+| pedestrian_detect_pico_s8_v1 | 67.2 | 61.6 | 60.7 | 107.6* | 100.5* | 96.1 | 0.63x | 203 / 115 |
+| espdet_pico_224_224_face | 67.7 | 62.1 | 58.5 | 123.8* | 107.5* | 106.0 | 0.55x | 195 / 179 |
+| espdet_pico_416_416_face | 206.2 | 191.2 | 183.8 | 415.5* | 397.9* | 394.3 | 0.47x | 192 / 196 |
+| espdet_pico_224_224_cat | 61.2 | 56.9 | 54.2 | 114.9* | 102.1* | 100.4 | 0.54x | 192 / 179 |
+| espdet_pico_416_416_cat | 205.1 | 189.7 | 182.2 | 411.7* | 392.7* | 389.1 | 0.47x | 191 / 196 |
+| espdet_pico_224_224_dog | 61.4 | 57.1 | 54.3 | 115.7* | 102.1* | 100.6 | 0.54x | 193 / 179 |
+| espdet_pico_416_416_dog | 207.2 | 192.2 | 184.7 | 415.9* | 398.1* | 394.4 | 0.47x | 193 / 196 |
+| espdet_pico_224_224_hand | 61.0 | 56.7 | 53.9 | 114.7* | 102.0* | 100.7 | 0.54x | 206 / 179 |
+| mobilenetv2_0_5_128_128_gesture | 32.3 | 29.5 | 29.5 | 65.2* | 58.0* | 57.1 | 0.52x | 201 / 62 |
+| human_face_feat_mfn_s8_v1 | 150.4 | 136.4 | 123.3 | 246.0* | 221.2* | 195.9 | 0.63x | 197 / 164 |
+| human_face_feat_mbf_s8_v1 | 291.3 | 276.5* | 248.6 | 457.7* | 424.4* | 368.9 | 0.67x | 196 / 149 |
+| imagenet_cls_mobilenetv2_s8_v1 | 253.5 | 233.3 | 207.4 | 425.9* | 409.8* | 391.5 | 0.53x | 188 / 190 |
+| coco_detect_yolo11n_320_s8_v1 | 507.5 | 481.7 | 453.8 | 953.1* | 953.2* | 953.2 | 0.48x | 194 / 188 |
+| coco_detect_yolo11n_s8_v1 | 1946.3 | 1908.7* | 1852.8 | 3882.0* | 3882.0* | 3882.0 | 0.48x | 204 / 182 |
+| coco_pose_yolo11n_pose_s8_v1 | 2205.7 | 2164.7* | 2109.0 | 4408.9* | 4408.9* | 4408.9 | 0.48x | 208 / 159 |
+| coco_pose_yolo11n_pose_s8_v2 | 2205.5 | 2164.6* | 2108.9 | 4413.7* | 4413.7* | 4413.7 | 0.48x | 208 / 159 |
+| coco_seg_yolo11n_seg_s8_v1 | 2691.1 | 2657.1* | 2602.9 | 4993.7* | 4993.7* | 4993.7 | 0.52x | 211 / 182 |
+| yolo26n_512_s8_s3 | 1327.8 | 1282.9* | 1211.2 | 2335.0* | 2335.0* | 2335.1 | 0.52x | 211 / 196 |
+| yolo26n_640_s8_s3 | 2112.6 | 2070.6* | 2018.0 | 3776.7* | 3776.7* | 3776.7 | 0.53x | 211 / 154 |
+| doanet_int16_no_stft_streaming_mf1536 | 212.3 | 190.5 | 183.1 | 356.3* | 355.8* | 357.0 | 0.51x | 211 / 108 |
+
+The board can do at most 3.84 G int8 products per second (PIE, one core), and read 3813 MB/s from SRAM, 89.7 from PSRAM and 32.4 from flash.
