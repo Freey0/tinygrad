@@ -1,6 +1,6 @@
 # DEV=MOCK+ESP32S3: the board is Espressif's QEMU, running the RPC firmware. Kernels take the board's whole path: the Xtensa compiler, the flat binary
 # linked at its load address, the RPC protocol and the PIE assembly
-import atexit, contextlib, functools, hashlib, os, pathlib, re, shutil, socket, subprocess, tempfile
+import atexit, contextlib, functools, hashlib, os, pathlib, shutil, socket, subprocess, tempfile
 from tinygrad.device import Compiled
 from tinygrad.helpers import Target, diskcache, system, temp, unwrap
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
@@ -21,13 +21,11 @@ SECTIONS {
   _heap_start = ALIGN(16); _heap_end = ORIGIN(dram) + LENGTH(dram);
 }"""
 
-def qemu_code(src:str) -> str:
-  """ee.ldxq.32 loads the word before in QEMU 9.2.2: the helpers that look up a table get the address of its second word"""
-  def later(m:re.Match) -> str:
-    t = unwrap(re.search(r"ee\.ldxq\.32 q\d,q\d,(%\d)", m[0]))[1]
-    return m[0].replace('"r"(t)', '"a"(t)').replace('volatile("', f'volatile("addi.n {t},{t},4\\n') \
-               .replace("ee.vst.128.ip q2,%0,0", f"ee.vst.128.ip q2,%0,0\\naddi.n {t},{t},-4")
-  return re.sub(r"(?s)#ifndef TINYGRAD_ESP32S3_q?vlut.*?#endif", later, src)
+# ee.ldxq.32 loads the word before in QEMU 9.2.2 (espressif/qemu issue 162). This macro has the name of the instruction, _ is the instruction itself.
+# The firmware ends with code 84 if a newer QEMU does it right: then this has to go
+LDXQ_32 = r"""__asm__(".macro ee.ldxq.32 qu,qs,as,sel4,sel8\n addi \\as,\\as,4\n"
+  " _ee.ldxq.32 \\qu,\\qs,\\as,\\sel4,\\sel8\n addi \\as,\\as,-4\n .endm");
+"""
 
 @functools.cache
 def qemu() -> str|None:
@@ -61,26 +59,30 @@ def start_qemu():
   if (exe:=qemu()) is None: raise RuntimeError("MOCK+ESP32S3 needs Espressif's qemu-system-xtensa: idf_tools.py install qemu-xtensa")
   sock, uart = socket.socketpair()
   sock.settimeout(Compiled.wait_timeout_ms / 1000)
+  err = tempfile.TemporaryFile()  # not a pipe: nobody reads it while QEMU runs, and QEMU waits when a pipe is full
   with uart:
     proc = subprocess.Popen([exe, "-M", "esp32s3", "-m", f"{PSRAM_MB}M", "-display", "none", "-monitor", "none", "-semihosting",
                              "-chardev", f"socket,id=uart,fd={uart.fileno()}", "-serial", "chardev:uart", "-kernel", firmware()],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, pass_fds=[uart.fileno()])
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, pass_fds=[uart.fileno()])
   atexit.register(proc.kill)
   def recv(n:int) -> bytes:
     with contextlib.suppress(ConnectionError):
       if (ret:=sock.recv(n)): return ret
-    err = unwrap(proc.stderr).read().decode()
-    raise RuntimeError(f"QEMU ended with code {proc.wait()} (81: break, 82: exception, 83: double exception) {err}")
+    code = proc.wait()
+    err.seek(0)
+    raise RuntimeError(f"QEMU ended with code {code} (81: break, 82: exception, 83: double exception, 84: see LDXQ_32) {err.read().decode()}")
   def send(data:bytes):
     with contextlib.suppress(ConnectionError): sock.sendall(data)  # it has ended: recv says why
   def close():
     sock.close()
-    with proc: proc.kill()
+    proc.kill()
+    proc.wait()
+    err.close()
     atexit.unregister(proc.kill)
   return recv, send, close
 
 class QEMUCompiler(ESP32S3Compiler):
-  def compile_cached(self, src:str) -> bytes: return super().compile_cached(qemu_code(src))
+  def compile_cached(self, src:str) -> bytes: return super().compile_cached(LDXQ_32 + src)
 
 class MockESP32S3Renderer(ESP32S3Renderer):
   def __init__(self, target:Target):

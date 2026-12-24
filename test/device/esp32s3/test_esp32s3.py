@@ -12,8 +12,8 @@ from tinygrad.engine.realize import runtime_cache
 from tinygrad.helpers import DEV, Target, prod, round_up
 from tinygrad.renderer import TinyELF, esp32s3
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer, called_helpers
-from tinygrad.runtime.ops_esp32s3 import (CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE, ESP32S3Compiler, RPC_VERSION,
-                                          RPCIface, SERIALIface, TCPIface, _xtensa_gcc, rpc_pack, rpc_read, xtensa_relocate)
+from tinygrad.runtime.ops_esp32s3 import (CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE, ESP32S3Compiler, ESP32S3Device,
+                                          RPC_VERSION, RPCIface, SERIALIface, TCPIface, _xtensa_gcc, rpc_pack, rpc_read, xtensa_relocate)
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, PatternMatcher, UOp, UPat
 
 needs_device = unittest.skipUnless(Device.DEFAULT == "ESP32S3", "needs DEV=MOCK+ESP32S3 (QEMU) or DEV=ESP32S3:::port=.. (a board)")
@@ -202,9 +202,8 @@ class TestCodegen(unittest.TestCase):
 
   def test_helpers_do_not_move_the_stack_pointer(self):
     """the compiler can give any pointer that is only an input in the stack pointer. If the helper moves it, an interrupt overwrites the stack"""
-    from test.mockgpu.esp32s3.qemu import qemu_code
     srcs, found = [*(h.code for h in esp32s3._HELPERS.values()), *(code(p) for t in self._kernels().values() for p in programs(t))], 0
-    for src in dict.fromkeys(y for x in srcs for y in (x, qemu_code(x))):
+    for src in dict.fromkeys(srcs):
       for lines, operands in re.findall(r'volatile\("(.*?)"\s*(:.*?): "memory"\)', src, re.S):
         kinds = re.findall(r'"([^"]+)"\s*\(', operands)
         for line in lines.split("\\n"):
@@ -638,6 +637,35 @@ class TestRuntime(unittest.TestCase):
             for x in xs: np.testing.assert_allclose(x.sin().numpy(), np.sin(np.arange(x.shape[0])), atol=1e-5)
         self.assertEqual(all(c.kwargs["psram"] for c in alloc.call_args_list), flash == 1)
         if not flash or target.interface == "MOCK": self.assertLess(len(dev.loaded), len(xs))  # a board can have more flash
+
+  @needs_device
+  def test_alignment(self):
+    """a buffer starts where it was asked to, whatever is before it. The code of a program has 64 KB of its own, see ESP32S3Device"""
+    iface = Device["ESP32S3"].iface
+    asked = [(100, 16, False), (100, 4096, False), (16, 16, False), (100, 1024, True), (16, 16, True), (100, 65536, True)]
+    addrs = [iface.alloc(size, psram, align) for size, align, psram in asked]
+    try: self.assertEqual([a % align for a, (_, align, _) in zip(addrs, asked)], [0]*len(asked))
+    finally:
+      for a in addrs: iface.free(a)
+    for align in (0, 48):
+      with self.assertRaisesRegex(RuntimeError, "oom"): iface.alloc(100, align=align)
+
+  @unittest.skipUnless(DEV.target("ESP32S3").interface == "MOCK", "only QEMU")
+  def test_qemu(self):
+    """what a program writes to stderr does not stop QEMU, and is in the error. The stack is not used up from the start"""
+    from test.mockgpu.esp32s3.qemu import MOCKIface
+    src = """__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int g) {
+      static const char s[] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\\n";
+      for (int i = 0; i < 2048; i++)
+        __asm__ volatile("movi a2,4\\n movi a3,2\\n mov a4,%0\\n movi a5,64\\n simcall" : : "a"(s) : "a2", "a3", "a4", "a5", "memory"); }"""
+    iface = MOCKIface()
+    self.addCleanup(iface.device_fini)
+    used, left, *_ = iface.telemetry()
+    self.assertLess(used, 4096)
+    self.assertGreater(left, 16384)
+    ESP32S3Device("ESP32S3", iface).runtime(TinyELF(ESP32S3Compiler().compile(src), "stderr", Target("ESP32S3"), ()))()
+    iface.ping()
+    with self.assertRaisesRegex(RuntimeError, "(?s)QEMU ended with code 82.*0123456789abcdef"): iface.call(CMD_EXEC, struct.pack("<2I", 0, 1))
 
   @needs_device
   def test_telemetry_leaves_no_hole(self):

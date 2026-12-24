@@ -19,7 +19,7 @@ __asm__(
   " s32e a5,a0,-44\n s32e a6,a0,-40\n s32e a7,a0,-36\n s32e a8,a0,-32\n s32e a9,a0,-28\n s32e a10,a0,-24\n s32e a11,a0,-20\n rfwo\n"
   ".org _vectors+0x140\n l32e a0,a13,-16\n l32e a1,a13,-12\n l32e a2,a13,-8\n l32e a11,a1,-12\n l32e a3,a13,-4\n l32e a4,a11,-48\n"
   " l32e a5,a11,-44\n l32e a6,a11,-40\n l32e a7,a11,-36\n l32e a8,a11,-32\n l32e a9,a11,-28\n l32e a10,a11,-24\n l32e a11,a11,-20\n rfwu\n"
-  ".org _vectors+0x240\n wsr.excsave5 a2\n movi a2,0\n wsr.intenable a2\n rsr.excsave5 a2\n rfi 5\n"  /* the wake up timer of uart_read_bytes */
+  ".org _vectors+0x240\n wsr.excsave5 a2\n movi a2,0\n wsr.intenable a2\n rsync\n rsr.excsave5 a2\n rfi 5\n"  /* the wake up timer of uart_read_bytes */
   " fault 0x280, 81\n fault 0x300, 82\n fault 0x340, 82\n fault 0x3c0, 83\n"
   ".org _vectors+0x400\n _start:\n movi a2,0\n wsr.windowbase a2\n rsync\n movi a2,1\n wsr.windowstart a2\n rsync\n"
   " movi a2,_vectors\n wsr.vecbase a2\n movi a2,0x40020\n wsr.ps a2\n rsync\n movi a2,9\n wsr.cpenable a2\n rsync\n"
@@ -28,8 +28,8 @@ __asm__(
 
 static uint32_t ccount(void) { uint32_t r; __asm__ volatile("rsr.ccount %0" : "=r"(r)); return r; }
 
-/* sdkconfig.h, esp_timer.h, esp_rom_crc.h */
-#define CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ 240
+/* sdkconfig.h, esp_timer.h, esp_rom_crc.h. QEMU counts the cycles of the crystal, whatever the clock registers say */
+#define CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ 40
 static int64_t esp_timer_get_time(void) {
   static uint32_t last; static int64_t total;
   uint32_t now = ccount();
@@ -67,8 +67,10 @@ static void *heap_caps_aligned_alloc(size_t align, size_t size, uint32_t caps) {
   int slot = 0;
   while (slot < MAX_BLOCKS && g_blocks[slot].size) slot++;
   pool(caps, &lo, &hi);
-  size = (size + align - 1) & ~(align - 1);
-  for (at = next = lo; slot < MAX_BLOCKS && size <= hi - lo && at <= hi - size; at = next) {
+  if (!align || align & (align - 1) || slot == MAX_BLOCKS || size > hi - lo) return NULL;
+  for (at = lo;; at = next) {
+    at = next = (at + align - 1) & ~(align - 1);
+    if (at > hi - size) return NULL;
     for (int i = 0; i < MAX_BLOCKS; i++)
       if (g_blocks[i].size && at < g_blocks[i].at + g_blocks[i].size && g_blocks[i].at < at + size && g_blocks[i].at + g_blocks[i].size > next)
         next = g_blocks[i].at + g_blocks[i].size;
@@ -80,7 +82,6 @@ static void *heap_caps_aligned_alloc(size_t align, size_t size, uint32_t caps) {
       return (void *)at;
     }
   }
-  return NULL;
 }
 static int heap_caps_monitor_local_minimum_free_size_start(void) {
   static void *mem;
@@ -150,11 +151,11 @@ static int uart_read_bytes(int port, void *buf, uint32_t n, int ticks) {
   while (got < n && (UART_STATUS & 0x3FF)) ((uint8_t *)buf)[got++] = UART_FIFO;
   if (got) { idle = 0; last = esp_timer_get_time(); }
   else if (++idle > 10) {
-    if (esp_timer_get_time() - last > 600000000) __asm__ volatile("movi a2, 1\n movi a3, 0\n simcall" ::: "a2", "a3");  /* its process was killed */
+    if (esp_timer_get_time() - last > 3600000000LL) __asm__ volatile("movi a2, 1\n movi a3, 0\n simcall" ::: "a2", "a3");  /* its process was killed */
     /* the interrupt stays masked until waiti: taken before it, nothing would end the sleep. on a busy host the time can be over when
        the timer is set, or just then. It would wait for ccount to wrap around, 107 s: no sleep in that case */
-    __asm__ volatile("rsil %0, 15\n wsr.ccompare2 %1\n wsr.intenable %2\n rsr.ccount %0\n sub %0, %1, %0\n blti %0, 1, 1f\n waiti 0\n1: rsil %0, 0"
-                     : "=&r"(old) : "r"(ccount() + 12000), "r"(1 << 16));
+    __asm__ volatile("rsil %0, 15\n wsr.ccompare2 %1\n wsr.intenable %2\n rsync\n rsr.ccount %0\n sub %0, %1, %0\n blti %0, 1, 1f\n waiti 0\n"
+                     "1: rsil %0, 0" : "=&r"(old) : "r"(ccount() + 50 * CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ), "r"(1 << 16));
   }
   return got;
 }
@@ -164,23 +165,34 @@ static int uart_write_bytes(int port, const char *buf, uint32_t n) {
   return sent;
 }
 
-/* the chip has its internal RAM at a second address for instructions, QEMU has another RAM there: what the firmware copies goes to both */
+/* the chip has its internal RAM at a second address for instructions, but for the last 64 KB. QEMU has another RAM there: what the firmware copies
+ * goes to both */
+#include <string.h>
+#define SOC_DIRAM_DRAM_HIGH 0x3FCF0000u
 static void *shim_memcpy(void *to, const void *from, size_t n) {
-  for (size_t i = 0; i < n; i++) {
-    ((volatile uint8_t *)to)[i] = ((const uint8_t *)from)[i];
-    if ((char *)to >= _heap_start && (char *)to < _heap_end) ((volatile uint8_t *)to)[i + 0x6F0000] = ((const uint8_t *)from)[i];
-  }
-  return to;
+  uint32_t left = SOC_DIRAM_DRAM_HIGH - (uint32_t)to;
+  if ((char *)to >= _heap_start && (uint32_t)to < SOC_DIRAM_DRAM_HIGH) memcpy((char *)to + 0x6F0000, from, n < left ? n : left);
+  return memcpy(to, from, n);
+}
+
+/* QEMU 9.2.2 reads the word before the one that ee.ldxq.32 is to read, qemu.py corrects that in the kernels */
+static int ldxq_reads_the_word_before(void) {
+  static const uint32_t words[2] = {1, 2};
+  static const uint16_t at = 1;
+  uint32_t v[4] __attribute__((aligned(16)));
+  __asm__ volatile("ee.vldbc.16 q0,%1\n ee.ldxq.32 q1,q0,%2,0,0\n ee.vst.128.ip q1,%0,0" : : "r"(v), "r"(&at), "r"(words) : "memory");
+  return v[0] == 1;
 }
 
 #define TINYGRAD_NO_SMP 1
-#include <string.h>
 #define memcpy shim_memcpy
 #include "tinygrad_rpc.c"
 
 __attribute__((used)) static void shim_main(void) {
   extern uint8_t _bss_start[];
   for (uint8_t *p = _bss_start; p < _bss_end; p++) *(volatile uint8_t *)p = 0;
+  for (uint8_t *p = _bss_end; p < (uint8_t *)__builtin_frame_address(0) - 128; p++) *(volatile uint8_t *)p = 0xA5;  /* as FreeRTOS does */
   for (uint32_t i = 0; i < PSRAM_SIZE >> 16; i++) REG(0x600C5000 + 4 * i) = 1 << 15 | i;  /* MMU: 64 KB pages of PSRAM */
+  if (!ldxq_reads_the_word_before()) __asm__ volatile("movi a2, 1\n movi a3, 84\n simcall" ::: "a2", "a3");
   app_main();
 }
