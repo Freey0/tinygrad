@@ -279,12 +279,8 @@ def _is_code(code:str, *src:UPat, **kwargs) -> UPat: return UPat(Ops.CALL, src=(
 _PAD, _LOAD = UPat.cvar("pad").or_casted(), UPat.var("buf").index(UPat.var("idx"), dtype=_I_OP)
 
 # conv(x.int(), padding=1) pads after the cast. The cast goes outside the gate if the pad value fits: then the factor of the sum is narrow
-_WIDE = UPat.var("x", _I_OP).cast(dtypes.int32)
-def _narrow_pad(x:UOp, pad:UOp) -> UOp|None: return x.const_like(pad.val) if x.dtype.min <= pad.val <= x.dtype.max else None
-pm_narrow_gate = PatternMatcher([
-  (UPat.var("g").where(_WIDE, _PAD), lambda g,x,pad: g.where(x, p).cast(dtypes.int32) if (p:=_narrow_pad(x, pad)) is not None else None),
-  (UPat.var("g").where(_PAD, _WIDE), lambda g,x,pad: g.where(p, x).cast(dtypes.int32) if (p:=_narrow_pad(x, pad)) is not None else None),
-])
+pm_narrow_gate = PatternMatcher([(UPat.var("g").where(UPat.var("x", _I_OP).cast(dtypes.int32), _PAD), lambda g,x,pad:
+  g.where(x, x.const_like(pad.val)).cast(dtypes.int32) if x.dtype.min <= pad.val <= x.dtype.max else None)])
 
 def _implies(a:UOp, b:UOp) -> bool: return graph_rewrite(uop_given_valid(graph_rewrite(a, sym), b), sym) is _TRUE
 
@@ -297,8 +293,6 @@ pm_gate = PatternMatcher([
   # where the outer gate decides the inner one, the inner one is not needed
   (UPat.var("a").where(UPat.var("b").where(UPat.var("x", _I_OP), UPat.var("y")), _PAD), lambda a,b,x,y,pad:
    a.where(x, pad) if _implies(a, b) else a.where(y, pad) if _implies(a, b.logical_not()) else None),
-  # two gates with the same pad value are one gate
-  (UPat.var("a").where(UPat.var("b").where(UPat.var("x", _I_OP), _PAD), _PAD), lambda a,b,x,pad: (a & b).where(x, pad)),
 ])
 
 class LayoutCtx(NamedTuple):
@@ -343,17 +337,9 @@ def _cval(u:UOp) -> int|None:
   while u.op is Ops.CAST: u = u.src[0]
   return int(u.val) if u.op is Ops.CONST and isinstance(u.val, int) else None
 
-def _max_bounds(r:UOp, x:UOp) -> UOp:
-  """a maximum has the bounds of its values. In a pool the padding is not one of them, if the step in the middle of the window is never padding"""
-  if x.op is Ops.WHERE and _cval(x.src[2]) is not None and all(map(_is_const_rng, r.src[1:])) and \
-     graph_rewrite(x.src[0].substitute({k: k.const_like(_rlen(k) // 2) for k in r.src[1:]}), sym) is _TRUE: return x.src[1].maximum(x.src[2])
-  return x
-pm_bounds = pm_forget_fits + PatternMatcher([(UPat(Ops.REDUCE, arg=(Ops.MAX, 0), src=(UPat.var("x"),), allow_any_len=True, name="r"), _max_bounds)])
-
-def value_bounds(u:UOp) -> tuple[int, int]:
-  """the least and the largest value of an integer expression"""
-  u = graph_rewrite(u, pm_bounds)
-  return int(u.vmin), int(u.vmax)
+def _largest(u:UOp) -> int:
+  """the largest absolute value that an integer expression can have"""
+  return max(abs(int(u.vmin)), abs(int(u.vmax)))
 
 class NoLanes(Exception): pass
 
@@ -400,7 +386,7 @@ class Lanes:
     """the calls for dst = sat(u) where gate"""
     return graph_rewrite(_put(dst, self.select(u), gate), pm_put, ctx=self, bottom_up=True, name="place vectors")
 
-  def fits(self, u:UOp) -> bool: return self.lo <= (l:=value_bounds(u))[0] and l[1] <= self.hi
+  def fits(self, u:UOp) -> bool: return self.lo <= u.vmin and u.vmax <= self.hi
   def limit(self, u:UOp) -> int: return min(self.most, int(u.dtype.max))  # what an exact sum with the dtype of u can be
 
   def once(self, name:Helper|str, size:int, *args:UOp|int, groups:Sequence[UOp]=(), gate:UOp=_TRUE) -> UOp:
@@ -438,8 +424,7 @@ class Lanes:
     if (mul:=_strip(r.src[0])).op is not Ops.MUL or not all(map(self.fits, mul.src)) or not all(map(_is_const_rng, ks:=list(r.src[1:]))):
       raise NoLanes("not a dot product")
     f0, f1 = [u if (u:=_strip(f)).dtype == self.dt else u.cast(self.dt) for f in mul.src]
-    prods = [i*j for i in value_bounds(f0) for j in value_bounds(f1)]
-    one, add, most = max(1, *map(abs, prods)), sum(max(abs(int(u.vmin)), abs(int(u.vmax))) for u in rest), self.limit(r)
+    one, add, most = max(1, _largest(f0) * _largest(f1)), sum(map(_largest, rest)), self.limit(r)
     # see fits_lanes: after a sum has reached its limit, so little is left that it does not come back
     if self.n == LANES and add <= most: most = max(most, 2*LANE_MAX - (127 << shift))
     high = 0
@@ -478,7 +463,7 @@ class Lanes:
     """a pointer to 16 int32 sums of int8 values"""
     ks, x = list(r.src[1:]), _strip(r.src[0])
     if _rlen(self.lane) != LANES or not self.fits(x) or not all(map(_is_const_rng, ks)): raise NoLanes("not a sum of int8")
-    if (n:=_size(ks))*max(map(abs, value_bounds(x))) > self.most: raise NoLanes("the sum can leave the lanes")
+    if (n:=_size(ks))*_largest(x) > self.most: raise NoLanes("the sum can leave the lanes")
     if (p:=self.select(x)).op is Ops.INDEX and not any(k in p.src[0].ranges for k in ks) and _size(ks[:-1]) <= 64 and \
        (by:=index_step(p.src[1], ks[-1])) is not None and by % self.n == 0:
       n, rows = _rlen(ks[-1]), [_at(p.src[0], p.src[1].substitute({k: k.const_like(v) for k, v in zip(ks, (*vals, 0))}))
@@ -612,7 +597,7 @@ def _sel(code:str, *args:UOp|int) -> UOp:
 def _strip(u:UOp) -> UOp:
   """without casts that change nothing: what is left is int8 or int16, or wider and saturated"""
   while u.op is Ops.CAST and u.dtype in dtypes.sints and u.src[0].dtype in dtypes.sints and \
-        u.dtype.min <= (b:=value_bounds(u.src[0]))[0] and b[1] <= u.dtype.max: u = u.src[0]
+        u.dtype.min <= u.src[0].vmin and u.src[0].vmax <= u.dtype.max: u = u.src[0]
   return u
 
 def _vec_const(ctx:Lanes, u:UOp) -> UOp|None:
@@ -636,7 +621,7 @@ def _vec_table(ctx:Lanes, buf:UOp, x:UOp) -> UOp|None:
   shift = add = 0
   while x.op is Ops.CAST: x = x.src[0]
   if x.op in (Ops.SHR, Ops.DIV, Ops.TRUNCDIV) and (c:=_cval(x.src[1])) is not None and c > 0:
-    if x.op is not Ops.SHR and (c & (c-1) or value_bounds(x.src[0])[0] < 0): return None
+    if x.op is not Ops.SHR and (c & (c-1) or x.src[0].vmin < 0): return None
     x, shift = x.src[0], c if x.op is Ops.SHR else c.bit_length() - 1
   if x.op is Ops.ADD and (c:=_cval(x.src[1])) is not None: x, add = x.src[0], c
   if shift == 0 or add % (half:=1 << (shift-1)) != 0 or buf.max_numel() > 1 << 14 or not ctx.fits(x): return None
@@ -672,7 +657,7 @@ def _vec_sum(ctx:Lanes, u:UOp) -> UOp|None:
   for t in terms:
     a, b = t.src if t.op is Ops.MUL else (t.src[0], UOp.const(1 << c, dtypes.int32)) if t.op is Ops.SHL and (c:=_cval(t.src[1])) is not None else \
            (t, UOp.const(1, dtypes.int32))
-    most += max(abs(i*j) for i in value_bounds(a) for j in value_bounds(b))
+    most += _largest(a) * _largest(b)
     if _cval(a) is not None: a, b = b, a
     n, c = 1, _cval(b)
     while c is not None and not ctx.lo <= c <= ctx.hi and c % 2 == 0: n, c = n * 2, c // 2
@@ -699,8 +684,6 @@ pm_vec = PatternMatcher([
   # the vectors are signed: uint8 values are only copied and selected
   (_is_vec(_A, _B, op=Ops.MAX, dtype=dtypes.sints), lambda ctx,u,a,b: _vec_minmax(ctx, "vmax", a, b)),
   (_is_vec(_A < _B, _A, _B, op=Ops.WHERE, dtype=dtypes.sints), lambda ctx,u,a,b: _vec_minmax(ctx, "vmin", a, b)),
-  (_is_vec(UPat((Ops.CMPEQ, Ops.CMPNE), src=(UPat.var("c", dtypes.bool), UPat.cvar("k").or_casted()), name="eq"), _A, _B, op=Ops.WHERE, dtype=_INT),
-   lambda u,eq,c,k,a,b: _vec(c.where(b, a) if bool(k.val) is (eq.op is Ops.CMPNE) else c.where(a, b))),
   (_is_vec(UPat.var("x") < UPat.var("y"), _A, _B, op=Ops.WHERE, dtype=_INT), lambda ctx,u,x,y,a,b:
    _sel(f"vsel{ctx.kind}", *[_vec(v) for v in (x, y, a.cast(u.dtype), b.cast(u.dtype))])
    if all((_cval(v) is not None or v.dtype in dtypes.ints) and ctx.fits(v) for v in (x, y)) else None),
@@ -872,9 +855,8 @@ def lane_axes(k) -> list[UOp|None]:
   if len(k.ast.src) == 1 and _STORE.match(k.ast.src[0], {}):
     axes += [r for r in _const_rngs(AxisType.WEAK, k.ast.src[0].src[1:]) if _out_step(k, r) == 1 and _rlen(r) > n // 4]
   # the innermost ones first
-  for op in (Ops.REDUCE, Ops.WHERE):
-    axes += [r for u in uops if u.op is op and u.dtype in (dtypes.int32, dtypes.int64)
-             for r in reversed(_const_rngs(AxisType.WEAK, u.ranges)) if _rlen(r) % n == 0]
+  axes += [r for u in uops if u.op is Ops.REDUCE and u.dtype in (dtypes.int32, dtypes.int64)
+           for r in reversed(_const_rngs(AxisType.WEAK, u.ranges)) if _rlen(r) % n == 0]
   return dedup([*axes, None])
 
 def split_lane(k, lane:UOp|None):
@@ -952,11 +934,7 @@ class ESP32S3Renderer(ClangRenderer):
     f"{ctx[x]} += {ctx[x]}_by) {{"),
     (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="f"),), allow_any_len=True, name="x"), lambda ctx,x,f:
      f.arg.code[0].format(*[ctx[y] for y in x.src[1:]]) if isinstance(f.arg.code, tuple) else None)]) + TCCRenderer.string_rewrite
-  pre_expand_matcher = PatternMatcher([
-    (UPat(Ops.REDUCE, arg=(Ops.ADD, 0), src=(UPat(Ops.REDUCE, arg=(Ops.ADD, 0), name="inner"),), allow_any_len=True, name="outer"),
-     lambda inner, outer: inner.replace(src=inner.src + outer.src[1:]) if inner.dtype == outer.dtype else None),
-    (UPat(Ops.SINK, name="sink"), _lower_pie),
-  ])
+  pre_expand_matcher = PatternMatcher([(UPat(Ops.SINK, name="sink"), _lower_pie)])
   extra_matcher = pm_narrow_uint + PatternMatcher([
     ((UPat.cvar("hi") < _AT_LEAST).where(UPat.cvar("hi"), _AT_LEAST).cast((*_I_OP, dtypes.uint8), name="out"), _clamped_int),
   ])

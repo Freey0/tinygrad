@@ -13,7 +13,7 @@ from tinygrad.device import Buffer
 from tinygrad.dtype import DType, _to_np_dtype, dtypes
 from tinygrad.helpers import ceildiv, partition, prod, unwrap
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_BITS, LANE_MAX, LANES, PIECE_MAX, _cval, _is_const_rng, _rlen, _strip, fits_lanes, \
-                                      index_step, lane_axes, lane_count, pm_narrow_gate, split_lane, value_bounds
+                                      index_step, lane_axes, lane_count, pm_narrow_gate, split_lane
 from tinygrad.tensor import Tensor
 from tinygrad.uop.ops import Ops, UOp, graph_rewrite
 from tinygrad.uop.render import syms
@@ -161,7 +161,7 @@ def _fitting_cuts(shr:UOp, const:ConstData, lanes:int) -> tuple[int, ...]|None:
   n, order = prod(map(_rlen, own)), np.argsort(unwrap(_reads(_strip(f), [*own, *ks]))[0].reshape(prod(map(_rlen, own)), -1)[0])
   w, b = w.reshape(n, -1)[:, order], b.reshape(n, 1)
   # a is 0 where it is padding. b is added first, so what it is alone has to fit too
-  prods = np.stack([w*0, *[w*v for v in value_bounds(a)]])
+  prods = np.stack([w*0, *[w*v for v in (a.vmin, a.vmax)]])
   neg, pos = [np.cumsum(np.concatenate([f(b, 0), x], axis=1), axis=1) for f, x in ((np.minimum, prods.min(axis=0)), (np.maximum, prods.max(axis=0)))]
   # for int16 the lanes have 40 bits, but an int32 sum wraps around before
   if lanes == 8: return () if max(-neg.min(), pos.max()) <= min((1 << 39) - 1, int(shr.dtype.max)) else None
@@ -193,7 +193,7 @@ def state_bounds(bounds:dict[Buffer, tuple[int, int]], body:UOp, args:list[UOp],
   body = body.substitute(known)
   for p, st in stores.items():
     if p.op is not Ops.PARAM or p.dtype not in _SMALL or (k:=buf(p)) is None: continue
-    (lo, hi), old = value_bounds(st.src[1].substitute(known)), bounds.get(k)
+    lo, hi, old = int((v:=st.src[1].substitute(known)).vmin), int(v.vmax), bounds.get(k)
     bounds[k] = (lo, hi) if old is None else (min(lo, old[0]), max(hi, old[1]))
   shrs = [u for u in body.toposort() if u.op is Ops.SHR and u.dtype in (dtypes.int32, dtypes.int64)]
   fits = {u: n for u in shrs if (n:=_fitting_cuts(u, const, lane_count(body))) is not None}
