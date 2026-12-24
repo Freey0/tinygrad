@@ -113,7 +113,7 @@ class MinCtx:
     key = ("qwide", shift)
     if key not in self.consts:
       mask = sum(((1 << LOW_BITS) - 1) << (LANE_BITS * i) for i in range(8))
-      words = [*[mask >> (32 * i) & 0xffffffff for i in range(4)], *[(1 << (LOW_BITS - min(shift, LOW_BITS))) * 0x01010101] * 4]
+      words = [*[mask >> (32 * i) & 0xffffffff for i in range(4)], *[min(1 << (LOW_BITS - min(shift, LOW_BITS)), 64) * 0x01010101] * 4]
       buf = UOp.alloc((8,), dtypes.uint32, next(self.slot), AddrSpace.REG)
       init = UOp.group(*[buf.index(UOp.const(i, dtypes.weakint)).store(UOp.const(w, dtypes.uint32)) for i, w in enumerate(words)])
       self.consts[key] = (buf, init)
@@ -188,7 +188,7 @@ def _emit_dot_reduce(ctx:MinCtx, u:UOp) -> UOp|None:
     qacc = qdep.ins(PIEOps.QZERO, dtype=dtypes.void) if bias == 0 else ctx.packed_bias(bias).ins(PIEOps.QINIT, qdep, dtype=dtypes.void)
   total, one, add = prod(_rlen(k) for k in ks), max(1, _largest(f0) * _largest(f1)), abs(bias)
   if ctx.dt == dtypes.int8 and total * one + add > LANE_MAX:
-    if not 6 <= shift <= 18: return None
+    if not 4 <= shift <= 18: return None
     chunk_len = (LANE_MAX - max(add, LANE_MAX - PIECE_MAX)) // one
     if chunk_len <= 0: return None
     ks_sorted = sorted(ks, key=_rlen)
@@ -360,9 +360,16 @@ def _qjoin_asm(u:UOp, a:dict[int, str]) -> str:
   qd, w0, w1 = _q(u), _q(u.src[6]), _q(u.src[7])
   shift, cuts = unwrap(_cval(u.src[4])), unwrap(_cval(u.src[5]))
   low = min(shift, LOW_BITS)
-  lines = [f"ee.srcmb.s8.qacc {w0}, %1, 0", f"ee.vld.128.ip {w1}, %2, 0", f"ee.vld.128.ip {w0}, %0, 16",
-           *(["loopgtz %3, 1f", f"ee.vmulas.s8.qacc.ld.ip {w0}, %0, 16, {w0}, {w1}", "1:"] if cuts > 1 else []),
-           f"ee.vmulas.s8.qacc {w0}, {w1}", f"ee.srcmb.s8.qacc {qd}, %4, 0"]
+  reps = 1 << max(0, LOW_BITS - low - 6)
+  lines = [f"ee.srcmb.s8.qacc {w0}, %1, 0", f"ee.vld.128.ip {w1}, %2, 0", f"ee.vld.128.ip {w0}, %0, 16"]
+  if reps == 1:
+    lines += [*(["loopgtz %3, 1f", f"ee.vmulas.s8.qacc.ld.ip {w0}, %0, 16, {w0}, {w1}", "1:"] if cuts > 1 else []),
+              f"ee.vmulas.s8.qacc {w0}, {w1}"]
+  else:
+    body = [f"ee.vmulas.s8.qacc {w0}, {w1}"] * reps
+    if cuts > 1: lines += ["loopgtz %3, 1f", *body, f"ee.vld.128.ip {w0}, %0, 16", "1:"]
+    lines += body
+  lines.append(f"ee.srcmb.s8.qacc {qd}, %4, 0")
   return (f'{{{{ const void *_h = {a[1]}; __asm__ volatile("{"\\n".join(lines)}" : "+r"(_h) '
           f': "r"({low}), "r"({a[2]}), "r"({cuts - 1}), "r"({shift - low}) : "memory"); }}}}')
 
