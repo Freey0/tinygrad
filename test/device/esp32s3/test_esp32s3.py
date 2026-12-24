@@ -102,7 +102,8 @@ def check_wmma_operands():
 # what DEV says about the ESP32S3, all of it: also the number of cores. The tests set another DEV
 TARGET = DEV.target("ESP32S3")
 IS_MOCK, CORES = TARGET.interface == "MOCK", 1 if TARGET.arch.endswith(",1c") else 2
-needs_target = unittest.skipUnless(TARGET.interface, "requires DEV=MOCK+ESP32S3 (QEMU) or DEV=SERIAL+ESP32S3:::port=/dev/.. (a board)")
+HAS_TARGET = bool(TARGET.interface or TARGET.props)  # DEV=ESP32S3:::port=.. is a board too, the runtime finds the interface
+needs_target = unittest.skipUnless(HAS_TARGET, "requires DEV=MOCK+ESP32S3 (QEMU) or DEV=SERIAL+ESP32S3:::port=/dev/.. (a board)")
 
 def kernel_body(src:str) -> str:
   return "\n".join(k.split("\nvoid ", 1)[1] for k in src.split('__attribute__((section(".text.entry")') if "\nvoid " in k)
@@ -857,7 +858,7 @@ class TestESP32S3(unittest.TestCase):
                                    "-Wno-unused-variable", "-I", td, str(info["source"]), "-o", str(pathlib.Path(td) / f"{name}_idf.o")],
                                   capture_output=True)
               self.assertEqual(ps.returncode, 0, ps.stderr.decode())
-          if TARGET.interface and (xt:=_xtensa_gcc()) is not None:
+          if HAS_TARGET and (xt:=_xtensa_gcc()) is not None:
             # the whole export as one program of the runtime, on QEMU or the board
             from test.mockgpu.esp32s3.qemu import qemu_code
             if IS_MOCK: src_txt = qemu_code(src_txt)
@@ -925,7 +926,7 @@ class TestESP32S3(unittest.TestCase):
       t1, d1, t2, d2 = s1[".text"], s1[".data"], s2[".text"], s2[".data"]
       self.assertEqual((len(t1), entry1 - 0x40380000, len(d1)), (len(t2), entry2 - 0x40381230, len(d2)))
       self.assertTrue(len(t1) > 0 and len(d1) >= 48 and t1 != t2)
-      if TARGET.interface:
+      if HAS_TARGET:
         with open_esp32s3(TARGET):
           dev = Device["ESP32S3"]
           rpc = dev.iface
@@ -1030,14 +1031,16 @@ class TestESP32S3(unittest.TestCase):
   @needs_target
   def test_board_code_memory(self):
     # more programs than the board's 64 KB of code memory holds: the ones that ran the longest ago make room, and run again afterwards. The same in
-    # flash, where each has a block of 64 KB
+    # flash, where each has a block of 64 KB. The data of a program in flash is in PSRAM if the buffers are
     for flash in (0, 1):
-      with open_esp32s3(replace(TARGET, props=f"{TARGET.props},flash={flash}")):
+      with open_esp32s3(replace(TARGET, props=f"{TARGET.props},flash={flash},sram_max=0")):
         xs = [Tensor(np.arange(n, dtype=np.float32)).realize() for n in range(20, 44)]
         for _ in range(2):
           for x in xs: np.testing.assert_allclose(x.sin().numpy(), np.sin(np.arange(x.shape[0])), atol=1e-5)
         loaded = (dev:=Device["ESP32S3"]).loaded.values()
-        self.assertTrue(all(x[0] is (dev.flash if flash else dev.sram) for x in loaded))
+        for code, _, (data,) in loaded:
+          self.assertIs(code, dev.flash if flash else dev.sram)
+          self.assertEqual(data < 0x3F000000, flash == 1)
         if not flash or IS_MOCK: self.assertLess(len(loaded), len(xs))  # a board can have more flash
 
 if __name__ == "__main__":

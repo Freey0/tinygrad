@@ -505,6 +505,8 @@ jobs:
       run: DEV=NULL:ESP32S3 python -m pytest -n=auto test/device/esp32s3 --durations=20
     - name: Run tests on the Xtensa code in qemu
       run: DEV=MOCK+ESP32S3 python -m pytest -n=auto test/test_tiny.py test/runtime/test_ops.py test/device/esp32s3 --durations=20
+    - name: Run device tests in qemu on one core, with code in flash and buffers in PSRAM
+      run: DEV="MOCK+ESP32S3::xtensa-lx7-pie,1c:flash=1,sram_max=0" python -m pytest -n=auto test/device/esp32s3 --durations=20
 
   testlinux:
     strategy:
