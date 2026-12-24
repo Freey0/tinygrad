@@ -75,6 +75,7 @@ pm_canon = PatternMatcher([
 class MinCtx:
   def __init__(self, lane:UOp, dt:DType, axis:Iterator[int], slot:Iterator[int]):
     self.lane, self.dt, self.axis, self.slot = lane, dt, axis, slot
+    self.lanes = LANES // dt.itemsize
     self.lo, self.hi = dt.min, dt.max
     self.zero = {lane: lane.const_like(0)}
     self.consts: dict[tuple[int, ...], UOp] = {}
@@ -84,8 +85,8 @@ class MinCtx:
   def const_vec(self, val:int) -> UOp:
     key = (val,)
     if key not in self.consts:
-      buf = UOp.alloc((LANES,), self.dt, next(self.slot), AddrSpace.REG)
-      li = UOp.range(LANES, next(self.axis))
+      buf = UOp.alloc((self.lanes,), self.dt, next(self.slot), AddrSpace.REG)
+      li = UOp.range(self.lanes, next(self.axis))
       init = buf.index(li).store(UOp.const(val, self.dt)).end(li)
       self.consts[key] = (buf, init)
     buf, init = self.consts[key]
@@ -143,6 +144,7 @@ def _emit_dot_reduce(ctx:MinCtx, u:UOp) -> UOp|None:
   """Canonical UPCAST(16) dot product: REDUCE(ADD, MUL(w, a), *ks) >> shift (+ bias).
   Assumes output-channel axis is UPCAST(16), so weight is unit-stride along lane and
   activation is scalar-broadcast across lane."""
+  if ctx.dt != dtypes.int8: return None
   if (dkey:=("dot", u)) in ctx.consts: return ctx.consts[dkey]
   acc, shift = (u.src[0], _cval(u.src[1])) if u.op is Ops.SHR else (u, 0)
   if shift is None or not 0 <= shift < LANE_BITS: return None
@@ -240,6 +242,7 @@ def _emit_dot_reduce(ctx:MinCtx, u:UOp) -> UOp|None:
 
 def _emit_prelu(ctx:MinCtx, x:UOp, neg:UOp, pos:UOp) -> UOp|None:
   """x < 0 ? (x*a + half) >> shift : x, purely composed from orthogonal PIEOps."""
+  if ctx.dt != dtypes.int8: return None
   x, neg, pos = _strip(x), _strip(neg), _strip(pos)
   if pos is not x or not ctx.fits(x) or neg.op is not Ops.SHR: return None
   if (shift:=_cval(neg.src[1])) is None or not 0 < shift < LANE_BITS: return None
@@ -269,7 +272,7 @@ def _emit_max_reduce(ctx:MinCtx, r:UOp) -> UOp|None:
   valid = x.src[1].get_valid()
   if valid is not UOp.const(True): return None
   sub = dict(zip(ks, (UOp.range(_rlen(k), next(ctx.axis)) for k in ks)))
-  acc_buf = UOp.alloc((LANES,), ctx.dt, next(ctx.slot), AddrSpace.REG)
+  acc_buf = UOp.alloc((ctx.lanes,), ctx.dt, next(ctx.slot), AddrSpace.REG)
   acc_ptr = acc_buf.index(UOp.const(0, dtypes.weakint))
   xdep = x.src[1].get_idx().substitute(ctx.zero).substitute({k: k.const_like(0) for k in ks})
   init = acc_ptr.ins(PIEOps.VST, ctx.const_vec(ctx.lo), xdep, dtype=dtypes.void)
@@ -419,11 +422,12 @@ pm_post_regalloc = PatternMatcher([(UPat(Ops.CALL, name="x"), _emit_pie)])
 def _optimize_min(k):
   k = k.copy()
   st = next((u for u in k.ast.toposort() if u.op is Ops.STORE), None)
-  if st is not None:
+  if st is not None and st.src[0].dtype in _I_OP:
+    lanes = LANES // st.src[0].dtype.itemsize
     out_idx = st.src[0].src[1].get_idx()
     for r in k.rngs:
-      if r.op is Ops.RANGE and r.src[0].op is Ops.CONST and _rlen(r) % LANES == 0 and _index_step(out_idx, r) == 1:
-        k.apply_opt(Opt(OptOps.SPLIT, k.rngs.index(r), (LANES, AxisType.UPCAST)))
+      if r.op is Ops.RANGE and r.src[0].op is Ops.CONST and _rlen(r) % lanes == 0 and _index_step(out_idx, r) == 1:
+        k.apply_opt(Opt(OptOps.SPLIT, k.rngs.index(r), (lanes, AxisType.UPCAST)))
         return k
   return hand_coded_optimizations(k)
 
@@ -437,7 +441,7 @@ def _emit_accx_dot(ctx:dict, end:UOp, o:UOp, x_raw:UOp, lane:UOp) -> UOp|None:
   mul, ks = _strip(r.src[0]), list(r.src[1:])
   if mul.op is not Ops.MUL or not all(map(_is_const_rng, ks)): return None
   f0, f1 = (_strip(s) for s in mul.src)
-  if f0.op is not Ops.INDEX or f1.op is not Ops.INDEX or f0.dtype != f1.dtype or f0.dtype not in _I_OP: return None
+  if f0.op is not Ops.INDEX or f1.op is not Ops.INDEX or f0.dtype != f1.dtype or f0.dtype != dtypes.int8: return None
   k_in = next((k for k in ks if _rlen(k) % LANES == 0 and _index_step(f0.src[1].get_idx(), k) == 1 and _index_step(f1.src[1].get_idx(), k) == 1), None)
   if k_in is None: return None
   dt = f0.dtype
@@ -463,7 +467,8 @@ def _emit_accx_dot(ctx:dict, end:UOp, o:UOp, x_raw:UOp, lane:UOp) -> UOp|None:
   return no.store(nx).end(*rem)
 
 def _lower_store(ctx:dict, end:UOp, o:UOp, x:UOp) -> UOp|None:
-  ups = [r for r in end.src[1:] if r.op is Ops.RANGE and r.arg[0] == AxisType.UPCAST and r.src[0].op is Ops.CONST and _rlen(r) == LANES]
+  lanes = LANES // o.dtype.itemsize
+  ups = [r for r in end.src[1:] if r.op is Ops.RANGE and r.arg[0] == AxisType.UPCAST and r.src[0].op is Ops.CONST and _rlen(r) == lanes]
   if len(ups) != 1: return None
   lane = ups[0]
   idx = graph_rewrite(o.src[1].get_idx(), sym, name="idx")
@@ -472,7 +477,7 @@ def _lower_store(ctx:dict, end:UOp, o:UOp, x:UOp) -> UOp|None:
   x_c = graph_rewrite(graph_rewrite(graph_rewrite(x, pm_canon, name="canon"), sym, name="fold_canon"), pm_clamp, ctx=mctx, name="clamp")
   if (vx:=pm_emit.rewrite(x_c, mctx)) is None: vx = graph_rewrite(x_c, pm_emit, ctx=mctx, bottom_up=True, name="emit")
   if not (vx.op is Ops.CALL and vx.body.op is Ops.NATIVE and isinstance(vx.body.arg.code, PIEOps)):
-    return _emit_accx_dot(ctx, end, o, x, lane)
+    return _emit_accx_dot(ctx, end, o, x, lane) if o.dtype == dtypes.int8 else None
   out_ptr = _at(o.src[0], idx.substitute(mctx.zero))
   st = out_ptr.ins(PIEOps.VST, vx, dtype=dtypes.void)
   rem = [r for r in end.src[1:] if r is not lane]
