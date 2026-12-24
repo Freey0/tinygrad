@@ -6,7 +6,7 @@ from tinygrad import Context, Device, Tensor, TinyJit, Variable, dtypes
 from tinygrad.codegen import to_program
 from tinygrad.device import Buffer
 from tinygrad.engine.realize import runtime_cache
-from tinygrad.helpers import DEV, getenv, round_up
+from tinygrad.helpers import DEV, Target, getenv, round_up
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.ops_esp32s3 import (CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE,
                                           RPC_VERSION, SRAM_TO_CODE, RPCIface, SERIALIface, _xtensa_gcc, rpc_pack, rpc_read)
@@ -49,7 +49,7 @@ class MockBoard:
     return b""
 
 @contextmanager
-def open_esp32s3(dev:str):
+def open_esp32s3(dev:str|Target):
   # the simulator and the board are the same device to tinygrad, that opens it once
   def close():
     if "ESP32S3" in Device._opened_devices: Device._opened_devices.pop("ESP32S3").finalize()
@@ -95,9 +95,10 @@ def check_wmma_operands():
     ref = [[(xp[None, i:i+3, j:j+3]*w).sum((1, 2, 3)) for j in range(6)] for i in range(6)]
     np.testing.assert_array_equal(conv(Tensor(x).int(), Tensor(w).permute(0, 3, 1, 2), pad).numpy()[0], ref)
 
-def _is_mock() -> bool: return DEV.target("ESP32S3").interface == "MOCK"
-def _has_target() -> bool: return _is_mock() or bool(os.environ.get("ESP32S3_PORT") or os.environ.get("ESP32S3_ADDR"))
-def _target_dev() -> str: return "MOCK+ESP32S3" if _is_mock() else "SERIAL+ESP32S3"
+# what DEV says about the ESP32S3, all of it: also the number of cores. The tests set another DEV
+TARGET = DEV.target("ESP32S3")
+IS_MOCK, CORES = TARGET.interface == "MOCK", 1 if "1c" in TARGET.arch.split(",") else 2
+needs_target = unittest.skipUnless(TARGET.interface, "requires DEV=MOCK+ESP32S3 (QEMU) or DEV=SERIAL+ESP32S3 (a board)")
 
 def kernel_body(src:str) -> str:
   return "\n".join(k.split("\nvoid ", 1)[1] for k in src.split('__attribute__((section(".text.entry")') if "\nvoid " in k)
@@ -140,7 +141,6 @@ class TestESP32S3(unittest.TestCase):
                         arg=KernelInfo(name="mo"))
       self.assertNotIn("__gidx0", to_program(mo_ast, ren).src[2].arg)
     # BEAM cache suffix isolates MOCK vs hardware and 1c vs 2c
-    from tinygrad.helpers import Target
     self.assertEqual(ESP32S3Renderer(Target("ESP32S3", "ESP32S3", "xtensa-lx7-pie")).suffix, "2c")
     self.assertEqual(ESP32S3Renderer(Target("ESP32S3", "ESP32S3", "xtensa-lx7-pie,1c")).suffix, "1c")
     self.assertEqual(ESP32S3Renderer(Target("ESP32S3", "ESP32S3", "xtensa-lx7-pie", interface="MOCK")).suffix, "MOCK_2c")
@@ -211,9 +211,9 @@ class TestESP32S3(unittest.TestCase):
                              input=re.sub("__tiny_entry", lambda _: f"entry{next(n)}", src).encode(), capture_output=True)
           self.assertEqual(p.returncode, 0, f"{cc} failed:\n{p.stderr.decode()}")
 
-  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  @needs_target
   def test_wmma_operands(self):
-    with open_esp32s3(_target_dev()): check_wmma_operands()
+    with open_esp32s3(TARGET): check_wmma_operands()
 
   def test_helpers_do_not_move_the_stack_pointer(self):
     """the compiler can give any pointer that is only an input in the stack pointer. If the helper moves it, an interrupt overwrites the stack"""
@@ -258,30 +258,30 @@ class TestESP32S3(unittest.TestCase):
     self.assertIn("__gidx0", cores[0])
     self.assertIn(cores[0], cores[1:])
 
-  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  @needs_target
   def test_same_float_sum_every_time(self):
     """a loop can go backwards every second time, but float sums have other last bits then. The lengths are loops of up to 4096 steps"""
     rng = np.random.default_rng(0)
-    with open_esp32s3(_target_dev()):
+    with open_esp32s3(TARGET):
       x, y, z = [Tensor(rng.normal(size=s).astype(np.float32)).realize() for s in ((16384,), (128, 128), (2, 12288))]
       for f in (lambda: x.sum(), lambda: y.sum(), lambda: (z[0]*z[1]).sum()):
         jit = TinyJit(lambda f=f: f().realize())
         self.assertEqual(len({jit().item() for _ in range(5)}), 1)
 
-  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  @needs_target
   def test_beam(self):
     a, w = np.random.default_rng(0).integers(-20, 20, (2, 32, 32), dtype=np.int8)
-    with open_esp32s3(_target_dev()), Context(BEAM=1, IGNORE_BEAM_CACHE=1):
+    with open_esp32s3(TARGET), Context(BEAM=1, IGNORE_BEAM_CACHE=1):
       out = (Tensor(a).matmul(Tensor(w), dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8).numpy()
     np.testing.assert_array_equal(out, np.clip((a.astype(int) @ w) >> 6, -128, 127))
 
-  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  @needs_target
   def test_vector_values(self):
     """the values that a vector can not have: uint8 between int16 values, and factors that are not int8"""
     rng = np.random.default_rng(0)
     x, a, b = rng.integers(-128, 128, (4, 16), dtype=np.int8), *rng.integers(-3000, 3000, (2, 4, 16), dtype=np.int16)
     table = rng.integers(-30000, 30000, (256,), dtype=np.int16)
-    with open_esp32s3(_target_dev()):
+    with open_esp32s3(TARGET):
       xt, at, bt, tt = [Tensor(v).realize() for v in (x, a, b, table)]
       np.testing.assert_array_equal((xt.bitcast(dtypes.uint8) < 100).where(at, bt).numpy(), np.where(x.view(np.uint8) < 100, a, b))
       np.testing.assert_array_equal(tt[xt.bitcast(dtypes.uint8)].numpy(), table[x.view(np.uint8)])
@@ -309,13 +309,13 @@ class TestESP32S3(unittest.TestCase):
         out = (Tensor(m).matmul(Tensor(w), dtype=dtypes.int32) >> 3).clip(lo, hi).sum(0)
         np.testing.assert_array_equal(out.numpy(), np.clip((m.astype(int) @ w) >> 3, lo, hi).sum(0), err_msg=f"clamp {lo} {hi}")
 
-  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  @needs_target
   def test_lanes_of_a_factor(self):
     """every lane has its own values of both factors, but only those of the weights are consecutive in memory"""
     rng = np.random.default_rng(0)
     for dt, shift in ((np.int8, 7), (np.int16, 14)):
       w, by_lane, half = [rng.integers(np.iinfo(dt).min, np.iinfo(dt).max, s, dtype=dt) for s in ((8, 16), (16, 8), (2, 8, 8))]
-      with open_esp32s3(_target_dev()):
+      with open_esp32s3(TARGET):
         wt, xt, (p, q) = Tensor(w).realize(), Tensor(by_lane).realize(), [Tensor(x).realize() for x in half]
         for name, a, want in (("far apart", xt.T, by_lane.T), ("two buffers", p.cat(q, dim=1), np.concatenate(half, 1)),
                               ("padding", p.pad(((0, 0), (0, 8))), np.pad(half[0], ((0, 0), (0, 8)))),
@@ -325,7 +325,7 @@ class TestESP32S3(unittest.TestCase):
             want = (((want.astype(int) * w).sum(0).astype(np.int32) + (1 << shift-1)) >> shift).clip(np.iinfo(dt).min, np.iinfo(dt).max)
             np.testing.assert_array_equal(out.numpy(), want)
 
-  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  @needs_target
   def test_prelu(self):
     """every value with every factor. The half that is added for a shift of 9 is no int8 factor: that PReLU is still selected"""
     def prelu(x:Tensor, a:Tensor, shift:int, times:int) -> Tensor:
@@ -336,7 +336,7 @@ class TestESP32S3(unittest.TestCase):
       with self.subTest(shift=shift, times=times):
         with Context(DEV="NULL:ESP32S3"): self.assertIn(f" __esp32s3_{helper}((", self._render(prelu(E(64), E(64), shift, times)))
         want = np.where(x < 0, (x.astype(int) * a + (1 << shift-1)) >> shift, x.astype(int) * times).clip(-128, 127)
-        with open_esp32s3(_target_dev()): np.testing.assert_array_equal(prelu(Tensor(x), Tensor(a), shift, times).numpy(), want)
+        with open_esp32s3(TARGET): np.testing.assert_array_equal(prelu(Tensor(x), Tensor(a), shift, times).numpy(), want)
 
   def test_load_that_is_never_valid(self):
     # cut and joined twice at the same place: in the first part of the second concat is a load of the second part of the first one
@@ -354,7 +354,7 @@ class TestESP32S3(unittest.TestCase):
       for body in (ast, ast.substitute({i: i.replace(arg=j.arg), j: j.replace(arg=i.arg)})):
         self.assertIn("void E_64_", to_program(body, Device["NULL"].renderer).src[2].arg)
 
-  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  @needs_target
   def test_loop_goes_backwards(self):
     """the weights have 3 parts of 12 KB, and every part reads the input again: for 50 pixels that is more than the cache keeps, so the pixels go
     back and forth. For 2 pixels only the loop over the parts can use what is still in the cache. 800 pixels go in blocks that stay there, with the
@@ -368,9 +368,9 @@ class TestESP32S3(unittest.TestCase):
       with Context(DEV="NULL:ESP32S3"): src = self._render(conv(E(*x.shape), E(*w.shape)))
       self.assertEqual(re.findall(r"< (\d+); \w+ \+= \w+_by\)", src), list(map(str, turns)))
       want = ((np.einsum("pi,bio->pbo", x.astype(np.int32), w.astype(np.int32)) + 256) >> 9).clip(-128, 127)
-      with open_esp32s3(_target_dev()): np.testing.assert_array_equal(conv(Tensor(x), Tensor(w)).numpy(), want)
+      with open_esp32s3(TARGET): np.testing.assert_array_equal(conv(Tensor(x), Tensor(w)).numpy(), want)
 
-  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  @needs_target
   def test_cores_share_an_odd_loop(self):
     # one core does 23 rows and the other one 22: no step has a condition, that would be slow
     a, b = [np.random.default_rng(i).integers(-2000, 2000, (n, 256), dtype=np.int16) for i, n in enumerate((45, 16))]
@@ -380,7 +380,7 @@ class TestESP32S3(unittest.TestCase):
     self.assertIn("__esp32s3_qdot16_", kernel_body(src))
     self.assertNotIn("if (", kernel_body(src))
     want = ((a.astype(np.int64) @ b.T.astype(np.int64) + 16384) >> 15).clip(-32768, 32767)
-    with open_esp32s3(_target_dev()): np.testing.assert_array_equal(mul(Tensor(a), Tensor(b)).numpy(), want)
+    with open_esp32s3(TARGET): np.testing.assert_array_equal(mul(Tensor(a), Tensor(b)).numpy(), want)
     # the cores can not become the lanes of a vector then
     from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
     from tinygrad.codegen.opt.postrange import AxisType, Scheduler
@@ -388,7 +388,7 @@ class TestESP32S3(unittest.TestCase):
     k.apply_opt(Opt(OptOps.SPLIT, 0, (2, AxisType.GLOBAL, True)))
     with self.assertRaises(KernelOptError): k.apply_opt(Opt(OptOps.SPLIT, k.axis_types.index(AxisType.GLOBAL), (0, AxisType.UPCAST)))
 
-  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  @needs_target
   def test_conv_without_prune(self):
     # the weights are not laid out again: the window is stored in their order, once for all output channels
     rng = np.random.default_rng(3)
@@ -398,17 +398,17 @@ class TestESP32S3(unittest.TestCase):
     # the rows of an input with the channels first are consecutive too, but the 3 steps of the kernel are no vector
     for conv, xl in ((nhwc, xn), (nchw, xn.transpose(0, 3, 1, 2).copy())):
       with Context(DEV="CPU"): ref = conv(Tensor(xl), Tensor(wn)).numpy()
-      with open_esp32s3(_target_dev()):
+      with open_esp32s3(TARGET):
         x, w = Tensor(xl).realize(), Tensor(wn).realize()
         np.testing.assert_array_equal(conv(x, w).numpy(), ref)
         src = to_program(conv(x, w).schedule_linear().src[-1].body, Device[Device.DEFAULT].renderer).src[2].arg
       # the loop over the output channels, that are shared by two cores, starts after the window is stored
       self.assertRegex(kernel_body(src), r"(?s)\*\(buf0\+[^;]*;[ \n}]*for \(int (\w+) = 0; \1 < [12]0; \1\+\+\) \{[^}]*__esp32s3_qdot_3\(\(buf0")
 
-  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  @needs_target
   def test_ops_pie_dtypes_trunc_var_and_sram(self):
     rng = np.random.default_rng(7)
-    with open_esp32s3(_target_dev()):
+    with open_esp32s3(TARGET):
       # MLP + SiLU + Softmax
       x_np, w1_np, b1_np, w2_np = [rng.standard_normal(s).astype(np.float32) * 0.2 for s in ((2, 16), (16, 24), (24,), (24, 8))]
       out = ((Tensor(x_np) @ Tensor(w1_np) + Tensor(b1_np)).silu() @ Tensor(w2_np)).softmax(axis=-1).numpy()
@@ -597,7 +597,7 @@ class TestESP32S3(unittest.TestCase):
     self.assertRegex(src, r"__esp32s3_qdot_2\(\(.*\) \? \(data1_\w+\+.* : \(buf\d+\+0\)\)")
     self.assertNotIn("?*(data1", src)
 
-  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  @needs_target
   def test_direct_run_is_the_export(self):
     # TinyJit(prune=True) knows the weights as the export does: it runs the same kernels. A state is not a weight, and an input neither
     from extra.esp32s3.export_esp32s3 import export_esp32s3
@@ -615,8 +615,8 @@ class TestESP32S3(unittest.TestCase):
     def kernels(src:str) -> set[str]: return set(re.findall(r"void [rE]_\w+(\(.*?^\})", src, re.M | re.S))
     xs = rng.integers(-128, 128, (3, 1, 6, 5, 16), dtype=np.int8)
     with Context(DEV="CPU"):
-      want, exported = [model()(Tensor(x)).numpy() for x in xs], kernels(export_esp32s3(model(), Tensor(xs[0]))[1])
-    with open_esp32s3(_target_dev()):
+      want, exported = [model()(Tensor(x)).numpy() for x in xs], kernels(export_esp32s3(model(), Tensor(xs[0]), cores=CORES)[1])
+    with open_esp32s3(TARGET):
       f = TinyJit(model(), prune=True)
       for x, y in zip(xs, want): np.testing.assert_array_equal(f(Tensor(x).realize()).numpy(), y)
       direct = "\n".join(c.body.src[2].arg for c in f.captured._linear.src)
@@ -635,7 +635,6 @@ class TestESP32S3(unittest.TestCase):
   def test_aot_export_compile_and_run(self):
     from extra.esp32s3.export_esp32s3 import esp32s3_program, export_esp32s3_component
     rng = np.random.default_rng(123)
-    is_mock, has_target, target_dev = _is_mock(), _has_target(), _target_dev()  # not in the Context: it has another DEV
     with Context(DEV="CPU"):
       # 1) Multi-layer float32 MLP (Flash weights + arena reuse + same-shape ReLU/linear kernel-name collision)
       ws = [Tensor(rng.standard_normal(s).astype(np.float32) * 0.25).realize() for s in ((16, 16), (16,), (16, 16), (16,), (16, 16))]
@@ -851,11 +850,11 @@ class TestESP32S3(unittest.TestCase):
                                    "-Wno-unused-variable", "-I", td, str(info["source"]), "-o", str(pathlib.Path(td) / f"{name}_idf.o")],
                                   capture_output=True)
               self.assertEqual(ps.returncode, 0, ps.stderr.decode())
-          if has_target and (xt:=_xtensa_gcc()) is not None:
+          if TARGET.interface and (xt:=_xtensa_gcc()) is not None:
             # the whole export as one program of the runtime, on QEMU or the board
             from test.mockgpu.esp32s3.qemu import qemu_code
-            if is_mock: src_txt = qemu_code(src_txt)
-            with open_esp32s3(target_dev):
+            if IS_MOCK: src_txt = qemu_code(src_txt)
+            with open_esp32s3(TARGET):
               xin, yout = [Buffer("ESP32S3", dt.itemsize * shape[0]).allocate() for _, _, dt, shape in info["signature"]]
               xin.copy_from(Buffer("NPY", x_test.nbytes, opaque=memoryview(bytearray(x_test.tobytes()))))
               for weights in ("psram", "flash"):  # with the weights in flash, the code is there too
@@ -864,7 +863,7 @@ class TestESP32S3(unittest.TestCase):
                 prg(xin._buf, yout._buf)
                 y_out = np.frombuffer(yout.as_memoryview(), dtype=out_dt).reshape(y_ref.shape)
                 np.testing.assert_allclose(y_out, y_ref, rtol=1e-4, atol=1e-4)
-              if x_test.dtype == np.int8 and is_mock:
+              if x_test.dtype == np.int8 and IS_MOCK:
                 # Unaligned int8 pointer must trap inside real Xtensa QEMU (exit code 81/82)
                 with self.assertRaisesRegex(RuntimeError, "QEMU ended with code"): prg(xin._buf + 4, yout._buf)
 
@@ -919,8 +918,8 @@ class TestESP32S3(unittest.TestCase):
       t1, d1, t2, d2 = s1[".text"], s1[".data"], s2[".text"], s2[".data"]
       self.assertEqual((len(t1), entry1 - 0x40380000, len(d1)), (len(t2), entry2 - 0x40381230, len(d2)))
       self.assertTrue(len(t1) > 0 and len(d1) >= 48 and t1 != t2)
-      if _has_target():
-        with open_esp32s3(_target_dev()):
+      if TARGET.interface:
+        with open_esp32s3(TARGET):
           dev = Device["ESP32S3"]
           rpc = dev.iface
           for prg in list(dev.loaded): dev.unload(prg)
@@ -981,11 +980,11 @@ class TestESP32S3(unittest.TestCase):
       self.assertEqual([x["field"] for x in log], ["board_wait", "board_wait", "board", "board_wait", "board"])
       self.assertGreater(log[2]["value"], 0.5)  # the first one had it while the others waited
 
-  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  @needs_target
   def test_board_pie_asm_smoke(self):
     # Exercises the real Xtensa inline assembly primitives on hardware or QEMU (qdot, trunc.s)
     rng = np.random.default_rng(42)
-    with open_esp32s3(_target_dev()):
+    with open_esp32s3(TARGET):
       check_wmma_operands()
       assert_mm(Tensor(rng.integers(-64, 64, (1024,), dtype=np.int8)), Tensor(rng.integers(-64, 64, (1024,), dtype=np.int8)))
       assert_mm(Tensor(rng.integers(-128, 128, (4, 256), dtype=np.int8)), Tensor(rng.integers(-128, 128, (32, 256), dtype=np.int8)).T)
@@ -1009,12 +1008,12 @@ class TestESP32S3(unittest.TestCase):
       np.testing.assert_array_equal(Tensor(rq16).round().clip(-32768, 32767).cast(dtypes.int16).numpy(),
                                     np.clip(np.round(rq16), -32768, 32767).astype(np.int16))
 
-  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  @needs_target
   def test_board_code_memory(self):
     # more programs than the board's 64 KB of code memory holds: the ones that ran the longest ago make room, and run again afterwards. The same in
     # flash, where each has a block of 64 KB
     for flash in ("0", "1"):
-      with patch.dict(os.environ, ESP32S3_FLASH=flash), open_esp32s3(_target_dev()):
+      with patch.dict(os.environ, ESP32S3_FLASH=flash), open_esp32s3(TARGET):
         getenv.cache_clear()
         self.addCleanup(getenv.cache_clear)
         xs = [Tensor(np.arange(n, dtype=np.float32)).realize() for n in range(20, 44)]
@@ -1022,7 +1021,7 @@ class TestESP32S3(unittest.TestCase):
           for x in xs: np.testing.assert_allclose(x.sin().numpy(), np.sin(np.arange(x.shape[0])), atol=1e-5)
         loaded = (dev:=Device["ESP32S3"]).loaded.values()
         self.assertTrue(all(x[0] is (dev.flash if flash == "1" else dev.sram) for x in loaded))
-        if flash == "0" or _target_dev().startswith("MOCK"): self.assertLess(len(loaded), len(xs))  # a board can have more flash
+        if flash == "0" or IS_MOCK: self.assertLess(len(loaded), len(xs))  # a board can have more flash
 
 if __name__ == "__main__":
   unittest.main()
