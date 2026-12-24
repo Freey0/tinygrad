@@ -926,8 +926,10 @@ class ESP32S3Renderer(ClangRenderer):
 
   def __init__(self, target:Target):
     from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler
+    if (cores:={"": 2, "xtensa-lx7-pie": 2, "xtensa-lx7-pie,1c": 1}.get(target.arch)) is None:
+      raise RuntimeError(f"ESP32S3Renderer only supports xtensa-lx7-pie, or xtensa-lx7-pie,1c for one core, got {target.arch}")
     self.target = target
-    self.global_max = (1 if "1c" in target.arch.split(",") else 2, 0, 0)
+    self.global_max = (cores, 0, 0)
     self.suffix = f"{'MOCK_' if target.interface == 'MOCK' else ''}{self.global_max[0]}c"
     if target.get("aot", 0): self.kernel_typedef = "static __attribute__((noinline)) void"
     self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler()

@@ -101,7 +101,7 @@ def check_wmma_operands():
 
 # what DEV says about the ESP32S3, all of it: also the number of cores. The tests set another DEV
 TARGET = DEV.target("ESP32S3")
-IS_MOCK, CORES = TARGET.interface == "MOCK", 1 if "1c" in TARGET.arch.split(",") else 2
+IS_MOCK, CORES = TARGET.interface == "MOCK", 1 if TARGET.arch.endswith(",1c") else 2
 needs_target = unittest.skipUnless(TARGET.interface, "requires DEV=MOCK+ESP32S3 (QEMU) or DEV=SERIAL+ESP32S3:::port=/dev/.. (a board)")
 
 def kernel_body(src:str) -> str:
@@ -148,6 +148,9 @@ class TestESP32S3(unittest.TestCase):
     self.assertEqual(ESP32S3Renderer(Target("ESP32S3", "ESP32S3", "xtensa-lx7-pie")).suffix, "2c")
     self.assertEqual(ESP32S3Renderer(Target("ESP32S3", "ESP32S3", "xtensa-lx7-pie,1c")).suffix, "1c")
     self.assertEqual(ESP32S3Renderer(Target("ESP32S3", "ESP32S3", "xtensa-lx7-pie", interface="MOCK")).suffix, "MOCK_2c")
+    # a typo does not mean two cores
+    for arch in ("1c", "xtensa-lx7-pie,1C", "xtensa-lx7-pie, 1c", "xtensa-lx7-pie,1core"):
+      with self.assertRaisesRegex(RuntimeError, "only supports xtensa-lx7-pie"): ESP32S3Renderer(Target("ESP32S3", "ESP32S3", arch))
 
   def test_codegen_pie_freestanding_and_gcc(self):
     with Context(DEV="NULL:ESP32S3"):
