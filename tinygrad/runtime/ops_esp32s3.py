@@ -1,9 +1,9 @@
 from __future__ import annotations
-import contextlib, functools, os, pathlib, select, shutil, socket, struct, subprocess, tempfile, threading, zlib
+import contextlib, functools, os, pathlib, select, shutil, socket, struct, tempfile, threading, zlib
 from typing import Callable
 from tinygrad.device import Allocator, BufferSpec, BufferStorage, Compiled, Program
 from tinygrad.dtype import AddrSpace
-from tinygrad.helpers import DEV, cpu_objdump, cpu_profile, round_up, suppress_finalizing, unwrap
+from tinygrad.helpers import DEV, cpu_objdump, cpu_profile, round_up, suppress_finalizing, system, unwrap
 from tinygrad.renderer import CompileError, Compiler, TinyELF
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.autogen import libc
@@ -107,11 +107,6 @@ def _xtensa_gcc() -> str|None:
   return shutil.which("xtensa-esp32s3-elf-gcc") or next((str(p) for p in sorted(
     pathlib.Path.home().glob(".espressif/tools/xtensa-esp-elf/*/xtensa-esp-elf/bin/xtensa-esp32s3-elf-gcc"), reverse=True)), None)
 
-def _run(cmd:list[str], src:str|None=None) -> bytes:
-  p = subprocess.run(cmd, input=None if src is None else src.encode(), capture_output=True)
-  if p.returncode: raise CompileError(f"ESP32S3 {pathlib.Path(cmd[0]).name} failed:\n{p.stderr.decode()}")
-  return pathlib.Path(cmd[-1]).read_bytes()
-
 # the sections of a program. A kernel has .text, that is loaded to IRAM, and .data. A whole model (extra/esp32s3/export_esp32s3.py) says that its
 # weights are in .flash or .psram, its buffers in .arena: PSRAM too, but there is nothing to write. elf_loader has no place for a section without
 # content, so there is always a word in .data
@@ -147,9 +142,9 @@ class ESP32S3Compiler(Compiler):
         f"{n} 0 : {{ {inputs} }}" for n, inputs in _SECTIONS.items()) +
         " /DISCARD/ : { *(.comment) *(.xtensa.info) *(.xt.*) } }\n")
       # without the limit of growth for the whole file, or in a large model the inner loops call the helpers
-      return _run([cc, "-x", "c", "-O2", "--param=inline-unit-growth=1000", "-ffreestanding", "-nostdlib", "-mlongcalls",
-                   f"-T{td}/k.ld", "-Wl,--gc-sections,--emit-relocs,--no-check-sections", "-", "-x", "none", "-lgcc", "-lc",
-                   "-o", f"{td}/k.elf"], src)
+      system(f"{cc} -x c -O2 --param=inline-unit-growth=1000 -ffreestanding -nostdlib -mlongcalls -T{td}/k.ld " +
+             f"-Wl,--gc-sections,--emit-relocs,--no-check-sections - -x none -lgcc -lc -o {td}/k.elf", input=src.encode())
+      return pathlib.Path(f"{td}/k.elf").read_bytes()
 
   def disassemble(self, lib:bytes): cpu_objdump(lib, unwrap(_xtensa_gcc()).removesuffix("gcc") + "objdump")
 

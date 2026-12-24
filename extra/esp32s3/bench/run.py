@@ -17,7 +17,7 @@ from typing import Any, NamedTuple
 import numpy as np
 from tinygrad import Context, Tensor, dtypes
 from tinygrad.helpers import pluralize
-from tinygrad.renderer import CompileError, TinyELF
+from tinygrad.renderer import TinyELF
 from tinygrad.runtime.ops_esp32s3 import ESP32S3Device, ESP32S3Program, MOCKIface, RPCIface, _open_serial
 from extra.esp32s3.bench.audit import audit, disassemble_functions
 from extra.esp32s3.bench.calibrate import calibrate_board, firmware, roofline
@@ -109,7 +109,7 @@ def compile_all(names:list[str], jobs:int, *args, **kwargs) -> Iterator[tuple[st
     for n, f in [(n, pool.submit(compile_target, n, *args, **kwargs)) for n in names]:
       e = f.exception()
       if e is None: yield n, f.result(), None
-      else: yield n, None, f"{'does not compile' if isinstance(e, CompileError) else type(e).__name__}: {e}"[:2000]
+      else: yield n, None, f"{type(e).__name__}: {e}"[:2000]
 
 # *** manifests ***
 
