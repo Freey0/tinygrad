@@ -116,7 +116,7 @@ def main():
   try: info = rpc.call(CMD_NN_INFO).decode()
   except RuntimeError as e: sys.exit(f"esp-nn unavailable ({e}): flash extra/esp32s3/espnn_bench first")
 
-  lk = pathlib.Path(__file__).parent / "espnn_bench/dependencies.lock"
+  lk = pathlib.Path(__file__).parent / "dependencies.lock"
   ver = m.group(1) if lk.exists() and (m := re.search(r"espressif/esp-nn:.*?version: ([\w.\-]+)", lk.read_text(), re.S)) else "?"
   _, sram, psram, _, _, mhz = rpc.ping()
   layers = yolov8_conv_layers(args.variant, args.imgsz)

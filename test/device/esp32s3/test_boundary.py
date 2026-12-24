@@ -25,7 +25,8 @@ class TestBoundary(unittest.TestCase):
     found = {f for f in git("grep", "-il", "esp32") if not f.startswith(ours)}
     self.assertLessEqual(found, SHARED | {RENDERER, MODEL, RUNTIME})
     self.assertLessEqual({f.removeprefix("extra/esp32s3/") for f in git("ls-files", "extra/esp32s3/*.md")},
-                         {"README.md", "bench_results.md", "espdl_bench/README.md", "espdl_bench/results.md"}, "no development logs in the repo")
+                         {"README.md", "espnn_bench/bench_results.md", "espdl_bench/README.md", "espdl_bench/results.md"},
+                         "no development logs in the repo")
 
   def test_official_files(self):
     merging = ["MERGE_HEAD"] if (ROOT / git("rev-parse", "--git-path", "MERGE_HEAD")[0]).exists() else []
