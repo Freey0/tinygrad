@@ -217,13 +217,13 @@ class TestESP32S3(unittest.TestCase):
 
   def test_helpers_do_not_move_the_stack_pointer(self):
     """the compiler can give any pointer that is only an input in the stack pointer. If the helper moves it, an interrupt overwrites the stack"""
-    from tinygrad.renderer.esp32s3 import _HELPERS, _qcol, _qdot, _qjoin, _qrow, _qrowu, _qstart, _qtaps, _qwide
+    from tinygrad.renderer.esp32s3 import _HELPERS, _qcol, _qdot, _qjoin, _qrow, _qrowu, _qtaps, _qwide
     from test.mockgpu.esp32s3.qemu import qemu_code
     made = [h(*args, wide) for wide in (False, True) for h, args in [(_qtaps, (1,)), (_qtaps, (5,)), (_qdot, (1,)), (_qdot, (8,)),
                                                                      (_qrowu, (3,)), (_qrowu, (99,)), (_qcol, (True,)), (_qrow, (8, None)),
                                                                      (_qrow, (8, 2))]]
     found = 0
-    for h in [*_HELPERS.values(), *made, _qjoin(7, 2, 0), _qjoin(9, 3, 1), _qstart(1), _qwide(9)]:
+    for h in [*_HELPERS.values(), *made, _qjoin(7, 2), _qjoin(9, 3), _qwide(9)]:
       for code in (h.code, qemu_code(h.code)):
         for lines, operands in re.findall(r'volatile\("(.*?)"\s*(:.*?): "memory"\)', code, re.S):
           kinds = re.findall(r'"([^"]+)"\s*\(', operands)
@@ -662,7 +662,7 @@ class TestESP32S3(unittest.TestCase):
       self.assertGreater(np.abs(np.cumsum(xs * lw.astype(int), axis=-1)).max(), 900000)
       wt = Tensor(lw.reshape(32, 128, 1, 1)).realize()
       def i8limit(x:Tensor): return ((x.int().permute(0, 3, 1, 2).conv2d(wt) + 128) >> 8).clip(-128, 127).cast(dtypes.int8).permute(0, 2, 3, 1)
-      # biases that a lane cannot hold, and sums that bring them back into the range of int8
+      # biases that a lane cannot hold, and sums that bring them back into the range of int8: exact sums
       sb, row = rng.choice([-1, 1], (32, 1)), rng.choice([-60, 60], 128)
       xb = np.sign(row) * rng.integers(105, 128, (1, 4, 4, 128))
       wbig, bbig = Tensor((sb*row).astype(np.int8).reshape(32, 128, 1, 1)).realize(), Tensor((sb[:, 0]*-890000).astype(np.int32)).realize()
@@ -747,16 +747,16 @@ class TestESP32S3(unittest.TestCase):
         c = req(b.int().conv2d(rw[2]), 6)
         d = (c.int() + x.permute(0, 3, 1, 2)).clip(-128, 127).cast(dtypes.int8)
         return req(d.cat(c, dim=1).int().conv2d(rw[3], stride=2, padding=1), 7).permute(0, 2, 3, 1)
-      lanes = {"esp_wide", "esp_pieces", "esp_bias", "esp_limit", "esp_lanes", "esp_ops", "esp_fuse", "esp_odd", "esp_table", "esp_attn", "esp_rows",
+      lanes = {"esp_wide", "esp_pieces", "esp_limit", "esp_lanes", "esp_ops", "esp_fuse", "esp_odd", "esp_table", "esp_attn", "esp_rows",
                "esp_rows_smp"}
       cases = [
         ("esp_lanes", i8lanes, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "ee.srcmb.s8.qacc"),
         ("esp_wide", i8wide, np.full((1, 2, 2, 128), 127, dtype=np.int8), np.int8, "__esp32s3_qjoin_7_"),
         ("esp_pieces", i8pieces, rng.integers(-128, 128, (1, 5, 6, 64), dtype=np.int8), np.int8, "__esp32s3_qjoin_10_"),
-        ("esp_bias", i8bias, xb.astype(np.int8), np.int8, "__esp32s3_qstart_"),
+        ("esp_bias", i8bias, xb.astype(np.int8), np.int8, "__esp32s3_qdot_"),
         ("esp_limit", i8limit, xs.reshape(1, 16, 16, 128).astype(np.int8), np.int8, "__esp32s3_qrow_16("),
         ("esp_ops", i8ops, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qvlut("),
-        ("esp_fuse", i8fuse, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qjoin_"),
+        ("esp_fuse", i8fuse, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qvcopy("),
         ("esp_odd", i8odd, rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), np.int8, "__esp32s3_vput("),
         ("esp_table", i8table, rng.integers(-128, 128, (1, 4, 16, 16), dtype=np.int8), np.int8, "__esp32s3_qvlut("),
         ("esp_attn", i8attn, rng.integers(-128, 128, (1, 8, 5, 16), dtype=np.int8), np.int8, "__esp32s3_qcol_"),
@@ -790,7 +790,7 @@ class TestESP32S3(unittest.TestCase):
             self.assertRegex(src_txt, r"%\d+\)|&\d+\)")
             self.assertRegex(src_txt, r"row\[\d+\]\+\+")
           self.assertIn(check_tok, src_txt)
-          self.assertEqual("__esp32s3_qsplit(" in src_txt, name in ("esp_wide", "esp_pieces", "esp_bias"), name)
+          self.assertEqual("__esp32s3_qsplit(" in src_txt, name in ("esp_wide", "esp_pieces"), name)
           self.assertEqual("  _tg_copy(" in src_txt, name in ("esp_rows", "esp_rows_smp", "esp_pieces"))
           self.assertEqual("ee.srcmb.s8" in src_txt, name in lanes)
           self.assertEqual("ee.srcmb.s16" in src_txt, name in ("esp_int16", "esp_first"))

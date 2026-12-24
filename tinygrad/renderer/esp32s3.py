@@ -123,15 +123,12 @@ def _qwide(shift:int) -> Helper:
   words = [*[mask >> 32*i & 0xffffffff for i in range(4)], *[(1 << LOW_BITS - min(shift, LOW_BITS))*0x01010101]*4]
   return _helper("qwide", "unsigned *o", "\n  ".join(f"o[{i}] = {x:#x}u;" for i, x in enumerate(words)), shift, once=True)
 
-def _qjoin(shift:int, cuts:int, high:int) -> Helper:
-  """(lanes + (sum(h) << LOW_BITS)) >> shift, saturated: h are so many vectors that qsplit has made, and then those that qstart has made.
-  srcmb leaves the shifted sums in the lanes. The vectors of qstart have one sign, so it does not matter if the last ones reach the limit"""
+def _qjoin(shift:int, cuts:int) -> Helper:
+  """(lanes + (sum(h) << LOW_BITS)) >> shift, saturated: h are so many vectors that qsplit has made. srcmb leaves the shifted sums in the lanes"""
   low = min(shift, LOW_BITS)
-  adds = [x for at, n in enumerate((cuts, high)) if n for x in
-          (f"ee.vld.128.ip q0,%{at},16", *[f"ee.vmulas.s8.qacc.ld.ip q0,%{at},16,q0,q2"]*(n-1), "ee.vmulas.s8.qacc q0,q2")]
-  return _asm("qjoin", "void *o, const void *h, const unsigned *b, const unsigned *c", ["ee.srcmb.s8.qacc q1,%4,0", "ee.vld.128.ip q2,%3,0", *adds,
-    "ee.srcmb.s8.qacc q0,%5,0", "ee.vst.128.ip q0,%2,0"], '"+r"(h), "+r"(b)', f'"r"(o), "r"(c), "r"({low}), "r"({shift-low})', shift, cuts, high,
-    decl="b += 12; c += 4;\n  ")
+  return _asm("qjoin", "void *o, const void *h, const unsigned *c", ["ee.srcmb.s8.qacc q1,%3,0", "ee.vld.128.ip q2,%2,0", "ee.vld.128.ip q0,%0,16",
+    *["ee.vmulas.s8.qacc.ld.ip q0,%0,16,q0,q2"]*(cuts-1), "ee.vmulas.s8.qacc q0,q2", "ee.srcmb.s8.qacc q0,%4,0", "ee.vst.128.ip q0,%1,0"],
+    '"+r"(h)', f'"r"(o), "r"(c), "r"({low}), "r"({shift-low})', shift, cuts, decl="c += 4;\n  ")
 
 def _to_int(kind:str, lo:int, hi:int) -> Helper:
   """floor(x) or round(x), clamped"""
@@ -139,24 +136,15 @@ def _to_int(kind:str, lo:int, hi:int) -> Helper:
   clamp = f'__asm__("clamps %0, %0, {bits}" : "+r"(r));' if bits else f"if (r < {lo}) r = {lo}; if (r > {hi}) r = {hi};"
   return _helper(kind, "float x", f'int r;\n  __asm__("{kind}.s %0, %1, 0" : "=r"(r) : "f"(x));\n  {clamp}\n  return r;', lo, hi, ret="int")
 
-_QBIAS = _helper("qbias", "unsigned *o, const int *a, int add",
-  "for (int h = 0; h < 2; h++, a += 8) {\n"
-  "    unsigned " + ", ".join(f"v{i} = a[{i}] + add" for i in range(8)) + ";\n"
-  "    o[4*h] = (v0 & 0xfffffu) | v1 << 20; o[4*h+1] = (v1 >> 12 & 0xffu) | (v2 & 0xfffffu) << 8 | v3 << 28;\n"
-  "    o[4*h+2] = (v3 >> 4 & 0xffffu) | v4 << 16; o[4*h+3] = (v4 >> 16 & 0xfu) | (v5 & 0xfffffu) << 4 | v6 << 24;\n"
-  "    o[8+h] = (v6 >> 8 & 0xfffu) | v7 << 12;\n  }", once=True)
-def _qstart(high:int) -> Helper:
-  """the start of a sum that is cut, if nobody knows its bias: the low bits for the lanes, and so many vectors with the rest"""
-  h = _helper("qstart", "unsigned *o, const int *b, int add", "int l[16]; signed char *h = (signed char*)(o + 12);\n"
-    f"  for (int i = 0; i < 16; i++) {{\n    int x = b[i] + add, r = x >> {LOW_BITS};\n    l[i] = x & {(1 << LOW_BITS)-1};\n"
-    f"    for (int j = 0; j < {high}; j++) {{ int v = r > 127 ? 127 : r < -128 ? -128 : r; h[16*j+i] = (signed char)v; r -= v; }}\n  }}\n"
-    "  __esp32s3_qbias(o, l, 0);", high, once=True)
-  return h._replace(code=f"{_QBIAS.code}\n{h.code}")
-
 # those that are not made for certain numbers, by name
 _HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
   # 16 sums of a and add in the format that qinit loads: 8 lanes of 20 bits are 16 and 4 bytes
-  _QBIAS,
+  _helper("qbias", "unsigned *o, const int *a, int add",
+    "for (int h = 0; h < 2; h++, a += 8) {\n"
+    "    unsigned " + ", ".join(f"v{i} = a[{i}] + add" for i in range(8)) + ";\n"
+    "    o[4*h] = (v0 & 0xfffffu) | v1 << 20; o[4*h+1] = (v1 >> 12 & 0xffu) | (v2 & 0xfffffu) << 8 | v3 << 28;\n"
+    "    o[4*h+2] = (v3 >> 4 & 0xffffu) | v4 << 16; o[4*h+3] = (v4 >> 16 & 0xfu) | (v5 & 0xfffffu) << 4 | v6 << 24;\n"
+    "    o[8+h] = (v6 >> 8 & 0xfffu) | v7 << 12;\n  }", once=True),
   # the same for 8 sums: 4 lanes of 40 bits
   _helper("qbias", "unsigned *o, const int *a, int add",
     "for (int h = 0; h < 2; h++, a += 4) {\n"
@@ -399,17 +387,17 @@ class Lanes:
       self.ctx.cache[key] = table.after(_code(fill).end(*new.values()))
     return _at(self.ctx.cache[key], _flat_index(groups)*size)
 
-  def packed(self, rest:list[UOp], name:Helper|str="", size:int=12) -> UOp:
-    """what is added to a sum, an int32 INDEX or nothing and a constant, as LANE_BITS wide lanes: a helper makes so many words of 16 values"""
+  def packed(self, rest:list[UOp]) -> UOp:
+    """what is added to a sum, an int32 INDEX or nothing and a constant, as LANE_BITS wide lanes: 16 values are 12 words"""
     loads, consts = partition([u.src[0] if u.op is Ops.CAST and u.dtype == dtypes.int64 else u for u in rest], lambda u: _cval(u) is None)
-    name, add = name or "qbias"+self.kind, sum(unwrap(_cval(c)) for c in consts)
-    if not loads: return self.once(name, size, self.splat(0, dtypes.int32), add)
+    name, add = "qbias"+self.kind, sum(unwrap(_cval(c)) for c in consts)
+    if not loads: return self.once(name, 12, self.splat(0, dtypes.int32), add)
     # a core only does its own ones
     groups = [r for r in loads[0].ranges if r is not self.lane and r.axis_type is not AxisType.GLOBAL]
     if len(loads) > 1 or (load:=loads[0]).op is not Ops.INDEX or load.dtype != dtypes.int32 or index_step(load.src[1].get_idx(), self.lane) != 1 or \
        any(x in groups for r in groups for x in r.src[0].ranges) or \
        (self.count is not None and load.src[0].max_numel() % self.n != 0): raise NoLanes("addend")
-    return self.once(name, size, load.src[0].index(load.src[1].get_idx()), add, groups=groups, gate=load.src[1].get_valid())
+    return self.once(name, 12, load.src[0].index(load.src[1].get_idx()), add, groups=groups, gate=load.src[1].get_valid())
 
   def used(self, size:int=1) -> UOp: return UOp.const(self.n*size, dtypes.int32) if self.count is None else self.count*size
 
@@ -427,13 +415,11 @@ class Lanes:
     one, add, most = max(1, _largest(f0) * _largest(f1)), sum(map(_largest, rest)), self.limit(r)
     # see fits_lanes: after a sum has reached its limit, so little is left that it does not come back
     if self.n == LANES and add <= most: most = max(most, 2*LANE_MAX - (127 << shift))
-    high = 0
-    if cuts is None and (total:=_size(ks)*one) + add > most:
-      # so many steps fit with any values, that is at least 31. The bias has as many vectors as can matter
-      cuts = tuple(range(n:=max(PIECE_MAX // one // LANES, 1) * LANES, _size(ks), n))
-      high = (min(add, total + (128 << shift)) + (1 << LOW_BITS)) // (127 << LOW_BITS) + 1
-    is_cut = len(cuts:=cuts or ()) + high > 0
-    if is_cut and (self.n == 8 or not 6 <= shift <= 18 or len(cuts) > 62): raise NoLanes("the sum can leave the lanes")
+    if cuts is None and _size(ks)*one + add > most:
+      # so many steps fit with any values, but not if the addend can have any value too
+      if (n:=(LANE_MAX - max(add, LANE_MAX - PIECE_MAX)) // one // LANES * LANES) <= 0: raise NoLanes("the addend can leave the lanes")
+      cuts = tuple(range(n, _size(ks), n))
+    if cuts and (self.n == 8 or not 6 <= shift <= 18 or len(cuts) > 62): raise NoLanes("the sum can leave the lanes")
     def ungated(u:UOp) -> UOp:
       while u.op is Ops.WHERE and _implies(gate, u.src[0]): u = u.src[1]
       return u
@@ -441,9 +427,9 @@ class Lanes:
     if any(u.op is Ops.INDEX and not _implies(gate, u.src[1].get_valid()) for u in rest): raise NoLanes("the addend is not always valid")
     for a, w in ((f0, ungated(f1)), (f1, ungated(f0))):
       if w.op is not Ops.INDEX or not _implies(gate, w.src[1].get_valid()) or index_step(w.src[1].get_idx(), self.lane) != 1: continue
-      start = self.packed(rest, *((_qstart(high), 12 + 4*high) if high else ()))
-      pieces, wide = (self.temp(LANES*max(len(cuts), 1)), self.once(_qwide(shift), 8)) if is_cut else (dst, dst)
-      splits, first = {c: (pieces, i*LANES, wide) for i, c in enumerate(cuts)}, list[UOp]()
+      start = self.packed(rest)
+      pieces, wide = (self.temp(LANES*len(cuts)), self.once(_qwide(shift), 8)) if cuts else (dst, dst)
+      splits, first = {c: (pieces, i*LANES, wide) for i, c in enumerate(cuts or ())}, list[UOp]()
       try: steps = self.steps(a, w, ks, splits)
       except NoLanes:
         a, first = self.computed(a, w, ks, gate)
@@ -455,8 +441,8 @@ class Lanes:
       if len(gates:=[u.src[1] for u in calls.toposort(gate=_is_do) if u.src[1] is not _TRUE]) > 1:
         acc = _when(_and(gate, inside:=_TRUE.uand(*dedup(gates))), _FALSE, runs(pm_inside + pm_join), acc)
       acc = _when(gate, inside, calls, acc)
-      if not is_cut: return _do(f"qvcopy{self.kind}", dst, shift, gate=gate, after=[acc])
-      return _do(_qjoin(shift, len(cuts), high), dst, pieces, start, wide, gate=gate, after=[acc])
+      if not cuts: return _do(f"qvcopy{self.kind}", dst, shift, gate=gate, after=[acc])
+      return _do(_qjoin(shift, len(cuts)), dst, pieces, wide, gate=gate, after=[acc])
     raise NoLanes("no factor has consecutive values for the lanes")
 
   def total(self, r:UOp) -> UOp:

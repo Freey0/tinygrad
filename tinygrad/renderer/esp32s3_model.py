@@ -142,6 +142,9 @@ def lay_out(ren:ESP32S3Renderer, bounds:dict[Buffer, tuple[int, int]], c:UOp, co
 def _constant(u:UOp, axes:Sequence[UOp], const:ConstData) -> np.ndarray|None:
   """the values of a constant for all steps of the axes, 0 where it is not read"""
   if (u:=_strip(u)).op is Ops.CONST: return np.full([_rlen(r) for r in axes], u.val)
+  if u.op is Ops.WHERE:  # like the bias of a layer that is one part of a concat
+    gate, x, y = evaluate(u.src[0], dict(zip(axes, np.indices([_rlen(r) for r in axes])))), *[_constant(v, axes, const) for v in u.src[1:]]
+    return None if gate is None or x is None or y is None else np.where(gate, x, y)
   if u.op is not Ops.INDEX or u.src[0].op is not Ops.PARAM or (d:=const(u.src[0].arg.slot)) is None or (reads:=_reads(u, axes)) is None: return None
   return np.where(reads[1], d.astype(np.int64)[np.where(reads[1], reads[0], 0)], 0)
 
