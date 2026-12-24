@@ -528,9 +528,16 @@ class ESP32S3MinRenderer(ClangRenderer):
     return super().render_kernel(function_name, kernel, bufs, [u for u in uops if not (u.op is Ops.NATIVE and isinstance(u.arg.code, tuple))], prefix)
 
   def __init__(self, target:Target=Target("NULL", "ESP32S3", "xtensa-lx7-pie,1c")):
+    from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler
     self.target = target
     self.global_max = (1, 0, 0)
-    self.compiler = Compiler()
+    self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler(mock=target.interface == "MOCK")
+
+  def _render_entry(self, function_name:str, bufs:list[tuple[str, tuple[UOp, bool]]]) -> str:
+    if self.target.device == "NULL": return ""
+    a = [f"*(const {self.render_dtype(u.dtype)}*)&a[{i}]" if u.addrspace is AddrSpace.ALU else f"(void*)a[{i}]" for i, (_, (u, _)) in enumerate(bufs)]
+    return ('__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) { '
+            f'{function_name}({", ".join(a)}); }}')
 
   def optimize(self, k): return _optimize_min(k)
   def is_two_address(self, x:UOp) -> bool: return False
