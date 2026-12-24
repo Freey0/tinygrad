@@ -259,6 +259,16 @@ class TestESP32S3(unittest.TestCase):
     self.assertIn(cores[0], cores[1:])
 
   @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
+  def test_same_float_sum_every_time(self):
+    """a loop can go backwards every second time, but float sums have other last bits then. The lengths are loops of up to 4096 steps"""
+    rng = np.random.default_rng(0)
+    with open_esp32s3(_target_dev()):
+      x, y, z = [Tensor(rng.normal(size=s).astype(np.float32)).realize() for s in ((16384,), (128, 128), (2, 12288))]
+      for f in (lambda: x.sum(), lambda: y.sum(), lambda: (z[0]*z[1]).sum()):
+        jit = TinyJit(lambda f=f: f().realize())
+        self.assertEqual(len({jit().item() for _ in range(5)}), 1)
+
+  @unittest.skipUnless(_has_target(), "requires MOCK+ESP32S3 (QEMU) or ESP32-S3 board")
   def test_beam(self):
     a, w = np.random.default_rng(0).integers(-20, 20, (2, 32, 32), dtype=np.int8)
     with open_esp32s3(_target_dev()), Context(BEAM=1, IGNORE_BEAM_CACHE=1):

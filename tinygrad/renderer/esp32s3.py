@@ -888,8 +888,10 @@ def _clamped_int(v:UOp, lo:UOp, hi:UOp, out:UOp) -> UOp|None:
 def _turns(uops:list[UOp]) -> list[UOp]:
   """The loops that start where the last one of them stopped, in this kernel or in the one before: what was used last is still in the data cache.
   They are outermost or read a buffer again for every step of the loop around them, and use more than the cache keeps. A table is not read in the
-  order of a loop. Not loops with many small steps: to calculate the addresses in both directions takes some 25 cycles for each"""
+  order of a loop. Not loops with many small steps: to calculate the addresses in both directions takes some 25 cycles for each. Not float sums:
+  the last bits of these depend on the order"""
   nest, ret, uses = list[UOp](), list[UOp](), dict[UOp, set[UOp]]()
+  sums = {r for u in uops if u.op is Ops.AFTER and dtypes.is_float(u.dtype) and any(x.op is Ops.STORE for x in u.src) for r in u.src}
   if any(u.op is Ops.PARAM and u.addrspace is AddrSpace.ALU for u in uops): return ret  # one row of a kernel, the next one is another kernel's
   for u in uops:
     if u.op is Ops.INDEX and u.src[0].buf_uop.op is Ops.PARAM:
@@ -898,7 +900,7 @@ def _turns(uops:list[UOp]) -> list[UOp]:
   for u in uops:
     if u.op in {Ops.END, Ops.BACKEDGE}: nest.pop()
     if u.op is not Ops.RANGE: continue
-    if _rlen(u) <= TURN_MAX and all(r.src[0].vmin == r.src[0].vmax for r in (u, *nest)) and \
+    if _rlen(u) <= TURN_MAX and u not in sums and all(r.src[0].vmin == r.src[0].vmax for r in (u, *nest)) and \
        any(u in ls and not ls & {*nest[-1:]} for ls in uses.values()) and \
        sum(b.max_numel() * b.dtype.itemsize // prod(_rlen(r) for r in nest if r in ls) for b, ls in uses.items() if ls & {u, *nest}) > DCACHE_BYTES:
       ret = [*[r for r in ret if r not in nest[:1]], u]
