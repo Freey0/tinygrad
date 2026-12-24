@@ -2,47 +2,39 @@
 TinyJit(prune=True). Kernels are joined and split, weights get the memory layout that their kernel reads consecutively, and the kernels are told which
 sums fit in the vector accumulator with these weights."""
 import hashlib, itertools, sys
+from bisect import bisect_right
 from dataclasses import replace
 from functools import partial
-from typing import Any, Callable, Container, Iterable, NamedTuple, Sequence, cast
-import numpy as np
+from typing import Callable, Container, Iterable, NamedTuple, Sequence, cast
+from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.codegen import simplify_axes
 from tinygrad.codegen.simplify import pm_flatten_range
 from tinygrad.device import Buffer
-from tinygrad.dtype import DType, _to_np_dtype, dtypes
-from tinygrad.helpers import ceildiv, partition, prod, unwrap
+from tinygrad.dtype import dtypes
+from tinygrad.engine.realize import link_linear, run_linear
+from tinygrad.helpers import ceildiv, partition, prod, round_up
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_BITS, LANE_MAX, LANES, PIECE_MAX, _cval, _is_const_rng, _rlen, _strip, fits_lanes, \
                                       index_step, lane_axes, lane_count, pm_narrow_gate, split_lane
-from tinygrad.tensor import Tensor
 from tinygrad.uop.ops import Ops, UOp, graph_rewrite
 from tinygrad.uop.render import syms
-from tinygrad.uop.symbolic import sym
+from tinygrad.uop.symbolic import parse_valid, sym
 
 _SMALL = (dtypes.int8, dtypes.uint8, dtypes.int16)
 
 # Most steps get the call of a kernel and a function for the data of its constant buffers. They return the calls that take its place
-ConstData = Callable[[int], np.ndarray|None]
+ConstData = Callable[[int], memoryview|None]
 
-def _buffer(data:np.ndarray, like:UOp) -> UOp: return Tensor(np.ascontiguousarray(data).reshape(-1), device=like.device).realize().uop.base
 def _memory(a:UOp) -> Buffer|None: return b.base if a.op is Ops.BUFFER and isinstance(b:=a.buffer, Buffer) else None
 def _loads(u:UOp, slot:int|None=None) -> list[UOp]:
   """what is read from the buffers, or from one of them"""
   return [x for x in u.toposort() if x.op is Ops.INDEX and x.src[0].op is Ops.PARAM and slot in (None, x.src[0].arg.slot)]
 
-def evaluate(u:UOp, at:dict[UOp, np.ndarray]) -> np.ndarray|None:
-  """an index or a condition for all values of its axes. None if it depends on anything else"""
-  if not {*u.ranges} <= {*at} or any(x.is_invalid or x.op not in {Ops.CONST, Ops.RANGE, *syms} for x in u.toposort()): return None
-  # sym_infer is made for numbers, but the operators in syms do the same with arrays
-  axes = {r: UOp.variable(f"i{i}", 0, int(r.vmax)) for i, r in enumerate(at)}
-  steps: dict[str, Any] = {v.expr: at[r] for r, v in axes.items()}
-  return np.asarray(u.substitute(axes).sym_infer(steps))
-
-def _reads(load:UOp, axes:Sequence[UOp]) -> tuple[np.ndarray, np.ndarray]|None:
-  """the index of a load for all steps of the axes, and if it is valid. None if it depends on anything else"""
-  at = dict(zip(axes, np.indices(shape:=[_rlen(r) for r in axes])))
-  if (idx:=evaluate(load.src[1].get_idx(), at)) is None or (valid:=evaluate(load.src[1].get_valid(), at)) is None: return None
-  return np.broadcast_to(idx, shape), np.broadcast_to(valid, shape)
+def evaluate(u:UOp, axes:Sequence[UOp]) -> list[int]|None:
+  """an index or a condition for all steps of the axes. None if it depends on anything else"""
+  if not {*u.ranges} <= {*axes} or any(x.is_invalid or x.op not in {Ops.CONST, Ops.RANGE, *syms} for x in u.toposort()): return None
+  u = u.substitute({r: UOp.variable(f"i{i}", 0, int(r.vmax)) for i, r in enumerate(axes)})
+  return [u.sym_infer({f"i{i}": x for i, x in enumerate(at)}) for at in itertools.product(*[range(_rlen(r)) for r in axes])]
 
 def split_concat(c:UOp, const:ConstData) -> list[UOp]:
   """A concat along the consecutive axis whose parts are no whole vectors, like 48, 24 and 24 channels: a kernel for each part, up to where the
@@ -57,9 +49,6 @@ def split_concat(c:UOp, const:ConstData) -> list[UOp]:
                                                            sym+pm_flatten_range, name="part of a concat"), *c.src[1:]))
                               for lo, hi in itertools.pairwise([*cuts, int(o.vmax) + 1])]
   return [c]
-
-def _resized(p:UOp, size:int, dtype:DType) -> UOp:
-  return p.replace(src=(p.src[0].const_like(size), *p.src[1:]), arg=replace(p.arg, dtype=dtype))
 
 class Factor(NamedTuple):
   f: UOp
@@ -77,150 +66,179 @@ def _factors(body:UOp) -> list[Factor]:
   ret += [Factor(u, (), u, 1) for u in _loads(body) if len(u.src[1].get_idx().ranges) == 1]
   return [x for i, x in enumerate(ret) if all(map(_is_const_rng, x.f.ranges)) and x.f not in [y.f for y in ret[:i]]]
 
-def _layout(x:Factor, lane:UOp|None, n:int, lo:int=0, hi:int|None=None) -> tuple[UOp, int]:
+Steps = dict[UOp, tuple[int, int]]  # of each axis the first step and the one after the last
+
+def _steps_read(load:UOp) -> Steps|None:
+  """The steps for which a load of a constant is valid, None if it does not read every value once"""
+  steps, at, idx = {r: (0, _rlen(r)) for r in load.ranges}, 1, load.src[1].get_idx()
+  for c in load.src[1].get_valid().split_uop(Ops.AND):
+    if c.op is Ops.CONST: continue
+    if (parsed:=parse_valid(c)) is None or (r:=parsed[0]) not in steps: return None
+    (_, is_upper, limit), (lo, hi) = parsed, steps[r]
+    steps[r] = (lo, min(hi, limit + 1)) if is_upper else (max(lo, limit), hi)
+  for step, size in sorted((abs(index_step(idx, r) or 0), hi - lo) for r, (lo, hi) in steps.items() if hi - lo != 1):
+    if step != at: return None
+    at *= size
+  return steps if at == load.src[0].max_numel() else None
+
+def _layout(x:Factor, steps:Steps, lane:UOp|None, n:int) -> tuple[UOp, int]:
   """Where a value is if the factor is read consecutively, and how many values there are. First come the axes that are loops around the sum, as they
-  are, then those of the sum, in the order that the other factor has in memory. With n the values for n steps of the lane are next to each other.
-  Only the steps from lo to hi are read"""
+  are, then those of the sum, in the order that the other factor has in memory. The values for n steps of the lane are next to each other"""
   idxs = [[u.src[1].get_idx() for u in v.toposort() if u.op is Ops.INDEX] for v in (x.f, x.other)]
   # 0 is outermost: it is an axis that decides which of two buffers is read, like in a concat
   def ordered(axes:Iterable[UOp], idxs:list[UOp]) -> list[UOp]:
     return sorted(axes, key=lambda r: (-(max([abs(index_step(i, r) or 0) for i in idxs], default=0) or sys.maxsize), r.arg))
-  def whole(r:UOp) -> tuple[UOp, int]: return (r - lo, hi - lo) if r is lane and hi is not None else (r, _rlen(r))
+  def read(r:UOp) -> tuple[UOp, int]: return r - steps[r][0], steps[r][1] - steps[r][0]
   # the outermost part first, each with its number of steps
-  parts = [whole(r) for r in ordered(x.f.ranges, idxs[0]) if r not in x.ks and (r is not lane or not n)]
-  inner = [whole(r) for r in ordered(x.f.ranges, idxs[1]) if r in x.ks]
-  parts += inner if not n or lane is None else [(lane // n - lo // n, ceildiv(whole(lane)[1], n)), *inner, (lane % n, n)]
+  parts = [read(r) for r in ordered(x.f.ranges, idxs[0]) if r not in x.ks and r is not lane]
+  inner = [read(r) for r in ordered(x.f.ranges, idxs[1]) if r in x.ks]
+  parts += inner if lane is None else [(lane // n - steps[lane][0] // n, ceildiv(read(lane)[1], n)), *inner, (lane % n, n)]
   pos = UOp.const(0, dtypes.weakint)
   for u, size in parts: pos = pos * size + u
-  return pos, prod(size for _, size in parts)
+  return graph_rewrite(pos, sym, name="layout"), prod(size for _, size in parts)
+
+def _stored(f:UOp, new:UOp, steps:Steps, lane:UOp|None=None, n:int=1) -> UOp:
+  """The store of a factor in its layout. new: where a value is. With a lane, a last vector that is not full gets zeros behind its values"""
+  loops = {r: r.replace(src=(r.src[0].const_like(round_up(hi - lo, n) if r is lane else hi - lo),)) for r, (lo, hi) in steps.items()}
+  if lane is not None: f = f.src[0].index(f.src[1].get_idx().valid(f.src[1].get_valid() & (lane < steps[lane][1])))
+  store = new.store(f.cast(new.dtype)).substitute({r: loops[r] + lo for r, (lo, _) in steps.items()}, walk=True)
+  return graph_rewrite(store, sym, name="store a factor").end(*loops.values())
 
 PACK_READS = 8  # storing a factor is worth it if every value is read more often than this
 
-def lay_out(ren:ESP32S3Renderer, bounds:dict[Buffer, tuple[int, int]], c:UOp, const:ConstData) -> list[UOp]:
+def lay_out(ren:ESP32S3Renderer, bounds:dict[Buffer, tuple[int, int]], onetime:list[UOp], c:UOp, const:ConstData) -> list[UOp]:
   """The axis for the vectors and the layout of the factors are one decision. For every axis that is possible, all factors get the layout that its
-  instructions read consecutively, and the first axis that has instructions then is taken. Constant factors, like the weights of a convolution, are
-  stored like that. Data that is read again and again, like in an attention, gets a kernel that stores it before: as it is, its values are far apart
-  and leave the cache before they are read again"""
-  body, factors = c.body, _factors(c.body)
+  instructions read consecutively, and the first axis that has instructions then is taken. A kernel stores a factor in its layout. For a constant one,
+  like the weights of a convolution, it is one of the onetime kernels. For data that is read again and again, like in an attention, it runs each time:
+  as it is, its values are far apart and leave the cache before they are read again"""
+  body = state_bounds(bounds, c.body, c.src[1:], const)
+  factors, n = _factors(body), lane_count(body)
   for lane in lane_axes(Scheduler(body, ren)):
-    n = 0 if lane is None else lane_count(body)
-    moved, data, args, before = dict[UOp, UOp](), dict[int, np.ndarray|None](), list(c.src[1:]), list[UOp]()
+    moved, args, once, before = dict[UOp, UOp](), list(c.src[1:]), list[UOp](), list[UOp]()
     for x in factors:
-      if n and lane not in x.f.ranges: continue
-      params, axes = [u for u in x.f.toposort() if u.op is Ops.PARAM], list(x.f.ranges)
-      if x.f.op is Ops.INDEX and x.f.src[0].op is Ops.PARAM and (old:=const(slot:=params[0].arg.slot)) is not None:
-        if len(_loads(body, slot)) != 1 or (reads:=_reads(x.f, axes)) is None: continue
-        # every value is read once
-        if not np.array_equal(np.sort(idx:=reads[0][reads[1]]), np.arange(old.size)): continue
-        lo, hi = 0, None
-        if lane in axes: lo, hi = int((at:=np.nonzero(reads[1])[axes.index(lane)]).min()), int(at.max()) + 1
-        if n and lo % n != 0: continue
-        pos, size = _layout(x, lane, n, lo, hi)
+      if lane is not None and lane not in x.f.ranges: continue
+      params, dt, steps = [u for u in x.f.toposort() if u.op is Ops.PARAM], x.f.dtype, {r: (0, _rlen(r)) for r in x.f.ranges}
+      if constant:=x.f.op is Ops.INDEX and x.f.src[0].op is Ops.PARAM and const(slot:=params[0].arg.slot) is not None:
+        if len(_loads(body, slot)) != 1 or (read:=_steps_read(x.f)) is None or (lane is not None and read[lane][0] % n != 0): continue
         # int8 weights of int16 data are stored as int16
-        dt = dtypes.int16 if n == 8 and x.f.dtype == dtypes.int8 and x.ks else x.f.dtype
-        new = _resized(params[0], size, dt).index(graph_rewrite(pos.valid(x.f.src[1].get_valid()), sym))
-        if new is x.f: continue
-        data[slot], moved[x.f] = (values:=np.zeros(size, _to_np_dtype(dt))), new
-        values[unwrap(_reads(new, axes))[0][reads[1]]] = old[idx]
+        steps, dt = read, dtypes.int16 if lane is not None and n == 8 and dt == dtypes.int8 and x.ks else dt
       # if every output has a lane of its own, no value is read alone
-      elif lane in body.src[0].src[1:] and n == LANES and x.f.dtype == dtypes.int8 and x.reads >= PACK_READS and set(x.ks) & set(axes):
+      elif lane in body.src[0].src[1:] and n == LANES and dt == dtypes.int8 and x.reads >= PACK_READS and {*x.ks} & {*x.f.ranges}:
         if any(u.op is Ops.REDUCE for u in x.f.toposort()) or all(const(u.arg.slot) is not None for u in params): continue
-        pos, size = _layout(x, lane, n)
-        if x.f.op is Ops.INDEX and x.f.src[1] is (pos:=graph_rewrite(pos, sym)): continue
-        p = _resized(params[0], size, dtypes.int8)
-        moved[x.f], data[len(args)] = p.replace(arg=replace(p.arg, slot=len(args))).index(pos), None
-        value = x.f.substitute({u: u.replace(arg=replace(u.arg, slot=i+1)) for i, u in enumerate(params)}, walk=True)
-        store = p.replace(arg=replace(p.arg, slot=0)).index(pos).store(value).end(*axes)
-        args.append(UOp.new_buffer(args[0].device, size, dtypes.int8))
-        before.append(c.replace(src=(body.replace(src=(store,)), args[-1], *[args[u.arg.slot] for u in params])))
-    new_body = state_bounds(bounds, body.substitute(moved, walk=True), args, lambda slot: data[slot] if slot in data else const(slot))
+        slot = len(args)
+      else: continue
+      pos, size = _layout(x, steps, lane, n)
+      p = params[0].replace(src=(params[0].src[0].const_like(size), *params[0].src[1:]), arg=replace(params[0].arg, slot=0, dtype=dt, vmin_vmax=None))
+      at = pos.valid(x.f.src[1].get_valid()) if constant else pos
+      if x.f.op is Ops.INDEX and at is x.f.src[1] and (not constant or (dt, size) == (x.f.dtype, params[0].max_numel())): continue
+      # the zeros behind the values of a constant are in its memory too
+      values = [int(x.f.vmin), int(x.f.vmax), *[0]*(size > params[0].max_numel())] if constant and dt in _SMALL else None
+      moved[x.f] = p.replace(arg=replace(p.arg, slot=slot, vmin_vmax=(min(values), max(values)) if values else None)).index(at)
+      value = x.f.substitute({u: u.replace(arg=replace(u.arg, slot=i+1, vmin_vmax=None)) for i, u in enumerate(params)}, walk=True)
+      store = _stored(value, p.index(pos), steps, *((lane, n) if constant else ()))
+      args[slot:slot+1] = [UOp.new_buffer(args[params[0].arg.slot].device, size, dt)]
+      (once if constant else before).append(c.replace(src=(body.replace(src=(store,)), args[slot], *[c.src[1+u.arg.slot] for u in params])))
+    new_body = state_fits(body, const, moved)
     if split_lane(Scheduler(graph_rewrite(new_body, pm_narrow_gate), ren), lane) is None: continue
-    for slot, d in data.items(): args[slot] = _buffer(d, args[slot]) if d is not None else args[slot]
+    onetime += once
     return [*before, c.replace(src=(new_body, *args))]
-  return [c.replace(src=(state_bounds(bounds, body, list(c.src[1:]), const), *c.src[1:]))]
+  return [c.replace(src=(state_fits(body, const, {}), *c.src[1:]))]
 
-def _constant(u:UOp, axes:Sequence[UOp], const:ConstData) -> np.ndarray|None:
+def _constant(u:UOp, axes:Sequence[UOp], const:ConstData) -> list[int]|None:
   """the values of a constant for all steps of the axes, 0 where it is not read"""
-  if (u:=_strip(u)).op is Ops.CONST: return np.full([_rlen(r) for r in axes], u.val)
+  if (u:=_strip(u)).op is Ops.CONST: return [int(u.val)] * prod(map(_rlen, axes))
   if u.op is Ops.WHERE:  # like the bias of a layer that is one part of a concat
-    gate, x, y = evaluate(u.src[0], dict(zip(axes, np.indices([_rlen(r) for r in axes])))), *[_constant(v, axes, const) for v in u.src[1:]]
-    return None if gate is None or x is None or y is None else np.where(gate, x, y)
-  if u.op is not Ops.INDEX or u.src[0].op is not Ops.PARAM or (d:=const(u.src[0].arg.slot)) is None or (reads:=_reads(u, axes)) is None: return None
-  return np.where(reads[1], d.astype(np.int64)[np.where(reads[1], reads[0], 0)], 0)
+    gate, x, y = evaluate(u.src[0], axes), *[_constant(v, axes, const) for v in u.src[1:]]
+    return None if gate is None or x is None or y is None else [a if g else b for g, a, b in zip(gate, x, y)]
+  if u.op is not Ops.INDEX or u.src[0].op is not Ops.PARAM or (d:=const(u.src[0].arg.slot)) is None: return None
+  idx, valid = evaluate(u.src[1].get_idx(), axes), evaluate(u.src[1].get_valid(), axes)
+  return None if idx is None or valid is None else [d[i] if ok else 0 for i, ok in zip(idx, valid)]
 
-def _fitting_cuts(shr:UOp, const:ConstData, lanes:int) -> tuple[int, ...]|None:
+def _fitting_cuts(shr:UOp, const:ConstData, lanes:int, moved:dict[UOp, UOp]) -> tuple[int, ...]|None:
   """See fits_lanes, for (sum(a*w) + b) >> s with constants w and b, and any a that is possible: where the sum has to be cut"""
   sums, rest = partition(shr.src[0].split_uop(Ops.ADD), lambda u: u.op is Ops.REDUCE)
   if len(sums) != 1 or sums[0].arg[0] is not Ops.ADD or (mul:=_strip(sums[0].src[0])).op is not Ops.MUL: return None
   for f, a in (mul.src, mul.src[::-1]):
-    own, ks = [r for r in f.ranges if r not in sums[0].src[1:]], sums[0].src[1:]
-    if a.dtype in dtypes.ints and set(ks) <= set(f.ranges) and (w:=_constant(f, [*own, *ks], const)) is not None: break
+    if (f:=_strip(f)).op is Ops.INDEX and f.src[0].op is Ops.PARAM and (w:=const(f.src[0].arg.slot)) is not None and \
+       a.dtype in dtypes.ints and {*(ks:=sums[0].src[1:])} <= {*f.ranges} and all(index_step(f.src[1].get_idx(), r) is not None for r in ks): break
   else: return None
-  b = np.zeros([_rlen(r) for r in own], np.int64)
-  for u in rest:
-    if (v:=_constant(u, own, const)) is None: return None
-    b = b + v
-  # the steps in the order in which the weights are in memory
-  n, order = prod(map(_rlen, own)), np.argsort(unwrap(_reads(_strip(f), [*own, *ks]))[0].reshape(prod(map(_rlen, own)), -1)[0])
-  w, b = w.reshape(n, -1)[:, order], b.reshape(n, 1)
-  # a is 0 where it is padding. b is added first, so what it is alone has to fit too
-  prods = np.stack([w*0, *[w*v for v in (a.vmin, a.vmax)]])
-  neg, pos = [np.cumsum(np.concatenate([f(b, 0), x], axis=1), axis=1) for f, x in ((np.minimum, prods.min(axis=0)), (np.maximum, prods.max(axis=0)))]
+  own = [r for r in f.ranges if r not in ks]
+  def index(load:UOp, axes:Sequence[UOp]) -> list[int]|None:  # the other axes are at their first step
+    return evaluate(load.src[1].get_idx().substitute({r: r.const_like(0) for r in load.ranges if r not in axes}), axes)
+  # where the weights of one sum are: from the start of each one, in the order in which they are in memory
+  starts, valid, at, order = index(f, own), evaluate(f.src[1].get_valid(), own), index(f, ks), index(moved.get(f, f), ks)
+  bias = [v for u in rest if (v:=_constant(u, own, const)) is not None]
+  if starts is None or valid is None or at is None or order is None or len(bias) != len(rest): return None
+  cols = [i - at[0] for _, i in sorted(zip(order, at))]
+  # How far every product can take the sum down and up. a is 0 where it is padding. b is added first, so what it is alone has to fit too
+  data = w.tolist()
+  lo, hi, sides = int(a.vmin), int(a.vmax), list[tuple[list[int], list[int]]]()
+  down, up = [{v: max(0, v*x, v*y) for v in {0, *data}} for x, y in ((-lo, -hi), (lo, hi))]
+  for start, ok, b in zip(starts, valid, map(sum, zip(*bias)) if bias else itertools.repeat(0)):
+    row = [data[start+i] for i in cols] if ok else [0]*len(cols)
+    sides.append((list(itertools.accumulate(map(down.__getitem__, row), initial=max(-b, 0))),
+                  list(itertools.accumulate(map(up.__getitem__, row), initial=max(b, 0)))))
   # for int16 the lanes have 40 bits, but an int32 sum wraps around before
-  if lanes == 8: return () if max(-neg.min(), pos.max()) <= min((1 << 39) - 1, int(shr.dtype.max)) else None
+  if lanes == 8: return () if max(x[-1] for s in sides for x in s) <= min((1 << 39) - 1, int(shr.dtype.max)) else None
   # a sum that reaches the limit of its lane stays there. If the steps after that cannot bring it back into the range of int8, the result is the same
   back = LANE_MAX - (127 << (_cval(shr.src[1]) or LANE_BITS))
-  if np.abs(b).max() <= LANE_MAX and not ((pos > LANE_MAX) & (neg - neg[:, -1:] > back)).any() and \
-     not ((-neg > LANE_MAX) & (pos[:, -1:] - pos >= back)).any(): return ()
+  def stays(x:list[int], other:list[int], back:int) -> bool:
+    return x[0] <= LANE_MAX and ((i:=bisect_right(x, LANE_MAX)) == len(x) or other[-1] - other[i] <= back)
+  if all(stays(up, down, back) and stays(down, up, back - 1) for down, up in sides): return ()
   # every piece is as long as it can be. The first one starts with b, the others with the low bits that are left in the lanes
-  at, total = [0], neg.shape[1] - 1
-  while (i:=at[-1]) < total:
-    least, most = [x - (x[:, i:i+1] if i else 0) for x in (neg, pos)]
-    fits = (least.min(axis=0) >= -LANE_MAX) & (most.max(axis=0) <= (PIECE_MAX if i else LANE_MAX))
-    if not (ends:=[j for j in (*range(i, total, 16 if total % 16 == 0 else 1), total) if j > i and fits[j]]): return None
-    at.append(ends[-1])
-  return tuple(at[1:-1])
+  cuts, total = [0], len(cols)
+  while (i:=cuts[-1]) < total:
+    end = min(bisect_right(x, x[i] + most if i else LANE_MAX) - 1 for s in sides for x, most in zip(s, (LANE_MAX, PIECE_MAX)))
+    if end < total: end -= (end - i) % (16 if total % 16 == 0 else 1)
+    if end <= i: return None
+    cuts.append(end)
+  return tuple(cuts[1:-1])
 
-def state_bounds(bounds:dict[Buffer, tuple[int, int]], body:UOp, args:list[UOp], const:ConstData) -> UOp:
+def state_bounds(bounds:dict[Buffer, tuple[int, int]], body:UOp, args:Sequence[UOp], const:ConstData) -> UOp:
   """The weights and biases are known here, and from them the values that every buffer can have, which bounds collects. What the kernel reads is told
-  to it as the range of a parameter, and also which sums fit in the narrow lanes of the vector accumulator"""
+  to it as the range of a parameter"""
   # a buffer that has memory already, like an input or a state, can have other values before it is written
   def buf(p:UOp) -> Buffer|None: return b if (b:=_memory(args[p.arg.slot])) is not None and not b.is_allocated() else None
   stores, known = {u.src[0].src[0]: u for u in body.toposort() if u.op is Ops.STORE and u.src[0].op is Ops.INDEX}, dict[UOp, UOp]()
   for u in _loads(body):
     if u.dtype not in _SMALL or (p:=u.src[0]) in stores: continue
-    b = (int(d.min()), int(d.max())) if (d:=const(p.arg.slot)) is not None else None if (k:=buf(p)) is None else bounds.get(k)
-    if b is None: continue
-    if b[0] != b[1]: known[p] = p.replace(arg=replace(p.arg, vmin_vmax=b))
-    else: known[u] = u.src[1].get_valid().where(u.const_like(b[0]), u.const_like(0))  # it is not read at all
-  body = body.substitute(known)
+    b = (min(d), max(d)) if (d:=const(p.arg.slot)) is not None else None if (k:=buf(p)) is None else bounds.get(k)
+    if b is not None: known[p] = p.replace(arg=replace(p.arg, vmin_vmax=b))
   for p, st in stores.items():
     if p.op is not Ops.PARAM or p.dtype not in _SMALL or (k:=buf(p)) is None: continue
     lo, hi, old = int((v:=st.src[1].substitute(known)).vmin), int(v.vmax), bounds.get(k)
     bounds[k] = (lo, hi) if old is None else (min(lo, old[0]), max(hi, old[1]))
+  return body.substitute(known)
+
+def state_fits(body:UOp, const:ConstData, moved:dict[UOp, UOp]) -> UOp:
+  """The kernel with its factors in their new places. It is told which sums fit in the narrow lanes of the vector accumulator"""
   shrs = [u for u in body.toposort() if u.op is Ops.SHR and u.dtype in (dtypes.int32, dtypes.int64)]
-  fits = {u: n for u in shrs if (n:=_fitting_cuts(u, const, lane_count(body))) is not None}
-  return body.substitute({u: u.replace(src=(fits_lanes(u.src[0], n), u.src[1])) for u, n in fits.items()})
+  fits = {u: n for u in shrs if (n:=_fitting_cuts(u, const, lane_count(body), moved)) is not None}
+  body = body.substitute({u: u.replace(src=(fits_lanes(u.src[0], n), u.src[1])) for u, n in fits.items()}).substitute(moved, walk=True)
+  # what has only one value is not read at all
+  return body.substitute({u: u.src[1].get_valid().where(u.const_like(u.src[0].vmin), u.const_like(0)) for u in _loads(body)
+                          if u.src[0].vmin == u.src[0].vmax})
 
 def share_constants(first:dict[tuple, UOp], c:UOp, const:ConstData) -> list[UOp]:
   """Constants with the same content are stored once: kernels that share their weights each got a copy of them when these were changed"""
   def shared(slot:int, a:UOp) -> UOp:
-    return a if (d:=const(slot)) is None else first.setdefault((a.dtype, d.size, hashlib.sha256(d).digest()), a)
+    return a if (d:=const(slot)) is None else first.setdefault((a.dtype, d.nbytes, hashlib.sha256(d).digest()), a)
   return [c.replace(src=(c.body, *[shared(slot, a) for slot, a in enumerate(c.src[1:])]))]
 
 def prepare_model(ren:ESP32S3Renderer, linear:UOp, inputs:Container[UOp]) -> UOp:
   """linear: the calls of all kernels, linked to their buffers"""
   if any(c.op is not Ops.CALL or c.body.op is not Ops.SINK for c in linear.src): return linear
-  read: dict[UOp, np.ndarray] = {}  # reading it from a board takes a while
+  read, onetime = dict[UOp, memoryview](), list[UOp]()  # reading it from a board takes a while
   def each_kernel(linear:UOp, step:Callable[[UOp, ConstData], list[UOp]]) -> UOp:
     # what no kernel writes is constant, except for the inputs
     written = {_memory(c.src[1+u.src[0].buf_uop.arg.slot]) for c in linear.src for u in c.body.toposort() if u.op is Ops.STORE}
-    def const(args:Sequence[UOp], slot:int) -> np.ndarray|None:
+    def const(args:Sequence[UOp], slot:int) -> memoryview|None:
       if (a:=args[slot]) in inputs or (b:=_memory(a)) is None or b in written or not b.is_allocated(): return None
-      if a not in read: read[a] = np.frombuffer(cast(Buffer, a.buffer).as_memoryview(), _to_np_dtype(a.dtype))
+      if a not in read: read[a] = cast(Buffer, a.buffer).as_memoryview().cast(a.dtype.fmt or "B" if a.dtype in dtypes.ints else "B")
       return read[a]
     return linear.replace(src=tuple(y for c in linear.src for y in step(c, partial(const, c.src[1:]))))
   linear = each_kernel(linear, split_concat)
   linear = linear.replace(src=tuple(c.replace(src=(simplify_axes(c.body), *c.src[1:])) for c in linear.src))
-  linear = each_kernel(linear, partial(lay_out, ren, {}))
+  linear = each_kernel(linear, partial(lay_out, ren, {}, onetime))
+  run_linear(link_linear(compile_linear(linear.replace(src=tuple(onetime)), beam=0)))
   return each_kernel(linear, partial(share_constants, {}))

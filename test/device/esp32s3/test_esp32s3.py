@@ -653,6 +653,24 @@ class TestESP32S3(unittest.TestCase):
         ref = np.clip((ref + x.astype(int) * 3) >> 1, -128, 127)
         np.testing.assert_array_equal(g(Tensor(x).realize()).numpy(), ref * 2)
 
+  def test_prune_weights_of_one_value(self):
+    # the second part of a concat has weights that are all the same: they are laid out like others, and the kernel has vectors
+    rng = np.random.default_rng(12)
+    xs = rng.integers(-128, 128, (3, 1, 24, 6, 6), dtype=np.int8)
+    data = [(rng.integers(-32, 32, (32, 24, 1, 1), dtype=np.int8), np.arange(32, dtype=np.int32)),
+            (np.full((48, 24, 1, 1), 3, np.int8), np.arange(48, dtype=np.int32))]
+    def model():
+      parts = [(Tensor(w).realize(), Tensor(b).realize()) for w, b in data]
+      def f(x:Tensor):
+        ys = [(x.int().conv2d(w, b) >> 7).clip(-128, 127).cast(dtypes.int8) for w, b in parts]
+        return ys[0].cat(ys[1], dim=1).permute(0, 2, 3, 1).contiguous()
+      return f
+    with Context(DEV="CPU"): want = [model()(Tensor(x)).numpy() for x in xs]
+    with open_esp32s3(TARGET):
+      f = TinyJit(model(), prune=True)
+      for x, y in zip(xs, want): np.testing.assert_array_equal(f(Tensor(x).realize()).numpy(), y)
+      self.assertTrue(any("ee.srcmb.s8.qacc" in c.body.src[2].arg for c in f.captured.src[0].src))
+
   def test_prune_keeps_state(self):
     # of the official JIT: a kernel that reads or writes state is not the same in each call, also if it does not use the input
     with Context(DEV="CPU"):

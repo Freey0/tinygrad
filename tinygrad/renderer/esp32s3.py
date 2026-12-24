@@ -939,7 +939,7 @@ class ESP32S3Renderer(ClangRenderer):
     self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler(mock=target.interface == "MOCK")
 
   def prepare_model(self, linear, inputs):
-    from tinygrad.renderer.esp32s3_model import prepare_model  # needs numpy
+    from tinygrad.renderer.esp32s3_model import prepare_model  # it needs this file
     return prepare_model(self, linear, inputs)
   def optimize(self, k): return _optimize_esp32s3(k)
 

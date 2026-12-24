@@ -5,13 +5,13 @@ line is written back, and the next kernel reads it. If every kernel of a group c
 rows that it needs are there, only a few rows of such a value are used at once. They are kept in a small ring buffer: row y is at y % rows."""
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 import numpy as np
 from tinygrad.device import Buffer
 from tinygrad.helpers import dedup, prod
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.renderer.esp32s3_model import evaluate
 from tinygrad.uop.ops import Ops, UOp, graph_rewrite
+from tinygrad.uop.render import syms
 from tinygrad.uop.symbolic import sym
 
 CACHE = 64 << 10     # bytes of the data cache. A new line replaces the one that came first, also if that is still used
@@ -26,6 +26,14 @@ TAP, VECTOR = 0.005, 0.18  # to calculate 16 values: every product that is added
 START = 1.5          # the start of a kernel for one row
 START_BIAS = 0.025   # and for every value of a bias, they are packed at the start
 START_TABLE = 1.2    # and for a table of 256 bytes, which becomes one of words
+
+def evaluate(u:UOp, at:dict[UOp, np.ndarray]) -> np.ndarray|None:
+  """an index or a condition for all values of its axes. None if it depends on anything else"""
+  if not {*u.ranges} <= {*at} or any(x.is_invalid or x.op not in {Ops.CONST, Ops.RANGE, *syms} for x in u.toposort()): return None
+  # sym_infer is made for numbers, but the operators in syms do the same with arrays
+  axes = {r: UOp.variable(f"i{i}", 0, int(r.vmax)) for i, r in enumerate(at)}
+  steps: dict[str, Any] = {v.expr: at[r] for r, v in axes.items()}
+  return np.asarray(u.substitute(axes).sym_infer(steps))
 
 def _terms(idx:UOp) -> list[tuple[UOp, int]]:
   """an index as a sum of values that are multiplied by constants"""

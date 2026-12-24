@@ -42,10 +42,10 @@ class TestBoundary(unittest.TestCase):
                           "MOCKIface", "rpc_pack", "rpc_read", "lock_name", "_open_serial", "_open_tcp", "_xtensa_gcc", "xtensa_relocate"})
 
   def test_imports(self):
-    for path, extra in ((RENDERER, set()), (MODEL, {"numpy"})):
+    for path in (RENDERER, MODEL):
       mods = {m for n in ast.walk(tree(path)) for m in ([a.name for a in n.names] if isinstance(n, ast.Import) else
                                                         [n.module or ""] if isinstance(n, ast.ImportFrom) else [])}
-      self.assertLessEqual({m for m in mods if m.split(".")[0] in {"test", "extra", "numpy", "subprocess", "os"}}, extra, path)
+      self.assertFalse({m for m in mods if m.split(".")[0] in {"test", "extra", "numpy", "subprocess", "os"}}, path)
 
   def test_settings(self):
     for path in (RENDERER, MODEL, RUNTIME):
