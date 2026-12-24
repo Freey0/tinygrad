@@ -111,6 +111,40 @@ class _TinyJit(Generic[ReturnType]):
   def __get__(self, obj, objtype): return functools.partial(self.__call__, obj) # add support for instance methods
 
   @disable_gc()
+  def capture(self, *args, **kwargs) -> UOp:
+    """what a call does as one UOp, before it is compiled. nothing runs, except for the onetime kernels of prune"""
+    input_buf_uops, var_vals, expected = _prepare_jit_inputs(args, kwargs)
+    assert self.fxn is not None
+    if capturing: raise RuntimeError(f"having TinyJit inside another TinyJit is not supported {len(capturing)=} {capturing=}")
+    self._exports: list[tuple[UOp, dict[UOp, UOp]]] = []
+    capturing.append(self)
+    try:
+      ret = self.fxn(*args, **kwargs)
+      if len(params:=get_parameters(ret)): Tensor.realize(*params)
+    finally: capturing.clear()
+    if not len(self._exports): raise JitError("didn't JIT anything!")
+    ret_uop = _ret_to_uop(ret)
+    if DEBUG >= 1: print(f"JIT captured {len(self._exports)} exports with {len(input_buf_uops)} inputs")
+
+    # the values of the Variables at capture, inputs are replaced every call
+    capture_var_vals = merge_dicts([{x.expr: x.arg.val for x in externs.values() if x.is_bound_var} for _,externs in self._exports])
+    exports, self._exports = self._exports, []
+    if self.prune:
+      input_vars = {x.unbound() for _,externs in exports for x in externs.values() if x.is_variable and x.expr in var_vals}
+      exports = prune_exports(exports, set(input_buf_uops) | input_vars, capture_var_vals)
+    storage = dedup(x for _,externs in exports for x in externs.values() if not x.is_variable and x not in input_buf_uops)
+    # hold all buffers with real storage reachable from live Tensors (e.g. lazy .grad created during capture) and all buffers with
+    # allocated storage in the captured linear (e.g. constants baked in by copies): the memory planner can't suballocate those
+    live = {u for tref in list(all_tensors) if (t:=tref()) is not None for u in t.uop.toposort() if u.op is Ops.BUFFER}
+    held = tuple(u for u in storage if u in live or u.buffer.is_allocated())
+    table = {u: UOp.alloc((u.max_numel(),), u.dtype, device=u.device) for u in storage}
+    table |= {u: UOp.param(i, u.dtype, u.max_numel(), u.device) for i,u in enumerate(input_buf_uops)}
+    table |= {u: u.as_extern(len(input_buf_uops)+i) for i,u in enumerate(held)}
+    linears = [l.substitute({e: x.unbound() if x.is_variable else table[x] for e,x in externs.items()}, walk=True) for l,externs in exports]
+    linear = UOp(Ops.LINEAR, src=tuple(flatten(l.src for l in linears)))
+    return UOp.sink(linear, expected, UOp.sink(*held), ret_uop, arg=tuple(capture_var_vals.items()))
+
+  @disable_gc()
   def __call__(self, *args, **kwargs) -> ReturnType:
     input_buf_uops, var_vals, expected = _prepare_jit_inputs(args, kwargs)
     if not JIT or self.cnt == 0:
@@ -121,36 +155,9 @@ class _TinyJit(Generic[ReturnType]):
         if len(params:=get_parameters(ret)): Tensor.realize(*params)
     elif self.cnt == 1:
       # jit capture
-      assert self.fxn is not None
-      if capturing: raise RuntimeError(f"having TinyJit inside another TinyJit is not supported {len(capturing)=} {capturing=}")
-      self._exports: list[tuple[UOp, dict[UOp, UOp]]] = []
-      capturing.append(self)
-      try:
-        ret = self.fxn(*args, **kwargs)
-        if len(params:=get_parameters(ret)): Tensor.realize(*params)
-      finally: capturing.clear()
-      if not len(self._exports): raise JitError("didn't JIT anything!")
-      ret_uop = _ret_to_uop(ret)
-      if DEBUG >= 1: print(f"JIT captured {len(self._exports)} exports with {len(input_buf_uops)} inputs")
-
-      # the values of the Variables at capture, inputs are replaced every call
-      capture_var_vals = merge_dicts([{x.expr: x.arg.val for x in externs.values() if x.is_bound_var} for _,externs in self._exports])
-      exports, self._exports = self._exports, []
-      if self.prune:
-        input_vars = {x.unbound() for _,externs in exports for x in externs.values() if x.is_variable and x.expr in var_vals}
-        exports = prune_exports(exports, set(input_buf_uops) | input_vars, capture_var_vals)
-      storage = dedup(x for _,externs in exports for x in externs.values() if not x.is_variable and x not in input_buf_uops)
-      # hold all buffers with real storage reachable from live Tensors (e.g. lazy .grad created during capture) and all buffers with
-      # allocated storage in the captured linear (e.g. constants baked in by copies): the memory planner can't suballocate those
-      live = {u for tref in list(all_tensors) if (t:=tref()) is not None for u in t.uop.toposort() if u.op is Ops.BUFFER}
-      held = tuple(u for u in storage if u in live or u.buffer.is_allocated())
-      table = {u: UOp.alloc((u.max_numel(),), u.dtype, device=u.device) for u in storage}
-      table |= {u: UOp.param(i, u.dtype, u.max_numel(), u.device) for i,u in enumerate(input_buf_uops)}
-      table |= {u: u.as_extern(len(input_buf_uops)+i) for i,u in enumerate(held)}
-      linears = [l.substitute({e: x.unbound() if x.is_variable else table[x] for e,x in externs.items()}, walk=True) for l,externs in exports]
-      linear = UOp(Ops.LINEAR, src=tuple(flatten(l.src for l in linears)))
+      linear, *rest = (captured:=self.capture(*args, **kwargs)).src
       linear = compile_linear(memory_plan_rewrite(linear), beam=getenv("JITBEAM", BEAM.value), cache=SCACHE >= 2)
-      self.captured = UOp.sink(linear, expected, UOp.sink(*held), ret_uop, arg=tuple(capture_var_vals.items()))
+      self.captured = captured.replace(src=(linear, *rest))
       ret = self.run(input_buf_uops, var_vals)
     elif self.cnt >= 2:
       # jit exec
