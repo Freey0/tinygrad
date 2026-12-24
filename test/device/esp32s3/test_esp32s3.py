@@ -57,7 +57,6 @@ def open_esp32s3(dev:str|Target):
   # the simulator and the board are the same device to tinygrad, that opens it once
   def close():
     if "ESP32S3" in Device._opened_devices: Device._opened_devices.pop("ESP32S3").finalize()
-    Device._Device__get_canonicalized_item.cache_clear()
     runtime_cache.clear()
   close()
   try:
@@ -627,7 +626,7 @@ class TestESP32S3(unittest.TestCase):
     with open_esp32s3(TARGET):
       f = TinyJit(model(), prune=True)
       for x, y in zip(xs, want): np.testing.assert_array_equal(f(Tensor(x).realize()).numpy(), y)
-      direct = "\n".join(c.body.src[2].arg for c in f.captured._linear.src)
+      direct = "\n".join(c.body.src[2].arg for c in f.captured.src[0].src)
       self.assertIn("ee.srcmb.s8.qacc", direct)
       self.assertEqual(kernels(direct), exported)
       state = Tensor(np.zeros((1, 32), dtype=np.int8)).realize()
