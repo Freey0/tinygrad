@@ -44,7 +44,7 @@ def _vec_op(kind:str, n:int, *lines:str, more:Sequence[str]=(), out:int=0, wide:
   return [helper("", "const void *a", "ee.vld.128.ip q0,%1,0"), helper("q", "int a", "ee.srcmb.s8.qacc q0,%1,0")]
 
 def _lane_helpers(wide:bool) -> list[Helper]:
-  size, n1, op = 1 + wide, '"r"(n - 1), "r"(s)', functools.partial(_vec_op, wide=wide)
+  size, op = 1 + wide, functools.partial(_vec_op, wide=wide)
   return [
     *op("vcopy", 1), *[h for x in ("vmax", "vmin") for h in op(x, 2, f"ee.{x}.s8 q0,q0,q1")],
     # a < b ? c : d
@@ -64,10 +64,7 @@ def _lane_helpers(wide:bool) -> list[Helper]:
     # like qtaps for any address of a, of whose vectors e bytes are used
     _asm("qtapsu", "const void *a, const void *w, int s, int n, int e", ["loopgtz %2,1f", "add %3,%0,%5", "ee.ld.128.usar.xp q0,%0,%4",
          "ee.vld.128.ip q1,%3,0", "ee.vld.128.ip q2,%1,16", "ee.src.q q0,q0,q1", "ee.vmulas.s8.qacc q0,q2", "1:"],
-         '"+r"(a), "+r"(w), "+r"(n), "=&r"(t)', '"r"(s), "r"(e - 1)', wide=wide, decl="int t;\n  "),
-    # n vectors of a, s bytes apart, each times the vector w
-    _asm("qadd", "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,0", "ee.vld.128.xp q0,%0,%3", "loopgtz %2,1f",
-         "ee.vmulas.s8.qacc.ld.xp q0,%0,%3,q0,q1", "1:", "ee.vmulas.s8.qacc q0,q1"], '"+r"(a)', f'"r"(w), {n1}', wide=wide)]
+         '"+r"(a), "+r"(w), "+r"(n), "=&r"(t)', '"r"(s), "r"(e - 1)', wide=wide, decl="int t;\n  ")]
 
 def _taps(n:int, acc:str, step:str, by:str) -> list[str]:
   """n vectors of a, each times its own vector of w. step and by say how far apart the vectors of a are"""
@@ -159,16 +156,18 @@ _HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
        "ee.vst.128.ip q1,%0,-16", "ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,0", "wur.qacc_l_4 %1", "wur.qacc_h_4 %2"],
        '"+r"(p), "=&r"(a), "=&r"(b)', f'"r"(h), "r"(c), "r"({LOW_BITS}), "r"(0xfff00f)',
        decl="unsigned v[8] __attribute__((aligned(16))), *p = v; int a, b;\n  h += at;\n  "),
-  # adds the 16 lanes to 32-bit sums and starts again with 0
-  _helper("qflush", "int *s",
+  # an average pool: n vectors of a, s bytes apart, each times the vector w, and then the 16 sums as int32
+  _asm("qadd", "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,0", "ee.vld.128.xp q0,%0,%3", "loopgtz %2,1f",
+       "ee.vmulas.s8.qacc.ld.xp q0,%0,%3,q0,q1", "1:", "ee.vmulas.s8.qacc q0,q1"], '"+r"(a)', '"r"(w), "r"(n - 1), "r"(s)'),
+  _helper("qsums", "int *s",
     "unsigned v[10] __attribute__((aligned(16))), *o = v;\n"
-    '  __asm__ volatile("ee.st.qacc_l.l.128.ip %0,16\\nee.st.qacc_h.l.128.ip %0,16\\nee.st.qacc_l.h.32.ip %0,4\\nee.st.qacc_h.h.32.ip %0,0\\n"\n'
-    '                   "ee.zero.qacc" : "+r"(o) : : "memory");\n'
+    '  __asm__ volatile("ee.st.qacc_l.l.128.ip %0,16\\nee.st.qacc_h.l.128.ip %0,16\\nee.st.qacc_l.h.32.ip %0,4\\nee.st.qacc_h.h.32.ip %0,0"\n'
+    '                   : "+r"(o) : : "memory");\n'
     "  for (int h = 0; h < 2; h++, s += 8) {\n"
     "    unsigned a = v[4*h], b = v[4*h+1], c = v[4*h+2], d = v[4*h+3], e = v[8+h];\n"
-    "    s[0] += (int)(a << 12) >> 12; s[1] += (int)((a >> 20 | b << 12) << 12) >> 12; s[2] += (int)(b << 4) >> 12;\n"
-    "    s[3] += (int)((b >> 28 | c << 4) << 12) >> 12; s[4] += (int)((c >> 16 | d << 16) << 12) >> 12; s[5] += (int)(d << 8) >> 12;\n"
-    "    s[6] += (int)((d >> 24 | e << 8) << 12) >> 12; s[7] += (int)e >> 12;\n  }"),
+    "    s[0] = (int)(a << 12) >> 12; s[1] = (int)((a >> 20 | b << 12) << 12) >> 12; s[2] = (int)(b << 4) >> 12;\n"
+    "    s[3] = (int)((b >> 28 | c << 4) << 12) >> 12; s[4] = (int)((c >> 16 | d << 16) << 12) >> 12; s[5] = (int)(d << 8) >> 12;\n"
+    "    s[6] = (int)((d >> 24 | e << 8) << 12) >> 12; s[7] = (int)e >> 12;\n  }"),
   # a table of 256 bytes: vwide makes words of it, because a vector can be the index of a load, but only of words
   _asm("vwide", "void *o, const void *t", ["loopgtz %2,1f", "ee.vld.128.ip q0,%1,16", *[f"ee.zero.q q{i}" for i in (1, 2, 3)],
     "ee.vzip.8 q0,q1", "ee.vzip.16 q0,q2", "ee.vzip.16 q1,q3", *[f"ee.vst.128.ip q{i},%0,16" for i in (0, 2, 1, 3)], "1:"],
@@ -199,8 +198,7 @@ _HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
     'if ((((unsigned)o | (unsigned)n) & 7) == 0) {\n'
     '    __asm__ volatile("ee.vld.128.ip q0,%1,0\\nee.vst.l.64.ip q0,%0,8" : "+r"(o), "+r"(v) : : "memory");\n'
     '    if (n > 8) __asm__ volatile("ee.vst.h.64.ip q0,%0,0" : "+r"(o) : : "memory");\n'
-    '  } else for (int i = 0; i < n; i++) ((char*)o)[i] = ((const char*)v)[i];'),
-  _asm("zero", "void *s, int n", ["ee.zero.q q0", "loopgtz %1, 1f", "ee.vst.128.ip q0, %0, 16", "1:"], '"+r"(s)', '"r"(n)')]}
+    '  } else for (int i = 0; i < n; i++) ((char*)o)[i] = ((const char*)v)[i];')]}
 
 def called_helpers(uops:Iterable[UOp]) -> list[Helper]:
   return sorted({Helper(*h) for u in uops if u.op is Ops.CALL and u.body.op is Ops.NATIVE and isinstance(u.body.arg.code, tuple)
@@ -401,7 +399,7 @@ class Lanes:
 
   def used(self, size:int=1) -> UOp: return UOp.const(self.n*size, dtypes.int32) if self.count is None else self.count*size
 
-  def start(self, dst:UOp, bias:UOp, gate:UOp, after:Sequence[UOp]=()) -> UOp:
+  def start(self, dst:UOp, bias:UOp, gate:UOp=_TRUE, after:Sequence[UOp]=()) -> UOp:
     """sets the accumulator. It is no source of a call that could tell two sums with the same bias apart, but where they go is"""
     return _do("qinit", bias, gate=gate, after=[*after, dst])
 
@@ -459,10 +457,9 @@ class Lanes:
       row, by = UOp.alloc((n*self.n,), self.dt, addrspace=AddrSpace.REG), self.n
       fill = _code(Lanes(self.ctx, self.lane).into(x, _at(row, _flat_index(ks)*self.n)))
       rows = [_at(row.after(fill.end(*ks)), UOp.const(0, dtypes.weakint))]
-    zero = _do("zero", t:=self.temp(LANES, dtypes.int32), 4)
-    acc = _do("qinit", self.packed([]), after=[zero])
+    acc = self.start(t:=self.temp(LANES, dtypes.int32), self.packed([]))
     for a in rows: acc = _do("qadd", a, self.splat(1), n, by, after=[acc])
-    return t.src[0].after(_code(_do("qflush", t, after=[acc]))).index(self.lane)
+    return t.src[0].after(_code(_do("qsums", t, after=[acc]))).index(self.lane)
 
   def clamped(self, u:UOp) -> UOp:
     if _rlen(self.lane) != self.n or not self.fits(u): raise NoLanes("a vector saturates to its own type")
