@@ -3,9 +3,10 @@ from __future__ import annotations
 import itertools, pathlib, re, sys
 from dataclasses import replace
 from typing import Any, Callable
-from tinygrad import Context, Tensor, dtypes
+from tinygrad import Context, Device, Tensor, dtypes
 from tinygrad.codegen import create_linear, to_program
 from tinygrad.dtype import AddrSpace, DType
+from tinygrad.engine.jit import JitError, _TinyJit
 from tinygrad.engine.realize import link_linear
 from tinygrad.helpers import Target, cpu_profile, dedup, prod, round_up, unwrap
 from tinygrad.renderer import TinyELF
@@ -18,6 +19,23 @@ class ExportRenderer(ESP32S3Renderer):
   """the kernels are functions of one C file, and the forward function calls them: no entry for the loader"""
   kernel_typedef = "static __attribute__((noinline)) void"
   def _render_entry(self, function_name:str, bufs:list[tuple[str, tuple[UOp, bool]]]) -> str: return ""
+
+class ExportJit(_TinyJit):
+  """The capture of TinyJit for another machine: the kernels are scheduled for the ESP32-S3 and not compiled, and what they read and write stays on
+  the host. Nothing of the model runs, except for what is the same in each call: its state is as it was"""
+  def __init__(self, fxn:Callable, arch:str):
+    super().__init__(fxn, prune=True)
+    self.arch = arch
+
+  def add_export(self, fn:UOp, externs:tuple[UOp, ...]):
+    def move(u:UOp, old:str, new:str) -> UOp:
+      return u.substitute({x: x.replace(arg=replace(x.arg, device=new)) for x in u.toposort(enter_calls=True)
+                           if getattr(x.arg, "device", None) == old}, enter_calls=True)
+    host = Device.DEFAULT
+    # no device is opened if DEV has the arch
+    with Context(DEV=f"ESP32S3::{self.arch}", NO_MEMORY_PLANNER=1): linear = move(create_linear(move(fn, host, "ESP32S3")), "ESP32S3", host)
+    self._exports.append((linear, {x.as_extern(i): x for i, x in enumerate(externs)}))
+
 
 def ctype(dt:DType) -> str: return "float" if dt == dtypes.float32 else f"{'' if dt in dtypes.sints else 'u'}int{8*dt.itemsize}_t"
 
@@ -83,45 +101,53 @@ def _in_turns(calls:list[tuple[str, list[str]]], call:Callable[[str, list[str]],
           + (f"    int row[{len(kernels)}] = {{0}};\n" if numbered else "")
           + f"    for (int i = 0; i < {len(order)}; i++) switch (order[i]) {{\n{cases}    }}\n  }}\n")
 
-def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budget:int=196608, cores:int=2,
+def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_budget:int=196608, cores:int=2,
                    profile_kernels:bool=False) -> tuple[str, str, dict[str, Any]]:
   """The model as C (header, source, stats): Flash weights, 16B-aligned SRAM/PSRAM arenas (sram_budget=0 spills all to PSRAM, <0 unlimited),
-  and zero-malloc dual-core dispatch. profile_kernels: one output more, the CPU cycles of each kernel in stats["kernels"]. The task has to stay on its
-  core, and a kernel has to end within 2**32 cycles"""
-  in_ts = [x.contiguous().realize() for x in inputs]
-  out = model.forward(*in_ts) if hasattr(model, "forward") else model(*in_ts)
-  outs = [o.contiguous() for o in ([out] if isinstance(out, Tensor) else out)]
-  fn, externs = Tensor.export(*outs)
-  in_uops = [x.uop.base for x in in_ts]
-  repl = [UOp.param(in_uops.index(e), e.dtype, e.max_numel(), "NULL") if e in in_uops else e for e in externs]
-  # no device is opened if DEV has the arch, and the weights stay readable on the host
-  fn_esp = fn.substitute({u: u.replace(arg=replace(u.arg, device="ESP32S3")) for u in fn.toposort()
-                          if hasattr(u.arg, "device") and u.arg.device is not None})
+  and zero-malloc dual-core dispatch. A Tensor that the model assigns to is kept from call to call, it starts with the value that it has now.
+  profile_kernels: one output more, the CPU cycles of each kernel in stats["kernels"]. The task has to stay on its core, and a kernel has to end
+  within 2**32 cycles"""
+  def forward(*xs) -> list[Tensor]:
+    ret, new = model.forward(*xs) if hasattr(model, "forward") else model(*xs), dict[UOp, Tensor]()
+    def own(x:Tensor) -> Tensor:
+      # an output is memory of the caller: what is stored somewhere else is copied, like the state, or the same output again
+      if (first:=new.get(x.uop)) is not None: return first.clone()
+      return new.setdefault(x.uop, x.clone() if x.uop.is_virtual or x.uop.storage_base.op in {Ops.BUFFER, Ops.ALLOC} else x.contiguous())
+    return [own(x) for x in ([ret] if isinstance(ret, Tensor) else ret)]
   arch = "xtensa-lx7-pie,1c" if cores == 1 else "xtensa-lx7-pie"
-  with cpu_profile("esp32s3 linearize") as linearize, Context(DEV=f"ESP32S3::{arch}", NO_MEMORY_PLANNER=1):
-    linear = create_linear(fn_esp)
-    # what is only used inside gets its memory below, NULL does not allocate any
-    linear = linear.substitute({u: u.replace(arg=replace(u.arg, device=repl[u.arg.slot].device if u.op is Ops.EXTERN else "NULL"))
-                                for u in linear.toposort() if u.op is Ops.ALLOC or u.op is Ops.EXTERN and u.arg.name is None})
-    linked = link_linear(linear, repl)
+  args = [x.clone() if isinstance(x, Tensor) else x for x in inputs]
+  in_ts = [x for x in args if isinstance(x, Tensor)]
+  with cpu_profile("esp32s3 linearize") as linearize:
+    linear, _, held, ret = ExportJit(forward, arch).capture(*args).src
+    linked = link_linear(linear, [*(x.uop.base for x in in_ts), *held.src])
+  if not linked.src: raise JitError("the outputs are the same in each call. A TinyJit in the model that has captured already can not be exported")
+  if any(c.body.op is not Ops.SINK for c in linked.src): raise JitError("only kernels can be exported, this model copies between devices")
+  outs, written = [Tensor(x) for x in ret.src], {c.src[1+u.src[0].buf_uop.arg.slot].base for c in linked.src for u in c.body.toposort()
+                                                if u.op is Ops.STORE}
+  if any(x.op is Ops.PARAM for x in written): raise JitError("the model writes to its input")
   ren, out_bufs = ExportRenderer(Target("NULL", "ESP32S3", arch)), [o.uop.base.buffer for o in outs]
+  # what a call writes and the next one reads
+  state = {id(x.buffer.base): x.buffer for x in held.src if x in written and x.buffer not in out_bufs}
   with cpu_profile("esp32s3 prepare") as prepare: linked = ren.prepare_model(linked, ())
   num_kernels = len(linked.src)
   def helpers(body:UOp) -> set[str]: return {h.kind for h in called_helpers(to_program(body, ren).src[1].src)}
   with cpu_profile("esp32s3 codegen") as codegen:
-    linked, turns = interleave_rows(linked, out_bufs, helpers)
+    linked, turns = interleave_rows(linked, [*out_bufs, *state.values()], helpers)
     functions, statements, bufs, weights = compile_net(linked, out_bufs, renderer=ren)
-  ins, outs_n, syms = [f"input{i}" for i in range(len(inputs))], [f"output{i}" for i in range(len(out_bufs))], {}
+  ins, outs_n, syms = [f"input{i}" for i in range(len(in_ts))], [f"output{i}" for i in range(len(out_bufs))], {}
   io_info = {**{f"input{i}": (t.nbytes(), t.dtype) for i, t in enumerate(in_ts)},
              **{f"output{i}": (o.nbytes(), o.dtype) for i, o in enumerate(outs)}}
   for _, args, _, _ in statements:  # a symbolic Variable is a scalar arg of the forward function
     for j, v in enumerate(args):
       if isinstance(v, UOp): syms[v.expr], args[j] = v.dtype, v.expr
+  kept = {k: state[key[0]] for k, (_, _, key) in bufs.items() if key[0] in state}
+  weights = {k: b for k, b in weights.items() if k not in kept}
   inter = [k for k in bufs if k not in {*weights, *ins, *outs_n}]
   life: dict[str, list[int]] = {}
   for step, (_, args, _, _) in enumerate(statements):
     for a in args:
       if a in bufs: life[a] = [life.get(a, [step, step])[0], step]
+  life |= {k: [0, len(statements) - 1] for k in kept}
   placed, sram_bytes, _ = _pack_tier([(k, round_up(bufs[k][0], 64), *life[k]) for k in inter if k in life],
                                                sram_budget if sram_budget >= 0 else sys.maxsize)
   # a weight that is used while more data than the cache holds goes by is loaded again and again, and flash takes four times as long as PSRAM:
@@ -133,7 +159,11 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
   for a in sorted(copies, key=lambda a: -bufs[a][0]):
     placed[a] = ("psram", unwrap(_place(pool, round_up(bufs[a][0], 64), copies[a], life[a][1])))
   psram_bytes = max((b for _, b, _, _ in pool), default=0)
-  flash_bytes, pfx = sum(b.nbytes for b in weights.values()), model_name.upper()
+  # what the state is before the first call, and the outputs that are the same in each call
+  values = {k: bytes(b.as_memoryview()) for k, b in kept.items() if b.is_allocated()}
+  same = {f"output{i}": bytes(b.as_memoryview()) for i, (o, b) in enumerate(zip(outs, out_bufs)) if o.uop.base not in written}
+  flash = {**{k: bytes(b.as_memoryview()) for k, b in weights.items()}, **{k: v for k, v in values.items() if any(v)}, **same}
+  flash_bytes, pfx = sum(map(len, flash.values())), model_name.upper()
 
   def arg(a:str) -> str:
     if a in placed:
@@ -177,9 +207,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
           f"_tg_run2(_tg_w_{fn}, (const uintptr_t[]){{{', '.join(f'(uintptr_t)({a})' for a in args)}}});"
     return f"{{ uint32_t t = _tg_cycles(); {ret} kernel_cycles[@] += _tg_cycles() - t; }}" if profile_kernels else ret
   calls: list[str] = []
-  written_outs: set[str] = set()
   for kfn, kargs, gs, _ in statements:
-    if kargs and kargs[0] in outs_n: written_outs.add(kargs[0])
     if gs[0] > 1:
       uargs = ", ".join(f"(void*)a[{i}]" if a in bufs else f"({ctype(syms[a]) if a in syms else 'int'})a[{i}]" for i, a in enumerate(kargs))
       wrappers[kfn] = f"static void _tg_w_{kfn}(const uintptr_t *a, int g) {{ {kfn}({uargs}, g); }}"
@@ -188,10 +216,10 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
   calls = [copy(i) + c for i, c in enumerate(calls)]
   for at, n in reversed(turns):
     calls[at:at+n] = [copy(at) + _in_turns([(kfn, [arg(a) for a in kargs]) for kfn, kargs, _, _ in statements[at:at+n]], call)]
-  for i, o in enumerate(outs):
-    if (on:=f"output{i}") not in written_outs and o.uop.base in in_uops:
-      src_in = f"input{in_uops.index(o.uop.base)}"
-      calls.append(f"  for (size_t _i = 0; _i < {o.nbytes()}u; _i++) ((unsigned char*){on})[_i] = ((const unsigned char*){src_in})[_i];\n")
+  calls += [f"  __builtin_memcpy({k}, {k}_flash, {len(v)});\n" for k, v in same.items()]
+  if values:
+    first = "".join(f"    __builtin_mem{f'cpy({arg(k)}, {k}_flash' if k in flash else f'set({arg(k)}, 0'}, {len(v)});\n" for k, v in values.items())
+    calls.insert(0, f"  static int started;\n  if (!started) {{\n    started = 1;\n{first}  }}\n")
   for n in ins:
     if n not in bufs and all(n not in c for c in calls): calls.insert(0, f"  (void){n};\n")
   body = "".join(calls)
@@ -217,8 +245,8 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
     *([_COPY_HELPER] if copies else []),
     *([_CYCLES_HELPER] if profile_kernels else []),
     *functions.values(),
-    *(f"static const unsigned char {k}_flash[{b.nbytes}] {pfx}_WEIGHT_ATTR __attribute__((aligned(64))) = "
-      f"{{\n{_hexdump(bytes(b.as_memoryview()))}\n}};" for k, b in weights.items()),
+    *(f"static const unsigned char {k}_flash[{len(b)}] {pfx}_WEIGHT_ATTR __attribute__((aligned(64))) = {{\n{_hexdump(b)}\n}};"
+      for k, b in flash.items()),
     *arenas, *wrappers.values(), f"{fwd} {{\n{check}{body}}}\n"])
   return header, source, {"flash_weight_bytes": flash_bytes, "sram_arena_bytes": sram_bytes, "psram_arena_bytes": psram_bytes,
                           "num_kernels": num_kernels, "kernels": list(kernels.values()), "io_bytes": sum(io_info[n][0] for n in ins + outs_n),
@@ -244,7 +272,7 @@ def esp32s3_program(header:str, source:str, signature:tuple, model_name:str="mod
          + (f"_tg_run2 = (void*)a[{len(signature)}]; " if smp else "") + f"{model_name}_forward({args}); }}\n")
   return TinyELF(ESP32S3Compiler().compile_cached(src), model_name, Target("ESP32S3"), signature)
 
-def export_esp32s3_component(model:Any, *inputs:Tensor, out_dir:str|pathlib.Path, model_name:str="model", sram_budget:int=196608,
+def export_esp32s3_component(model:Any, *inputs:Tensor|UOp, out_dir:str|pathlib.Path, model_name:str="model", sram_budget:int=196608,
                              cores:int=2, profile_kernels:bool=False) -> dict[str, Any]:
   header, source, stats = export_esp32s3(model, *inputs, model_name=model_name, sram_budget=sram_budget, cores=cores, profile_kernels=profile_kernels)
   (out:=pathlib.Path(out_dir)).mkdir(parents=True, exist_ok=True)

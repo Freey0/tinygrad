@@ -59,6 +59,15 @@ PYTHONPATH=. python3 extra/esp32s3/export_esp32s3.py --out build_esp32s3_int8 --
 Drop the generated folder into your ESP-IDF project's `components/` directory and call `tiny_mlp_forward(in_ptr, out_ptr)`. To move large activation arenas into PSRAM, compile with `-DTINY_MLP_ARENA_ATTR=EXT_RAM_BSS_ATTR`.
 `TINY_MLP_WEIGHT_ATTR` does the same for the weights, for example to put them in a section of their own.
 
+The export is what `TinyJit(model, prune=True)` captures, without running the model:
+
+- What is the same in each call is calculated once, on the host, and is a weight.
+- A Tensor that the model assigns to (a counter, a cache, the state of a stream) stays in the arena from call to call. It starts with the value that it
+  has at the export, and a restart of the program sets it back.
+- A bound `Variable` is an argument of the C function, after the inputs. Give it to `export_esp32s3` like an input.
+- An error, as there is no C for it: a model that writes to its input, one that copies between devices, and a function whose `TinyJit` has captured before.
+  Export the function itself then.
+
 Weights that the cache would lose again and again are copied from Flash to the PSRAM arena before the kernel that reads them. With
 `CONFIG_SPIRAM_RODATA` all constants are in PSRAM from the start, and the copies compile to nothing.
 

@@ -668,6 +668,97 @@ class TestESP32S3(unittest.TestCase):
           state = (state[0] + 1, state[2] + i, state[1] * 0.5)
           self.assertEqual(jit(Tensor(np.full(4, i, dtype=np.float32)).realize()).tolist(), [i * state[0] + state[1] - state[2]] * 4)
 
+  def test_aot_export_memory(self):
+    """what a model keeps from call to call, and outputs that are something else too: the C does what the model does, for some calls"""
+    from extra.esp32s3.export_esp32s3 import esp32s3_program, export_esp32s3
+    rng = np.random.default_rng(5)
+    x8, w8 = rng.integers(-90, 90, (8, 16), dtype=np.int8), rng.integers(-30, 30, (16, 16), dtype=np.int8)
+    xf = rng.standard_normal((8, 16)).astype(np.float32)
+    def value(v, dtype=np.float32) -> Tensor: return Tensor(np.broadcast_to(np.asarray(v, dtype=dtype), (8, 16)).copy()).realize()
+    def realize_inside():
+      return lambda x: ((x * 2).realize() + 1).sum(0)
+    def stream():  # more layers behind it, their values must not get the memory of the state
+      s = value(3)
+      return lambda x: ((s.assign(s * 0.5 + x) * 2).T.contiguous() + 1).contiguous().T + 1
+    def counter():
+      n = value(0)
+      def f(x:Tensor):
+        n.assign(n + 1).realize()
+        return x * n
+      return f
+    def swap():
+      a, b = value(1), value(2)
+      def f(x:Tensor):
+        Tensor.realize(na:=b + x, nb:=a * 0.5)
+        Tensor.realize(a.assign(na), b.assign(nb))
+        return a - b
+      return f
+    def cache():  # made in the first call
+      made: list[Tensor] = []
+      def f(x:Tensor):
+        if not made: made.append(Tensor.zeros(4, 16).contiguous().realize())
+        made[0].assign(made[0][1:].cat(x[:1])).realize()
+        return made[0].sum(0)
+      return f
+    def part():
+      s = value(np.arange(16))
+      def f(x:Tensor):
+        s[1:2].assign(x[:1])
+        return s.sum(0), s
+      return f
+    def int8_state():
+      s, w = value(np.arange(128).reshape(8, 16), np.int8), Tensor(w8).realize()
+      def f(x:Tensor):
+        s.assign(((s.matmul(w, dtype=dtypes.int32) + 64) >> 7).clip(-128, 127).cast(dtypes.int8) + x // 4).realize()
+        return s.matmul(w, dtype=dtypes.int32)
+      return f
+    def outputs():
+      w = value(np.arange(16))
+      def f(x:Tensor):
+        y = (x + 1).contiguous()
+        return y, y, y[2:4], w, x, x[2:4], x.T, x.bitcast(dtypes.int32), Tensor.ones(4, 4)
+      return f
+    def computed_weight():
+      w = Tensor(w8).realize()
+      return lambda x: ((x.matmul((w.int() // 2).cast(dtypes.int8).contiguous(), dtype=dtypes.int32) + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
+    def jitted(): return TinyJit(lambda x: (x * 2 + 1).realize())
+    # the kernels, and the bytes that are kept: of the weights and of the state, if it is not 0
+    cases = [(realize_inside, xf, 2, 0), (stream, xf, 4, 512), (counter, xf, 2, 0), (swap, xf, 5, 1024), (cache, xf, 3, 0), (part, xf, 3, 512),
+             (int8_state, x8, 3, 640), (outputs, xf, 7, 576), (computed_weight, x8, 1, 256), (jitted, xf, 2, 0)]
+    for make, x, num_kernels, flash in cases:
+      with self.subTest(make.__name__):
+        with Context(DEV="CPU"):
+          f, want = make(), []
+          for i in range(3):
+            y = f(Tensor(x + i).realize())
+            want.append([t.numpy().copy() for t in (y if isinstance(y, tuple) else (y,))])
+          model = make()
+          header, src, stats = export_esp32s3(model, Tensor(x), cores=CORES)
+          self.assertEqual((stats["num_kernels"], stats["flash_weight_bytes"]), (num_kernels, flash))
+          # an export does not change the model
+          if make is not jitted: self.assertEqual(export_esp32s3(model, Tensor(x), cores=CORES)[1], src)
+        if HAS_TARGET and _xtensa_gcc() is not None:
+          from test.mockgpu.esp32s3.qemu import qemu_code
+          with open_esp32s3(TARGET):
+            prg = Device["ESP32S3"].runtime(esp32s3_program(header, qemu_code(src) if IS_MOCK else src, stats["signature"]))
+            outs = [Tensor(np.full(y.shape, 77, y.dtype), device="ESP32S3").realize() for y in want[0]]
+            for i in range(3):
+              prg(*[t.uop.base.buffer._buf for t in (Tensor(x + i, device="ESP32S3").realize(), *outs)])
+              for y, ref in zip(outs, want[i]): np.testing.assert_allclose(y.numpy(), ref, rtol=1e-5)
+
+  def test_aot_export_variable_and_errors(self):
+    from extra.esp32s3.export_esp32s3 import export_esp32s3
+    from tinygrad.engine.jit import JitError
+    with Context(DEV="CPU"):
+      x, n = Tensor(np.ones((8, 16), dtype=np.float32)).realize(), Variable("n", 1, 8).bind(3)
+      _, src, stats = export_esp32s3(lambda x, n: x[:n].sum(0) * n, x, n)
+      self.assertIn("void model_forward(const float* input0, int32_t n, float* output0) {", src)
+      self.assertEqual([name for name, *_ in stats["signature"]], ["input0", "n", "output0"])
+      captured = TinyJit(lambda x: (x + 1).realize())
+      for _ in range(3): captured(x)
+      with self.assertRaisesRegex(JitError, "TinyJit in the model"): export_esp32s3(captured, x)
+      with self.assertRaisesRegex(JitError, "writes to its input"): export_esp32s3(lambda x: x.assign(x + 1).realize() * 2, x)
+
   def test_aot_export_compile_and_run(self):
     from extra.esp32s3.export_esp32s3 import esp32s3_program, export_esp32s3_component
     rng = np.random.default_rng(123)
