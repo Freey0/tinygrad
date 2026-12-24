@@ -140,35 +140,6 @@ run = Device["ESP32S3"].runtime(esp32s3_program(header, source, stats["signature
 seconds = run(*[buf._buf for buf in buffers], wait=True)  # inputs, then outputs
 ```
 
-## 4. Benchmark: YOLOv8 int8 convolutions vs esp-nn (real hardware)
-
-`espnn_bench/bench_yolo_espnn.py` runs every conv layer of YOLOv8 (`examples/yolov8.py`) as a TFLite-style int8 conv (NHWC input, OHWI filter,
-int32 bias, per-channel requantization) on the board, once as the tinygrad kernel and once as [esp-nn](https://github.com/espressif/esp-nn)'s
-`esp_nn_conv_s8`. Both read the same input and filter buffers and write the same output buffer, both are timed on-chip with `esp_timer`
-around the call only (the fastest of `--iters` calls after the first), and both outputs are checked against a numpy TFLite reference.
-
-1. Flash the RPC firmware with esp-nn linked in (`espnn_bench` builds `rpc_firmware/main/tinygrad_rpc.c` plus the esp-nn commands; it
-   still serves tinygrad normally):
-
-```bash
-cd extra/esp32s3/espnn_bench
-idf.py set-target esp32s3
-idf.py build flash
-```
-
-2. Run it:
-
-```bash
-PYTHONPATH=. DEV=SERIAL+ESP32S3:::port=/dev/cu.usbmodem101 python3 extra/esp32s3/espnn_bench/bench_yolo_espnn.py --imgsz 320
-#   --mem auto          tensors in internal SRAM when they fit (default: all in PSRAM, like a deployed YOLO)
-#   --dual-core         split work over both cores for both tinygrad and esp-nn
-#   --beam 2            BEAM-search the tinygrad kernels on the board
-#   --only "k3 s2"      regex over the layer names, to run a subset
-#   --json out.json     per-layer results
-```
-
-`--dual-core` and `--mem` decide the number of cores and the memory, `,1c` and `sram_max` in `DEV` have no effect here: both sides get the same.
-
-## 5. Benchmark: whole models vs ESP-DL, and what a change of the compiler does to them
+## 4. Benchmark: whole models vs ESP-DL, and what a change of the compiler does to them
 
 See [`espdl_bench`](espdl_bench/README.md). `bench.py check` needs no board.

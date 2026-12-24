@@ -1076,7 +1076,7 @@ class TestESP32S3(unittest.TestCase):
             got_vals.append(struct.unpack("<i", rpc.read(out, 4))[0])
           self.assertEqual(got_vals, [1, 2])
 
-    # DEV=TCP+ESP32S3 keeps tensors in the board's buffers (running kernels needs the board itself, see bench_yolo_espnn.py)
+    # DEV=TCP+ESP32S3 keeps tensors in the board's buffers (running kernels needs the board itself)
     board = MockBoard()
     try:
       with patch("tinygrad.runtime.ops_esp32s3._open_tcp", return_value=board.transport()), open_esp32s3("TCP+ESP32S3:::addr=mock:1"):

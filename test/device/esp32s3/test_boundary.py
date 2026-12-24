@@ -25,7 +25,7 @@ class TestBoundary(unittest.TestCase):
     found = {f for f in git("grep", "-il", "esp32") if not f.startswith(ours)}
     self.assertLessEqual(found, SHARED | {RENDERER, MODEL, RUNTIME})
     self.assertLessEqual({f.removeprefix("extra/esp32s3/") for f in git("ls-files", "extra/esp32s3/*.md")},
-                         {"README.md", "espnn_bench/bench_results.md", "espdl_bench/README.md", "espdl_bench/results.md"},
+                         {"README.md", "espdl_bench/README.md", "espdl_bench/results.md"},
                          "no development logs in the repo")
 
   def test_official_files(self):
