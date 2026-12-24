@@ -4,13 +4,14 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 RENDERER, MODEL, RUNTIME = "tinygrad/renderer/esp32s3.py", "tinygrad/renderer/esp32s3_model.py", "tinygrad/runtime/ops_esp32s3.py"
 # everything outside of our own directories that may know about this backend
 SHARED = {".github/workflows/test.yml", ".pre-commit-config.yaml", "test/README", "extra/hcq/hcq_smi.py", "tinygrad/runtime/ops_null.py",
-          "tinygrad/uop/ops.py"}
+          "tinygrad/uop/ops.py", "test/testextra/test_export_esp32s3.py", "test/testextra/test_esp32s3_bench.py"}
 # official files that we changed
 OFFICIAL = {
   ".github/workflows/test.yml", ".pre-commit-config.yaml", "extra/export_model.py", "extra/hcq/hcq_smi.py", "test/README",
-  "test/null/test_schedule.py", "test/runtime/test_rangeify.py", "test/runtime/test_search.py", "tinygrad/codegen/__init__.py",
-  "tinygrad/codegen/opt/postrange.py", "tinygrad/codegen/opt/search.py", "tinygrad/codegen/rangeify.py", "tinygrad/engine/jit.py",
-  "tinygrad/renderer/__init__.py", "tinygrad/runtime/ops_null.py", "tinygrad/runtime/support/system.py", "tinygrad/uop/ops.py"}
+  "test/null/test_postrange.py", "test/null/test_schedule.py", "test/runtime/test_jit.py", "test/runtime/test_rangeify.py",
+  "test/runtime/test_search.py", "tinygrad/codegen/__init__.py", "tinygrad/codegen/opt/postrange.py",
+  "tinygrad/codegen/opt/search.py", "tinygrad/codegen/rangeify.py", "tinygrad/engine/jit.py", "tinygrad/renderer/__init__.py",
+ "tinygrad/runtime/ops_null.py", "tinygrad/runtime/support/system.py", "tinygrad/uop/ops.py"}
 
 def tree(path:str) -> ast.Module: return ast.parse((ROOT / path).read_text())
 def git(*args:str) -> list[str]: return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()

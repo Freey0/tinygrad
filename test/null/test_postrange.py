@@ -2,6 +2,7 @@ import unittest
 from tinygrad import Tensor, UOp, dtypes
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.codegen.opt.postrange import Scheduler
+from tinygrad.renderer.cstyle import ClangRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
 from tinygrad.helpers import Target
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops
@@ -84,6 +85,37 @@ class TestReductionAxes(unittest.TestCase):
     inp = Tensor([float(i) for i in range(32)], device="PYTHON").reshape(4, 8).contiguous().realize()
     out = Tensor.empty(4, device="PYTHON").custom_kernel(inp, fxn=kernel)[0]
     self.assertEqual(out.tolist(), [float(sum(range(i*8, (i+1)*8))) for i in range(4)])
+
+class TestLoopsWithoutLocals(unittest.TestCase):
+  def scheduler(self, size:int|None) -> Scheduler:  # None: a triangle
+    i = UOp.range(8, 0, AxisType.WEAK)
+    j = UOp.range(i + 1 if size is None else size, 1, AxisType.WEAK)
+    out, inp = [UOp.param(n, dtypes.float, 64) for n in range(2)]
+    ren = ClangRenderer(Target("CPU", arch="arm64,generic"))
+    ren.global_max = (2, 1, 1)
+    self.assertFalse(ren.has_local)
+    return Scheduler(out.index(i*8 + j).store(inp.index(i*8 + j)).end(i, j).sink(arg=KernelInfo()), ren)
+
+  def test_swap(self):
+    k = self.scheduler(4)
+    self.assertEqual(k.full_shape, [8, 4])
+    k.apply_opt(Opt(OptOps.SWAP, 0, 1))
+    self.assertEqual(k.full_shape, [4, 8])
+
+  def test_swap_with_a_size_that_depends_on_the_other_loop(self):
+    with self.assertRaisesRegex(KernelOptError, "swap only for outer loops"): self.scheduler(None).apply_opt(Opt(OptOps.SWAP, 0, 1))
+
+  def test_uneven_global_split(self):
+    # the last one does fewer steps, so they can not become the lanes of a vector
+    for size, lanes in ((8, True), (7, False)):
+      with self.subTest(size=size):
+        k = self.scheduler(size)
+        k.apply_opt(Opt(OptOps.SPLIT, 1, (2, AxisType.GLOBAL, True)))
+        self.assertIn(2, k.full_shape)
+        opt = Opt(OptOps.SPLIT, k.axis_types.index(AxisType.GLOBAL), (0, AxisType.UPCAST))
+        if lanes: k.apply_opt(opt)
+        else:
+          with self.assertRaisesRegex(KernelOptError, "all lanes have the same loops"): k.apply_opt(opt)
 
 if __name__ == '__main__':
   unittest.main()

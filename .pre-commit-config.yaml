@@ -15,7 +15,7 @@ repos:
         pass_filenames: false
       - id: esp32s3
         name: ESP32-S3 backend tests in QEMU
-        entry: env DEV=MOCK+ESP32S3 python3 -m pytest -q -n4 test/device/esp32s3
+        entry: env DEV=MOCK+ESP32S3 python3 -m pytest -q -n4 test/device/esp32s3 test/testextra/test_export_esp32s3.py test/testextra/test_esp32s3_bench.py
         language: system
         always_run: true
         pass_filenames: false

@@ -444,6 +444,21 @@ class TestJitPrune(unittest.TestCase):
     for i in range(1, 5): self.assertEqual(jf(Variable("v", 1, 10).bind(i)).tolist(), [3+i, 6+i])
     assert_jit_cache_len(jf, 1)
 
+  def test_prune_keeps_state(self):
+    # a kernel that reads or writes state is not the same in each call, also if it does not use the input
+    for prune in (False, True):
+      with self.subTest(prune=prune):
+        n, a, b = [Tensor([float(v)]*4).realize() for v in range(3)]
+        def f(x:Tensor) -> Tensor:
+          n.assign(n + 1).realize()
+          Tensor.realize(na:=b + x, nb:=a * 0.5)
+          Tensor.realize(a.assign(na), b.assign(nb))
+          return (x * n + a - b).realize()
+        jf, state = TinyJit(f, prune=prune), (0, 1, 2)
+        for i in range(5):
+          state = (state[0] + 1, state[2] + i, state[1] * 0.5)
+          self.assertEqual(jf(Tensor([float(i)]*4).realize()).tolist(), [i * state[0] + state[1] - state[2]] * 4)
+
   @needs_devices(2)
   def test_prune_mstack_input(self):
     jf = TinyJit(lambda x: (x+1).realize(), prune=True)

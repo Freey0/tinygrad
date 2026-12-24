@@ -42,7 +42,8 @@ DEV=NULL:ESP32S3 DEBUG=4 python3 -c "from tinygrad import Tensor, dtypes; Tensor
 
 ```bash
 python3 $IDF_PATH/tools/idf_tools.py install xtensa-esp-elf qemu-xtensa
-DEV=MOCK+ESP32S3 PYTHONPATH=. python3 -m pytest -n5 test/test_tiny.py test/runtime/test_ops.py test/device/esp32s3
+DEV=MOCK+ESP32S3 PYTHONPATH=. python3 -m pytest -n5 test/test_tiny.py test/runtime/test_ops.py test/device/esp32s3 \
+  test/testextra/test_export_esp32s3.py test/testextra/test_esp32s3_bench.py
 ```
 
 QEMU counts instructions, not cycles: measure speed on a board.

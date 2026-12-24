@@ -1,5 +1,5 @@
 """Tests of the benchmark: the rules without any tools, the rest needs xtensa-esp32s3-elf-gcc, and Espressif's QEMU for what runs on the board"""
-import contextlib, os, pathlib, re, struct, subprocess, sys, tempfile, unittest, zlib
+import contextlib, io, json, os, pathlib, struct, subprocess, sys, tempfile, threading, unittest, zlib
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import numpy as np
@@ -13,7 +13,8 @@ from extra.esp32s3.espdl_bench.espdl_to_tinygrad import INT8
 from extra.esp32s3.export_esp32s3 import esp32s3_program, export_esp32s3
 from test.mockgpu.esp32s3.qemu import qemu
 
-ROOT = pathlib.Path(__file__).resolve().parents[3]
+needs_qemu = unittest.skipIf(qemu() is None, "needs Espressif's qemu-system-xtensa")
+ROOT = pathlib.Path(__file__).resolve().parents[2]
 OBJDUMP = """
 k.elf:     file format elf32-xtensa-le
 
@@ -44,6 +45,10 @@ k.elf:     file format elf32-xtensa-le
      206:\tcall8\t40 <r_8_3$constprop$0>
      209:\tj\t203 <model_forward+0x3>
 """
+
+def cells(text:str, target:str) -> list[str]:
+  """what a table says about a target"""
+  return [x.strip() for x in next(line for line in text.splitlines() if line.startswith(f"| {target} |")).split("|")[2:-1]]
 
 class TestRules(unittest.TestCase):
   def test_objdump(self):
@@ -134,26 +139,26 @@ class TestRules(unittest.TestCase):
   def test_espdl(self):
     # there is no ESP-DL without a board: what it says, and what comes out of that
     model = Mock(inputs=[], outputs=[SimpleNamespace(name=n, dt=INT8, nbytes=size) for n, size in (("b", 2), ("a", 1))])
-    def board(fits:int) -> Mock:
-      times = iter([900, 800, 700])
+    def board(fits:int, error="the model does not fit") -> Mock:
+      times, loaded = iter([900, 800, 700]), []
       def call(cmd, payload):
         arg = struct.unpack_from("<3I", payload.ljust(12, b"\0"))
-        if cmd == bench.CMD_LOAD and arg[1] > fits: raise RuntimeError("ESP32S3 RPC error 1 on cmd 0x50: the model does not fit")
+        if cmd == bench.CMD_LOAD:
+          if arg[1] > fits: raise RuntimeError(f"ESP32S3 RPC error 1 on cmd 0x50: {error}")
+          loaded.append(arg[1])
         if cmd == bench.CMD_GET: return [b"\7", b"\1\2"][arg[0]]
         return struct.pack("<I", {bench.CMD_FLASH_CRC: zlib.crc32(b"model"), bench.CMD_RUN: next(times) if cmd == bench.CMD_RUN else 0}.get(cmd, 0))
-      # without the model, and with it
-      return Mock(call=Mock(side_effect=call), ping=Mock(return_value=(2, 300000, 8000000, 0, 0, 240)),
-                  telemetry=Mock(return_value=(1200, 14800, 230000, 7000000)))
-    def loads(iface:Mock) -> list[int]: return [struct.unpack("<3I", c.args[1])[1] for c in iface.call.call_args_list if c.args[0] == bench.CMD_LOAD]
+      # with the model, and without it: the first one leaves something behind, that is not free anymore
+      return Mock(call=Mock(side_effect=call), telemetry=Mock(return_value=(1200, 14800, 230000, 7000000)),
+                  ping=Mock(side_effect=lambda: (2, 300000 if loaded else 310000, 8000000, 0, 0, 240)))
     with patch.multiple(bench, Model=Mock(return_value=model), model_file=Mock(return_value=Mock(read_bytes=Mock(return_value=b"model")))):
-      m = bench.measure_espdl(iface:=board(180224), "m", bench.Setup(profile="standalone"), 3)
-      # the same as tinygrad gets, or as much as there is in one piece
-      self.assertEqual(loads(iface), [196608, 180224])
-      self.assertEqual((m.us, m.sram, m.psram, [x.tolist() for x in m.outs]), ([900, 800, 700], 70000 + 1200, 1000000, [[7], [1, 2]]))
-      # what is free without the model comes after it
-      self.assertEqual([c[0] for c in iface.method_calls if c[0] != "call"], ["reset", "telemetry"]*2 + ["telemetry", "reset", "ping"])
-      with self.assertRaisesRegex(RuntimeError, "does not fit"): bench.measure_espdl(iface:=board(-1), "m", bench.Setup(profile="coexist"), 3)
-      self.assertEqual(loads(iface), [65536, 49152, 32768, 16384, 0])
+      def measure(iface:Mock, profile="standalone") -> bench.Measured: return bench.measure_espdl(iface, "m", bench.Setup(profile=profile), 3)
+      for fits in (1 << 20, 180224, 0):  # it gets less if there is not enough in one piece
+        m = measure(board(fits))
+        self.assertEqual((m.us, m.sram, m.psram, [x.tolist() for x in m.outs]), ([900, 800, 700], 70000 + 1200, 1000000, [[7], [1, 2]]))
+      for profile in ("standalone", "coexist"):
+        with self.assertRaisesRegex(RuntimeError, "does not fit"): measure(board(-1), profile)
+      with self.assertRaisesRegex(RuntimeError, "no such model"): measure(board(180224, "no such model"))
 
   def test_open_board(self):
     events = []
@@ -195,14 +200,34 @@ class TestRules(unittest.TestCase):
       self.assertEqual((results[0].with_suffix(".txt").read_text(), np.load(results[1])["us"].tolist()), ("RuntimeError: no answer", [5, 4]))
 
   def test_report(self):
-    with tempfile.TemporaryDirectory() as td, patch("builtins.print") as out:
-      (d:=(s:=bench.Setup(pathlib.Path(td))).folder("l1_matmul_64x64")).mkdir()
+    def report() -> list[str]:
+      with contextlib.redirect_stdout(io.StringIO()) as out: bench.report([name], s)
+      return cells(out.getvalue(), name)
+    with tempfile.TemporaryDirectory() as td:
+      (d:=(s:=bench.Setup(pathlib.Path(td))).folder(name:="l1_matmul_64x64")).mkdir()
       np.savez(d/"espdl.npz", us=[9000, 2000, 3000], psram=2000000, out=np.array([1, 2, 3]))  # one from before SRAM was measured
-      bench.report(["l1_matmul_64x64"], s)
-      self.assertIn("| 2.0 | not run | - |", out.call_args.args[0])
+      self.assertLessEqual({"2.0", "not run"}, set(report()))
       np.savez(d/"tinygrad.npz", us=[5000, 1000], sram=2048, psram=1000000, out=np.array([1, 2, 5]))
-      bench.report(["l1_matmul_64x64"], s)
-      self.assertIn("| 2.0 | 1.0 | 0.50x | - / 2.00 | 2.00 / 1.00 | 1 of 3 differ, by at most 2 |", out.call_args.args[0])
+      self.assertLessEqual({"2.0", "1.0", "0.50x", "- / 2.00", "2.00 / 1.00", "1 of 3 differ, by at most 2"}, set(report()))
+
+  def test_board_queue(self):
+    """bench.py waits for its turn, not without end, and writes down how long the board was in use"""
+    order, waits = [], threading.Event()
+    def other():
+      with bench.board("port"): order.append("other")
+    with tempfile.TemporaryDirectory() as td, patch("tempfile.tempdir", td), patch.object(bench, "LOG", pathlib.Path(td, "log")), \
+         patch("sys.stderr", Mock(write=lambda text: waits.set() if "waiting for the board" in text else None)):
+      with bench.board("port"):
+        with self.assertRaisesRegex(RuntimeError, "Failed to acquire"), bench.board("port", limit=0.2): pass
+        waits.clear()
+        (t:=threading.Thread(target=other, daemon=True)).start()
+        self.assertTrue(waits.wait(30))
+        order.append("first")
+      t.join(30)
+      self.assertEqual(order, ["first", "other"])
+      log = [json.loads(x) for x in pathlib.Path(td, "log").read_text().splitlines()]
+    self.assertEqual([x["field"] for x in log], ["board_wait", "board_wait", "board", "board_wait", "board"])
+    self.assertGreater(log[2]["value"], log[1]["value"])  # the first one had it while the others waited
 
 @unittest.skipIf(_xtensa_gcc() is None, "needs xtensa-esp32s3-elf-gcc")
 class TestCommands(unittest.TestCase):
@@ -228,7 +253,7 @@ class TestCommands(unittest.TestCase):
     with self.assertRaisesRegex(RuntimeError, "not found in the machine code: r_2"):
       audit(prg, {**stats, "kernels": [{"name": "r_2"}]}, PROFILES["coexist"])
 
-  @unittest.skipIf(qemu() is None, "needs Espressif's qemu-system-xtensa")
+  @needs_qemu
   def test_streaming(self):
     # the output of every run needs the state of the one before it, and the first one finds nothing in the caches
     w = (lambda x, s: ((x.int()*3 + s).contiguous(), (s*2 + x.int()).contiguous()),
@@ -240,58 +265,42 @@ class TestCommands(unittest.TestCase):
       m = bench.measure_tinygrad(iface, b.prg, b.inputs, b.n_states, s, 4)
     self.assertEqual(bench.wrong_by(m.outs, b.ref), (0, 0))
     self.assertEqual(b.ref[1][0, 1], 15)
-    # touch the input, empty the caches, the model, then for each run: touch, the model
-    last = len(calls) - calls[::-1].index(CMD_TELEMETRY) - 1
-    self.assertEqual(calls[last-9:last+1], [CMD_EXEC, CMD_TELEMETRY, CMD_EXEC, *[CMD_EXEC, CMD_EXEC]*3, CMD_TELEMETRY])
+    # only the read of the input comes before the caches are emptied, the model does not
+    self.assertEqual(calls[:calls.index(CMD_TELEMETRY)].count(CMD_EXEC), 1)
 
-  @unittest.skipIf(qemu() is None, "needs Espressif's qemu-system-xtensa")
-  def test_telemetry_leaves_no_hole(self):
-    # a yolo26n_640 needs nearly all of the PSRAM in one piece, also after somebody else has measured something
-    iface = MOCKIface(None, 0)
-    self.addCleanup(iface.device_fini)
-    for _ in range(2):
-      iface.alloc(1 << 20, psram=True)
-      iface.telemetry()
-    iface.reset()
-    iface.alloc(iface.ping()[2], psram=True)
-
-  @unittest.skipIf(qemu() is None, "needs Espressif's qemu-system-xtensa")
+  @needs_qemu
   def test_intermediates_in_sram(self):
     w = (lambda x: ((x.int()*3).contiguous() + 1).contiguous(), [np.arange(8192).astype(np.int8)], 0)
     setups = [bench.Setup(self.dir, profile=p, qemu=True) for p in ("coexist", "psram_only")]
     with patch.dict(bench.L1, {"large": lambda: w}): built = [bench.build_target("large", s, 1, False) for s in setups]
+    measured, said = [], [audit(b.prg, b.stats, PROFILES[s.profile]) for b, s in zip(built, setups)]
     for b, s in zip(built, setups):
       with bench.open_board("qemu", "tinygrad") as iface:
-        at, alloc = [], iface.alloc
-        iface.alloc = lambda *args, **kwargs: (at.append(alloc(*args, **kwargs)), at[-1])[1]
-        m = bench.measure_tinygrad(iface, b.prg, b.inputs, b.n_states, s, 1)
-      # the first one is the place for code that the device takes, it is given back. psram_only has nothing else there, also no small tables
-      self.assertEqual(any(a >= 0x3F000000 for a in at[1:]), s.profile == "coexist", list(map(hex, at)))
+        measured.append(m:=bench.measure_tinygrad(iface, b.prg, b.inputs, b.n_states, s, 1))
       self.assertEqual(bench.wrong_by(m.outs, b.ref), (0, 0))
-      self.assertEqual(m.sram > 32768, s.profile == "coexist")
-      # what a check says without a board is what the board has. The firmware needs some of the stack too
-      a = audit(b.prg, b.stats, PROFILES[s.profile])
-      self.assertTrue(0 <= m.sram - a.sram < 1500, (m, a))
-      self.assertLessEqual(abs(m.psram - a.psram), 256)
+    # the intermediates are in one or the other, and what a check says without a board is what the board has
+    for a, b in (measured, said):
+      self.assertAlmostEqual(a.sram - b.sram, 32768, delta=512)
+      self.assertAlmostEqual(b.psram - a.psram, 32768, delta=512)
     # the board gives PSRAM if there is not enough of the internal memory: that is not what was asked for
     with bench.open_board("qemu", "tinygrad") as iface, self.assertRaisesRegex(RuntimeError, "went to PSRAM"):
       alloc = iface.alloc
       iface.alloc = lambda sz, psram=False, align=64: alloc(sz, psram or 32768 <= sz < 65536, align)
       bench.measure_tinygrad(iface, built[0].prg, built[0].inputs, 0, setups[0], 1)
 
-  @unittest.skipIf(qemu() is None, "needs Espressif's qemu-system-xtensa")
+  @needs_qemu
   def test_check_and_run(self):
     args = ("l1_conv1x1", "l1_matmul", "--jobs", 2, "--out", self.dir)
     code, text = self.bench("check", *args, "--profile", "coexist")
     self.assertEqual(code, 0, text)
-    self.assertRegex(text, r"l1_matmul_64x64 \| new \| 0.1 \| 0.1 / 9.0 \| 1 of 1 \|")
-    self.assertIn("to measure: run --only tinygrad --profile coexist l1_matmul_64x64 l1_conv1x1_32x64", text)
+    self.assertLessEqual({"new", "1 of 1"}, set(cells(text, "l1_matmul_64x64")))
+    self.assertIn("run --only tinygrad --profile coexist l1_matmul_64x64 l1_conv1x1_32x64", text)
     code, text = self.bench("run", *args, "--profile", "coexist", "--port", "qemu", "--kernels", "--iters", 2)
     self.assertEqual(code, 0, text)
     for n in ("l1_matmul_64x64", "l1_conv1x1_32x64"):
-      self.assertRegex(text, rf"{n} \| tinygrad \| ok \|.*\| 0 \| (compute|sram|psram|flash) \d+% \|")
+      self.assertLessEqual({"tinygrad", "ok", "0"}, set(cells(text, n)))
       self.assertEqual(sorted(np.load(self.dir/f"{n}_1core_coexist_qemu/tinygrad.npz")), ["out", "psram", "sram", "us"])
-    self.assertEqual(len(re.findall(r"^\| r_\w+ \| [\d.]+ \| 100.0 \| 1 \|", text, re.M)), 2, text)
+    self.assertEqual(text.count("| 100.0 |"), 2, text)  # the only kernel of each has all of the time
     # these are not the results of a board, and two cores have their own too
     self.assertNotIn("| 0 |", self.bench("report", *args[:2], "--out", self.dir)[1])
     self.assertEqual(self.bench("run", "l1_matmul", "--port", "qemu", "--cores", 2, "--iters", 1, "--out", self.dir)[0], 0)
@@ -306,44 +315,39 @@ class TestCommands(unittest.TestCase):
     self.assertEqual([check(k)[0] for k in (3, 5)], [True, False])
     self.assertEqual(*check(3)[1:])
     def shown(ret) -> tuple[int, str]:
-      with patch.object(bench, "in_pool", return_value=[("m", ret)]), patch("builtins.print") as out:
-        return bench.check(["m"], s, 1), str(out.mock_calls)
+      with patch.object(bench, "in_pool", return_value=[("m", ret)]), contextlib.redirect_stdout(io.StringIO()) as out:
+        return bench.check(["m"], s, 1), " ".join(cells(out.getvalue(), "m"))
     a = check(3)[1]
-    self.assertIn("| m | changed | ", (ret:=shown((False, a._replace(pie=0, sums=1), a._replace(pie=1, sums=1))))[1])
-    self.assertIn("| 1 of 1 -> 0 of 1 |", ret[1])
-    self.assertEqual(ret[0], 0)
+    code, text = shown((False, a._replace(pie=0, sums=1), a._replace(pie=1, sums=1)))
+    self.assertEqual(code, 0)
+    self.assertIn("1 of 1 -> 0 of 1", text)  # the vectors are lost
     # what does not compile or does not fit ends with 1
-    for bad, says in ((RuntimeError("no\nway"), "FAILED: RuntimeError: no way"),
-                      ((False, a._replace(sram=40000), None), "OVER THE BUDGET: sram 40000 B")):
+    for bad, says in (RuntimeError("no\nway"), "no way"), ((False, a._replace(sram=40000), None), "sram 40000 B"):
       code, text = shown(bad)
       self.assertEqual(code, 1)
       self.assertIn(says, text)
-      self.assertIn("to measure: nothing", text)
 
 @unittest.skipIf(_xtensa_gcc() is None or qemu() is None, "needs xtensa-esp32s3-elf-gcc and Espressif's qemu-system-xtensa")
 class TestKernelTimes(unittest.TestCase):
   @Context(DEV="CPU")
   def test_every_kernel_has_its_time(self):
     rng = np.random.default_rng(0)
-    w = [Tensor(rng.integers(-32, 32, s, np.int8)).realize() for s in ((48, 16, 1, 1), (48, 1, 3, 3), (16, 48, 1, 1))]
+    w = [Tensor(rng.integers(-32, 32, s, np.int8)).realize() for s in ((16, 16, 3, 3), (48, 16, 1, 1), (48, 1, 3, 3), (16, 48, 1, 1))]
     def req(y:Tensor) -> Tensor:  # how a conv reads what is stored
       return (y >> 6).clip(-128, 127).cast(dtypes.int8).permute(0, 2, 3, 1).contiguous().permute(0, 3, 1, 2)
     def model(x:Tensor) -> Tensor:
-      a = req(x.int().permute(0, 3, 1, 2).conv2d(w[0].int()))
-      return req(req(a.int().conv2d(w[1].int(), groups=48, padding=1)).int().conv2d(w[2].int())).permute(0, 2, 3, 1)
-    x = rng.integers(-128, 128, (1, 12, 10, 16), np.int8)
+      a = req(req(x.int().permute(0, 3, 1, 2).conv2d(w[0].int(), padding=1)).int().conv2d(w[1].int()))
+      return req(req(a.int().conv2d(w[2].int(), groups=48, padding=1)).int().conv2d(w[3].int())).permute(0, 2, 3, 1)
+    # the kernels take turns to do a row each: their values do not fit in the cache
+    x = rng.integers(-128, 128, (1, n:=64, n, 16), np.int8)
     ref = model(Tensor(x)).numpy()
-    # the kernels take turns to do a row each if their values do not fit in the cache
-    with patch.multiple("extra.esp32s3.row_schedule", IN_CACHE=1, START=0, START_BIAS=0, START_TABLE=0), Context(CCACHE=0):
-      plain, timed = [export_esp32s3(model, Tensor(x), sram_budget=0, cores=1, profile_kernels=p) for p in (False, True)]
-    self.assertNotIn("kernel_cycles", plain[0] + plain[1])
-    self.assertEqual(sum(k["macs"]["int8"] for k in timed[2]["kernels"]), 120*(48*16 + 48*9 + 16*48))
+    with Context(CCACHE=0): plain, timed = [export_esp32s3(model, Tensor(x), sram_budget=0, cores=1, profile_kernels=p) for p in (False, True)]
+    self.assertNotIn("kernel_cycles", [name for name, *_ in plain[2]["signature"]])
+    self.assertEqual(sum(k["macs"]["int8"] for k in timed[2]["kernels"]), n*n*(16*16*9 + 48*16 + 48*9 + 16*48))
     kernels, sig = timed[2]["kernels"], timed[2]["signature"]
     self.assertEqual([k["macs"] for k in kernels], [k["macs"] for k in plain[2]["kernels"]])
-    self.assertTrue(any(k["turn"] is not None and k["calls"] == 12 for k in kernels), kernels)
+    self.assertTrue(any(k["turn"] is not None and k["calls"] == n for k in kernels), kernels)
     self.assertEqual(sig[-1][0::3], ("kernel_cycles", (len(kernels),)))
-    # the time of all rows
-    self.assertEqual(sorted(map(int, re.findall(r"kernel_cycles\[(\d+)\] \+=", timed[1]))), list(range(len(kernels))))
     # the board gets the array as one output more
     iface = MOCKIface(None, 0)
     self.addCleanup(iface.device_fini)

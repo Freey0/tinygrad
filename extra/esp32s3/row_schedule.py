@@ -228,7 +228,7 @@ def _one_row(k:RowKernel, rings:dict[Key, int], new:dict[Key, UOp]) -> UOp:
   st = graph_rewrite(st.substitute(moved, walk=True).substitute({k.y: row}), sym, name="one row")
   return k.call.replace(src=(k.call.body.replace(src=(k.end.replace(src=(st, *[r for r in k.end.src[1:] if r is not k.y])),)), *args))
 
-def _in_chains(calls:list[UOp]) -> list[UOp]:
+def in_chains(calls:list[UOp]) -> list[UOp]:
   """Only kernels that follow each other can take turns. So if one kernel alone reads a value, it comes right after the one that writes it, unless its
   own output is larger, which would then be in memory for longer"""
   wr = [writes(c) for c in calls]
@@ -261,7 +261,7 @@ def interleave_rows(linear:UOp, outputs:list[Buffer], helpers:Callable[[list[UOp
   # most groups are the same in both orders
   @functools.cache
   def group(*ks:RowKernel) -> Group|None: return _group(ks, uses, kept)
-  _, ret, parts = max((_interleaved(order, kernels, group, helpers) for order in (calls, _in_chains(calls))), key=lambda x: x[0])
+  _, ret, parts = max((_interleaved(order, kernels, group, helpers) for order in (calls, in_chains(calls))), key=lambda x: x[0])
   return linear.replace(src=tuple(ret)), parts
 
 def _interleaved(calls:list[UOp], kernels:dict[UOp, RowKernel|None], group:Callable[..., Group|None],
