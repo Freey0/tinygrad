@@ -176,7 +176,8 @@ def _emit_dot_reduce(ctx:MinCtx, u:UOp) -> UOp|None:
       return None
     b_load = loads[0]
   bias = sum(unwrap(_cval(c)) for c in consts)
-  qdep = UOp.group(w.src[1].get_idx().substitute(ctx.zero).substitute({k: k.const_like(0) for k in ks}))
+  qdep = UOp.group(w.src[1].get_idx().substitute(ctx.zero).substitute({k: k.const_like(0) for k in ks}),
+                   a.src[1].get_idx().substitute(ctx.zero if a_vec else {}).substitute({k: k.const_like(0) for k in ks}))
   if b_load is not None:
     b_buf = UOp.alloc((12,), dtypes.uint32, next(ctx.slot), AddrSpace.REG)
     b_ptr = _at(b_load.src[0], b_load.src[1].get_idx().substitute(ctx.zero))
@@ -259,26 +260,49 @@ def _emit_prelu(ctx:MinCtx, x:UOp, neg:UOp, pos:UOp) -> UOp|None:
   acc = vx.ins(PIEOps.QZERO, dtype=dtypes.void).ins(PIEOps.QMAC_V, vn, va, dtype=dtypes.void).ins(PIEOps.QMAC_V, vm, vh, dtype=dtypes.void)
   return vp.ins(PIEOps.VOR, acc.ins(PIEOps.QREAD, UOp.const(shift, dtypes.int32), dtype=ctx.dt), dtype=ctx.dt)
 
+def _emit_max_reduce(ctx:MinCtx, r:UOp) -> UOp|None:
+  """REDUCE(MAX, INDEX(x), *ks) -> acc_buf loop using VLD/VMAX/VST (zero new PIEOps)."""
+  if r.arg[0] is not Ops.MAX or ctx.lane not in r.ranges: return None
+  x, ks = _strip(r.src[0]), list(r.src[1:])
+  if x.op is not Ops.INDEX or not all(map(_is_const_rng, ks)): return None
+  if _index_step(x.src[1].get_idx(), ctx.lane) != 1: return None
+  valid = x.src[1].get_valid()
+  if valid is not UOp.const(True): return None
+  sub = dict(zip(ks, (UOp.range(_rlen(k), next(ctx.axis)) for k in ks)))
+  acc_buf = UOp.alloc((LANES,), ctx.dt, next(ctx.slot), AddrSpace.REG)
+  acc_ptr = acc_buf.index(UOp.const(0, dtypes.weakint))
+  xdep = x.src[1].get_idx().substitute(ctx.zero).substitute({k: k.const_like(0) for k in ks})
+  init = acc_ptr.ins(PIEOps.VST, ctx.const_vec(ctx.lo), xdep, dtype=dtypes.void)
+  xi = x.src[1].get_idx().substitute(ctx.zero).substitute(sub)
+  vx = _at(x.src[0], xi).ins(PIEOps.VLD, dtype=ctx.dt)
+  va = acc_buf.after(init, *sub.values()).index(UOp.const(0, dtypes.weakint)).ins(PIEOps.VLD, dtype=ctx.dt)
+  st = acc_ptr.ins(PIEOps.VST, va.ins(PIEOps.VMAX, vx, dtype=ctx.dt), dtype=dtypes.void)
+  for kr in sub.values(): st = st.end(kr)
+  return acc_buf.after(st).index(UOp.const(0, dtypes.weakint)).ins(PIEOps.VLD, dtype=ctx.dt)
+
 def _bin(ctx:MinCtx, op:PIEOps, a:UOp, b:UOp) -> UOp|None:
   if ctx.lane not in a.ranges|b.ranges: return None
   va, vb = _sel_vec(ctx, a), _sel_vec(ctx, b)
   return va.ins(op, vb, dtype=ctx.dt) if va is not None and vb is not None else None
 
+_W_OP = (*_I_OP, dtypes.int32, dtypes.int64)
+
 pm_emit = PatternMatcher([
-  (UPat(Ops.WHERE, (*_I_OP, dtypes.int32, dtypes.int64), src=(UPat(Ops.CMPLT, src=(_A, _B), name="c"), UPat.var("t"), UPat.var("f"))),
+  (UPat(Ops.WHERE, _W_OP, src=(UPat(Ops.CMPLT, src=(_A, _B), name="c"), UPat.var("t"), UPat.var("f"))),
    lambda ctx,c,a,b,t,f: _emit_prelu(ctx, a, t, f) if _cval(b) == 0 and (ctx.lane in c.ranges or _strip(a).op is Ops.CALL) else None),
-  (UPat((Ops.SHR, Ops.ADD), (*_I_OP, dtypes.int32, dtypes.int64), name="u"),
+  (UPat(Ops.REDUCE, _W_OP, name="r"), _emit_max_reduce),
+  (UPat((Ops.SHR, Ops.ADD), _W_OP, name="u"),
    lambda ctx,u: _emit_dot_reduce(ctx, u) if ctx.lane in u.ranges else None),
-  (UPat(Ops.ADD, _I_OP, src=(_A, UPat(Ops.MUL, src=(_B, _C)))),
+  (UPat(Ops.ADD, _W_OP, src=(_A, UPat(Ops.MUL, src=(_B, _C)))),
    lambda ctx,a,b,c: _bin(ctx, PIEOps.VSUBS, a, b) if _cval(c) == -1 else None),
-  (UPat(Ops.ADD, _I_OP, src=(UPat(Ops.MUL, src=(_B, _C)), _A)),
+  (UPat(Ops.ADD, _W_OP, src=(UPat(Ops.MUL, src=(_B, _C)), _A)),
    lambda ctx,a,b,c: _bin(ctx, PIEOps.VSUBS, a, b) if _cval(c) == -1 else None),
-  (UPat(Ops.ADD, _I_OP, src=(_A, _B)), lambda ctx,a,b: _bin(ctx, PIEOps.VADDS, a, b)),
-  (UPat(Ops.MAX, _I_OP, src=(_A, _B)), lambda ctx,a,b: _bin(ctx, PIEOps.VMAX, a, b)),
-  (UPat(Ops.MAX, _I_OP, src=(_A ^ -1, _B ^ -1)) ^ -1, lambda ctx,a,b: _bin(ctx, PIEOps.VMIN, a, b)),
-  (UPat(Ops.AND, _I_OP, src=(_A, _B)), lambda ctx,a,b: _bin(ctx, PIEOps.VAND, a, b)),
-  (UPat(Ops.OR, _I_OP, src=(_A, _B)), lambda ctx,a,b: _bin(ctx, PIEOps.VOR, a, b)),
-  (UPat(Ops.XOR, _I_OP, src=(_A, _B)), lambda ctx,a,b: _bin(ctx, PIEOps.VXOR, a, b)),
+  (UPat(Ops.ADD, _W_OP, src=(_A, _B)), lambda ctx,a,b: _bin(ctx, PIEOps.VADDS, a, b)),
+  (UPat(Ops.MAX, _W_OP, src=(_A, _B)), lambda ctx,a,b: _bin(ctx, PIEOps.VMAX, a, b)),
+  (UPat(Ops.MAX, _W_OP, src=(_A ^ -1, _B ^ -1)) ^ -1, lambda ctx,a,b: _bin(ctx, PIEOps.VMIN, a, b)),
+  (UPat(Ops.AND, _W_OP, src=(_A, _B)), lambda ctx,a,b: _bin(ctx, PIEOps.VAND, a, b)),
+  (UPat(Ops.OR, _W_OP, src=(_A, _B)), lambda ctx,a,b: _bin(ctx, PIEOps.VOR, a, b)),
+  (UPat(Ops.XOR, _W_OP, src=(_A, _B)), lambda ctx,a,b: _bin(ctx, PIEOps.VXOR, a, b)),
 ])
 
 # ***** 5. Register allocation via tinygrad's LinearScanRegallocContext *****
