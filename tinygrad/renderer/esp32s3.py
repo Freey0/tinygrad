@@ -399,9 +399,9 @@ class Lanes:
 
   def used(self, size:int=1) -> UOp: return UOp.const(self.n*size, dtypes.int32) if self.count is None else self.count*size
 
-  def start(self, dst:UOp, bias:UOp, gate:UOp=_TRUE, after:Sequence[UOp]=()) -> UOp:
+  def start(self, dst:UOp, bias:UOp, gate:UOp=_TRUE) -> UOp:
     """sets the accumulator. It is no source of a call that could tell two sums with the same bias apart, but where they go is"""
-    return _do("qinit", bias, gate=gate, after=[*after, dst])
+    return _do("qinit", bias, gate=gate, after=[dst])
 
   def dot(self, dst:UOp, gate:UOp, shift:int, r:UOp, rest:list[UOp]) -> UOp:
     """(sum(a*w) + rest) >> shift, saturated: w has the values for consecutive lanes in one vector"""
@@ -427,14 +427,12 @@ class Lanes:
       if w.op is not Ops.INDEX or not _implies(gate, w.src[1].get_valid()) or index_step(w.src[1].get_idx(), self.lane) != 1: continue
       start = self.packed(rest)
       pieces, wide = (self.temp(LANES*len(cuts)), self.once(_qwide(shift), 8)) if cuts else (dst, dst)
-      splits, first = {c: (pieces, i*LANES, wide) for i, c in enumerate(cuts or ())}, list[UOp]()
+      splits = {c: (pieces, i*LANES, wide) for i, c in enumerate(cuts or ())}
       try: steps = self.steps(a, w, ks, splits)
-      except NoLanes:
-        a, first = self.computed(a, w, ks, gate)
-        steps = self.steps(a, w, ks, splits)
+      except NoLanes: steps = self.steps(self.computed(a, w, ks), w, ks, splits)
       def runs(pm:PatternMatcher) -> UOp:
         return graph_rewrite(graph_rewrite(steps, pm, ctx=self, name="join steps"), pm_mac, ctx=self, name="select sums")
-      acc, calls, inside = self.start(dst, start, gate, first), runs(pm_join), _FALSE
+      acc, calls, inside = self.start(dst, start, gate), runs(pm_join), _FALSE
       # where all of a padded window is inside, the gates do not cut its rows into pieces: most outputs are there
       if len(gates:=[u.src[1] for u in calls.toposort(gate=_is_do) if u.src[1] is not _TRUE]) > 1:
         acc = _when(_and(gate, inside:=_TRUE.uand(*dedup(gates))), _FALSE, runs(pm_inside + pm_join), acc)
@@ -466,18 +464,19 @@ class Lanes:
     fill = self.into(u, t:=self.temp())
     return t.src[0].after(_code(fill)).index(self.lane)
 
-  def computed(self, a:UOp, w:UOp, ks:list[UOp], gate:UOp) -> tuple[UOp, list[UOp]]:
-    """a is not in memory as it is: the values that one output needs are stored first, in the order of w. All output channels share them, so without
-    own the loop over these is not around it. With own the calls that store them belong to the statement with the sum"""
-    ks, own = sorted(ks, key=lambda r: -abs(index_step(w.src[1].get_idx(), r) or 0)), self.lane in a.ranges
-    lanes, outer = (self, ks) if own else (Lanes(self.ctx, UOp.range(self.n, next(self.ctx.axis), AxisType.UPCAST)), ks[:-1])
-    if not own and _rlen(ks[-1]) % self.n != 0: raise NoLanes("a is not in memory, its rows are no vectors")
-    n = 1 if own else _rlen(ks[-1]) // self.n
-    row, fill = UOp.alloc((_size(outer)*n*self.n,), self.dt, addrspace=AddrSpace.REG), list[UOp]()
-    for i, vals in enumerate(itertools.product(*(range(_rlen(r)) for r in outer), range(n))):
-      at = {r: r.const_like(v) for r, v in zip(outer, vals)} | ({} if own else {ks[-1]: lanes.lane + vals[-1]*self.n})
-      fill.append(lanes.into(_simplify(a, at), _at(row, UOp.const(i*self.n, dtypes.weakint)), gate if own else _TRUE))
-    return (row.index(_flat_index([*ks, self.lane])), fill) if own else (row.after(_code(*fill)).index(_flat_index(ks)), [])
+  def computed(self, a:UOp, w:UOp, ks:list[UOp]) -> UOp:
+    """a is not in memory as it is: the values that one output needs are stored first, in the order of w. If they do not have the lanes, all output
+    channels share them: then the loop over these is not around it, and the last axis has the vectors"""
+    lanes, steps = self, (ks:=sorted(ks, key=lambda r: -abs(index_step(w.src[1].get_idx(), r) or 0)))
+    if not (own:=self.lane in a.ranges):
+      if _rlen(k:=ks[-1]) % self.n != 0: raise NoLanes("a is not in memory, its rows are no vectors")
+      lanes = Lanes(self.ctx, UOp.range(self.n, next(self.ctx.axis), AxisType.UPCAST))
+      steps = [*ks[:-1], part:=UOp.range(_rlen(k) // self.n, next(self.ctx.axis))]
+      a = a.substitute({k: part*self.n + lanes.lane})
+    row = UOp.alloc((_size(steps)*self.n,), self.dt, addrspace=AddrSpace.REG)
+    fill = [lanes.into(_simplify(a, {r: r.const_like(v) for r, v in zip(steps, vals)}), _at(row, UOp.const(i*self.n, dtypes.weakint)))
+            for i, vals in enumerate(itertools.product(*(range(_rlen(r)) for r in steps)))]
+    return row.after(_code(*fill)).index(_flat_index([*ks, self.lane] if own else ks))
 
   def steps(self, a:UOp, w:UOp, ks:list[UOp], cuts:dict[int, tuple[UOp, int, UOp]]) -> UOp:
     """the sum as a chain, in which every step has the one before as its last source: a vector of w times a vector of a, if that has the lanes, or
