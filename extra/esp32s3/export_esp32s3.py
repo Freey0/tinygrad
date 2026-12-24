@@ -14,6 +14,11 @@ from tinygrad.uop.ops import Ops, UOp
 from extra.esp32s3.row_schedule import CACHE, interleave_rows
 from extra.export_model import compile_net
 
+class ExportRenderer(ESP32S3Renderer):
+  """the kernels are functions of one C file, and the forward function calls them: no entry for the loader"""
+  kernel_typedef = "static __attribute__((noinline)) void"
+  def _render_entry(self, function_name:str, bufs:list[tuple[str, tuple[UOp, bool]]]) -> str: return ""
+
 def ctype(dt:DType) -> str: return "float" if dt == dtypes.float32 else f"{'' if dt in dtypes.sints else 'u'}int{8*dt.itemsize}_t"
 
 def _hexdump(b:bytes) -> str:
@@ -94,7 +99,7 @@ def export_esp32s3(model:Any, *inputs:Tensor, model_name:str="model", sram_budge
     linear = linear.substitute({u: u.replace(arg=replace(u.arg, device=repl[u.arg.slot].device if u.op is Ops.EXTERN else "NULL"))
                                 for u in linear.toposort() if u.op is Ops.ALLOC or u.op is Ops.EXTERN and u.arg.name is None})
     linked = link_linear(linear, repl)
-  ren, out_bufs = ESP32S3Renderer(Target("NULL", "ESP32S3", arch, props="aot=1")), [o.uop.base.buffer for o in outs]
+  ren, out_bufs = ExportRenderer(Target("NULL", "ESP32S3", arch)), [o.uop.base.buffer for o in outs]
   linked = ren.prepare_model(linked, ())
   num_kernels = len(linked.src)
   def helpers(body:UOp) -> set[str]: return {h.kind for h in called_helpers(to_program(body, ren).src[1].src)}

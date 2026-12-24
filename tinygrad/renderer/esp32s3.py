@@ -931,7 +931,6 @@ class ESP32S3Renderer(ClangRenderer):
     self.target = target
     self.global_max = (cores, 0, 0)
     self.suffix = f"{'MOCK_' if target.interface == 'MOCK' else ''}{self.global_max[0]}c"
-    if target.get("aot", 0): self.kernel_typedef = "static __attribute__((noinline)) void"
     self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler()
     if target.interface == "MOCK":
       from test.mockgpu.esp32s3.qemu import QEMUCompiler
@@ -963,7 +962,6 @@ class ESP32S3Renderer(ClangRenderer):
     return super().render_kernel(function_name, kernel, bufs, uops, hdr or None)
 
   def _render_entry(self, function_name:str, bufs:list[tuple[str, tuple[UOp, bool]]]) -> str:
-    if self.target.get("aot", 0): return ""
     a = [f"*(const {self.render_dtype(u.dtype)}*)&a[{i}]" if u.addrspace is AddrSpace.ALU else f"(void*)a[{i}]" for i, (_, (u, _)) in enumerate(bufs)]
     return ('__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) { '
             f'{function_name}({", ".join([*a, *["gidx0"]*len(self.extra_args)])}); }}')
