@@ -2,7 +2,6 @@
 # linked at its load address, the RPC protocol and the PIE assembly
 import atexit, functools, pathlib, re, shutil, socket, subprocess, tempfile
 from tinygrad.helpers import unwrap
-from tinygrad.renderer import Compiler
 from tinygrad.runtime import ops_esp32s3
 
 FIRMWARE = pathlib.Path(__file__).parents[3] / "extra/esp32s3/rpc_firmware/main"
@@ -26,10 +25,6 @@ def qemu_code(src:str) -> str:
     return m[0].replace('"r"(t)', '"a"(t)').replace('volatile("', f'volatile("addi.n {t},{t},4\\n') \
                .replace("ee.vst.128.ip q2,%0,0", f"ee.vst.128.ip q2,%0,0\\naddi.n {t},{t},-4")
   return re.sub(r"(?s)#ifndef TINYGRAD_ESP32S3_q?vlut.*?#endif", later, src)
-
-class QEMUCompiler(ops_esp32s3.ESP32S3Compiler):
-  def __init__(self): Compiler.__init__(self, "compile_esp32s3_qemu")
-  def compile_cached(self, src:str) -> bytes: return super().compile_cached(qemu_code(src))
 
 @functools.cache
 def qemu() -> str|None:

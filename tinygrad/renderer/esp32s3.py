@@ -936,10 +936,7 @@ class ESP32S3Renderer(ClangRenderer):
     self.target = target
     self.global_max = (cores, 0, 0)
     self.suffix = f"{'MOCK_' if target.interface == 'MOCK' else ''}{self.global_max[0]}c"
-    self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler()
-    if target.interface == "MOCK":
-      from test.mockgpu.esp32s3.qemu import QEMUCompiler
-      self.compiler = QEMUCompiler()
+    self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler(mock=target.interface == "MOCK")
 
   def prepare_model(self, linear, inputs):
     from tinygrad.renderer.esp32s3_model import prepare_model  # needs numpy

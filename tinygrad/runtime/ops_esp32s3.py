@@ -130,7 +130,15 @@ def xtensa_relocate(elf:bytes, addrs:dict[str, int]) -> tuple[int, dict[str, byt
   return addrs[".text"] + libc.Elf32_Ehdr.from_buffer_copy(elf).e_entry, {n: bytes(out[start:start+size]) for start, size, n in found}
 
 class ESP32S3Compiler(Compiler):
-  def __init__(self): super().__init__("compile_esp32s3_elf")
+  def __init__(self, mock:bool=False):
+    self.mock = mock
+    super().__init__("compile_esp32s3_qemu" if mock else "compile_esp32s3_elf")
+
+  def compile_cached(self, src:str) -> bytes:
+    if self.mock:
+      from test.mockgpu.esp32s3.qemu import qemu_code
+      src = qemu_code(src)
+    return super().compile_cached(src)
 
   def compile(self, src:str) -> bytes:
     if (cc:=_xtensa_gcc()) is None: raise CompileError("xtensa-esp32s3-elf-gcc not found")
