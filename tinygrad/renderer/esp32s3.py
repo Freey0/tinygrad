@@ -268,7 +268,8 @@ _PAD, _LOAD = UPat.cvar("pad").or_casted(), UPat.var("buf").index(UPat.var("idx"
 pm_narrow_gate = PatternMatcher([(UPat.var("g").where(UPat.var("x", _I_OP).cast(dtypes.int32), _PAD), lambda g,x,pad:
   g.where(x, x.const_like(pad.val)).cast(dtypes.int32) if x.dtype.min <= pad.val <= x.dtype.max else None)])
 
-def _implies(a:UOp, b:UOp) -> bool: return graph_rewrite(uop_given_valid(graph_rewrite(a, sym), b), sym) is _TRUE
+def _implies(a:UOp, b:UOp) -> bool:
+  return graph_rewrite(uop_given_valid(graph_rewrite(a, sym, name="simplify gate"), b), sym, name="gate in gate") is _TRUE
 
 # sym moved what it can: these bring the gates that are left to one form, gate.where(buf[idx], pad)
 pm_gate = PatternMatcher([
@@ -305,7 +306,7 @@ def _flat_index(rngs:Sequence[UOp]) -> UOp:
   for r in rngs: acc = acc * _rlen(r) + r
   return acc
 
-def _at(buf:UOp, idx:UOp) -> UOp: return buf.index(graph_rewrite(idx, sym))
+def _at(buf:UOp, idx:UOp) -> UOp: return buf.index(graph_rewrite(idx, sym, name="simplify index"))
 
 # ***** int8 values for 16 consecutive steps of an axis at a time: one vector, or the 16 sums of LANE_BITS in QACC *****
 
@@ -333,11 +334,11 @@ class NoLanes(Exception): pass
 def _distance(p:UOp, q:UOp) -> int|None:
   """from one pointer to another one, None if that is not constant"""
   return d if p.src[0] is q.src[0] and isinstance(d:=(q.src[1] - p.src[1]).ssimplify(), int) else None
-def _and(a:UOp, b:UOp) -> UOp: return graph_rewrite(a & b, sym)
+def _and(a:UOp, b:UOp) -> UOp: return graph_rewrite(a & b, sym, name="simplify gate")
 def _simplify(x:UOp, at:dict[UOp, UOp]) -> UOp:
-  x = graph_rewrite(x.substitute(at), sym)
+  x = graph_rewrite(x.substitute(at), sym, name="simplify value")
   # a load without a gate is left as it is: what fills its buffer can have gated loads
-  return x if x.op is Ops.INDEX and x.src[1].get_valid() is _TRUE else graph_rewrite(x, pm_gate)
+  return x if x.op is Ops.INDEX and x.src[1].get_valid() is _TRUE else graph_rewrite(x, pm_gate, name="move gates")
 
 class Lanes:
   """Lowers integer expressions to PIE calls for consecutive steps of an axis: 16 of them have int8 vectors, 8 have int16 vectors. Every value is a
@@ -381,8 +382,8 @@ class Lanes:
     if (key:=("once", name, gate, *args)) not in self.ctx.cache:
       new = {r: r.replace(arg=(AxisType.WEAK, next(self.ctx.axis))) for r in groups}
       table = UOp.alloc((_size(groups)*size,), dtypes.uint32, next(self.ctx.slot), AddrSpace.REG)
-      args = tuple(graph_rewrite(x.substitute(self.zero | new), sym) if isinstance(x, UOp) else x for x in args)
-      fill = _do(name, _at(table, _flat_index(list(new.values()))*size), *args, gate=graph_rewrite(gate.substitute(new), sym))
+      args = tuple(graph_rewrite(x.substitute(self.zero | new), sym, name="simplify argument") if isinstance(x, UOp) else x for x in args)
+      fill = _do(name, _at(table, _flat_index(list(new.values()))*size), *args, gate=graph_rewrite(gate.substitute(new), sym, name="simplify gate"))
       self.ctx.cache[key] = table.after(_code(fill).end(*new.values()))
     return _at(self.ctx.cache[key], _flat_index(groups)*size)
 
@@ -633,7 +634,7 @@ def _vec_sum(ctx:Lanes, u:UOp) -> UOp|None:
   fits = None
   if acc.op is Ops.CALL and acc.src[0].arg.code[0] == "fits": fits, acc = acc.src
   if shift is None or not 0 <= shift < (LANE_BITS if ctx.n == LANES else 32): return None
-  sums, rest = partition(graph_rewrite(acc, sym).split_uop(Ops.ADD), lambda x: x.op is Ops.REDUCE)
+  sums, rest = partition(graph_rewrite(acc, sym, name="simplify sum").split_uop(Ops.ADD), lambda x: x.op is Ops.REDUCE)
   if sums: return _sel("dot", shift, sums[0] if fits is None else fits.call(sums[0]), *rest) if len(sums) == 1 else None
   consts, terms = partition(rest, lambda t: _cval(t) is not None)
   add, factors, most = sum(unwrap(_cval(c)) for c in consts), [], 0
@@ -701,7 +702,8 @@ def _lanes(ctx:LayoutCtx, rngs:Iterable[UOp]) -> Lanes|None:
 
 def _lane_store(ctx:LayoutCtx, end:UOp, o:UOp, x:UOp) -> UOp|None:
   """a whole kernel: 16 steps of the axis that is consecutive in the output, or 8 if it calculates with int16"""
-  x, idx, valid = graph_rewrite(x, sym), o.src[1].get_idx(), graph_rewrite(o.src[1].get_valid(), sym)
+  x, idx = graph_rewrite(x, sym, name="simplify value"), o.src[1].get_idx()
+  valid = graph_rewrite(o.src[1].get_valid(), sym, name="simplify gate")
   if (lanes:=_lanes(ctx, end.src[1:])) is None or _rlen(lanes.lane) != lane_count(end) or index_step(idx, lane:=lanes.lane) != 1: return None
   # an axis that is no multiple of 16 was padded, its last vector is only valid in part
   part, rest = partition(valid.split_uop(Ops.AND), lambda g: lane in g.ranges)

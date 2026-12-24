@@ -54,6 +54,6 @@ class TestBoundary(unittest.TestCase):
   def test_rewrites_have_names(self):
     unnamed = [n for p in (RENDERER, MODEL, RUNTIME) for n in ast.walk(tree(p)) if isinstance(n, ast.Call)
                and ast.unparse(n.func) == "graph_rewrite" and not any(k.arg == "name" for k in n.keywords)]
-    self.assertLessEqual(len(unnamed), 19, "graph_rewrite needs name=, for VIZ")
+    self.assertLessEqual(len(unnamed), 8, "graph_rewrite needs name=, for VIZ")
 
 if __name__ == "__main__": unittest.main()

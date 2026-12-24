@@ -3,7 +3,7 @@ import contextlib, functools, os, pathlib, select, shutil, socket, struct, subpr
 from typing import Callable
 from tinygrad.device import Allocator, BufferSpec, BufferStorage, Compiled, Program
 from tinygrad.dtype import AddrSpace
-from tinygrad.helpers import DEV, cpu_objdump, round_up, suppress_finalizing, unwrap
+from tinygrad.helpers import DEV, cpu_objdump, cpu_profile, round_up, suppress_finalizing, unwrap
 from tinygrad.renderer import CompileError, Compiler, TinyELF
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.autogen import libc
@@ -150,13 +150,15 @@ class ESP32S3Allocator(Allocator['ESP32S3Device']):
     return BufferStorage(self.dev.iface.alloc(size, psram=size > self.dev.sram_max))
   @suppress_finalizing
   def _free(self, storage:BufferStorage, options:BufferSpec): self.dev.iface.free(storage.buf)
-  def _copyin(self, dest:int, src:memoryview): self.dev.iface.write(dest, src)
-  def _copyout(self, dest:memoryview, src:int): dest.cast("B")[:] = self.dev.iface.read(src, dest.nbytes)
+  def _copyin(self, dest:int, src:memoryview):
+    with cpu_profile(f"TINY -> {self.dev.device}", f"{self.dev.device}:COPY"): self.dev.iface.write(dest, src)
+  def _copyout(self, dest:memoryview, src:int):
+    with cpu_profile(f"{self.dev.device} -> TINY", f"{self.dev.device}:COPY"): dest.cast("B")[:] = self.dev.iface.read(src, dest.nbytes)
   def _offset(self, buf:int, size:int, offset:int): return buf + offset
 
 class ESP32S3Program(Program['ESP32S3Device']):
   def __init__(self, dev:ESP32S3Device, obj:TinyELF, links:dict[str, ESP32S3Program]):
-    self.dev, self.lib, self.entry = dev, obj.lib, 0
+    self.dev, self.name, self.lib, self.profile_key, self.entry = dev, obj.name, obj.lib, obj.profile_key, 0
     self.packer = struct.Struct("<2I" + "".join(f"{unwrap(dt.fmt)}{4-dt.itemsize}x" if a is AddrSpace.ALU else "I" for _, a, dt, _ in obj.signature))
     self.sizes = {**dict.fromkeys(_SECTIONS, 0), **{s.name: s.header.sh_size for s in elf_loader(obj.lib, link_syms={"": 1})[1]}}
 
@@ -190,7 +192,9 @@ class ESP32S3Program(Program['ESP32S3Device']):
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), wait:bool=False, **kw) -> float|None:
     if (entry:=self.dev.loaded.pop(self, None)) is None: self._load()
     else: self.dev.loaded[self] = entry
-    us = struct.unpack("<Q", self.dev.iface.call(CMD_EXEC, self.packer.pack(self.entry, global_size[0], *args)))[0]
+    with cpu_profile(self.name, self.dev.device, profile_key=self.profile_key) as prof:
+      us = struct.unpack("<Q", self.dev.iface.call(CMD_EXEC, self.packer.pack(self.entry, global_size[0], *args)))[0]
+    prof.en = prof.st + us  # what the board measured, without the way there and back
     return us / 1e6 if wait else None
 
 class SERIALIface(RPCIface):

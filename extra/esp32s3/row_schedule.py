@@ -30,7 +30,8 @@ START_TABLE = 1.2    # and for a table of 256 bytes, which becomes one of words
 def _terms(idx:UOp) -> list[tuple[UOp, int]]:
   """an index as a sum of values that are multiplied by constants"""
   return [(u, int(by)) for u, by in (x.pop_const(Ops.MUL) for x in idx.split_uop(Ops.ADD))]
-def _sum(terms:list[tuple[UOp, int]]) -> UOp: return graph_rewrite(UOp.const(0, dtypes.weakint).usum(*[u*by for u, by in terms]), sym)
+def _sum(terms:list[tuple[UOp, int]]) -> UOp:
+  return graph_rewrite(UOp.const(0, dtypes.weakint).usum(*[u*by for u, by in terms]), sym, name="simplify index")
 
 @dataclass(frozen=True)
 class Rows:
@@ -60,7 +61,7 @@ def _rows(index:UOp, y:UOp, size:int) -> Rows|None:
   # an index of a padded input is (x + total - pad) % total: without the modulo where it is valid
   plain = idx.substitute({m: m.src[0] - (m.src[0].vmax // m.src[1].val)*m.src[1].val for m in idx.toposort()
                           if m.op is Ops.MOD and m.src[1].op is Ops.CONST and total % m.src[1].val == 0 and y in m.ranges})
-  rest, const = graph_rewrite(plain, sym).pop_const()
+  rest, const = graph_rewrite(plain, sym, name="simplify index").pop_const()
   parts = _terms(rest)
   one, crow = UOp.const(1, dtypes.weakint), (const + size//2) // size
   row = _sum([(u, by//size) for u, by in parts if by % size == 0] + [(one, crow)])

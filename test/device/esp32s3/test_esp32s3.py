@@ -15,7 +15,9 @@ from tinygrad.runtime.ops_esp32s3 import (CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PIN
 PSRAM = 0x3D000000  # its addresses are below the ones of the internal memory
 
 class MockBoard:
-  """the RPC firmware's (extra/esp32s3/rpc_firmware) buffers, served by a thread over a socket pair: everything but running kernels"""
+  """the RPC firmware's (extra/esp32s3/rpc_firmware) buffers, served by a thread over a socket pair.
+  It does not run kernels, it only says that each one took RUN_US"""
+  RUN_US = 1234
   def __init__(self):
     self.sock, self.srv = socket.socketpair()
     self.bufs, self.top = dict[int, bytearray](), [0x3FC90000, PSRAM]  # by address, the next one in the internal memory and in PSRAM
@@ -49,6 +51,7 @@ class MockBoard:
     elif cmd == CMD_READ:
       buf, off = self._find((req:=struct.unpack("<2I", p))[0])
       return bytes(buf[off:off+req[1]])
+    elif cmd == CMD_EXEC: return struct.pack("<Q", self.RUN_US)
     else: raise RuntimeError(f"unknown cmd {cmd}")
     return b""
 
@@ -973,6 +976,21 @@ class TestESP32S3(unittest.TestCase):
       finally: board.stop()
     for iface, opt in ((SERIALIface, "port"), (TCPIface, "addr")):
       with Context(DEV="ESP32S3"), self.assertRaisesRegex(RuntimeError, f"no {opt} for ESP32S3: set it in DEV"): iface(None, 0)
+
+  @unittest.skipIf(_xtensa_gcc() is None, "requires xtensa-esp32s3-elf-gcc")
+  def test_profile(self):
+    """VIZ gets both copies, and for a kernel the time that the board measured, not how long we waited for the answer"""
+    board = MockBoard()
+    try:
+      with patch("tinygrad.runtime.ops_esp32s3._open_tcp", return_value=board.transport()), open_esp32s3("TCP+ESP32S3:::addr=mock:1"), \
+           patch("tinygrad.helpers.cpu_events", []) as events, Context(PROFILE=1):
+        (Tensor(np.arange(4, dtype=np.int32)).realize() * 2).numpy()
+    finally: board.stop()
+    copies = [e.name for e in events if e.device == "ESP32S3:COPY"]
+    self.assertEqual(copies, ["TINY -> ESP32S3", "ESP32S3 -> TINY"])
+    kernel, = [e for e in events if e.device == "ESP32S3"]
+    self.assertEqual(kernel.en - kernel.st, board.RUN_US)
+    self.assertIsNotNone(kernel.profile_key)  # VIZ finds the code of the kernel with it
 
   def test_late_answer(self):
     """a command that takes longer than we wait fails, the next one does not: the late answer still comes, and is not taken for its own"""
