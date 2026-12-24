@@ -149,17 +149,22 @@ def _emit_dot_reduce(ctx:MinCtx, u:UOp) -> UOp|None:
   mul, ks = _strip(r.src[0]), list(r.src[1:])
   if mul.op is not Ops.MUL or not all(map(_is_const_rng, ks)) or not all(map(ctx.fits, mul.src)): return None
   f0, f1 = (_strip(s) for s in mul.src)
-  # One side is unit-stride vector load along lane; the other is broadcast scalar (or lane-independent)
-  if f0.op is Ops.INDEX and _index_step(f0.src[1].get_idx(), ctx.lane) == 1 and ctx.lane not in f1.ranges:
-    w, a = f0, f1
-  elif f1.op is Ops.INDEX and _index_step(f1.src[1].get_idx(), ctx.lane) == 1 and ctx.lane not in f0.ranges:
-    w, a = f1, f0
+  # One side is unit-stride vector load along lane; the other is broadcast scalar or also unit-stride (DWConv)
+  def _unwrap_a(u:UOp) -> tuple[UOp|None, UOp|None]:
+    if u.op is Ops.WHERE and _cval(u.src[2]) == 0 and u.src[1].op is Ops.INDEX: return u.src[0], u.src[1]
+    if u.op is Ops.INDEX: return (v if (v:=u.src[1].get_valid()) is not UOp.const(True) else None), u
+    return None, None
+  a_cond, a_vec = None, False
+  if f0.op is Ops.INDEX and f0.src[1].get_valid() is UOp.const(True) and _index_step(f0.src[1].get_idx(), ctx.lane) == 1:
+    w, (a_cond, a) = f0, _unwrap_a(f1)
+  elif f1.op is Ops.INDEX and f1.src[1].get_valid() is UOp.const(True) and _index_step(f1.src[1].get_idx(), ctx.lane) == 1:
+    w, (a_cond, a) = f1, _unwrap_a(f0)
   else: return None
-  a_cond = None
-  if a.op is Ops.WHERE and _cval(a.src[2]) == 0 and a.src[1].op is Ops.INDEX: a_cond, a = a.src[0], a.src[1]
-  elif a.op is Ops.INDEX:
-    if (v:=a.src[1].get_valid()) is not UOp.const(True): a_cond = v
-  else: return None
+  if a is None: return None
+  if ctx.lane in a.ranges:
+    if _index_step(a.src[1].get_idx(), ctx.lane) != 1 or (a_cond is not None and ctx.lane in a_cond.ranges): return None
+    a_vec = True
+  a_op, mac_op = (PIEOps.VLD, PIEOps.QMAC_V) if a_vec else (PIEOps.VLDBC, PIEOps.QMAC_B)
   # Emit straight loop: QZERO/QINIT -> for k: QMAC_B(VLD(w), VLDBC(a)) -> QREAD(shift)
   loads, consts = partition([t.src[0] if t.op is Ops.CAST and t.dtype == dtypes.int64 else t for t in rest], lambda t: _cval(t) is None)
   b_load = None
@@ -205,8 +210,9 @@ def _emit_dot_reduce(ctx:MinCtx, u:UOp) -> UOp|None:
     pieces = UOp.alloc((saved_cuts * LANES,), dtypes.int8, next(ctx.slot), AddrSpace.REG)
     wide = ctx.qwide(shift)
     vw = _at(w.src[0], w.src[1].get_idx().substitute(ctx.zero).substitute(sub_w)).ins(PIEOps.VLD, dtype=ctx.dt)
-    va = _at(a.src[0], a.src[1].get_idx().substitute(sub)).ins(PIEOps.VLDBC, dtype=ctx.dt) if cond is None else _at(a.src[0], a.src[1].get_idx().substitute(sub)).ins(PIEOps.VLDBC, cond, dtype=ctx.dt)
-    mac = qacc.ins(PIEOps.QMAC_B, vw, va, dtype=dtypes.void).end(kr)
+    ai = a.src[1].get_idx().substitute(ctx.zero if a_vec else {}).substitute(sub)
+    va = _at(a.src[0], ai).ins(a_op, dtype=ctx.dt) if cond is None else _at(a.src[0], ai).ins(a_op, cond, dtype=ctx.dt)
+    mac = qacc.ins(mac_op, vw, va, dtype=dtypes.void).end(kr)
     s0, s1, s2 = _scratch(3, mac, dt=dtypes.int8)
     mac = mac.ins(PIEOps.QSPLIT, pieces.index((cut * LANES).cast(dtypes.int32)), wide.index(UOp.const(0, dtypes.weakint)),
                   cut, UOp.const(saved_cuts, dtypes.int32), s0, s1, s2, dtype=dtypes.void)
@@ -219,10 +225,10 @@ def _emit_dot_reduce(ctx:MinCtx, u:UOp) -> UOp|None:
     return ret
   sub = dict(zip(ks, (UOp.range(_rlen(k), next(ctx.axis)) for k in ks)))
   w_idx = w.src[1].get_idx().substitute(ctx.zero).substitute(sub)
-  a_idx = a.src[1].get_idx().substitute(sub)
+  a_idx = a.src[1].get_idx().substitute(ctx.zero if a_vec else {}).substitute(sub)
   vw = _at(w.src[0], w_idx).ins(PIEOps.VLD, dtype=ctx.dt)
-  va = _at(a.src[0], a_idx).ins(PIEOps.VLDBC, dtype=ctx.dt) if a_cond is None else _at(a.src[0], a_idx).ins(PIEOps.VLDBC, a_cond.substitute(sub), dtype=ctx.dt)
-  mac = qacc.ins(PIEOps.QMAC_B, vw, va, dtype=dtypes.void)
+  va = _at(a.src[0], a_idx).ins(a_op, dtype=ctx.dt) if a_cond is None else _at(a.src[0], a_idx).ins(a_op, a_cond.substitute(sub), dtype=ctx.dt)
+  mac = qacc.ins(mac_op, vw, va, dtype=dtypes.void)
   for kr in sub.values(): mac = mac.end(kr)
   ret = mac.ins(PIEOps.QREAD, UOp.const(shift, dtypes.int32), dtype=ctx.dt)
   ctx.consts[dkey] = ret
@@ -336,7 +342,7 @@ def _qinit_asm(u:UOp, a:dict[int, str]) -> str:
           f'{ld} }}}}')
 
 ASM = {
-  PIEOps.VLD:    lambda u, a: _asm(f"ee.vld.128.ip {_q(u)}, %0, 0", f'"r"({a[0]})'),
+  PIEOps.VLD:    lambda u, a: _asm(f"ee.vld.128.ip {_q(u)}, %0, 0", f'"r"({a[0]})') if 1 not in a else f'if ({a[1]}) {{{{ {_asm(f"ee.vld.128.ip {_q(u)}, %0, 0", f"\"r\"({a[0]})")} }}}} else {{{{ {_asm(f"ee.zero.q {_q(u)}")} }}}}',
   PIEOps.VLD_U:  lambda u, a: _asm(f"ee.vld.128.ip {_q(u)}, %0, 0", f'"r"({a[0]})'),
   PIEOps.VLDBC:  lambda u, a: _asm(f"ee.vldbc.{8*u.dtype.itemsize}.ip {_q(u)}, %0, 0", f'"r"({a[0]})') if 1 not in a else f'if ({a[1]}) {{{{ {_asm(f"ee.vldbc.{8*u.dtype.itemsize}.ip {_q(u)}, %0, 0", f"\"r\"({a[0]})")} }}}} else {{{{ {_asm(f"ee.zero.q {_q(u)}")} }}}}',
   PIEOps.VST:    lambda u, a: _asm(f"ee.vst.128.ip {_q(u.src[2])}, %0, 0", f'"r"({a[0]})'),
