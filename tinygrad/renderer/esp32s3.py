@@ -937,6 +937,8 @@ class ESP32S3Renderer(ClangRenderer):
     self.global_max = (cores, 0, 0)
     self.suffix = f"{'MOCK_' if target.interface == 'MOCK' else ''}{self.global_max[0]}c"
     self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler(mock=target.interface == "MOCK")
+    # NULL loads nothing: there a kernel is a function for the C file of a model, and it has no entry
+    if target.device == "NULL": self.kernel_typedef = "static __attribute__((noinline)) void"
 
   def prepare_model(self, linear, inputs):
     from tinygrad.renderer.esp32s3_model import prepare_model  # it needs this file
@@ -964,6 +966,7 @@ class ESP32S3Renderer(ClangRenderer):
     return super().render_kernel(function_name, kernel, bufs, uops, hdr or None)
 
   def _render_entry(self, function_name:str, bufs:list[tuple[str, tuple[UOp, bool]]]) -> str:
+    if self.target.device == "NULL": return ""
     a = [f"*(const {self.render_dtype(u.dtype)}*)&a[{i}]" if u.addrspace is AddrSpace.ALU else f"(void*)a[{i}]" for i, (_, (u, _)) in enumerate(bufs)]
     return ('__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) { '
             f'{function_name}({", ".join([*a, *["gidx0"]*len(self.extra_args)])}); }}')

@@ -19,7 +19,7 @@ from typing import Any, NamedTuple
 import numpy as np
 from tinygrad import Context, Tensor
 from tinygrad.dtype import AddrSpace, _to_np_dtype, dtypes
-from tinygrad.helpers import Target, cache_dir, fetch, prod, unwrap
+from tinygrad.helpers import PARALLEL, Target, cache_dir, fetch, prod, unwrap
 from tinygrad.renderer import TinyELF
 from tinygrad.runtime.ops_esp32s3 import CMD_PING, ESP32S3Compiler, ESP32S3Device, ESP32S3Program, MOCKIface, RPCIface, _open_serial, lock_name
 from tinygrad.runtime.support.system import System
@@ -127,9 +127,13 @@ def compile_target(name:str, s:Setup, sub:str, **kwargs) -> tuple[Workload, Tiny
   (dst / "program.pkl").write_bytes(pickle.dumps((prg, stats)))
   return work, prg, stats
 
+def _share_cpus(jobs:int) -> None: PARALLEL.value = share if (share:=PARALLEL.value // jobs) > 1 else 0
+
 def in_pool(fn:Callable, names:list[str], jobs:int, *args) -> Iterator[tuple[str, Any]]:
   """fn(name, *args) for some names at the same time, in their order, with the error instead if there is one"""
-  with concurrent.futures.ProcessPoolExecutor(jobs, multiprocessing.get_context("spawn")) as pool:
+  jobs = max(1, min(jobs, len(names)))
+  # each of them compiles its kernels in processes too
+  with concurrent.futures.ProcessPoolExecutor(jobs, multiprocessing.get_context("spawn"), _share_cpus, (jobs,)) as pool:
     for n, f in [(n, pool.submit(fn, n, *args)) for n in names]: yield n, f.exception() or f.result()
 
 def table_row(*cells:Any) -> None: print(f"| {' | '.join(str(c).replace('|', '/') for c in cells)} |", flush=True)

@@ -65,7 +65,8 @@ The export is what `TinyJit(model, prune=True)` captures, without running the mo
 - A Tensor that the model assigns to (a counter, a cache, the state of a stream) stays in the arena from call to call. It starts with the value that it
   has at the export, and a restart of the program sets it back.
 - A bound `Variable` is an argument of the C function, after the inputs. Give it to `export_esp32s3` like an input.
-- An error, as there is no C for it: a model that writes to its input, one that copies between devices, and a function whose `TinyJit` has captured before.
+- An error, as there is no C for it: a model that writes to its input, one that copies between devices, `float16` inputs and outputs (cast them to
+  `float`), and a function whose `TinyJit` has captured before.
   Export the function itself then.
 
 Weights that the cache would lose again and again are copied from Flash to the PSRAM arena before the kernel that reads them. With
@@ -73,7 +74,7 @@ Weights that the cache would lose again and again are copied from Flash to the P
 
 `int8`/`int16` inputs and outputs must be 16-byte aligned: declare them with `__attribute__((aligned(16)))` or allocate them with
 `heap_caps_aligned_alloc(16, ...)`. The SIMD unit reads an unaligned vector from the 16-byte boundary below it without any fault, so the forward
-function checks these pointers and traps instead of computing a wrong result. `float`/`int32` buffers only need their natural alignment.
+function checks these pointers and traps instead of computing a wrong result. `float`/`int32`/`bool` buffers only need their natural alignment.
 
 ## 3. Online Hardware Execution via Serial / USB-CDC RPC
 

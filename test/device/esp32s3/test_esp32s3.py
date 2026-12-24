@@ -1,11 +1,11 @@
-import io, itertools, json, pathlib, re, socket, struct, subprocess, tempfile, threading, time, unittest
+import io, itertools, json, os, pathlib, re, socket, struct, subprocess, sys, tempfile, threading, time, unittest
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, TinyJit, Variable, dtypes
 from tinygrad.codegen import to_program
-from tinygrad.device import Buffer
+from tinygrad.device import Buffer, Compiler
 from tinygrad.engine.realize import runtime_cache
 from tinygrad.helpers import DEV, Target, round_up
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
@@ -108,7 +108,8 @@ HAS_TARGET = bool(TARGET.interface or TARGET.props)  # DEV=ESP32S3:::port=.. is 
 needs_target = unittest.skipUnless(HAS_TARGET, "requires DEV=MOCK+ESP32S3 (QEMU) or DEV=SERIAL+ESP32S3:::port=/dev/.. (a board)")
 
 def kernel_body(src:str) -> str:
-  return "\n".join(k.split("\nvoid ", 1)[1] for k in src.split('__attribute__((section(".text.entry")') if "\nvoid " in k)
+  """the kernels without the helpers that they call"""
+  return "\n".join(re.findall(r"^(?:static __attribute__\(\(noinline\)\) )?void ([rE]_.*?^\})", src, re.M | re.S))
 
 class TestESP32S3(unittest.TestCase):
   def _render(self, t:Tensor) -> str:
@@ -216,9 +217,10 @@ class TestESP32S3(unittest.TestCase):
       with tempfile.TemporaryDirectory() as td:
         for i, src in enumerate((s_i8, s_gemv, s_dot, s_pw_gap, s_chain, s_i16, s_f32, s_floor, s_round, s_pad_int, s_two, s_half, s_i64, s_add,
                                  s_mask, s_one, s_symk, s_inf, s_nan, s_odd_smp)):
-          n = itertools.count()  # some are two kernels
+          # nothing calls them here, and the compiler leaves out a static function without a call
+          self.assertGreater(len(re.findall(kernel:=r"static __attribute__\(\(noinline\)\) void (?=[rE]_)", src)), 0)
           p = subprocess.run([cc, "-c", "-x", "c", "-O2", "-ffreestanding", "-nostdlib", "-mlongcalls", "-", "-o", f"{td}/k{i}.o"],
-                             input=re.sub("__tiny_entry", lambda _: f"entry{next(n)}", src).encode(), capture_output=True)
+                             input=re.sub(kernel, "void ", src).encode(), capture_output=True)
           self.assertEqual(p.returncode, 0, f"{cc} failed:\n{p.stderr.decode()}")
 
   @needs_target
@@ -599,14 +601,20 @@ class TestESP32S3(unittest.TestCase):
     # a value that one kernel reads is read right after it is written, if the output of that kernel is not larger and nothing else has to come first
     from extra.esp32s3.row_schedule import _in_chains
     from tinygrad.uop.ops import UOp
+    def kernel(outs:tuple[UOp, ...], ins:tuple[UOp, ...]) -> UOp:
+      r, ps = UOp.range(64, 0), [b.param_like(i) for i, b in enumerate((*outs, *ins))]
+      value = sum((p.index(r) for p in ps[len(outs)+1:]), ps[len(outs)].index(r))
+      return UOp.group(*(p.index(r).store(value) for p in ps[:len(outs)])).end(r).sink().call(*outs, *ins)
     x, a, b, c, d, e, f = [UOp.new_buffer("NULL", n, dtypes.int8) for n in (64, 64, 64, 64, 64, 128, 64)]
-    def order(*args:tuple[UOp, ...]) -> list[int]:
-      calls = [UOp.sink(UOp.const(i, dtypes.int32)).call(*bufs) for i, bufs in enumerate(args)]
+    def order(*args:tuple) -> list[int]:
+      calls = [kernel(out if isinstance(out, tuple) else (out,), ins) for out, *ins in args]
       return [calls.index(k) for k in _in_chains(calls)]
     self.assertEqual(order((a, x), (b, x), (c, a), (d, b), (f, c, d)), [0, 2, 1, 3, 4])
     self.assertEqual(order((a, x), (b, x), (e, a), (d, b)), [0, 1, 3, 2])     # e is larger than a
     self.assertEqual(order((a, x), (b, a), (c, b), (d, a)), [0, 1, 2, 3])     # two kernels read a
     self.assertEqual(order((a, x), (b, c), (c, a), (d, c)), [0, 1, 2, 3])     # the old value of c is read first
+    self.assertEqual(order((a, x), (b, c), ((d, c), a), (f, d)), [0, 1, 2, 3])  # also if it is the second output
+    self.assertEqual(order(((a, e), x), (b, x), (c, e), (d, b)), [0, 2, 1, 3])  # a value is a second output
 
   def test_aot_export_padded_single_channel(self):
     # every vector of a padded input is read or it is zeros: the windows are not copied value by value, also if there are no output channels to unroll
@@ -762,6 +770,95 @@ class TestESP32S3(unittest.TestCase):
             for i in range(3):
               prg(*[t.uop.base.buffer._buf for t in (Tensor(x + i, device="ESP32S3").realize(), *outs)])
               for y, ref in zip(outs, want[i]): np.testing.assert_allclose(y.numpy(), ref, rtol=1e-5)
+
+  def test_aot_export_rows_used_elsewhere(self):
+    """a value between two kernels that take turns stays whole if any other kernel reads it: one without a loop, one with two outputs"""
+    from extra.esp32s3.export_esp32s3 import esp32s3_program, export_esp32s3
+    from tinygrad.uop.ops import KernelInfo, UOp
+    rng = np.random.default_rng(1)
+    data = [rng.integers(-32, 32, s, dtype=np.int8) for s in ((48, 16, 1, 1), (48, 1, 3, 3), (16, 48, 1, 1))]
+    x = rng.integers(-128, 128, (1, 12, 10, 16), dtype=np.int8)
+    def req(y:Tensor) -> Tensor: return (y >> 6).clip(-128, 127).cast(dtypes.int8).permute(0, 2, 3, 1).contiguous()
+    def values(x:Tensor) -> tuple[Tensor, Tensor]:
+      a = req(x.int().permute(0, 3, 1, 2).conv2d(ws[0]))
+      return a, req(req(a.permute(0, 3, 1, 2).int().conv2d(ws[1], groups=48, padding=1)).permute(0, 3, 1, 2).int().conv2d(ws[2]))
+    def two(*ps:UOp) -> UOp:
+      vals = [p.flatten().index(UOp.const(i, dtypes.weakint)).cast(dtypes.int32) for i, p in enumerate(ps[2:], 3)]
+      return UOp.sink(*(p.index(r:=UOp.range(1, i)).store(v).end(r) for i, (p, v) in enumerate(zip(ps, vals))), arg=KernelInfo(name="two"))
+    def alone(x:Tensor): return values(x)[1:]
+    def total(x:Tensor): return (v:=values(x))[1], v[0].int().sum()
+    def element(x:Tensor): return (v:=values(x))[1], v[0].flatten()[7].int()
+    def two_outputs(x:Tensor):
+      a, c = values(x)
+      return c, *Tensor.empty(1, dtype=dtypes.int32).custom_kernel(Tensor.empty(1, dtype=dtypes.int32), c, a, fxn=two)[:2]
+    always = patch.multiple("extra.esp32s3.row_schedule", IN_CACHE=1, START=0, START_BIAS=0, START_TABLE=0)
+    for f, rings in ((alone, 2), (total, 1), (element, 1), (two_outputs, 1)):
+      with self.subTest(f.__name__):
+        with Context(DEV="CPU"), always:
+          ws = [Tensor(d).realize() for d in data]
+          want = [y.numpy() for y in f(Tensor(x))]
+          header, src, stats = export_esp32s3(f, Tensor(x), cores=CORES)
+        self.assertGreater(sum(k["turn"] is not None for k in stats["kernels"]), 2)
+        self.assertEqual(len({a for k in stats["kernels"] if k["turn"] is not None for a, (*_, size, stores) in k["bufs"].items()
+                              if stores and size < 12*10*48 and size != x.nbytes}), rings)
+        if HAS_TARGET and _xtensa_gcc() is not None:
+          with open_esp32s3(TARGET):
+            prg = Device["ESP32S3"].runtime(esp32s3_program(header, src, stats["signature"], mock=IS_MOCK))
+            outs = [Tensor(np.full(y.size, 77, y.dtype), device="ESP32S3").realize() for y in want]
+            prg(*[t.uop.base.buffer._buf for t in (Tensor(x, device="ESP32S3").realize(), *outs)])
+            for y, ref in zip(outs, want): np.testing.assert_array_equal(y.numpy(), ref.flatten())
+
+  def test_aot_export_types(self):
+    """the C types of the inputs and outputs, and which of them have to be aligned: what the vectors read and write"""
+    from extra.esp32s3.export_esp32s3 import export_esp32s3
+    from tinygrad.engine.jit import JitError
+    def export(f, x:np.ndarray) -> tuple[str, str]:
+      header, src, _ = export_esp32s3(f, Tensor(x), cores=1)
+      self.assertEqual("16-byte aligned" in header, "__builtin_trap()" in src)
+      return re.findall(r"void model_forward\((.*)\);", header)[0], "".join(re.findall(r"if \((.*)\) __builtin_trap", src))
+    in0, both = "((uintptr_t)input0) & 15u", "((uintptr_t)input0 | (uintptr_t)output0) & 15u"
+    with Context(DEV="CPU"):
+      w = Tensor(np.ones((8, 32), dtype=np.int8)).realize()
+      for f, x, want in ((lambda x: x + 1, np.int8, ("const int8_t* input0, int8_t* output0", both)),
+                         (lambda x: x.int(), np.uint8, ("const uint8_t* input0, int32_t* output0", in0)),
+                         (lambda x: x + 1, np.uint16, ("const uint16_t* input0, uint16_t* output0", both)),
+                         (lambda x: x + 1, np.int64, ("const int64_t* input0, int64_t* output0", "")),
+                         (lambda x: x * 2, np.float32, ("const float* input0, float* output0", "")),
+                         (lambda x: x * 2, np.float64, ("const double* input0, double* output0", "")),
+                         (lambda x: x.logical_not(), np.bool_, ("const bool* input0, bool* output0", ""))):
+        with self.subTest(x.__name__): self.assertEqual(export(f, np.zeros((4, 32), dtype=x)), want)
+      # the kernel says what it reads, not the size of an element of the input
+      with self.subTest("bitcast"):
+        self.assertEqual(export(lambda x: x.bitcast(dtypes.int8).matmul(w.T, dtype=dtypes.int32), np.zeros((4, 8), dtype=np.float32))[1], "")
+      for f in (lambda x: x * 2, lambda x: x.float()):
+        with self.assertRaisesRegex(JitError, "no type for .*, cast"): export_esp32s3(f, Tensor(np.zeros((4, 32), dtype=np.float16)))
+
+  def test_aot_export_compiles_in_parallel(self):
+    from extra.esp32s3 import export_esp32s3 as ex
+    from tinygrad.codegen import to_program_cache
+    from tinygrad.renderer import esp32s3_model
+    data = [np.random.default_rng(4).integers(-32, 32, s, dtype=np.int8) for s in ((32, 16), (24, 32), (8, 24))]
+    def model(x:Tensor) -> Tensor:
+      for w in ws: x = (x.matmul(w.T, dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8).contiguous()
+      return x
+    srcs = []
+    # on the device itself the JIT prepares the weights
+    for dev, parallel in (("CPU", 0), ("CPU", 2), *([(TARGET, 0)] if HAS_TARGET else [])):
+      with (open_esp32s3(dev) if dev is TARGET else Context(DEV=dev)), Context(PARALLEL=parallel), \
+           patch.object(esp32s3_model, "prepare_model", side_effect=esp32s3_model.prepare_model) as prepare:
+        to_program_cache.clear()
+        ws = [Tensor(d).realize() for d in data]
+        with patch.object(ex, "lower_and_compile", side_effect=ex.lower_and_compile) as compiled:
+          srcs.append(ex.export_esp32s3(model, Tensor(np.zeros((4, 16), dtype=np.int8)), cores=CORES)[1])
+        self.assertGreater(max(len(c.args[0].src) for c in compiled.call_args_list), 1)
+        self.assertEqual(prepare.call_count, 1)
+    self.assertEqual(len(set(srcs)), 1)
+    # as a script, that the processes import too
+    with tempfile.TemporaryDirectory() as td:
+      env = {**os.environ, "PYTHONPATH": str(pathlib.Path(ex.__file__).parents[2]), "PARALLEL": "2", "CACHELEVEL": "0"}
+      p = subprocess.run([sys.executable, ex.__file__, "--out", td, "--name", "m"], env=env, capture_output=True, timeout=120)
+      self.assertEqual(p.returncode, 0, p.stderr.decode())
+      self.assertIn("void m_forward(", pathlib.Path(td, "m.c").read_text())
 
   def test_aot_export_variable_and_errors(self):
     from extra.esp32s3.export_esp32s3 import export_esp32s3
@@ -939,6 +1036,7 @@ class TestESP32S3(unittest.TestCase):
                    "esp_attn": [patch("tinygrad.renderer.esp32s3.DCACHE_BYTES", 256)]}.get(name, [])
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
           for p in patches: stack.enter_context(p)
+          if patches: stack.enter_context(Context(PARALLEL=0))  # the processes that compile do not have them
           info = export_esp32s3_component(fn, Tensor(np.zeros_like(x_test)), out_dir=td, model_name=name, cores=cores)
           src_txt = info["source"].read_text()
           if name in ("esp_rows", "esp_rows_smp"):
@@ -1030,8 +1128,10 @@ class TestESP32S3(unittest.TestCase):
     with self.assertRaisesRegex(RuntimeError, "CRC mismatch"): rpc_read(_rd(bytes(bad), [0]))
 
     # the entry of a kernel gets its arguments as words
-    with Context(DEV="NULL:ESP32S3"):
-      w = self._render((E(96, dt=dtypes.int32) * Variable("n", 1, 10).bind(3)).contiguous())
+    with Context(DEV="NULL:ESP32S3"): k = (E(96, dt=dtypes.int32) * Variable("n", 1, 10).bind(3)).contiguous().schedule_linear().src[0].body
+    ren = ESP32S3Renderer(Target("ESP32S3"))
+    ren.compiler = Compiler()  # only the C
+    w = to_program(k, ren).src[2].arg
     self.assertIn('__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) {', w)
     self.assertIn("((void*)a[0], (void*)a[1], *(const int*)&a[2]); }", w)
 
