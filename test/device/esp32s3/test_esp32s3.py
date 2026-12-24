@@ -250,6 +250,17 @@ class TestESP32S3(unittest.TestCase):
     self.assertIn("ee.vmax.s8", prg.src[2].arg)
     self.assertIn(0, prg.arg.outs)
 
+  def test_same_code_in_every_process(self):
+    """the linearizer sorts by the text of the slots: with numbers of the process, 9 and 10, two vectors change places"""
+    from tinygrad.codegen import do_to_program  # to_program remembers the first one
+    from tinygrad.uop.ops import UOp
+    srcs = set()
+    with Context(DEV="NULL:ESP32S3"):
+      body = ((E(8, 32, 16).int() * 37 + 500) >> 6).clamp(-128, 127).cast(dtypes.int8).schedule_linear().src[0].body
+      for i in range(12):
+        with patch.object(UOp, "unique_num", itertools.count(10**9 - i)): srcs.add(do_to_program(body, Device["NULL"].renderer).src[2].arg)
+    self.assertEqual(len(srcs), 1)
+
   def test_beam_has_vectors_and_cores(self):
     """a step of 16 and one for each core are actions of BEAM. Which one is the fastest is not tested: QEMU needs much longer for vector code"""
     from tinygrad.codegen.opt.postrange import Scheduler

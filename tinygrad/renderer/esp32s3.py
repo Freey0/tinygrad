@@ -284,10 +284,11 @@ pm_gate = PatternMatcher([
 class LayoutCtx(NamedTuple):
   cache: dict[tuple, UOp]  # buffers that are filled once per kernel
   axis: Iterator[int]      # ids of new loops
+  slot: Iterator[int]      # and of new buffers. The linearizer sorts by them: they must not depend on what was compiled before
 
 def _once(ctx:LayoutCtx, key:tuple, shape:tuple[int, ...], dt:DType, value:Callable[..., UOp]) -> UOp:
   if key not in ctx.cache:
-    buf, rngs = UOp.alloc((prod(shape),), dt, addrspace=AddrSpace.REG), [UOp.range(s, next(ctx.axis)) for s in shape]
+    buf, rngs = UOp.alloc((prod(shape),), dt, next(ctx.slot), AddrSpace.REG), [UOp.range(s, next(ctx.axis)) for s in shape]
     ctx.cache[key] = buf.after(_at(buf, _flat_index(rngs)).store(value(*rngs)).end(*rngs))
   return ctx.cache[key]
 
@@ -350,7 +351,7 @@ class Lanes:
     self.values: dict[tuple[UOp, UOp], UOp] = {}
 
   def temp(self, n:int|None=None, dtype:DType|None=None) -> UOp:
-    return _at(UOp.alloc((n or self.n,), dtype or self.dt, addrspace=AddrSpace.REG), UOp.const(0, dtypes.weakint))
+    return _at(UOp.alloc((n or self.n,), dtype or self.dt, next(self.ctx.slot), AddrSpace.REG), UOp.const(0, dtypes.weakint))
   def splat(self, val:int, dtype:DType|None=None) -> UOp: return _splat(self.ctx, dtype or self.dt, val, self.n if dtype is None else LANES)
 
   def select(self, u:UOp) -> UOp:
@@ -379,7 +380,7 @@ class Lanes:
     """memory that a helper fills once per kernel, so many words for every step of the groups"""
     if (key:=("once", name, gate, *args)) not in self.ctx.cache:
       new = {r: r.replace(arg=(AxisType.WEAK, next(self.ctx.axis))) for r in groups}
-      table = UOp.alloc((_size(groups)*size,), dtypes.uint32, addrspace=AddrSpace.REG)
+      table = UOp.alloc((_size(groups)*size,), dtypes.uint32, next(self.ctx.slot), AddrSpace.REG)
       args = tuple(graph_rewrite(x.substitute(self.zero | new), sym) if isinstance(x, UOp) else x for x in args)
       fill = _do(name, _at(table, _flat_index(list(new.values()))*size), *args, gate=graph_rewrite(gate.substitute(new), sym))
       self.ctx.cache[key] = table.after(_code(fill).end(*new.values()))
@@ -452,7 +453,7 @@ class Lanes:
                                 for vals in itertools.product(*(range(_rlen(k)) for k in ks[:-1]))]
     else:  # it is calculated, and that needs the accumulator too: all values are stored first
       if n > 128: raise NoLanes("too many values for the stack")
-      row, by = UOp.alloc((n*self.n,), self.dt, addrspace=AddrSpace.REG), self.n
+      row, by = UOp.alloc((n*self.n,), self.dt, next(self.ctx.slot), AddrSpace.REG), self.n
       fill = _code(Lanes(self.ctx, self.lane).into(x, _at(row, _flat_index(ks)*self.n)))
       rows = [_at(row.after(fill.end(*ks)), UOp.const(0, dtypes.weakint))]
     acc = self.start(t:=self.temp(LANES, dtypes.int32), self.packed([]))
@@ -473,7 +474,7 @@ class Lanes:
       lanes = Lanes(self.ctx, UOp.range(self.n, next(self.ctx.axis), AxisType.UPCAST))
       steps = [*ks[:-1], part:=UOp.range(_rlen(k) // self.n, next(self.ctx.axis))]
       a = a.substitute({k: part*self.n + lanes.lane})
-    row = UOp.alloc((_size(steps)*self.n,), self.dt, addrspace=AddrSpace.REG)
+    row = UOp.alloc((_size(steps)*self.n,), self.dt, next(self.ctx.slot), AddrSpace.REG)
     fill = [lanes.into(_simplify(a, {r: r.const_like(v) for r, v in zip(steps, vals)}), _at(row, UOp.const(i*self.n, dtypes.weakint)))
             for i, vals in enumerate(itertools.product(*(range(_rlen(r)) for r in steps)))]
     return row.after(_code(*fill)).index(_flat_index([*ks, self.lane] if own else ks))
@@ -778,7 +779,9 @@ pm_lanes = PatternMatcher([
   (_SUM, _dot)])
 
 def _layout_ctx(sink:UOp) -> LayoutCtx:
-  return LayoutCtx({}, itertools.count(max((u.axis_id[0] for u in sink.toposort() if u.op is Ops.RANGE), default=-1) + 1))
+  uops = sink.toposort()
+  return LayoutCtx({}, itertools.count(max((u.axis_id[0] for u in uops if u.op is Ops.RANGE), default=-1) + 1),
+                   itertools.count(max((u.arg.slot for u in uops if u.op in {Ops.ALLOC, Ops.BUFFER}), default=-1) + 1))
 
 def _estimates(sink:UOp) -> Estimates:
   uops = sink.toposort()
