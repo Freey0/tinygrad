@@ -79,12 +79,21 @@ idf.py build flash
 2. Ensure `xtensa-esp32s3-elf-gcc` is in `PATH` (via ESP-IDF `export.sh`) and run tinygrad directly against the board:
 
 ```bash
-DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodem1101 python3 your_script.py
+DEV=SERIAL+ESP32S3:::port=/dev/cu.usbmodem1101 python3 your_script.py
 # Or over TCP (Wi-Fi bridge / socat / mock RPC server):
-DEV=TCP+ESP32S3 ESP32S3_ADDR=127.0.0.1:8323 python3 your_script.py
+DEV=TCP+ESP32S3:::addr=127.0.0.1:8323 python3 your_script.py
 # Kernels use both cores. On one core:
-DEV=SERIAL+ESP32S3::xtensa-lx7-pie,1c ESP32S3_PORT=/dev/cu.usbmodem1101 python3 your_script.py
+DEV=SERIAL+ESP32S3::xtensa-lx7-pie,1c:port=/dev/cu.usbmodem1101 python3 your_script.py
 ```
+
+The options after the third colon have commas between them:
+
+| option | |
+|---|---|
+| `port=/dev/..` | `SERIAL`: the port of the board |
+| `addr=host:port` | `TCP`: its address |
+| `sram_max=N` | buffers over N bytes are in PSRAM, with 0 all of them. Without it they are in internal SRAM as long as there is some |
+| `flash=1` | every program runs from flash, see "Large programs" |
 
 To run a whole model as fast as its export, use `TinyJit(f, prune=True)`. With it, tinygrad knows that everything except the inputs stays as it is, and
 prepares the kernels in the same way as for an export (`tinygrad/renderer/esp32s3_model.py`): weights get the memory layout that the vector instructions
@@ -93,7 +102,7 @@ take turns to do a row each. Do not change a weight after the second call, the k
 
 Biases have to be `int32`, also where the sum of an `int16` layer is `int64`: there are no vectors for a sum with an `int64` buffer.
 
-**Sharing the board.** A program with `ESP32S3_PORT` has the board for itself until it ends. If somebody else uses the board it fails at once, as with a
+**Sharing the board.** A program with `SERIAL+ESP32S3` has the board for itself until it ends. If somebody else uses the board it fails at once, as with a
 GPU. `espdl_bench/bench.py run` waits for its turn instead, for one model at a time and for half an hour at most. Each port has its own lock, it is free
 when its process ends, also after a crash.
 
@@ -110,7 +119,7 @@ somebody else has used it in the meantime. `usage` knows what used `board()`, no
 
 **Large programs.** A program runs from the internal memory, tinygrad keeps 64 KB of it for that. A larger one is written to the flash partition `code` of
 `rpc_firmware/partitions.csv` and runs from there, just as the code of a firmware does. Only what changes is written, and the weights come before the
-code: a YOLO11n takes 19 s, but 4 s if only its code is new. Each program has blocks of 64 KB for itself. `ESP32S3_FLASH=1` does that with every program.
+code: a YOLO11n takes 19 s, but 4 s if only its code is new. Each program has blocks of 64 KB for itself. `flash=1` does that with every program.
 The partition has 1 MB, so that the table fits a board with 2 MB of flash. For a model with its weights in flash make it larger (a multiple of 64 KB), or
 use `partitions_8mb.csv` (`CONFIG_PARTITION_TABLE_CUSTOM_FILENAME`).
 A whole model from section 1 runs that way too, without an ESP-IDF project of its own:
@@ -121,8 +130,6 @@ header, source, stats = export_esp32s3(model, *inputs)  # cores=1 for one core
 run = Device["ESP32S3"].runtime(esp32s3_program(header, source, stats["signature"], weights="psram"))  # or "flash"
 seconds = run(*[buf._buf for buf in buffers], wait=True)  # inputs, then outputs
 ```
-
-Buffers are in internal SRAM as long as there is some. With `ESP32S3_SRAM_MAX=N` the ones over N bytes are in PSRAM, with `ESP32S3_SRAM_MAX=0` all of them.
 
 ## 4. Benchmark: YOLOv8 int8 convolutions vs esp-nn (real hardware)
 
@@ -143,7 +150,7 @@ idf.py build flash
 2. Run it:
 
 ```bash
-PYTHONPATH=. DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodem101 python3 extra/esp32s3/bench_yolo_espnn.py --imgsz 320
+PYTHONPATH=. DEV=SERIAL+ESP32S3:::port=/dev/cu.usbmodem101 python3 extra/esp32s3/bench_yolo_espnn.py --imgsz 320
 #   --mem auto          tensors in internal SRAM when they fit (default: all in PSRAM, like a deployed YOLO)
 #   --dual-core         split work over both cores for both tinygrad and esp-nn
 #   --beam 2            BEAM-search the tinygrad kernels on the board

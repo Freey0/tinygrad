@@ -109,7 +109,7 @@ def main():
     ap.add_argument(f"--{k.replace('_', '-')}", **kw)
   args, dev = ap.parse_args(), Device.DEFAULT
   if not args.dual_core: DEV.value = replace(DEV.value[0], arch="xtensa-lx7-pie,1c")
-  if not dev.startswith("ESP32S3"): sys.exit("run: DEV=SERIAL+ESP32S3 ESP32S3_PORT=/dev/cu.usbmodemXXXX")
+  if not dev.startswith("ESP32S3"): sys.exit("run: DEV=SERIAL+ESP32S3:::port=/dev/cu.usbmodemXXXX")
   rpc = Device[dev].iface
   if args.mem != "auto": Device[dev].sram_max = {"psram": 0, "hybrid": 131072}[args.mem]
   try: info = rpc.call(CMD_NN_INFO).decode()

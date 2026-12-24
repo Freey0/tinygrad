@@ -3,7 +3,7 @@ import contextlib, functools, os, pathlib, select, shutil, socket, struct, subpr
 from typing import Callable
 from tinygrad.device import Allocator, BufferSpec, BufferStorage, Compiled, Program
 from tinygrad.dtype import AddrSpace
-from tinygrad.helpers import getenv, round_up, suppress_finalizing, unwrap
+from tinygrad.helpers import DEV, round_up, suppress_finalizing, unwrap
 from tinygrad.renderer import CompileError, Compiler, TinyELF
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.autogen import libc
@@ -157,7 +157,7 @@ class ESP32S3Program(Program['ESP32S3Device']):
   def _load(self):
     dev, iface, sz = self.dev, self.dev.iface, self.sizes
     # flash is the only place for constants that are to stay there
-    flash = bool(sz[".flash"] or sz[".text"] > CODE_BYTES or getenv("ESP32S3_FLASH", 0))
+    flash = bool(sz[".flash"] or sz[".text"] > CODE_BYTES or dev.flash_code)
     code, to_code = (dev.flash, FLASH_TO_CODE) if flash else (dev.sram, SRAM_TO_CODE)
     text_off = round_up(sz[".flash"], 64)  # what is in flash already is not written again: the constants stay where they are if only the code changes
     need, at = round_up(text_off + sz[".text"], code.block_size), None
@@ -189,8 +189,8 @@ class ESP32S3Program(Program['ESP32S3Device']):
 
 class SERIALIface(RPCIface):
   def __init__(self, dev:ESP32S3Device, device_id:int):
-    if not (port:=getenv("ESP32S3_PORT", "")): raise RuntimeError("set ESP32S3_PORT=/dev/...")
     from tinygrad.runtime.support.system import System  # not at the top: there is no fcntl on Windows
+    port = DEV.target("ESP32S3").get("port")
     with contextlib.ExitStack() as stack:
       stack.callback(os.close, System.flock_acquire(lock_name(port)))
       recv, send, close = _open_serial(port, 921600)
@@ -199,8 +199,7 @@ class SERIALIface(RPCIface):
 
 class TCPIface(RPCIface):
   def __init__(self, dev:ESP32S3Device, device_id:int):
-    if not (addr:=getenv("ESP32S3_ADDR", "")): raise RuntimeError("set ESP32S3_ADDR=host:port")
-    super().__init__(*_open_tcp(addr))
+    super().__init__(*_open_tcp(DEV.target("ESP32S3").get("addr")))
 
 class MOCKIface(RPCIface):
   def __init__(self, dev:ESP32S3Device, device_id:int):
@@ -211,6 +210,8 @@ class ESP32S3Device(Compiled):
   ifaces = [SERIALIface, TCPIface, MOCKIface]
   renderers = [ESP32S3Renderer]
   def __init__(self, device:str=""):
+    # flash=1: every program runs from flash. sram_max: a larger buffer is in PSRAM, the chip has 512 KB of internal memory
+    self.flash_code, self.sram_max = (t:=DEV.target("ESP32S3")).get("flash", 0), t.get("sram_max", 512 << 10)
     self.iface: RPCIface = self._select_iface(device)
     try:
       self.iface.reset()
@@ -223,7 +224,6 @@ class ESP32S3Device(Compiled):
       self.iface.device_fini()
       raise
     self.loaded: dict[ESP32S3Program, tuple[TLSFAllocator, int, list[int]]] = {}  # the memory of the code, its address, buffers for the data
-    self.sram_max = getenv("ESP32S3_SRAM_MAX", 512 << 10)  # a larger buffer is in PSRAM. The chip has 512 KB of internal memory
     super().__init__(device, ESP32S3Allocator(self), ESP32S3Program, arch="xtensa-lx7-pie")
 
   def unload(self, prg:ESP32S3Program):

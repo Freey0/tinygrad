@@ -243,7 +243,8 @@ def measure_tinygrad(rpc:RPCIface, name:str, m:Model, cores:int, iters:int) -> t
   # the port that is open already, and locked since before the flash
   class ESP32S3Device(ops_esp32s3.ESP32S3Device):
     def _select_iface(self, device:str): return rpc
-  dev, us = ESP32S3Device("ESP32S3"), []
+  # as in a firmware of its own: the code of a model runs from flash, and no tensor is in internal SRAM
+  with Context(DEV="ESP32S3:::flash=1,sram_max=0"): dev, us = ESP32S3Device("ESP32S3"), []
   try:
     prg = pickle.loads((folder(name, cores) / "program.pkl").read_bytes())
     touch = TinyELF(ESP32S3Compiler().compile_cached(TOUCH), "touch", Target("ESP32S3"),
@@ -280,8 +281,6 @@ def run_model(name:str, cores:int, engine:str, port:str, iters:int) -> None:
   print(f"{name}: {engine} {best(us)/1e3:.1f} ms", flush=True)
 
 def run(names:list[str], cores:int, engines:list[str], port:str, iters:int) -> None:
-  # as in a firmware of its own: the code of a model runs from flash, and no tensor is in internal SRAM
-  os.environ.update(ESP32S3_FLASH="1", ESP32S3_SRAM_MAX="0")
   for engine in engines:
     for n in names:
       if engine == "tinygrad" and not (folder(n, cores) / "program.pkl").exists(): continue  # report says why

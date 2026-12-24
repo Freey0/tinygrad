@@ -1,15 +1,16 @@
 import io, itertools, json, os, pathlib, re, socket, struct, subprocess, tempfile, threading, time, unittest
 from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import replace
 from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, TinyJit, Variable, dtypes
 from tinygrad.codegen import to_program
 from tinygrad.device import Buffer
 from tinygrad.engine.realize import runtime_cache
-from tinygrad.helpers import DEV, Target, getenv, round_up
+from tinygrad.helpers import DEV, Target, round_up
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.ops_esp32s3 import (CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE,
-                                          RPC_VERSION, SRAM_TO_CODE, RPCIface, SERIALIface, _xtensa_gcc, rpc_pack, rpc_read)
+                                          RPC_VERSION, SRAM_TO_CODE, RPCIface, SERIALIface, TCPIface, _xtensa_gcc, rpc_pack, rpc_read)
 
 PSRAM = 0x3D000000  # its addresses are below the ones of the internal memory
 
@@ -101,7 +102,7 @@ def check_wmma_operands():
 # what DEV says about the ESP32S3, all of it: also the number of cores. The tests set another DEV
 TARGET = DEV.target("ESP32S3")
 IS_MOCK, CORES = TARGET.interface == "MOCK", 1 if "1c" in TARGET.arch.split(",") else 2
-needs_target = unittest.skipUnless(TARGET.interface, "requires DEV=MOCK+ESP32S3 (QEMU) or DEV=SERIAL+ESP32S3 (a board)")
+needs_target = unittest.skipUnless(TARGET.interface, "requires DEV=MOCK+ESP32S3 (QEMU) or DEV=SERIAL+ESP32S3:::port=/dev/.. (a board)")
 
 def kernel_body(src:str) -> str:
   return "\n".join(k.split("\nvoid ", 1)[1] for k in src.split('__attribute__((section(".text.entry")') if "\nvoid " in k)
@@ -940,30 +941,29 @@ class TestESP32S3(unittest.TestCase):
     # DEV=TCP+ESP32S3 keeps tensors in the board's buffers (running kernels needs the board itself, see bench_yolo_espnn.py)
     board = MockBoard()
     try:
-      with patch("tinygrad.runtime.ops_esp32s3._open_tcp", return_value=board.transport()), \
-           patch.dict(os.environ, {"ESP32S3_ADDR": "mock:1"}), open_esp32s3("TCP+ESP32S3"):
+      with patch("tinygrad.runtime.ops_esp32s3._open_tcp", return_value=board.transport()), open_esp32s3("TCP+ESP32S3:::addr=mock:1"):
         a = np.arange(5000, dtype=np.float32)
         np.testing.assert_equal(Tensor(a).numpy(), a)
     finally: board.stop()
 
-  def test_sram_max(self):
-    self.addCleanup(getenv.cache_clear)
-    for env, in_psram in (({}, [False, False]), ({"ESP32S3_SRAM_MAX": "4096"}, [False, True]), ({"ESP32S3_SRAM_MAX": "0"}, [True, True])):
-      getenv.cache_clear()
+  def test_options_in_dev(self):
+    """DEV says where the board is, and which buffers are in PSRAM"""
+    for opts, in_psram in (("", [False, False]), (",sram_max=4096", [False, True]), (",sram_max=0", [True, True])):
       board = MockBoard()
       try:
-        with patch("tinygrad.runtime.ops_esp32s3._open_tcp", return_value=board.transport()), \
-             patch.dict(os.environ, {"ESP32S3_ADDR": "mock:1", **env}), open_esp32s3("TCP+ESP32S3"):
+        with patch("tinygrad.runtime.ops_esp32s3._open_tcp", return_value=board.transport()) as tcp, \
+             open_esp32s3(f"TCP+ESP32S3:::addr=mock:1{opts}"):
           addrs = [Tensor(np.zeros(n, dtype=np.uint8)).realize().uop.buffer._buf for n in (4096, 4097)]
-        self.assertEqual([x < 0x3F000000 for x in addrs], in_psram, env)
+        self.assertEqual(tcp.call_args.args, ("mock:1",))
+        self.assertEqual([x < 0x3F000000 for x in addrs], in_psram, opts)
       finally: board.stop()
+    for iface, opt in ((SERIALIface, "port"), (TCPIface, "addr")):
+      with Context(DEV="ESP32S3"), self.assertRaisesRegex(RuntimeError, f"no {opt} for ESP32S3: set it in DEV"): iface(None, 0)
 
   def test_board_lock(self):
     """who opens the serial port has the board until it is closed. Another one fails at once, it does not wait"""
-    self.addCleanup(getenv.cache_clear)
     def use(port:str) -> SERIALIface:
-      getenv.cache_clear()
-      with patch.dict(os.environ, {"ESP32S3_PORT": port}): return SERIALIface(None, 0)
+      with Context(DEV=f"SERIAL+ESP32S3:::port={port}"): return SERIALIface(None, 0)
     with tempfile.TemporaryDirectory() as td, patch("tempfile.tempdir", td):
       with patch(f"{(mod:='tinygrad.runtime.ops_esp32s3')}._open_serial", side_effect=lambda *_: (None, None, lambda: None)):
         iface = use("/dev/cu.usbmodem101")
@@ -1027,16 +1027,14 @@ class TestESP32S3(unittest.TestCase):
   def test_board_code_memory(self):
     # more programs than the board's 64 KB of code memory holds: the ones that ran the longest ago make room, and run again afterwards. The same in
     # flash, where each has a block of 64 KB
-    for flash in ("0", "1"):
-      with patch.dict(os.environ, ESP32S3_FLASH=flash), open_esp32s3(TARGET):
-        getenv.cache_clear()
-        self.addCleanup(getenv.cache_clear)
+    for flash in (0, 1):
+      with open_esp32s3(replace(TARGET, props=f"{TARGET.props},flash={flash}")):
         xs = [Tensor(np.arange(n, dtype=np.float32)).realize() for n in range(20, 44)]
         for _ in range(2):
           for x in xs: np.testing.assert_allclose(x.sin().numpy(), np.sin(np.arange(x.shape[0])), atol=1e-5)
         loaded = (dev:=Device["ESP32S3"]).loaded.values()
-        self.assertTrue(all(x[0] is (dev.flash if flash == "1" else dev.sram) for x in loaded))
-        if flash == "0" or IS_MOCK: self.assertLess(len(loaded), len(xs))  # a board can have more flash
+        self.assertTrue(all(x[0] is (dev.flash if flash else dev.sram) for x in loaded))
+        if not flash or IS_MOCK: self.assertLess(len(loaded), len(xs))  # a board can have more flash
 
 if __name__ == "__main__":
   unittest.main()
