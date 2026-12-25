@@ -675,21 +675,31 @@ def _qjoin_asm(u:UOp, a:dict[int, str]) -> str:
   ops = f'"r"({low}), "r"({a[2]}), "r"({cuts - 1}), "r"({shift - low})'
   return f'{{{{ const void *_h = {a[1]}; __asm__ volatile("{ins}" : "+r"(_h) : {ops} : "memory"); }}}}'
 
+_QPACK8_FN = (
+  "#ifndef __MIN_QPACK8_DEF\n#define __MIN_QPACK8_DEF\n"
+  "static __attribute__((noinline)) void __min_qpack8(unsigned *_o, const int *_a, int _d) {\n"
+  "  for (int _h = 0; _h < 2; _h++, _a += 4) {\n"
+  "    unsigned _l[4], _u[4];\n"
+  "    for (int _i = 0; _i < 4; _i++) { long long _x = (long long)_a[_i] + _d; _l[_i] = (unsigned)_x; _u[_i] = (unsigned)(_x >> 32) & 0xffu; }\n"
+  "    _o[4*_h] = _l[0]; _o[4*_h+1] = _u[0] | _l[1] << 8; _o[4*_h+2] = _l[1] >> 24 | _u[1] << 8 | _l[2] << 16;\n"
+  "    _o[4*_h+3] = _l[2] >> 16 | _u[2] << 16 | _l[3] << 24; _o[8+_h] = _l[3] >> 8 | _u[3] << 24;\n"
+  "  }\n}\n#endif"
+)
+_QPACK16_FN = (
+  "#ifndef __MIN_QPACK16_DEF\n#define __MIN_QPACK16_DEF\n"
+  "static __attribute__((noinline)) void __min_qpack16(unsigned *_o, const int *_a, int _d) {\n"
+  "  for (int _h = 0; _h < 2; _h++, _a += 8) {\n"
+  "    unsigned _v0 = _a[0]+_d, _v1 = _a[1]+_d, _v2 = _a[2]+_d, _v3 = _a[3]+_d,\n"
+  "             _v4 = _a[4]+_d, _v5 = _a[5]+_d, _v6 = _a[6]+_d, _v7 = _a[7]+_d;\n"
+  "    _o[4*_h] = (_v0 & 0xfffffu) | _v1 << 20; _o[4*_h+1] = (_v1 >> 12 & 0xffu) | (_v2 & 0xfffffu) << 8 | _v3 << 28;\n"
+  "    _o[4*_h+2] = (_v3 >> 4 & 0xffffu) | _v4 << 16; _o[4*_h+3] = (_v4 >> 16 & 0xfu) | (_v5 & 0xfffffu) << 4 | _v6 << 24;\n"
+  "    _o[8+_h] = (_v6 >> 8 & 0xfffu) | _v7 << 12;\n"
+  "  }\n}\n#endif"
+)
+
 def _qpack_asm(u:UOp, a:dict[int, str]) -> str:
-  if unwrap(_cval(u.src[4])) == 8:
-    body = (f'{{{{ unsigned *_o = {a[0]}; const int *_a = {a[1]}; int _d = {a[2]}; for (int _h = 0; _h < 2; _h++, _a += 4) {{{{ '
-            'unsigned _l[4], _u[4]; for (int _i = 0; _i < 4; _i++) {{ long long _x = (long long)_a[_i] + _d; _l[_i] = (unsigned)_x; '
-            '_u[_i] = (unsigned)(_x >> 32) & 0xffu; }} _o[4*_h] = _l[0]; _o[4*_h+1] = _u[0] | _l[1] << 8; '
-            '_o[4*_h+2] = _l[1] >> 24 | _u[1] << 8 | _l[2] << 16; _o[4*_h+3] = _l[2] >> 16 | _u[2] << 16 | _l[3] << 24; '
-            '_o[8+_h] = _l[3] >> 8 | _u[3] << 24; }} }}')
-  else:
-    body = (f'{{{{ unsigned *_o = {a[0]}; const int *_a = {a[1]}; int _d = {a[2]}; for (int _h = 0; _h < 2; _h++, _a += 8) {{{{ '
-            'unsigned _v0 = _a[0]+_d, _v1 = _a[1]+_d, _v2 = _a[2]+_d, _v3 = _a[3]+_d, '
-            '_v4 = _a[4]+_d, _v5 = _a[5]+_d, _v6 = _a[6]+_d, _v7 = _a[7]+_d; '
-            '_o[4*_h] = (_v0 & 0xfffffu) | _v1 << 20; _o[4*_h+1] = (_v1 >> 12 & 0xffu) | (_v2 & 0xfffffu) << 8 | _v3 << 28; '
-            '_o[4*_h+2] = (_v3 >> 4 & 0xffffu) | _v4 << 16; _o[4*_h+3] = (_v4 >> 16 & 0xfu) | (_v5 & 0xfffffu) << 4 | _v6 << 24; '
-            '_o[8+_h] = (_v6 >> 8 & 0xfffu) | _v7 << 12; }} }}')
-  return f'if ({a[4]}) {body}' if 4 in a else body
+  call = f"{'__min_qpack8' if unwrap(_cval(u.src[4])) == 8 else '__min_qpack16'}({a[0]}, {a[1]}, {a[2]});"
+  return f"if ({a[4]}) {call}" if 4 in a else call
 
 def _vld_asm(u:UOp, a:dict[int, str]) -> str:
   ld = _asm(f"ee.vld.128.ip {_q(u)}, %0, 0", f'"r"({a[0]})')
@@ -906,6 +916,11 @@ def _optimize_min(k):
   k, st = k.copy(), next((u for u in k.ast.toposort() if u.op is Ops.STORE), None)
   if st is not None and st.src[0].dtype in (*_V_OP, dtypes.int32, dtypes.float32):
     vdt = st.src[0].dtype if st.src[0].dtype in _V_OP else (_red_vdt(st.src[1]) if st.src[0].dtype == dtypes.float32 else None)
+    st_uops = st.src[1].toposort() if vdt is not None and st.src[0].dtype in _V_OP else ()
+    if (st_uops and (any(u.op is Ops.REDUCE and dtypes.is_float(u.dtype) for u in st_uops)
+                     or (st.src[0].dtype == dtypes.int16 and any(u.op in {Ops.EXP2, Ops.LOG2, Ops.SIN, Ops.SQRT, Ops.RECIP} for u in st_uops)
+                         and not any(u.op is Ops.REDUCE and u.dtype == dtypes.int32 for u in st_uops)))):
+      vdt = None
     if vdt is not None:
       lanes, out_idx = LANES // vdt.itemsize, st.src[0].src[1].get_idx()
       w_idxs = [f.src[1].get_idx() for u in st.src[1].toposort() if u.op is Ops.REDUCE and u.arg[0] is Ops.ADD
@@ -920,8 +935,8 @@ def _optimize_min(k):
         if _rlen(k.rngs[pick]) % lanes != 0: k.apply_opt(Opt(OptOps.PADTO, pick, lanes))
         k.apply_opt(Opt(OptOps.SPLIT, pick, (lanes, AxisType.UPCAST)))
     has_up = any(r.arg[0] is AxisType.UPCAST for r in k.rngs)
-    has_dot = any(u.op is Ops.REDUCE and u.arg[0] is Ops.ADD and any(_is_const_rng(r) and _rlen(r) % 8 == 0 for r in u.src[1:])
-                  for u in k.ast.toposort())
+    has_dot = any(u.op is Ops.REDUCE and u.arg[0] is Ops.ADD and u.dtype == dtypes.int32
+                  and any(_is_const_rng(r) and _rlen(r) % 8 == 0 for r in u.src[1:]) for u in k.ast.toposort())
     if has_up or has_dot:
       if has_up and len(k.ast.src) == 1: k = _tile_dcache(_outermost(k, functools.partial(_out_step, k)))
       if (nc:=k.ren.global_max[0]) > 1 and prod(s for s in k.full_shape if isinstance(s, int)) >= MULTICORE_MIN_WORK:
@@ -985,19 +1000,23 @@ def _lower_store(ctx:dict, end:UOp, o:UOp, x:UOp) -> UOp|None:
             tail = [n_val] if ov is not UOp.const(True) or idx0.divides(lanes) is None else []
             return _at(o.src[0], idx0).ins(PIEOps.VST, vx, *tail, *([gd] if gd is not None else []), dtype=dtypes.void)
 
-          if (st:=_emit_val(x)) is not None: return st.end(*rem) if rem else st
-          red_rngs = {r for u in xc.toposort() if u.op is Ops.REDUCE for r in u.src[1:]}
-          w = next((u for u in reversed(xc.toposort()) if u.op is Ops.WHERE
-                    and (_cval(u.src[2]) not in (0, o.dtype.min) or (_cval(u.src[2]) == 0 and lane in u.src[1].ranges and bool(red_rngs)))
-                    and lane not in u.src[0].ranges and not (u.src[0].ranges.keys() & red_rngs)), None)
-          if w is not None:
-            if_b = UOp(Ops.NOOP).ins(PIEOps.IF_B, w.src[0], *rem, dtype=dtypes.void)
-            ws = [u for u in xc.toposort() if u.op is Ops.WHERE and u.src[0] is w.src[0]]
-            if (st0:=_emit_val(xc.substitute({u: u.src[1] for u in ws}), (w.src[0],), if_b)) is not None:
-              if_e = if_b.ins(PIEOps.IF_ELSE, st0, dtype=dtypes.void)
-              if (st1:=_emit_val(xc.substitute({u: u.src[2] for u in ws}), (w.src[0].logical_not(),), if_e)) is not None:
-                st = if_e.ins(PIEOps.IF_E, st1, dtype=dtypes.void)
-                return st.end(*rem) if rem else st
+          def _emit_split(val:UOp, guards:tuple[UOp, ...]=(), gd:UOp|None=None, depth:int=0) -> UOp|None:
+            if (st:=_emit_val(val, guards, gd)) is not None: return st
+            if depth >= 3: return None
+            vc = graph_rewrite(graph_rewrite(val, pm_canon, name="canon"), sym, name="fold_canon")
+            red_rngs = {r for u in vc.toposort() if u.op is Ops.REDUCE for r in u.src[1:]}
+            w = next((u for u in reversed(vc.toposort()) if u.op is Ops.WHERE
+                      and (_cval(u.src[2]) not in (0, o.dtype.min) or (_cval(u.src[2]) == 0 and lane in u.src[1].ranges and bool(red_rngs)))
+                      and lane not in u.src[0].ranges and not (u.src[0].ranges.keys() & red_rngs)), None)
+            if w is None: return None
+            if_b = UOp(Ops.NOOP).ins(PIEOps.IF_B, w.src[0], *([gd] if gd is not None else rem), dtype=dtypes.void)
+            ws = [u for u in vc.toposort() if u.op is Ops.WHERE and u.src[0] is w.src[0]]
+            if (st0:=_emit_split(vc.substitute({u: u.src[1] for u in ws}), (*guards, w.src[0]), if_b, depth + 1)) is None: return None
+            if_e = if_b.ins(PIEOps.IF_ELSE, st0, dtype=dtypes.void)
+            if (st1:=_emit_split(vc.substitute({u: u.src[2] for u in ws}), (*guards, w.src[0].logical_not()), if_e, depth + 1)) is None: return None
+            return if_e.ins(PIEOps.IF_E, st1, dtype=dtypes.void)
+
+          if (st:=_emit_split(x)) is not None: return st.end(*rem) if rem else st
       if vdt in _I_OP and any(u.op is Ops.REDUCE and u.arg[0] is Ops.ADD and lane in u.ranges for u in xc.toposort()):
         mctx, loop_lane = MinCtx(lane, vdt, ctx["axis"], ctx["slot"], ov), UOp.range(lanes, next(ctx["axis"]))
         repl: dict[UOp, UOp] = {}
@@ -1078,7 +1097,9 @@ class ESP32S3MinRenderer(ClangRenderer):
     return super()._render(uops)
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
-    hdr = [*(prefix or []), *(["static int __turn[2];"] if self.turns else [])]
+    hdr = [*(prefix or []), *(["static int __turn[2];"] if self.turns else []),
+           *([_QPACK8_FN] if any("__min_qpack8(" in ln for ln in kernel) else []),
+           *([_QPACK16_FN] if any("__min_qpack16(" in ln for ln in kernel) else [])]
     self.extra_args = ["int __gidx0"] if self.core == "__gidx0" else []
     return super().render_kernel(
       function_name, kernel, bufs, [u for u in uops if not (u.op is Ops.NATIVE and isinstance(u.arg.code, tuple))], hdr or None)
