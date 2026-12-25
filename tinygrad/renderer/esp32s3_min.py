@@ -106,8 +106,9 @@ pm_canon = PatternMatcher([
 
 class MinCtx:
   def __init__(self, lane:UOp, dt:DType, axis:Iterator[int], slot:Iterator[int], valid:UOp=UOp.const(True),
-               guards:tuple[UOp, ...]=(), gate_dep:UOp|None=None):
-    self.lane, self.dt, self.axis, self.slot, self.valid, self.guards, self.gate_dep = lane, dt, axis, slot, valid, guards, gate_dep
+               guards:tuple[UOp, ...]=(), gate_dep:UOp|None=None, n_val:UOp|None=None):
+    self.lane, self.dt, self.axis, self.slot, self.valid, self.guards, self.gate_dep, self.n_val = (
+      lane, dt, axis, slot, valid, guards, gate_dep, n_val)
     self.lanes, self.lo, self.hi, self.zero = LANES // dt.itemsize, dt.min, dt.max, {lane: lane.const_like(0)}
     self.consts: dict[tuple, Any] = {}
     self.last_qread: UOp|None = None
@@ -223,13 +224,17 @@ def _sel_vec(ctx:MinCtx, u:UOp, dt:DType|None=None) -> UOp|None:
   d, u = dt or ctx.dt, _strip(_unwrap_clamp(ctx, u, dt))
   if _is_pie(u): return u if u.dtype == d else None
   if (c:=_cval(u)) is not None and ctx.fits(u, d): return ctx.const_vec(c, d)
-  if u.op is Ops.INDEX and u.dtype == d and ctx.safe_valid(u, LANES // d.itemsize):
-    idx = u.src[1].get_idx()
-    if ctx.lane not in idx.ranges: return _at(u.src[0], idx).ins(PIEOps.VLDBC, dtype=d)
-    if _index_step(idx, ctx.lane) == 1:
-      idx0 = graph_rewrite(idx.substitute(ctx.zero), sym, name="idx0")
-      if idx0.divides(LANES // d.itemsize) is not None: return _at(u.src[0], idx0).ins(PIEOps.VLD, dtype=d)
-      return _at(u.src[0], idx0).ins(PIEOps.VLD_U, *_scratch(2, idx0, dt=d), dtype=d)
+  if u.op is Ops.INDEX and u.dtype == d:
+    safe = ctx.safe_valid(u, LANES // d.itemsize)
+    tail_ok = (not safe and ctx.n_val is not None and ctx.strip_valid(u.src[1].get_valid()) is ctx.valid)
+    if safe or tail_ok:
+      idx = u.src[1].get_idx()
+      if safe and ctx.lane not in idx.ranges: return _at(u.src[0], idx).ins(PIEOps.VLDBC, dtype=d)
+      if _index_step(idx, ctx.lane) == 1:
+        idx0 = graph_rewrite(idx.substitute(ctx.zero), sym, name="idx0")
+        if safe and idx0.divides(LANES // d.itemsize) is not None: return _at(u.src[0], idx0).ins(PIEOps.VLD, dtype=d)
+        nm1 = [graph_rewrite(ctx.n_val * d.itemsize - 1, sym)] if tail_ok and ctx.n_val is not None else []
+        return _at(u.src[0], idx0).ins(PIEOps.VLD_U, *_scratch(2, idx0, dt=d), *nm1, dtype=d)
     if d in (dtypes.int8, dtypes.uint8) and u.src[0].op is Ops.PARAM and _cval(u.src[0].src[0]) == 256 and _index_step(idx, ctx.lane) is None:
       ix = idx.src[0] if idx.op is Ops.CAST and idx.src[0].dtype == dtypes.uint8 else idx
       if ix.dtype == dtypes.uint8 and (vx:=_sel_vec(ctx, ix, d) or _sel_vec(ctx, ix, dtypes.uint8)) is not None:
@@ -708,10 +713,10 @@ def _vld_asm(u:UOp, a:dict[int, str]) -> str:
   return f'if ({a[1]}) {{{{ {ld} }}}} else {{{{ {els} }}}}'
 
 def _vldu_asm(u:UOp, a:dict[int, str]) -> str:
-  qd = _q(u)
-  qt = _q(u.src[3]) if _q(u.src[3]) != qd else _q(u.src[2])
-  ins = f"addi %[e], %[p], 15\\nee.ld.128.usar.ip {qd}, %[p], 0\\nee.vld.128.ip {qt}, %[e], 0\\nee.src.q {qd}, {qd}, {qt}"
-  return f'{{{{ const void *_p = {a[0]}; void *_e; __asm__ volatile("{ins}" : [e]"=&r"(_e) : [p]"r"(_p) : "memory"); }}}}'
+  qd, qt = _q(u), _q(u.src[3]) if _q(u.src[3]) != _q(u) else _q(u.src[2])
+  end_i, extra = ("add %[e], %[p], %[n]", f', [n]"r"({a[3]})') if 3 in a else ("addi %[e], %[p], 15", "")
+  ins = f"{end_i}\\nee.ld.128.usar.ip {qd}, %[p], 0\\nee.vld.128.ip {qt}, %[e], 0\\nee.src.q {qd}, {qd}, {qt}"
+  return f'{{{{ const void *_p = {a[0]}; void *_e; __asm__ volatile("{ins}" : [e]"=&r"(_e) : [p]"r"(_p){extra} : "memory"); }}}}'
 
 def _qmac_asm(u:UOp, a:dict[int, str]) -> str:
   st = _s(u.src[2].dtype if len(u.src) <= 4 else u.src[5].dtype)
@@ -781,9 +786,18 @@ def _vldbc_asm(u:UOp, a:dict[int, str]) -> str:
   return ld if 1 not in a else f'if ({a[1]}) {{{{ {ld} }}}} else {{{{ {_asm(f"ee.zero.q {_q(u)}")} }}}}'
 
 def _vst_asm(u:UOp, a:dict[int, str]) -> str:
-  if 2 not in a: return _asm(f"ee.vst.128.ip {_q(u.src[2])}, %0, 0", f'"r"({a[0]})')
+  qv = _q(u.src[2])
+  if len(u.src) >= 6 and (u.src[4] in Q or vdef(u.src[4]) is not None):
+    qt, qs = _q(u.src[4]), _q(u.src[5])
+    ins = f"ee.orq {qt}, {qv}, {qv}\\nee.vunzip.8 {qt}, {qs}\\nee.vst.l.64.ip {qt}, %0, 0"
+    return (f'{{{{ void *_o = {a[0]}; int _n = {a[2]}; '
+            f'if (_n == 8 && ((unsigned)_o & 7) == 0) {{{{ __asm__ volatile("{ins}" : : "r"(_o) : "memory"); }}}} '
+            f'else {{{{ short _t[8] __attribute__((aligned(16))); '
+            f'__asm__ volatile("ee.vst.128.ip {qv}, %0, 0" : : "r"(_t) : "memory"); '
+            f'for (int _i = 0; _i < _n; _i++) ((signed char*)_o)[_i] = (signed char)_t[_i]; }}}} }}}}')
+  if 2 not in a: return _asm(f"ee.vst.128.ip {qv}, %0, 0", f'"r"({a[0]})')
   return (f'{{{{ signed char _t[16] __attribute__((aligned(16))); '
-          f'__asm__ volatile("ee.vst.128.ip {_q(u.src[2])}, %0, 0" : : "r"(_t) : "memory"); '
+          f'__asm__ volatile("ee.vst.128.ip {qv}, %0, 0" : : "r"(_t) : "memory"); '
           f'__builtin_memcpy({a[0]}, _t, ({a[2]}) * {u.src[2].dtype.itemsize}); }}}}')
 
 def _vwide_asm(u:UOp, a:dict[int, str]) -> str:
@@ -917,6 +931,10 @@ def _optimize_min(k):
   if st is not None and st.src[0].dtype in (*_V_OP, dtypes.int32, dtypes.float32):
     vdt = st.src[0].dtype if st.src[0].dtype in _V_OP else (_red_vdt(st.src[1]) if st.src[0].dtype == dtypes.float32 else None)
     st_uops = st.src[1].toposort() if vdt is not None and st.src[0].dtype in _V_OP else ()
+    if (st_uops and st.src[0].dtype in (dtypes.int8, dtypes.uint8) and not any(u.op is Ops.REDUCE for u in st_uops)
+        and any(u.op is Ops.INDEX and u.dtype == dtypes.int16 for u in st_uops)
+        and not any(u.op is Ops.INDEX and u.dtype in (dtypes.int8, dtypes.uint8) for u in st_uops)):
+      vdt = dtypes.int16
     if (st_uops and (any(u.op is Ops.REDUCE and dtypes.is_float(u.dtype) for u in st_uops)
                      or (st.src[0].dtype == dtypes.int16 and any(u.op in {Ops.EXP2, Ops.LOG2, Ops.SIN, Ops.SQRT, Ops.RECIP} for u in st_uops)
                          and not any(u.op is Ops.REDUCE and u.dtype == dtypes.int32 for u in st_uops)))):
@@ -976,7 +994,11 @@ def _emit_accx_dot(ctx:dict, end:UOp, o:UOp, x_raw:UOp, lane:UOp|None) -> UOp|No
   return o.substitute(sub_l).store(x_raw.substitute({r: acc_buf.after(aread).index(UOp.const(0, dtypes.weakint)), **sub_l})).end(*end_rngs)
 
 def _lower_store(ctx:dict, end:UOp, o:UOp, x:UOp) -> UOp|None:
-  vdt = o.dtype if o.dtype in _V_OP else (_red_vdt(x) if o.dtype == dtypes.float32 else None)
+  x_uops = x.toposort() if o.dtype in (dtypes.int8, dtypes.uint8) else ()
+  narrow_i16 = (bool(x_uops) and not any(u.op is Ops.REDUCE for u in x_uops)
+                and any(u.op is Ops.INDEX and u.dtype == dtypes.int16 for u in x_uops)
+                and not any(u.op is Ops.INDEX and u.dtype in (dtypes.int8, dtypes.uint8) for u in x_uops))
+  vdt = dtypes.int16 if narrow_i16 else (o.dtype if o.dtype in _V_OP else (_red_vdt(x) if o.dtype == dtypes.float32 else None))
   if vdt is not None:
     lanes = LANES // vdt.itemsize
     ups = [r for r in end.src[1:] if r.op is Ops.RANGE and r.arg[0] == AxisType.UPCAST and r.src[0].op is Ops.CONST and _rlen(r) == lanes]
@@ -993,10 +1015,13 @@ def _lower_store(ctx:dict, end:UOp, o:UOp, x:UOp) -> UOp|None:
           idx0 = graph_rewrite(idx.substitute({lane: lane.const_like(0)}), sym, name="o_idx0")
 
           def _emit_val(val:UOp, guards:tuple[UOp, ...]=(), gd:UOp|None=None) -> UOp|None:
-            mctx = MinCtx(lane, o.dtype, ctx["axis"], ctx["slot"], ov, guards, gd)
+            mctx = MinCtx(lane, vdt, ctx["axis"], ctx["slot"], ov, guards, gd, n_val)
             vc = _unwrap_clamp(mctx, graph_rewrite(graph_rewrite(val, pm_canon, name="canon"), sym, name="fold_canon"))
             vx = _sel_vec(mctx, vc)
             if vx is None: return None
+            if narrow_i16:
+              return _at(o.src[0], idx0).ins(PIEOps.VST, vx, n_val, *_scratch(2, vx, dt=dtypes.int16),
+                                             *([gd] if gd is not None else []), dtype=dtypes.void)
             tail = [n_val] if ov is not UOp.const(True) or idx0.divides(lanes) is None else []
             return _at(o.src[0], idx0).ins(PIEOps.VST, vx, *tail, *([gd] if gd is not None else []), dtype=dtypes.void)
 

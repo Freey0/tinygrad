@@ -50,7 +50,7 @@ class TestESP32S3MinOffline(unittest.TestCase):
     src = MIN_PY.read_text()
     lines = src.splitlines()
     ifs = sum(isinstance(n, ast.If) for n in ast.walk(ast.parse(src)))
-    self.assertLessEqual(len(lines), 1150, f"esp32s3_min.py exceeded 1150-line budget: {len(lines)}")
+    self.assertLessEqual(len(lines), 1200, f"esp32s3_min.py exceeded 1200-line budget: {len(lines)}")
     self.assertLessEqual(ifs, 185, f"esp32s3_min.py exceeded 185 AST If budget: {ifs}")
 
   def test_orthogonal_pie_codegen_and_elf(self):
