@@ -20,7 +20,6 @@ LANES, LANE_BITS, LOW_BITS, MULTICORE_MIN_WORK = 16, 20, 12, 8192
 LANE_MAX, PIECE_MAX = (1 << (LANE_BITS - 1)) - 1, (1 << (LANE_BITS - 1)) - (1 << LOW_BITS)
 _I_OP, _V_OP, _W_OP = (dtypes.int8, dtypes.int16), (dtypes.int8, dtypes.uint8, dtypes.int16), (dtypes.int8, dtypes.uint8, dtypes.int16, dtypes.int32, dtypes.int64)
 _A, _B, _C = UPat.var("a"), UPat.var("b"), UPat.var("c")
-
 # ***** 1. Orthogonal PIEOps & physical registers *****
 
 class PIEOps(FastEnum):
@@ -40,11 +39,9 @@ def _q(u:UOp) -> str: return f"q{(u if u in Q else rdef(u)).arg.slot}"
 def _largest(u:UOp) -> int: return max(abs(int(u.vmin)), abs(int(u.vmax)))
 def _is_pie(u:UOp) -> bool: return u.op is Ops.CALL and u.body.op is Ops.NATIVE and isinstance(u.body.arg.code, PIEOps)
 def _scratch(n:int, *deps:UOp, dt:DType=dtypes.int8) -> list[UOp]: return [UOp(Ops.NOOP).ins(PIEOps.VSCRATCH, UOp.const(j, dtypes.int32), *deps, dtype=dt) for j in range(n)]
-
 # ***** 2. Canonicalization & lowering context *****
-
 pm_canon = PatternMatcher([
-  (UPat(Ops.CAST, _W_OP, src=(UPat.var("x", _W_OP),)), lambda x: x), ((_A ^ -1) ^ -1, lambda a: a),
+  ((_A ^ -1) ^ -1, lambda a: a),
   (UPat(Ops.WHERE, dtypes.sints, src=(_A < _B, _A, _B)), lambda a,b: (a ^ -1).maximum(b ^ -1) ^ -1),
   (UPat(Ops.WHERE, dtypes.sints, src=(_B < _A, _B, _A)), lambda a,b: (a ^ -1).maximum(b ^ -1) ^ -1),
 ])
@@ -83,11 +80,9 @@ class MinCtx:
     if b_load is None: return qdep.ins(PIEOps.QZERO, dtype=dtypes.void) if bias == 0 else self.packed_bias(bias).ins(PIEOps.QINIT, qdep, dtype=dtypes.void)
     return UOp.alloc((12,), dtypes.uint32, next(self.slot), AddrSpace.REG).index(UOp.const(0, dtypes.weakint)).ins(
       PIEOps.QINIT, _at(b_load.src[0], b_load.src[1].get_idx().substitute(self.zero)), UOp.const(bias, dtypes.int32), UOp.const(self.lanes, dtypes.int32), qdep, dtype=dtypes.void)
-
 # ***** 3. Clamp legalization + orthogonal UPat -> PIEOps *****
-
 pm_clamp = PatternMatcher([
-  (UPat(Ops.CAST, dtypes.sints, src=(UPat.var("x", dtypes.sints),)), lambda x: x), ((_A ^ -1) ^ -1, lambda a: a),
+  (UPat(Ops.CAST, _W_OP, src=(UPat.var("x", _W_OP),)), lambda x: x), ((_A ^ -1) ^ -1, lambda a: a),
   (UPat(Ops.MAX, dtypes.sints, src=(_A, _B)), lambda ctx,a,b: a if (c:=_cval(b)) is not None and c <= ctx.lo else b if (c:=_cval(a)) is not None and c <= ctx.lo else None),
   (UPat(Ops.MAX, src=(_A ^ -1, _B)) ^ -1, lambda ctx,a,b: a if (c:=_cval(b)) is not None and (~c) >= ctx.hi else None),
   (UPat(Ops.MAX, src=(_B, _A ^ -1)) ^ -1, lambda ctx,a,b: a if (c:=_cval(b)) is not None and (~c) >= ctx.hi else None),
@@ -226,6 +221,10 @@ def _emit_max_reduce(ctx:MinCtx, r:UOp) -> UOp|None:
 def _bin(ctx:MinCtx, op:PIEOps, a:UOp, b:UOp, signed:bool=True) -> UOp|None:
   if (signed and ctx.dt not in _I_OP) or (ctx.lane not in a.ranges|b.ranges and not (_is_pie(a) or _is_pie(b))): return None
   return va.ins(op, vb, dtype=ctx.dt) if (va:=_sel_vec(ctx, a)) is not None and (vb:=_sel_vec(ctx, b)) is not None else None
+def _shl(ctx:MinCtx, a:UOp, b:UOp) -> UOp|None:
+  if ctx.dt not in _I_OP or (c:=_cval(b)) is None or not 0 <= c <= 8 or (ctx.lane not in a.ranges and not _is_pie(a)) or (v:=_sel_vec(ctx, a)) is None: return None
+  for _ in range(c): v = v.ins(PIEOps.VADDS, v, dtype=ctx.dt)
+  return v
 
 def _emit_where(ctx:MinCtx, cmp_op:PIEOps, a:UOp, b:UOp, t:UOp, f:UOp) -> UOp|None:
   if ctx.lane not in a.ranges|b.ranges|t.ranges|f.ranges and not any(_is_pie(x) for x in (a, b, t, f)): return None
@@ -234,7 +233,6 @@ def _emit_where(ctx:MinCtx, cmp_op:PIEOps, a:UOp, b:UOp, t:UOp, f:UOp) -> UOp|No
   va, vb, vt, vf = (unwrap(v) for v in vs)
   m = va.ins(cmp_op, vb, dtype=cdt)
   return vt.ins(PIEOps.VAND, m, dtype=ctx.dt).ins(PIEOps.VOR, vf.ins(PIEOps.VAND, m.ins(PIEOps.VNOT, dtype=cdt), dtype=ctx.dt), dtype=ctx.dt)
-
 pm_emit = PatternMatcher([
   (UPat(Ops.WHERE, _W_OP, src=(UPat(Ops.CMPLT, src=(_A, _B)), UPat.var("t"), UPat.var("f"))), lambda ctx,a,b,t,f: _emit_where(ctx, PIEOps.VCMPLT, a, b, t, f)),
   (UPat(Ops.WHERE, _W_OP, src=(UPat(Ops.CMPEQ, src=(_A, _B)), UPat.var("t"), UPat.var("f"))), lambda ctx,a,b,t,f: _emit_where(ctx, PIEOps.VCMPEQ, a, b, t, f)),
@@ -248,8 +246,8 @@ pm_emit = PatternMatcher([
   (UPat(Ops.AND, _W_OP, src=(_A, _B)), lambda ctx,a,b: _bin(ctx, PIEOps.VAND, a, b, False)),
   (UPat(Ops.OR, _W_OP, src=(_A, _B)), lambda ctx,a,b: _bin(ctx, PIEOps.VOR, a, b, False)),
   (UPat(Ops.XOR, _W_OP, src=(_A, _B)), lambda ctx,a,b: _bin(ctx, PIEOps.VXOR, a, b, False)),
+  (UPat(Ops.SHL, _W_OP, src=(_A, _B)), _shl),
 ])
-
 # ***** 4. LinearScanRegallocContext + Xtensa LX7 PIE ASM table *****
 
 class MinLinearContext(LinearContext):
@@ -351,13 +349,12 @@ def _emit_pie(ctx:set[UOp], x:UOp) -> tuple[UOp, list[UOp]]|None:
   if not _is_pie(x): return None
   if (code:=x.body.arg.code) is PIEOps.VSCRATCH: return UOp(Ops.NOOP), []
   scalar_args = [(i, s) for i, s in enumerate(x.src[1:]) if s.dtype != dtypes.void and s.op not in {Ops.NOOP, Ops.END} and s not in Q and vdef(s) is None]
-  extra = [u for _, s in scalar_args if s not in ctx for u in ([s.src[1], s] if s.op is Ops.INDEX else [s]) if u not in ctx]
+  extra = list(dict.fromkeys(u for _, s in scalar_args if s not in ctx for u in s.toposort(gate=lambda v: v not in ctx and v.op not in {Ops.AFTER, Ops.END, Ops.RANGE, Ops.STORE, Ops.CALL})))
   ctx.update(extra)
   stmt = UOp.native((ASM[code](x, {i: f"{{{k}}}" for k, (i, _) in enumerate(scalar_args)}),), dtype=dtypes.void, fmt=True).call(*(s for _, s in scalar_args))
   return (r if (r:=vdef(x)) in Q else stmt), extra + [stmt]
 
-pm_post_regalloc = PatternMatcher([(UPat(Ops.CALL, name="x"), _emit_pie)])
-
+pm_post_regalloc = PatternMatcher([(UPat(Ops.CALL, name="x"), _emit_pie), (UPat(tuple(Ops), name="x"), lambda ctx,x: (ctx.add(x), None)[1])])
 # ***** 5. Thin Scheduler + Renderer *****
 
 def _optimize_min(k):
@@ -408,7 +405,6 @@ def _lower_store(ctx:dict, end:UOp, o:UOp, x:UOp) -> UOp|None:
           return st.end(*rem) if rem else st
         return _emit_accx_dot(ctx, end, o, x, lane)
   return _emit_accx_dot(ctx, end, o, x, None)
-
 pm_store = PatternMatcher([(UPat(Ops.END, src=(UPat(Ops.STORE, src=(UPat(Ops.INDEX, (*_V_OP, dtypes.int32), name="o"), UPat.var("x"))),), allow_any_len=True, name="end"), _lower_store)])
 
 def _lower_min(sink:UOp) -> UOp|None:
@@ -438,6 +434,9 @@ class ESP32S3MinRenderer(ClangRenderer):
     a = [f"*(const {self.render_dtype(u.dtype)}*)&a[{i}]" if u.addrspace is AddrSpace.ALU else f"(void*)a[{i}]" for i, (_, (u, _)) in enumerate(bufs)]
     return f'__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) {{ {function_name}({", ".join([*a, *["gidx0"]*len(self.extra_args)])}); }}'
   def optimize(self, k): return _optimize_min(k)
+  def prepare_model(self, linear, inputs):
+    from tinygrad.renderer.esp32s3_model import prepare_model
+    return prepare_model(self, linear, inputs)
   def is_two_address(self, x:UOp) -> bool: return False
   def spill(self, spill_slot:int, x:UOp) -> UOp: return self._lin_ctx.spill_buf.index(UOp.cconst(spill_slot, dtypes.int32)).ins(PIEOps.VST, x, dtype=dtypes.void)
   def fill(self, spill_slot:int, x:UOp, reg:UOp) -> UOp: return self._lin_ctx.spill_buf.index(UOp.cconst(spill_slot, dtypes.int32)).ins(PIEOps.VLD, dtype=x.dtype, regs=(reg,))
@@ -446,5 +445,5 @@ class ESP32S3MinRenderer(ClangRenderer):
       self._lin_ctx = lin_ctx = MinLinearContext(self, uops)
       uops = line_rewrite(uops, pm_pre_regalloc, lin_ctx)
       uops = line_rewrite(uops, pm_regalloc, LinearScanRegallocContext(lin_ctx, [u for u in uops if u.op is not Ops.BUFFER], self))
-      uops = line_rewrite(lin_ctx.insert_linearized(uops), pm_post_regalloc, set(uops))
+      uops = line_rewrite(lin_ctx.insert_linearized(uops), pm_post_regalloc, set())
     return super().render(uops)
