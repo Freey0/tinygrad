@@ -166,14 +166,17 @@ class MinCtx:
       return qdep.ins(PIEOps.QZERO, dtype=dtypes.void) if bias == 0 else self.packed_bias(bias).ins(PIEOps.QINIT, qdep, dtype=dtypes.void)
     b_idx = graph_rewrite(b_load.src[1].get_idx().substitute(self.zero), sym, name="b_idx")
     b_rngs = sorted(b_idx.ranges, key=lambda r: r.arg[1])
-    if self.gate_dep is None and b_rngs and all(map(_is_const_rng, b_rngs)) and (tot_b:=prod(_rlen(r) for r in b_rngs)) <= 16:
+    g_cond = functools.reduce(lambda x, y: x & y, self.guards) if self.guards else None
+    if (b_rngs and all(map(_is_const_rng, b_rngs)) and (tot_b:=prod(_rlen(r) for r in b_rngs)) <= 64
+        and (g_cond is None or set(g_cond.ranges).issubset(b_rngs))):
       sub_b = {r: UOp.range(_rlen(r), next(self.axis)) for r in b_rngs}
       buf = UOp.alloc((tot_b * 12,), dtypes.uint32, next(self.slot), AddrSpace.REG)
       lin_s = sum((sub_b[r] * prod(_rlen(o) for o in b_rngs[i+1:]) for i, r in enumerate(b_rngs)), UOp.const(0, dtypes.weakint))
       lin_r = sum((r * prod(_rlen(o) for o in b_rngs[i+1:]) for i, r in enumerate(b_rngs)), UOp.const(0, dtypes.weakint))
+      g_arg = [graph_rewrite(g_cond.substitute(sub_b), sym, name="b_guard")] if g_cond is not None else []
       pk = _at(buf, lin_s * 12).ins(
         PIEOps.QPACK, _at(b_load.src[0], b_idx.substitute(sub_b)), UOp.const(bias, dtypes.int32), UOp.const(self.lanes, dtypes.int32),
-        dtype=dtypes.void).end(*sub_b.values())
+        *g_arg, dtype=dtypes.void).end(*sub_b.values())
       return _at(buf.after(pk), lin_r * 12).ins(PIEOps.QINIT, qdep, dtype=dtypes.void)
     buf = UOp.alloc((12,), dtypes.uint32, next(self.slot), AddrSpace.REG)
     gd = [self.gate_dep] if self.gate_dep is not None else []
@@ -494,17 +497,19 @@ def _qjoin_asm(u:UOp, a:dict[int, str]) -> str:
 
 def _qpack_asm(u:UOp, a:dict[int, str]) -> str:
   if unwrap(_cval(u.src[4])) == 8:
-    return (f'{{{{ unsigned *_o = {a[0]}; const int *_a = {a[1]}; int _d = {a[2]}; for (int _h = 0; _h < 2; _h++, _a += 4) {{{{ '
+    body = (f'{{{{ unsigned *_o = {a[0]}; const int *_a = {a[1]}; int _d = {a[2]}; for (int _h = 0; _h < 2; _h++, _a += 4) {{{{ '
             'unsigned _l[4], _u[4]; for (int _i = 0; _i < 4; _i++) {{ long long _x = (long long)_a[_i] + _d; _l[_i] = (unsigned)_x; '
             '_u[_i] = (unsigned)(_x >> 32) & 0xffu; }} _o[4*_h] = _l[0]; _o[4*_h+1] = _u[0] | _l[1] << 8; '
             '_o[4*_h+2] = _l[1] >> 24 | _u[1] << 8 | _l[2] << 16; _o[4*_h+3] = _l[2] >> 16 | _u[2] << 16 | _l[3] << 24; '
             '_o[8+_h] = _l[3] >> 8 | _u[3] << 24; }} }}')
-  return (f'{{{{ unsigned *_o = {a[0]}; const int *_a = {a[1]}; int _d = {a[2]}; for (int _h = 0; _h < 2; _h++, _a += 8) {{{{ '
-          'unsigned _v0 = _a[0]+_d, _v1 = _a[1]+_d, _v2 = _a[2]+_d, _v3 = _a[3]+_d, '
-          '_v4 = _a[4]+_d, _v5 = _a[5]+_d, _v6 = _a[6]+_d, _v7 = _a[7]+_d; '
-          '_o[4*_h] = (_v0 & 0xfffffu) | _v1 << 20; _o[4*_h+1] = (_v1 >> 12 & 0xffu) | (_v2 & 0xfffffu) << 8 | _v3 << 28; '
-          '_o[4*_h+2] = (_v3 >> 4 & 0xffffu) | _v4 << 16; _o[4*_h+3] = (_v4 >> 16 & 0xfu) | (_v5 & 0xfffffu) << 4 | _v6 << 24; '
-          '_o[8+_h] = (_v6 >> 8 & 0xfffu) | _v7 << 12; }} }}')
+  else:
+    body = (f'{{{{ unsigned *_o = {a[0]}; const int *_a = {a[1]}; int _d = {a[2]}; for (int _h = 0; _h < 2; _h++, _a += 8) {{{{ '
+            'unsigned _v0 = _a[0]+_d, _v1 = _a[1]+_d, _v2 = _a[2]+_d, _v3 = _a[3]+_d, '
+            '_v4 = _a[4]+_d, _v5 = _a[5]+_d, _v6 = _a[6]+_d, _v7 = _a[7]+_d; '
+            '_o[4*_h] = (_v0 & 0xfffffu) | _v1 << 20; _o[4*_h+1] = (_v1 >> 12 & 0xffu) | (_v2 & 0xfffffu) << 8 | _v3 << 28; '
+            '_o[4*_h+2] = (_v3 >> 4 & 0xffffu) | _v4 << 16; _o[4*_h+3] = (_v4 >> 16 & 0xfu) | (_v5 & 0xfffffu) << 4 | _v6 << 24; '
+            '_o[8+_h] = (_v6 >> 8 & 0xfffu) | _v7 << 12; }} }}')
+  return f'if ({a[4]}) {body}' if 4 in a else body
 
 def _vld_asm(u:UOp, a:dict[int, str]) -> str:
   ld = _asm(f"ee.vld.128.ip {_q(u)}, %0, 0", f'"r"({a[0]})')
@@ -803,7 +808,10 @@ class ESP32S3MinRenderer(ClangRenderer):
   ]) + TCCRenderer.string_rewrite
   pre_expand_matcher, extra_matcher = PatternMatcher([(UPat(Ops.SINK, name="sink"), _lower_min)]), pm_narrow_uint
 
-  def render_buffer(self, x:UOp): return super().render_buffer(x)[:-1] + " __attribute__((aligned(16)));"
+  def render_buffer(self, x:UOp):
+    if (sz:=x.max_numel() * x.dtype.itemsize) >= 1024:
+      return f"{self._render_dtype(x.dtype)} *{self[x]} = __builtin_alloca_with_align({sz}, 128);"
+    return super().render_buffer(x)[:-1] + " __attribute__((aligned(16)));"
 
   def _render(self, uops:list[UOp]):
     self.turns, self.core = _turns(uops), "__gidx0" if any(u.op is Ops.SPECIAL for u in uops) else "0"
