@@ -205,14 +205,22 @@ pm_clamp = PatternMatcher([
   ((_A ^ -1) ^ -1, lambda a: a),
   (UPat(Ops.MAX, dtypes.sints, src=(_A, _B)),
    lambda ctx, a, b: a if (c:=_cval(b)) is not None and c <= ctx.lo else b if (c:=_cval(a)) is not None and c <= ctx.lo else None),
-  (UPat(Ops.MAX, src=(_A ^ -1, _B)) ^ -1, lambda ctx, a, b: a if (c:=_cval(b)) is not None and (~c) >= ctx.hi else None),
-  (UPat(Ops.MAX, src=(_B, _A ^ -1)) ^ -1, lambda ctx, a, b: a if (c:=_cval(b)) is not None and (~c) >= ctx.hi else None),
-  (UPat(Ops.MAX, src=(_A ^ -1, _B ^ -1)) ^ -1,
+  (UPat(Ops.MAX, src=(_A ^ -1, _B)).or_casted() ^ -1, lambda ctx, a, b: a if (c:=_cval(b)) is not None and (~c) >= ctx.hi else None),
+  (UPat(Ops.MAX, src=(_B, _A ^ -1)).or_casted() ^ -1, lambda ctx, a, b: a if (c:=_cval(b)) is not None and (~c) >= ctx.hi else None),
+  (UPat(Ops.MAX, src=(_A ^ -1, _B ^ -1)).or_casted() ^ -1,
    lambda ctx, a, b: a if (c:=_cval(b)) is not None and c >= ctx.hi else b if (c:=_cval(a)) is not None and c >= ctx.hi else None),
 ])
 
+def _unwrap_clamp(ctx:MinCtx, u:UOp, dt:DType|None=None) -> UOp:
+  c = ctx if dt is None or dt == ctx.dt else MinCtx(ctx.lane, dt, ctx.axis, ctx.slot, ctx.valid, ctx.guards, ctx.gate_dep)
+  while True:
+    if (nu:=pm_clamp.rewrite(u, ctx=c)) is not None: u = nu
+    elif u.op is Ops.CAST and u.dtype in _W_OP and u.src[0].dtype == dtypes.float32 and (ns:=pm_clamp.rewrite(u.src[0], ctx=c)) is not None:
+      u = ns.cast(u.dtype)
+    else: return u
+
 def _sel_vec(ctx:MinCtx, u:UOp, dt:DType|None=None) -> UOp|None:
-  d, u = dt or ctx.dt, _strip(u)
+  d, u = dt or ctx.dt, _strip(_unwrap_clamp(ctx, u, dt))
   if _is_pie(u): return u if u.dtype == d else None
   if (c:=_cval(u)) is not None and ctx.fits(u, d): return ctx.const_vec(c, d)
   if u.op is Ops.INDEX and u.dtype == d and ctx.safe_valid(u, LANES // d.itemsize):
@@ -256,11 +264,12 @@ def _emit_qacc_op(ctx:MinCtx, u:UOp, raw_buf:UOp|None=None) -> UOp|None:
   acc, shift = (u.src[0], _cval(u.src[1])) if u.op is Ops.SHR and raw_buf is None else (u, 0)
   if shift is None or not 0 <= shift < ctx.lane_bits: return None
   cuts, acc = (acc.body.arg.code[1], acc.src[1]) if _is_fits(acc) else (None, acc)
-  parts = []
+  parts: list[UOp] = []
   for p in graph_rewrite(acc, sym, name="sum").split_uop(Ops.ADD):
+    p = _strip(p)
     if _is_fits(p):
       cuts = cuts if cuts is not None else p.body.arg.code[1]
-      parts.extend(p.src[1].split_uop(Ops.ADD))
+      parts.extend(_strip(q) for q in p.src[1].split_uop(Ops.ADD))
     else: parts.append(p)
   sums, rest = partition(parts, lambda x: x.op is Ops.REDUCE)
   if not sums:
@@ -286,7 +295,7 @@ def _emit_qacc_op(ctx:MinCtx, u:UOp, raw_buf:UOp|None=None) -> UOp|None:
   if len(sums) != 1 or (r0:=sums[0]).arg[0] is not Ops.ADD or not all(map(_is_const_rng, ks:=list(r0.src[1:]))): return None
 
   def _unwrap_a(x:UOp) -> tuple[UOp|None, UOp|None]:
-    if x.op is Ops.WHERE and _cval(x.src[2]) == 0 and x.src[1].op is Ops.INDEX: return x.src[0], x.src[1]
+    if x.op is Ops.WHERE and _cval(x.src[2]) == 0 and (ix:=_strip(x.src[1])).op is Ops.INDEX: return x.src[0], ix
     return (v if (v:=x.src[1].get_valid()) is not UOp.const(True) else None, x) if x.op is Ops.INDEX else (None, None)
 
   if (body:=_strip(r0.src[0])).op is Ops.MUL:
@@ -313,7 +322,7 @@ def _emit_qacc_op(ctx:MinCtx, u:UOp, raw_buf:UOp|None=None) -> UOp|None:
           if a_v is None and len(ks_rem) == 1 and _rlen(k_m:=ks_rem[0]) % ctx.lanes == 0 and _rlen(k_m) <= 64 and ctx.lane not in expr_v.ranges:
             ln, blk = UOp.range(ctx.lanes, next(ctx.axis)), UOp.range(_rlen(k_m) // ctx.lanes, next(ctx.axis))
             mctx = MinCtx(ln, ctx.dt, ctx.axis, ctx.slot, ctx.valid, ctx.guards, ctx.gate_dep)
-            em = graph_rewrite(expr_v.substitute({k_m: blk * ctx.lanes + ln}), pm_clamp, ctx=mctx, name="cat_m")
+            em = _unwrap_clamp(mctx, expr_v.substitute({k_m: blk * ctx.lanes + ln}))
             if (vm:=_sel_vec(mctx, em)) is not None:
               tmp = UOp.alloc((_rlen(k_m),), ctx.dt, next(ctx.slot), AddrSpace.REG)
               stm = _at(tmp, blk * ctx.lanes).ins(PIEOps.VST, vm, dtype=dtypes.void).end(blk)
@@ -332,8 +341,24 @@ def _emit_qacc_op(ctx:MinCtx, u:UOp, raw_buf:UOp|None=None) -> UOp|None:
         k0, kl = ks[0], _rlen(ks[0])
         if 0 < sp < kl and sp % ctx.lanes == 0 and (kl - sp) % ctx.lanes == 0:
           r0_b, r1_b = UOp.range(sp, next(ctx.axis)), UOp.range(kl - sp, next(ctx.axis))
-          ac0, a0 = _unwrap_a(graph_rewrite(a_raw.src[1].substitute({k0: r0_b}), sym, name="sp_a0"))
-          ac1, a1 = _unwrap_a(graph_rewrite(uop_given_valid(k0 >= sp, a_raw.src[2]).substitute({k0: r1_b + sp}), sym, name="sp_a1"))
+          def _mat_branch(expr_b:UOp, rb:UOp) -> tuple[UOp|None, UOp|None]:
+            acb, ab = _unwrap_a(expr_b)
+            if ab is not None and ab.dtype == ctx.dt: return acb, ab
+            if (bl:=_rlen(rb)) <= 256 and ctx.lane not in expr_b.ranges and ctx.fits(expr_b):
+              ln, blk = UOp.range(ctx.lanes, next(ctx.axis)), UOp.range(bl // ctx.lanes, next(ctx.axis))
+              mctx = MinCtx(ln, ctx.dt, ctx.axis, ctx.slot, ctx.valid, ctx.guards, ctx.gate_dep)
+              em = _unwrap_clamp(mctx, expr_b.substitute({rb: blk * ctx.lanes + ln}))
+              tmp = UOp.alloc((bl,), ctx.dt, next(ctx.slot), AddrSpace.REG)
+              if (vm:=_sel_vec(mctx, em)) is not None:
+                stm = _at(tmp, blk * ctx.lanes).ins(PIEOps.VST, vm, dtype=dtypes.void).end(blk)
+              else:
+                kr = UOp.range(bl, next(ctx.axis))
+                stm = tmp.index(kr).store(expr_b.substitute({rb: kr}).cast(ctx.dt)).end(kr)
+              ctx.last_qread = stm
+              return None, tmp.after(stm).index(rb)
+            return None, None
+          ac0, a0 = _mat_branch(graph_rewrite(a_raw.src[1].substitute({k0: r0_b}), sym, name="sp_a0"), r0_b)
+          ac1, a1 = _mat_branch(graph_rewrite(uop_given_valid(k0 >= sp, a_raw.src[2]).substitute({k0: r1_b + sp}), sym, name="sp_a1"), r1_b)
           if a0 is not None and a1 is not None and a0.dtype == ctx.dt and a1.dtype == ctx.dt and ctx.lane not in a0.ranges | a1.ranges:
             branches = []
             for rb, ab, acb, off in ((r0_b, a0, ctx.strip_valid(ac0), 0), (r1_b, a1, ctx.strip_valid(ac1), sp)):
@@ -389,11 +414,25 @@ def _emit_qacc_op(ctx:MinCtx, u:UOp, raw_buf:UOp|None=None) -> UOp|None:
         ctx.last_qread = ret
         if raw_buf is None: ctx.consts[dkey] = ret
         return ret
-      if len(ks) == 1 and _rlen(k0:=ks[0]) <= 256 and ctx.lane not in a_raw.ranges and ctx.fits(a_raw):
-        kr, tmp = UOp.range(_rlen(k0), next(ctx.axis)), UOp.alloc((_rlen(k0),), ctx.dt, next(ctx.slot), AddrSpace.REG)
-        stm = tmp.index(kr).store(a_raw.substitute({k0: kr}).cast(ctx.dt)).end(kr)
-        ctx.last_qread = stm
-        a_cond, a = None, tmp.after(stm).index(k0)
+    if (a is None or a.dtype != ctx.dt) and ctx.lane not in a_raw.ranges and ctx.fits(a_raw) and (tot_a:=prod(_rlen(k) for k in ks)) <= 256:
+      tmp = UOp.alloc((tot_a,), ctx.dt, next(ctx.slot), AddrSpace.REG)
+      if len(ks) == 1 and tot_a % ctx.lanes == 0:
+        ln, blk = UOp.range(ctx.lanes, next(ctx.axis)), UOp.range(tot_a // ctx.lanes, next(ctx.axis))
+        mctx = MinCtx(ln, ctx.dt, ctx.axis, ctx.slot, ctx.valid, ctx.guards, ctx.gate_dep)
+        em = _unwrap_clamp(mctx, a_raw.substitute({ks[0]: blk * ctx.lanes + ln}))
+        if (vm:=_sel_vec(mctx, em)) is not None:
+          stm = _at(tmp, blk * ctx.lanes).ins(PIEOps.VST, vm, dtype=dtypes.void).end(blk)
+        else:
+          kr = UOp.range(tot_a, next(ctx.axis))
+          stm = tmp.index(kr).store(a_raw.substitute({ks[0]: kr}).cast(ctx.dt)).end(kr)
+        lin_k = ks[0]
+      else:
+        sub_m = {k: UOp.range(_rlen(k), next(ctx.axis)) for k in ks}
+        lin_m = sum((sub_m[k] * prod(_rlen(o) for o in ks[i+1:]) for i, k in enumerate(ks)), UOp.const(0, dtypes.weakint))
+        lin_k = sum((k * prod(_rlen(o) for o in ks[i+1:]) for i, k in enumerate(ks)), UOp.const(0, dtypes.weakint))
+        stm = tmp.index(lin_m).store(a_raw.substitute(sub_m).cast(ctx.dt)).end(*sub_m.values())
+      ctx.last_qread = stm
+      a_cond, a = None, tmp.after(stm).index(lin_k)
   elif ctx.fits(body):
     w, w_i0, (a_cond, a), one = ctx.const_vec(1), None, _unwrap_a(body), max(1, _largest(body))
   elif (tot:=prod(_rlen(k) for k in ks)) <= 64 and any(x.op is Ops.REDUCE for x in body.toposort()) \
@@ -871,14 +910,12 @@ def _optimize_min(k):
       lanes, out_idx = LANES // vdt.itemsize, st.src[0].src[1].get_idx()
       w_idxs = [f.src[1].get_idx() for u in st.src[1].toposort() if u.op is Ops.REDUCE and u.arg[0] is Ops.ADD
                 and (b:=_strip(u.src[0])).op is Ops.MUL for s in b.src if (f:=_strip(s)).op is Ops.INDEX and f.dtype == vdt]
-      pick = next((i for i, r in enumerate(k.rngs) if r.op is Ops.RANGE and r.src[0].op is Ops.CONST
-                   and _rlen(r) % lanes == 0 and _index_step(out_idx, r) == 1), None)
+      up_dims = [i for i in k.upcastable_dims() if k.rngs[i].op is Ops.RANGE and k.rngs[i].src[0].op is Ops.CONST]
+      pick = next((i for i in up_dims if _rlen(k.rngs[i]) % lanes == 0 and _index_step(out_idx, k.rngs[i]) == 1), None)
       if pick is None:
-        pick = next((i for i, r in enumerate(k.rngs) if r.op is Ops.RANGE and r.src[0].op is Ops.CONST
-                     and _rlen(r) % lanes == 0 and any(_index_step(wi, r) == 1 for wi in w_idxs)), None)
+        pick = next((i for i in up_dims if _rlen(k.rngs[i]) % lanes == 0 and any(_index_step(wi, k.rngs[i]) == 1 for wi in w_idxs)), None)
       if pick is None:
-        pick = next((i for i, r in enumerate(k.rngs) if r.op is Ops.RANGE and r.src[0].op is Ops.CONST
-                     and _rlen(r) > lanes // 4 and _index_step(out_idx, r) == 1), None)
+        pick = next((i for i in up_dims if _rlen(k.rngs[i]) > lanes // 4 and _index_step(out_idx, k.rngs[i]) == 1), None)
       if pick is not None:
         if _rlen(k.rngs[pick]) % lanes != 0: k.apply_opt(Opt(OptOps.PADTO, pick, lanes))
         k.apply_opt(Opt(OptOps.SPLIT, pick, (lanes, AxisType.UPCAST)))
@@ -942,7 +979,7 @@ def _lower_store(ctx:dict, end:UOp, o:UOp, x:UOp) -> UOp|None:
 
           def _emit_val(val:UOp, guards:tuple[UOp, ...]=(), gd:UOp|None=None) -> UOp|None:
             mctx = MinCtx(lane, o.dtype, ctx["axis"], ctx["slot"], ov, guards, gd)
-            vc = graph_rewrite(graph_rewrite(graph_rewrite(val, pm_canon, name="canon"), sym, name="fold_canon"), pm_clamp, ctx=mctx, name="clamp")
+            vc = _unwrap_clamp(mctx, graph_rewrite(graph_rewrite(val, pm_canon, name="canon"), sym, name="fold_canon"))
             vx = _sel_vec(mctx, vc)
             if vx is None: return None
             tail = [n_val] if ov is not UOp.const(True) or idx0.divides(lanes) is None else []
@@ -967,7 +1004,7 @@ def _lower_store(ctx:dict, end:UOp, o:UOp, x:UOp) -> UOp|None:
         for u in reversed(xc.toposort()):
           if any(u in r.toposort() for r in repl): continue
           if u.dtype in _W_OP and mctx.fits(u) and lane in u.ranges and any(x.op is Ops.REDUCE and x.arg[0] is Ops.ADD for x in u.toposort()):
-            uc = graph_rewrite(u, pm_clamp, ctx=mctx, name="p_clamp")
+            uc = _unwrap_clamp(mctx, u)
             if (vx:=_emit_qacc_op(mctx, uc)) is not None:
               t = UOp.alloc((lanes,), vdt, next(ctx["slot"]), AddrSpace.REG)
               st = t.index(UOp.const(0, dtypes.weakint)).ins(PIEOps.VST, vx, dtype=dtypes.void)
