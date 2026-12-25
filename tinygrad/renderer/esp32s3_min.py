@@ -105,7 +105,9 @@ def _sel_vec(ctx:MinCtx, u:UOp, dt:DType|None=None) -> UOp|None:
     if _index_step(idx, ctx.lane) == 1:
       idx0 = graph_rewrite(idx.substitute(ctx.zero), sym, name="idx0")
       return _at(u.src[0], idx0).ins(PIEOps.VLD, dtype=d) if idx0.divides(LANES // d.itemsize) is not None else _at(u.src[0], idx0).ins(PIEOps.VLD_U, *_scratch(2, idx0, dt=d), dtype=d)
-  return v if d == ctx.dt and _is_pie(v:=graph_rewrite(u, pm_emit, ctx=ctx, bottom_up=True, name="emit_sub")) and v.dtype == d else None
+  if d != ctx.dt: return None
+  v = v0 if (v0:=pm_emit.rewrite(u, ctx)) is not None else graph_rewrite(u, pm_emit, ctx=ctx, bottom_up=True, name="emit_sub")
+  return v if _is_pie(v) and v.dtype == d else None
 
 def _emit_mac(ctx:MinCtx, qacc:UOp, w:UOp, a:UOp, w_i0:UOp|None, a_i0:UOp, a_vec:bool, sub:dict, sub_w:dict, cond:UOp|None, use_g:bool, n_reps:int=1, qsp:tuple=()) -> UOp:
   if use_g: return qacc.ins(PIEOps.VSMULAS, _at(w.src[0], unwrap(w_i0).substitute(sub)), _at(a.src[0], a_i0.substitute(sub)), *_scratch(3, qacc, dt=ctx.dt), UOp.const(n_reps, dtypes.int32), *qsp, *([cond] if cond is not None else []), dtype=dtypes.void)
@@ -122,9 +124,9 @@ def _emit_qacc_op(ctx:MinCtx, u:UOp) -> UOp|None:
   sums, rest = partition(graph_rewrite(acc, sym, name="sum").split_uop(Ops.ADD), lambda x: x.op is Ops.REDUCE)
   if not sums:
     consts, terms = partition(rest, lambda t: _cval(t) is not None)
-    if len(terms) != 1 or terms[0].op is not Ops.MUL or not all(map(ctx.fits, terms[0].src)): return None
+    if len(terms) != 1 or terms[0].op is not Ops.MUL or not all(ctx.fits(s) or ("qacc", s) in ctx.consts for s in terms[0].src): return None
     bias = sum(unwrap(_cval(c)) for c in consts)
-    if _largest(terms[0].src[0]) * _largest(terms[0].src[1]) + abs(bias) > ctx.lane_max or (va:=_sel_vec(ctx, terms[0].src[0])) is None or (vb:=_sel_vec(ctx, terms[0].src[1])) is None: return None
+    if (va:=_sel_vec(ctx, terms[0].src[0])) is None or (vb:=_sel_vec(ctx, terms[0].src[1])) is None or _largest(va) * _largest(vb) + abs(bias) > ctx.lane_max: return None
     ctx.consts[dkey] = ctx.last_qread = ret = ctx.qinit(bias, None, UOp.group(va, vb)).ins(PIEOps.QMAC, va, vb, dtype=dtypes.void).ins(PIEOps.QREAD, UOp.const(shift, dtypes.int32), dtype=ctx.dt); return ret
   if len(sums) != 1 or sums[0].arg[0] is not Ops.ADD or not all(map(_is_const_rng, ks:=list(sums[0].src[1:]))): return None
   def _unwrap_a(x:UOp) -> tuple[UOp|None, UOp|None]:
