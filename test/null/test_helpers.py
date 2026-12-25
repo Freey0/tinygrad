@@ -1,4 +1,5 @@
-import unittest, gc, ctypes, gzip, pickle
+import unittest, gc, ctypes, gzip, pickle, tempfile
+from unittest.mock import patch
 from tinygrad import Variable
 from tinygrad.helpers import Context, ContextVar, argfix, colored, word_wrap, count, all_same
 from tinygrad.tensor import is_numpy_ndarray
@@ -209,6 +210,15 @@ class TestFetch(unittest.TestCase):
     self.assertRaises(Exception, fetch, "https://ftp.gnu.org/gnu/gzip/gzip-1.13.tar.gz", allow_caching=False, sha256="a")
     fetch("https://ftp.gnu.org/gnu/gzip/gzip-1.13.tar.gz", allow_caching=False,
           sha256="20fc818aeebae87cdbf209d35141ad9d3cf312b35a5e6be61bfcfbf9eddd212a")
+
+class TestFetchOffline(unittest.TestCase):
+  def test_fetch_incomplete(self):
+    # the first download breaks off after 2 of 4 bytes, the next call has to download again and not return what is left of it
+    with tempfile.TemporaryDirectory() as tmp, patch("urllib.request.urlopen") as urlopen:
+      r = urlopen.return_value.__enter__.return_value
+      r.status, r.headers, r.read.side_effect = 200, {"content-length": "4"}, [b"ab", b"", b"abcd", b""]
+      with self.assertRaises(RuntimeError): fetch("http://example.com/test", name=f"{tmp}/test")
+      self.assertEqual(fetch("http://example.com/test", name=f"{tmp}/test").read_bytes(), b"abcd")
 
 class TestFullyFlatten(unittest.TestCase):
   def test_fully_flatten(self):

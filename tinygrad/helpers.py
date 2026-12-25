@@ -498,10 +498,10 @@ def fetch(url:str, name:pathlib.Path|str|None=None, subdir:str|None=None, gunzip
           if h: h.update(chunk)
           progress_bar.update(f.write(chunk))
         f.close()
+        if length and (file_size:=os.stat(f.name).st_size) < length: raise RuntimeError(f"fetch size incomplete, {file_size} < {length}")
         if h and (actual_sha256:=h.hexdigest()) != sha256: raise RuntimeError(f"fetch sha mismatch, expected {sha256} but got {actual_sha256}")
         pathlib.Path(f.name).rename(fp)
       progress_bar.update(close=True)
-      if length and (file_size:=os.stat(fp).st_size) < length: raise RuntimeError(f"fetch size incomplete, {file_size} < {length}")
   if extract:
     if not extract_dir.is_dir():
       import tarfile
