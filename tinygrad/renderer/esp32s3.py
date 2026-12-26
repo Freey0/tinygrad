@@ -1,973 +1,925 @@
-import functools, itertools
+"""Minimal orthogonal ESP32-S3 PIE renderer (3 layers: thin UPCAST+2c scheduler, PIEOps + QACC, LinearScanRegalloc)."""
+from collections import namedtuple
 from dataclasses import replace
-from typing import Callable, Iterable, Iterator, NamedTuple, Sequence
+from functools import partial, reduce
+from itertools import count, pairwise, product
+import operator
+from tinygrad.codegen import line_rewrite
+from tinygrad.codegen.late.regalloc import LinearScanRegallocContext, regalloc_rewrite
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
-from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.helpers import Target, dedup, partition, prod, unwrap
+from tinygrad.dtype import AddrSpace, dtypes
+from tinygrad.helpers import Target, dedup, partition, prod
 from tinygrad.renderer import Compiler, Estimates, Renderer
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, pm_narrow_uint
-from tinygrad.uop.ops import AxisType, GroupOp, Ops, PatternMatcher, UOp, UPat, graph_rewrite
-from tinygrad.uop.symbolic import invalid_gate, sym, uop_given_valid
-
-# ESP32-S3 Xtensa LX7 + 128-bit PIE SIMD hardware parameters
-SIMD_BYTES, DCACHE_BYTES, TURN_MAX, MULTICORE_MIN_WORK = 16, 32768, 4096, 8192
-
-# ***** the C helpers. A call takes the definitions of the helpers in it along *****
-
-class Helper(NamedTuple):
-  kind: str
-  name: str  # the kind and the numbers that it is made for
-  code: str
-
-def _helper(kind:str, params:str, body:str, *args:int|str, wide:bool=False, ret:str="void", once:bool=False) -> Helper:
-  """wide: for int16. once: it runs once per kernel, so it is not inlined"""
-  name = "_".join(map(str, (kind + "16"*wide, *args))).replace("-", "m")
-  return Helper(kind, name, f"#ifndef TINYGRAD_ESP32S3_{name}\n#define TINYGRAD_ESP32S3_{name}\n"
-                f"static {'__attribute__((noinline))' if once else 'inline'} {ret} __esp32s3_{name}({params}) {{\n  {body}\n}}\n#endif")
-
-def _asm(kind:str, params:str, lines:list[str], outs:str, ins:str="", *args:int|str, wide:bool=False, decl:str="", ret:str="void",
-         once:bool=False) -> Helper:
-  """with ret, decl defines r, which is returned"""
-  code = "\\n".join(lines).replace(".s8", ".s16" if wide else ".s8")
-  return _helper(kind, params, f'{decl}__asm__ volatile("{code}" : {outs} : {ins} : "memory");' + " return r;"*(ret != "void"), *args,
-                 wide=wide, ret=ret, once=once)
-
-# QACC has 16 sums of 20 bits, one for each lane of an int8 vector, or 8 of 40 bits for int16: the names of these helpers end with 16
-def _vec_op(kind:str, n:int, *lines:str, more:Sequence[str]=(), out:int=0, wide:bool=False) -> list[Helper]:
-  """o = op(a, ..) for n vectors in memory, that lines has in q0 to q3. The one with a q before its name takes the first of them from the accumulator
-  instead: the 16 or 8 sums there, shifted right by a and saturated"""
-  def helper(q:str, a:str, load:str) -> Helper:
-    params = ["void *o", a, *[f"const void *{x}" for x in "bcd"[:n-1]], *more]
-    return _asm(q+kind, ", ".join(params), [load, *[f"ee.vld.128.ip q{i},%{i+1},0" for i in range(1, n)], *lines, f"ee.vst.128.ip q{out},%0,0"],
-                "", ", ".join(f'"r"({x.replace("*", "").split()[-1]})' for x in params), wide=wide)
-  return [helper("", "const void *a", "ee.vld.128.ip q0,%1,0"), helper("q", "int a", "ee.srcmb.s8.qacc q0,%1,0")]
-
-def _lane_helpers(wide:bool) -> list[Helper]:
-  size, op = 1 + wide, functools.partial(_vec_op, wide=wide)
-  return [
-    *op("vcopy", 1), *[h for x in ("vmax", "vmin") for h in op(x, 2, f"ee.{x}.s8 q0,q0,q1")],
-    # a < b ? c : d
-    *op("vsel", 4, "ee.vcmp.lt.s8 q0,q0,q1", "ee.andq q2,q2,q0", "ee.notq q0,q0", "ee.andq q0,q0,q3", "ee.orq q0,q0,q2"),
-    # a < 0 ? (a*b - c) >> s : a, or 2*a. The sum of a lane that is not negative is 0
-    *[h for kind, twice in (("vprelu", []), ("vprelu2", ["ee.vadds.s8 q0,q0,q0"])) for h in op(
-      kind, 3, "ee.zero.q q3", "ee.vcmp.lt.s8 q4,q0,q3", "ee.vmin.s8 q5,q0,q3", "ee.vmax.s8 q0,q0,q3", "ee.zero.qacc", "ee.vmulas.s8.qacc q5,q1",
-      "ee.vmulas.s8.qacc q4,q2", *twice, "ee.srcmb.s8.qacc q1,%4,0", "ee.orq q0,q0,q1", more=("int s",))],
-    _asm("vdup", "void *o, const void *a", [f"ee.vldbc.{8*size}.ip q0,%1,0", "ee.vst.128.ip q0,%0,0"], "", '"r"(o), "r"(a)', wide=wide),
-    # n bytes at any address: the vector from the two aligned ones that they are in, of which the second is the one with the last byte
-    _asm("vget", "void *o, const void *a, int n", ["add %0,%1,%0", "ee.ld.128.usar.ip q0,%1,0", "ee.vld.128.ip q1,%0,0", "ee.src.q q0,q0,q1",
-         "ee.vst.128.ip q0,%2,0"], '"+r"(e)', '"r"(a), "r"(o)', wide=wide, decl="int e = n - 1;\n  "),
-    # the lanes that qbias has packed. b is again what it was, so the compiler does not need a copy of it. "a" is any register but the stack pointer:
-    # that must not move, because an interrupt saves registers below it
-    _asm("qinit", "const void *b", ["ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,16", "ee.ld.qacc_l.h.32.ip %0,4",
-         "ee.ld.qacc_h.h.32.ip %0,-36"], "", '"a"(b)', wide=wide),
-    # like qtaps for any address of a, of whose vectors e bytes are used
-    _asm("qtapsu", "const void *a, const void *w, int s, int n, int e", ["loopgtz %2,1f", "add %3,%0,%5", "ee.ld.128.usar.xp q0,%0,%4",
-         "ee.vld.128.ip q1,%3,0", "ee.vld.128.ip q2,%1,16", "ee.src.q q0,q0,q1", "ee.vmulas.s8.qacc q0,q2", "1:"],
-         '"+r"(a), "+r"(w), "+r"(n), "=&r"(t)', '"r"(s), "r"(e - 1)', wide=wide, decl="int t;\n  ")]
-
-def _taps(n:int, acc:str, step:str, by:str) -> list[str]:
-  """n vectors of a, each times its own vector of w. step and by say how far apart the vectors of a are"""
-  lines = [x for i in range(min(n, 2)) for x in (f"ee.vld.128.{step} q{i},%0,{by}", f"ee.vld.128.ip q{2+i},%1,16")]
-  for i in range(n):
-    if i + 2 < n: lines += [f"ee.vmulas.s8.{acc}.ld.{step} q{i%2},%0,{by},q{i%2},q{2+i%2}", f"ee.vld.128.ip q{2+i%2},%1,16"]
-    else: lines.append(f"ee.vmulas.s8.{acc} q{i%2},q{2+i%2}")
-  return lines
-def _qtaps(n:int, wide:bool) -> Helper:
-  return _asm("qtaps", "const void *a, const void *w, int s", _taps(n, "qacc", "xp", "%2"), '"+r"(a), "+r"(w)', '"r"(s)', n, wide=wide)
-def _qdot(n:int, wide:bool) -> Helper:
-  """the sum of all products of n vectors. ACCX has only one sum, but that has 40 bits"""
-  return _asm("qdot", "const void *a, const void *w", ["ee.zero.accx", *_taps(n, "accx", "ip", "16"), "rur.accx_0 %2"],
-              '"+r"(a), "+r"(w), "=r"(r)', "", n, wide=wide, decl="int r;\n  ", ret="int")
-
-def _qcol(odd:bool, wide:bool) -> Helper:
-  """2*n + 2 values of a, or one less, s bytes apart, each times its own vector of w. A value is not used right after it is loaded, that would take a
-  cycle more: two registers have them in turn"""
-  one, two = [[f"ee.vldbc.{8 << wide}.xp q{i},%0,%3", f"ee.vmulas.s8.qacc.ld.ip q1,%1,16,q{3-i},q1"] for i in (0, 3)]
-  return _asm("qcol", "const void *a, const void *w, int n, int s", [two[0], "ee.vld.128.ip q1,%1,16", "loopgtz %2,1f", *one, *two, "1:",
-    *([] if odd else one), f"ee.vmulas.s8.qacc q{3*odd},q1"], '"+r"(a), "+r"(w)', '"r"(n), "r"(s)', int(odd), wide=wide)
-
-def _qrowu(n:int, wide:bool) -> Helper:
-  """n values from any address of a, each times its own vector of w. Long rows are a loop, except for the last values"""
-  size, lanes = 1 + wide, SIMD_BYTES // (1 + wide)
-  def group(left:int, first:Sequence[str]=()) -> list[str]:  # the values from the next vector of a, if so many are left
-    macs = [f"ee.vsmulas.s8.qacc{f'.ld.incp q{1+i%2},%1,' if i+2 < left else ' '}q{1+i%2},q0,{i}" for i in range(min(left, lanes))]
-    return [f"addi %2,%0,{len(macs)*size-1}", f"ee.ld.128.usar.ip q0,%0,{16 if left > lanes else 0}", "ee.vld.128.ip q3,%2,0",
-            *first[:1], "ee.src.q q0,q0,q3", *first[1:], *macs]
-  w, loops = [f"ee.vld.128.ip q{1+i},%1,16" for i in range(min(n, 2))], (n - 2) // lanes if n > 48 else 0
-  lines = [*w, f"movi %2,{loops}", "loopgtz %2,1f", *group(n), "1:"] if loops else []
-  for left in range(n - loops*lanes, 0, -lanes): lines += group(left, () if lines else w)
-  return _asm("qrowu", "const void *a, const void *w", lines, '"+r"(a), "+r"(w), "=&r"(e)', "", n, wide=wide, decl="const void *e;\n  ")
-
-def _qrow(g:int, n:int|None, wide:bool) -> Helper:
-  """n groups of g values of a, each value times its own vector of w. Without n that is an argument, and the groups are a loop"""
-  size = 1 + wide
-  ld, w = f"ee.vld.{'128' if g*size == 16 else 'l.64'}.ip q0,%0,{g*size}", ["ee.vld.128.ip q1,%1,16", "ee.vld.128.ip q2,%1,16"]
-  mac = [f"ee.vsmulas.s8.qacc.ld.incp q{1+i%2},%1,q{1+i%2},q0,{i}" for i in range(g)]
-  # the last step can load the next values of a, so that they are not used right after the load
-  group = [*mac[:-1], f"ee.vsmulas.s8.qacc.ld.incp q0,%0,q2,q0,{g-1}", w[1]] if g*size == 16 else [*mac, ld]
-  lines = [ld, *w, *(["loopgtz %2,1f", *group, "1:"] if n is None else group*(n-1)), *mac[:-2],
-           *[f"ee.vsmulas.s8.qacc q{1+i%2},q0,{i}" for i in (g-2, g-1)]]
-  if n is not None: return _asm("qrow", "const void *a, const void *w", lines, '"+r"(a), "+r"(w)', "", g, n, wide=wide)
-  return _asm("qrow", "const void *a, const void *w, int n", lines, '"+r"(a), "+r"(w)', '"r"(n - 1)', g, wide=wide)
-
-# a sum that leaves the lanes is cut: what is above LOW_BITS goes to a vector of int8, and only the rest stays in the lanes
-LANES, LANE_BITS, LOW_BITS = SIMD_BYTES, 20, 12
-
-def _qwide(shift:int) -> Helper:
-  """the vectors that qsplit and qjoin need: a mask for the rest, and what the lowest bit of the vectors of int8 is after the shift"""
-  mask = sum(((1 << LOW_BITS)-1) << LANE_BITS*i for i in range(8))
-  words = [*[mask >> 32*i & 0xffffffff for i in range(4)], *[(1 << LOW_BITS - min(shift, LOW_BITS))*0x01010101]*4]
-  return _helper("qwide", "unsigned *o", "\n  ".join(f"o[{i}] = {x:#x}u;" for i, x in enumerate(words)), shift, once=True)
-
-def _qjoin(shift:int, cuts:int) -> Helper:
-  """(lanes + (sum(h) << LOW_BITS)) >> shift, saturated: h are so many vectors that qsplit has made. srcmb leaves the shifted sums in the lanes"""
-  low = min(shift, LOW_BITS)
-  return _asm("qjoin", "void *o, const void *h, const unsigned *c", ["ee.srcmb.s8.qacc q1,%3,0", "ee.vld.128.ip q2,%2,0", "ee.vld.128.ip q0,%0,16",
-    *["ee.vmulas.s8.qacc.ld.ip q0,%0,16,q0,q2"]*(cuts-1), "ee.vmulas.s8.qacc q0,q2", "ee.srcmb.s8.qacc q0,%4,0", "ee.vst.128.ip q0,%1,0"],
-    '"+r"(h)', f'"r"(o), "r"(c), "r"({low}), "r"({shift-low})', shift, cuts, decl="c += 4;\n  ")
-
-def _to_int(kind:str, lo:int, hi:int) -> Helper:
-  """floor(x) or round(x), clamped"""
-  bits = {(-128, 127): 7, (-32768, 32767): 15}.get((lo, hi))
-  clamp = f'__asm__("clamps %0, %0, {bits}" : "+r"(r));' if bits else f"if (r < {lo}) r = {lo}; if (r > {hi}) r = {hi};"
-  return _helper(kind, "float x", f'int r;\n  __asm__("{kind}.s %0, %1, 0" : "=r"(r) : "f"(x));\n  {clamp}\n  return r;', lo, hi, ret="int")
-
-# those that are not made for certain numbers, by name
-_HELPERS = {h.name: h for h in [*_lane_helpers(False), *_lane_helpers(True),
-  # 16 sums of a and add in the format that qinit loads: 8 lanes of 20 bits are 16 and 4 bytes
-  _helper("qbias", "unsigned *o, const int *a, int add",
-    "for (int h = 0; h < 2; h++, a += 8) {\n"
-    "    unsigned " + ", ".join(f"v{i} = a[{i}] + add" for i in range(8)) + ";\n"
-    "    o[4*h] = (v0 & 0xfffffu) | v1 << 20; o[4*h+1] = (v1 >> 12 & 0xffu) | (v2 & 0xfffffu) << 8 | v3 << 28;\n"
-    "    o[4*h+2] = (v3 >> 4 & 0xffffu) | v4 << 16; o[4*h+3] = (v4 >> 16 & 0xfu) | (v5 & 0xfffffu) << 4 | v6 << 24;\n"
-    "    o[8+h] = (v6 >> 8 & 0xfffu) | v7 << 12;\n  }", once=True),
-  # the same for 8 sums: 4 lanes of 40 bits
-  _helper("qbias", "unsigned *o, const int *a, int add",
-    "for (int h = 0; h < 2; h++, a += 4) {\n"
-    "    unsigned l[4], u[4];\n"
-    "    for (int i = 0; i < 4; i++) { long long x = (long long)a[i] + add; l[i] = (unsigned)x; u[i] = (unsigned)(x >> 32) & 0xffu; }\n"
-    "    o[4*h] = l[0]; o[4*h+1] = u[0] | l[1] << 8; o[4*h+2] = l[1] >> 24 | u[1] << 8 | l[2] << 16;\n"
-    "    o[4*h+3] = l[2] >> 16 | u[2] << 16 | l[3] << 24; o[8+h] = l[3] >> 8 | u[3] << 24;\n  }", wide=True, once=True),
-  # h[at] = lanes >> LOW_BITS, the lanes keep the rest. The highest 32 bits of both halves do not need a vector
-  _asm("qsplit", "signed char *h, int at, const void *c", ["ee.st.qacc_l.l.128.ip %0,16", "ee.st.qacc_h.l.128.ip %0,-16", "rur.qacc_l_4 %1",
-       "rur.qacc_h_4 %2", "ee.srcmb.s8.qacc q0,%5,0", "ee.vst.128.ip q0,%3,0", "and %1,%1,%6", "and %2,%2,%6", "ee.vld.128.ip q2,%4,0",
-       "ee.vld.128.ip q0,%0,16", "ee.vld.128.ip q1,%0,-16", "ee.andq q0,q0,q2", "ee.andq q1,q1,q2", "ee.vst.128.ip q0,%0,16",
-       "ee.vst.128.ip q1,%0,-16", "ee.ld.qacc_l.l.128.ip %0,16", "ee.ld.qacc_h.l.128.ip %0,0", "wur.qacc_l_4 %1", "wur.qacc_h_4 %2"],
-       '"+r"(p), "=&r"(a), "=&r"(b)', f'"r"(h), "r"(c), "r"({LOW_BITS}), "r"(0xfff00f)',
-       decl="unsigned v[8] __attribute__((aligned(16))), *p = v; int a, b;\n  h += at;\n  "),
-  # an average pool: n vectors of a, s bytes apart, each times the vector w, and then the 16 sums as int32
-  _asm("qadd", "const void *a, const void *w, int n, int s", ["ee.vld.128.ip q1,%1,0", "ee.vld.128.xp q0,%0,%3", "loopgtz %2,1f",
-       "ee.vmulas.s8.qacc.ld.xp q0,%0,%3,q0,q1", "1:", "ee.vmulas.s8.qacc q0,q1"], '"+r"(a)', '"r"(w), "r"(n - 1), "r"(s)'),
-  _helper("qsums", "int *s",
-    "unsigned v[10] __attribute__((aligned(16))), *o = v;\n"
-    '  __asm__ volatile("ee.st.qacc_l.l.128.ip %0,16\\nee.st.qacc_h.l.128.ip %0,16\\nee.st.qacc_l.h.32.ip %0,4\\nee.st.qacc_h.h.32.ip %0,0"\n'
-    '                   : "+r"(o) : : "memory");\n'
-    "  for (int h = 0; h < 2; h++, s += 8) {\n"
-    "    unsigned a = v[4*h], b = v[4*h+1], c = v[4*h+2], d = v[4*h+3], e = v[8+h];\n"
-    "    s[0] = (int)(a << 12) >> 12; s[1] = (int)((a >> 20 | b << 12) << 12) >> 12; s[2] = (int)(b << 4) >> 12;\n"
-    "    s[3] = (int)((b >> 28 | c << 4) << 12) >> 12; s[4] = (int)((c >> 16 | d << 16) << 12) >> 12; s[5] = (int)(d << 8) >> 12;\n"
-    "    s[6] = (int)((d >> 24 | e << 8) << 12) >> 12; s[7] = (int)e >> 12;\n  }"),
-  # a table of 256 bytes: vwide makes words of it, because a vector can be the index of a load, but only of words
-  _asm("vwide", "void *o, const void *t", ["loopgtz %2,1f", "ee.vld.128.ip q0,%1,16", *[f"ee.zero.q q{i}" for i in (1, 2, 3)],
-    "ee.vzip.8 q0,q1", "ee.vzip.16 q0,q2", "ee.vzip.16 q1,q3", *[f"ee.vst.128.ip q{i},%0,16" for i in (0, 2, 1, 3)], "1:"],
-    '"+r"(o), "+r"(t), "+r"(n)', decl="int n = 16;\n  ", once=True),
-  *_vec_op("vlut", 1, "ee.zero.q q1", "ee.vzip.8 q0,q1", *[f"ee.ldxq.32 q{2+i//4},q{i//8},%2,{i%4},{i%8}" for i in range(16)], "ee.vunzip.16 q2,q3",
-    "ee.vunzip.16 q4,q5", "ee.vunzip.8 q2,q4", more=("const void *t",), out=2),
-  # the same for 8 int16 values: what is looked up is int8 too
-  _asm("vlutx", "void *o, const void *a, const void *t", ["ee.vld.128.ip q0,%1,0", *[f"ee.ldxq.32 q{2+i//4},q0,%2,{i%4},{i}" for i in range(8)],
-    "ee.vunzip.16 q2,q3", "ee.vunzip.8 q2,q3", "ee.zero.q q1", "ee.vcmp.lt.s8 q3,q2,q1", "ee.vzip.8 q2,q3", "ee.vst.128.ip q2,%0,0"],
-    "", '"r"(o), "r"(a), "r"(t)'),
-  # int16 values from a table that has one for every ((a >> s) + c) >> 1, b is 1. It is loaded in pairs, the last bit of the index selects one of them
-  *_vec_op("vlut", 3, "ssr %5", "ee.vmul.s16 q0,q0,q1", "ee.vadds.s16 q5,q1,q1", "ee.vadds.s16 q0,q0,q2", "ssai 2", "ee.vmul.s16 q4,q0,q1",
-    "ee.andq q0,q0,q5", "ee.vcmp.eq.s16 q0,q0,q5", *[f"ee.ldxq.32 q{2+i//4},q4,%4,{i%4},{i}" for i in range(8)], "ee.vunzip.16 q2,q3",
-    "ee.xorq q3,q3,q2", "ee.andq q3,q3,q0", "ee.xorq q2,q2,q3", more=("const void *t", "int s"), out=2, wide=True),
-  # 8 int8 or uint8 values as int16, and n int16 values as bytes
-  *[_helper(name, "void *o, const void *a",
-    'if (((unsigned)a & 7) == 0)\n'
-    f'    __asm__ volatile("ee.vld.l.64.ip q0,%1,0\\n{high}\\nee.vzip.8 q0,q1\\nee.vst.128.ip q0,%0,0"\n'
-    '                     : : "r"(o), "r"(a) : "memory");\n'
-    f'  else for (int i = 0; i < 8; i++) ((short*)o)[i] = ((const {t} char*)a)[i];')
-    for name, high, t in (("vext", "ee.zero.q q2\\nee.vcmp.lt.s8 q1,q0,q2", "signed"), ("vextu", "ee.zero.q q1", "unsigned"))],
-  _helper("vnarrow", "void *o, const void *v, int n",
-    'if (n == 8 && ((unsigned)o & 7) == 0)\n'
-    '    __asm__ volatile("ee.vld.128.ip q0,%1,0\\nee.vunzip.8 q0,q1\\nee.vst.l.64.ip q0,%0,0" : : "r"(o), "r"(v) : "memory");\n'
-    '  else for (int i = 0; i < n; i++) ((signed char*)o)[i] = (signed char)((const short*)v)[i];'),
-  # the first n bytes of a vector to any address
-  _helper("vput", "void *o, const void *v, int n",
-    'if ((((unsigned)o | (unsigned)n) & 7) == 0) {\n'
-    '    __asm__ volatile("ee.vld.128.ip q0,%1,0\\nee.vst.l.64.ip q0,%0,8" : "+r"(o), "+r"(v) : : "memory");\n'
-    '    if (n > 8) __asm__ volatile("ee.vst.h.64.ip q0,%0,0" : "+r"(o) : : "memory");\n'
-    '  } else for (int i = 0; i < n; i++) ((char*)o)[i] = ((const char*)v)[i];')]}
-
-def called_helpers(uops:Iterable[UOp]) -> list[Helper]:
-  return sorted({Helper(*h) for u in uops if u.op is Ops.CALL and u.body.op is Ops.NATIVE and isinstance(u.body.arg.code, tuple)
-                 for h in u.body.arg.code[1:]})
-
-def _is_const_rng(u:UOp) -> bool: return u.op is Ops.RANGE and u.src[0].op is Ops.CONST
-def _rlen(u:UOp) -> int: return int(u.vmax) + 1
-def _const_rngs(ax:AxisType, rngs:Iterable[UOp], *excl:Iterable[UOp]) -> list[UOp]:
-  return sorted([u for u in rngs if _is_const_rng(u) and u.axis_type is ax and not any(u in e for e in excl)], key=lambda u: u.arg)
-def _factor(n, most:int) -> int: return max(d for d in range(1, min(most, n)+1) if n % d == 0) if isinstance(n, int) and n > 0 else 1
-def _ncall(code:str, *args:UOp, helpers:Iterable[Helper]=(), dtype:DType=dtypes.void, inline:bool=False) -> UOp:
-  """C code and the helpers in it"""
-  # plain tuples, because UOps go to the disk cache: an older version that finds one of its own classes missing there fails
-  return UOp.native((code, *map(tuple, dedup(helpers))), dtype=dtype, fmt=True).call(*args, inline=inline)
-
-_I_OP = (dtypes.int8, dtypes.int16)
-def _size(rngs:Iterable[UOp]) -> int: return prod(_rlen(r) for r in rngs)
-
-# ***** calls of the C helpers *****
-
-_TRUE, _FALSE = UOp.const(True), UOp.const(False)
-
-def _uops(args:Iterable[UOp|int]) -> list[UOp]: return [UOp.const(x, dtypes.weakint) if isinstance(x, int) else x for x in args]
-def _do(helper:Helper|str, *args:UOp|int, gate:UOp=_TRUE, unless:UOp=_FALSE, after:Sequence[UOp]=()) -> UOp:
-  """The call of a helper, where gate and not unless. As an argument of another call it is the memory that it writes, its own first argument.
-  after: what has to be done before. These are the last sources, so nothing gets between the calls that share the accumulator"""
-  h = _HELPERS[helper] if isinstance(helper, str) else helper
-  return UOp.native(("do", h, len(args))).call(gate, unless, *_uops(args), *after)
-def _is_do(u:UOp) -> bool: return u.op is Ops.CALL and u.src[0].op is Ops.NATIVE and u.src[0].arg.code[0] == "do"
-
-def _from_sum(u:UOp, v:UOp) -> UOp|None:
-  """u stores a sum that only v needs, as its first vector: then v takes it from the accumulator"""
-  (_, out, _), (_, h, n) = u.src[0].arg.code, v.src[0].arg.code
-  if out.name != "qvcopy"+h.name[len(h.kind):] or u.src[1:3] != v.src[1:3] or v.src[4] is not u or (q:=_HELPERS.get("q"+h.name)) is None: return None
-  return v.replace(src=(UOp.native(("do", q, n)), *v.src[1:4], u.src[4], *v.src[5:], *u.src[5:]))
-
-def _code(*calls:UOp) -> UOp:
-  """these calls and all that they need as one statement of the kernel"""
-  lines, args, todo = list[str](), list[UOp](), list(UOp.sink(*calls).toposort(gate=lambda u: u.op is Ops.SINK or _is_do(u)))[:-1]
-  for i in range(len(todo)-1, 0, -1):
-    if sum(u.src.count(todo[i-1]) for u in todo) == 1 and (u:=_from_sum(*todo[i-1:i+1])) is not None: todo[i-1:i+1] = [u]
-  def text(x:UOp) -> str:
-    while _is_do(x): x = x.src[3]
-    if x.op is Ops.CONST: return str(x.val)
-    args.append(x)
-    return f"{{{len(args)-1}}}"
-  for u in todo:
-    (_, h, n), (gate, unless, *srcs) = u.src[0].arg.code, u.src[1:]
-    line = f"__esp32s3_{h.name}({', '.join(map(text, srcs[:n]))});"
-    if gate is not _TRUE: line = f"if ({text(gate)}) {line}"
-    # a test of its own: the compiler jumps over all calls that have the same one
-    if unless is not _FALSE: line = f"if (!({text(unless)})) {line}"
-    lines.append(line)
-  return _ncall("\n".join(lines), *args, helpers=[u.src[0].arg.code[1] for u in todo])
-
-def _when(gate:UOp, unless:UOp, calls:UOp, acc:UOp) -> UOp:
-  """a chain of calls after another one, where gate and not unless"""
-  for u in calls.toposort(gate=_is_do): acc = u.replace(src=(u.src[0], _and(gate, u.src[1]), unless, *u.src[3:-1], acc))
-  return acc
-def _is_code(code:str, *src:UPat, **kwargs) -> UPat: return UPat(Ops.CALL, src=(UPat.native(code), *src), **kwargs)
-
-# ***** values in memory *****
-
-_PAD, _LOAD = UPat.cvar("pad").or_casted(), UPat.var("buf").index(UPat.var("idx"), dtype=_I_OP)
-
-# conv(x.int(), padding=1) pads after the cast. The cast goes outside the gate if the pad value fits: then the factor of the sum is narrow
-pm_narrow_gate = PatternMatcher([(UPat.var("g").where(UPat.var("x", _I_OP).cast(dtypes.int32), _PAD), lambda g,x,pad:
-  g.where(x, x.const_like(pad.val)).cast(dtypes.int32) if x.dtype.min <= pad.val <= x.dtype.max else None)])
-
-def _implies(a:UOp, b:UOp) -> bool:
-  return graph_rewrite(uop_given_valid(graph_rewrite(a, sym, name="simplify gate"), b), sym, name="gate in gate") is _TRUE
-
-# sym moved what it can: these bring the gates that are left to one form, gate.where(buf[idx], pad)
-pm_gate = PatternMatcher([
-  # a load reads 0 where its index is invalid
-  (UPat.var("buf").index(invalid_gate, dtype=_I_OP), lambda buf,cond,x,i: cond.where(buf.index(x), UOp.const(0))),
-  # the pad value is on the false side
-  (UPat.var("a").where(_PAD, UPat((Ops.INDEX, Ops.WHERE), _I_OP, name="x")), lambda a,x,pad: a.logical_not().where(x, pad)),
-  # where the outer gate decides the inner one, the inner one is not needed
-  (UPat.var("a").where(UPat.var("b").where(UPat.var("x", _I_OP), UPat.var("y")), _PAD), lambda a,b,x,y,pad:
-   a.where(x, pad) if _implies(a, b) else a.where(y, pad) if _implies(a, b.logical_not()) else None),
-])
-
-class LayoutCtx(NamedTuple):
-  cache: dict[tuple, UOp]  # buffers that are filled once per kernel
-  axis: Iterator[int]      # ids of new loops
-  slot: Iterator[int]      # and of new buffers. The linearizer sorts by them: they must not depend on what was compiled before
-
-def _once(ctx:LayoutCtx, key:tuple, shape:tuple[int, ...], dt:DType, value:Callable[..., UOp]) -> UOp:
-  if key not in ctx.cache:
-    buf, rngs = UOp.alloc((prod(shape),), dt, next(ctx.slot), AddrSpace.REG), [UOp.range(s, next(ctx.axis)) for s in shape]
-    ctx.cache[key] = buf.after(_at(buf, _flat_index(rngs)).store(value(*rngs)).end(*rngs))
-  return ctx.cache[key]
-
-def _splat(ctx:LayoutCtx, dt:DType, val:int, n:int) -> UOp:
-  return _at(_once(ctx, ("splat", dt, val, n), (n,), dt, lambda i: UOp.const(val, dt)), UOp.const(0, dtypes.weakint))
-
-def index_step(idx:UOp, r:UOp) -> int|None:
-  """how far an index goes with every step of an axis, None if it is not linear in it"""
-  terms = [u.pop_const(Ops.MUL) for u in idx.split_uop(Ops.ADD) if r in u.ranges]
-  return sum(int(by) for _, by in terms) if all(u is r for u, _ in terms) else None
-
-def _flat_index(rngs:Sequence[UOp]) -> UOp:
-  acc = UOp.const(0, dtypes.weakint)
-  for r in rngs: acc = acc * _rlen(r) + r
-  return acc
-
-def _at(buf:UOp, idx:UOp) -> UOp: return buf.index(graph_rewrite(idx, sym, name="simplify index"))
-
-# ***** int8 values for 16 consecutive steps of an axis at a time: one vector, or the 16 sums of LANE_BITS in QACC *****
-
-LANE_MAX = (1 << LANE_BITS-1) - 1
-PIECE_MAX = LANE_MAX - (1 << LOW_BITS) + 1  # the rest of the pieces before is in the lanes too
-
-def fits_lanes(acc:UOp, cuts:tuple[int, ...]=()) -> UOp:
-  """The identity, with a statement from who knows the constants, like the exporter: lanes of LANE_BITS are enough for acc, as they saturate at every
-  step, if acc is shifted and saturated to int8 afterwards. With cuts: no partial sum leaves them, if only LOW_BITS stay there after so many steps.
-  What is added to the sum is there first. The steps are counted in the order in which the constant factor has them in memory"""
-  return UOp.native(("fits", cuts), dtype=acc.dtype).call(acc)
-pm_forget_fits = PatternMatcher([
-  (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="how"), UPat.var("acc"))), lambda how,acc: acc if how.arg.code[0] == "fits" else None)])
-
-def _cval(u:UOp) -> int|None:
-  while u.op is Ops.CAST: u = u.src[0]
-  return int(u.val) if u.op is Ops.CONST and isinstance(u.val, int) else None
-
-def _largest(u:UOp) -> int:
-  """the largest absolute value that an integer expression can have"""
-  return max(abs(int(u.vmin)), abs(int(u.vmax)))
-
-class NoLanes(Exception): pass
-
-def _distance(p:UOp, q:UOp) -> int|None:
-  """from one pointer to another one, None if that is not constant"""
-  return d if p.src[0] is q.src[0] and isinstance(d:=(q.src[1] - p.src[1]).ssimplify(), int) else None
-def _and(a:UOp, b:UOp) -> UOp: return graph_rewrite(a & b, sym, name="simplify gate")
-def _simplify(x:UOp, at:dict[UOp, UOp]) -> UOp:
-  x = graph_rewrite(x.substitute(at), sym, name="simplify value")
-  # a load without a gate is left as it is: what fills its buffer can have gated loads
-  return x if x.op is Ops.INDEX and x.src[1].get_valid() is _TRUE else graph_rewrite(x, pm_gate, name="move gates")
-
-class Lanes:
-  """Lowers integer expressions to PIE calls for consecutive steps of an axis: 16 of them have int8 vectors, 8 have int16 vectors. Every value is a
-  vector in memory. pm_vec selects what calculates it, pm_put says where it goes and makes the calls, for a sum with pm_join and pm_mac, and _code
-  writes them down. Raises NoLanes if an expression has no lowering"""
-  def __init__(self, ctx:LayoutCtx, lane:UOp):
-    self.ctx, self.lane, self.zero = ctx, lane, {lane: lane.const_like(0)}
-    self.n, self.dt, self.kind, self.most = (8, dtypes.int16, "16", (1<<39)-1) if _rlen(lane) == 8 else (LANES, dtypes.int8, "", LANE_MAX)
-    self.lo, self.hi, self.size, self.wide = int(self.dt.min), int(self.dt.max), self.dt.itemsize, self.n == 8
-    self.count: UOp|None = None  # so many lanes are used, None if it is always all of them. The others can have any value
-    self.values: dict[tuple[UOp, UOp], UOp] = {}
-
-  def temp(self, n:int|None=None, dtype:DType|None=None) -> UOp:
-    return _at(UOp.alloc((n or self.n,), dtype or self.dt, next(self.ctx.slot), AddrSpace.REG), UOp.const(0, dtypes.weakint))
-  def splat(self, val:int, dtype:DType|None=None) -> UOp: return _splat(self.ctx, dtype or self.dt, val, self.n if dtype is None else LANES)
-
-  def select(self, u:UOp) -> UOp:
-    """the vector sat(u) as instructions"""
-    v = graph_rewrite(graph_rewrite(_vec(u), pm_vec, ctx=self, bottom_up=True, name="select vectors"), pm_vec_fused, ctx=self, name="fuse vectors")
-    if any(x.op is Ops.CALL and x.src[0].arg.code == "vec" for x in v.toposort()): raise NoLanes("an operation without vectors")
-    return v
-
-  def value(self, v:UOp, gate:UOp) -> UOp:
-    """a selected vector in memory. Pointers and numbers are already what a call needs"""
-    if v.op is not Ops.CALL: return v
-    if v.src[0].arg.code == "splat": return self.splat(v.src[1].val)
-    for g in (_TRUE, gate):
-      if (v, g) in self.values: return self.values[(v, g)]
-    self.values[(v, gate)] = ret = _put(self.temp(), v, gate)
-    return ret
-
-  def into(self, u:UOp, dst:UOp, gate:UOp=_TRUE) -> UOp:
-    """the calls for dst = sat(u) where gate"""
-    return graph_rewrite(_put(dst, self.select(u), gate), pm_put, ctx=self, bottom_up=True, name="place vectors")
-
-  def fits(self, u:UOp) -> bool: return self.lo <= u.vmin and u.vmax <= self.hi
-  def limit(self, u:UOp) -> int: return min(self.most, int(u.dtype.max))  # what an exact sum with the dtype of u can be
-
-  def once(self, name:Helper|str, size:int, *args:UOp|int, groups:Sequence[UOp]=(), gate:UOp=_TRUE) -> UOp:
-    """memory that a helper fills once per kernel, so many words for every step of the groups"""
-    if (key:=("once", name, gate, *args)) not in self.ctx.cache:
-      new = {r: r.replace(arg=(AxisType.WEAK, next(self.ctx.axis))) for r in groups}
-      table = UOp.alloc((_size(groups)*size,), dtypes.uint32, next(self.ctx.slot), AddrSpace.REG)
-      args = tuple(graph_rewrite(x.substitute(self.zero | new), sym, name="simplify argument") if isinstance(x, UOp) else x for x in args)
-      fill = _do(name, _at(table, _flat_index(list(new.values()))*size), *args, gate=graph_rewrite(gate.substitute(new), sym, name="simplify gate"))
-      self.ctx.cache[key] = table.after(_code(fill).end(*new.values()))
-    return _at(self.ctx.cache[key], _flat_index(groups)*size)
-
-  def packed(self, rest:list[UOp]) -> UOp:
-    """what is added to a sum, an int32 INDEX or nothing and a constant, as LANE_BITS wide lanes: 16 values are 12 words"""
-    loads, consts = partition([u.src[0] if u.op is Ops.CAST and u.dtype == dtypes.int64 else u for u in rest], lambda u: _cval(u) is None)
-    name, add = "qbias"+self.kind, sum(unwrap(_cval(c)) for c in consts)
-    if not loads: return self.once(name, 12, self.splat(0, dtypes.int32), add)
-    # a core only does its own ones
-    groups = [r for r in loads[0].ranges if r is not self.lane and r.axis_type is not AxisType.GLOBAL]
-    if len(loads) > 1 or (load:=loads[0]).op is not Ops.INDEX or load.dtype != dtypes.int32 or index_step(load.src[1].get_idx(), self.lane) != 1 or \
-       any(x in groups for r in groups for x in r.src[0].ranges) or \
-       (self.count is not None and load.src[0].max_numel() % self.n != 0): raise NoLanes("addend")
-    return self.once(name, 12, load.src[0].index(load.src[1].get_idx()), add, groups=groups, gate=load.src[1].get_valid())
-
-  def used(self, size:int=1) -> UOp: return UOp.const(self.n*size, dtypes.int32) if self.count is None else self.count*size
-
-  def start(self, dst:UOp, bias:UOp, gate:UOp=_TRUE) -> UOp:
-    """sets the accumulator. It is no source of a call that could tell two sums with the same bias apart, but where they go is"""
-    return _do("qinit", bias, gate=gate, after=[dst])
-
-  def dot(self, dst:UOp, gate:UOp, shift:int, r:UOp, rest:list[UOp]) -> UOp:
-    """(sum(a*w) + rest) >> shift, saturated: w has the values for consecutive lanes in one vector"""
-    cuts = None
-    if r.op is Ops.CALL: r, cuts = r.src[1], r.src[0].arg.code[1]
-    if (mul:=_strip(r.src[0])).op is not Ops.MUL or not all(map(self.fits, mul.src)) or not all(map(_is_const_rng, ks:=list(r.src[1:]))):
-      raise NoLanes("not a dot product")
-    f0, f1 = [u if (u:=_strip(f)).dtype == self.dt else u.cast(self.dt) for f in mul.src]
-    one, add, most = max(1, _largest(f0) * _largest(f1)), sum(map(_largest, rest)), self.limit(r)
-    # see fits_lanes: after a sum has reached its limit, so little is left that it does not come back
-    if self.n == LANES and add <= most: most = max(most, 2*LANE_MAX - (127 << shift))
-    if cuts is None and _size(ks)*one + add > most:
-      # so many steps fit with any values, but not if the addend can have any value too
-      if (n:=(LANE_MAX - max(add, LANE_MAX - PIECE_MAX)) // one // LANES * LANES) <= 0: raise NoLanes("the addend can leave the lanes")
-      cuts = tuple(range(n, _size(ks), n))
-    if cuts and (self.n == 8 or not 6 <= shift <= 18 or len(cuts) > 62): raise NoLanes("the sum can leave the lanes")
-    def ungated(u:UOp) -> UOp:
-      while u.op is Ops.WHERE and _implies(gate, u.src[0]): u = u.src[1]
-      return u
-    rest = [ungated(u) for u in rest]
-    if any(u.op is Ops.INDEX and not _implies(gate, u.src[1].get_valid()) for u in rest): raise NoLanes("the addend is not always valid")
-    for a, w in ((f0, ungated(f1)), (f1, ungated(f0))):
-      if w.op is not Ops.INDEX or not _implies(gate, w.src[1].get_valid()) or index_step(w.src[1].get_idx(), self.lane) != 1: continue
-      start = self.packed(rest)
-      pieces, wide = (self.temp(LANES*len(cuts)), self.once(_qwide(shift), 8)) if cuts else (dst, dst)
-      splits = {c: (pieces, i*LANES, wide) for i, c in enumerate(cuts or ())}
-      try: steps = self.steps(a, w, ks, splits)
-      except NoLanes: steps = self.steps(self.computed(a, w, ks), w, ks, splits)
-      def runs(pm:PatternMatcher) -> UOp:
-        return graph_rewrite(graph_rewrite(steps, pm, ctx=self, name="join steps"), pm_mac, ctx=self, name="select sums")
-      acc, calls, inside = self.start(dst, start, gate), runs(pm_join), _FALSE
-      # where all of a padded window is inside, the gates do not cut its rows into pieces: most outputs are there, or none if the image is too small
-      if len(gates:=[u.src[1] for u in calls.toposort(gate=_is_do) if u.src[1] is not _TRUE]) > 1 and \
-         (all_in:=_and(gate, every:=_TRUE.uand(*dedup(gates)))) is not _FALSE:
-        acc, inside = _when(all_in, _FALSE, runs(pm_inside + pm_join), acc), every
-      acc = _when(gate, inside, calls, acc)
-      if not cuts: return _do(f"qvcopy{self.kind}", dst, shift, gate=gate, after=[acc])
-      return _do(_qjoin(shift, len(cuts)), dst, pieces, wide, gate=gate, after=[acc])
-    raise NoLanes("no factor has consecutive values for the lanes")
-
-  def total(self, r:UOp) -> UOp:
-    """a pointer to 16 int32 sums of int8 values"""
-    ks, x = list(r.src[1:]), _strip(r.src[0])
-    if _rlen(self.lane) != LANES or not self.fits(x) or not all(map(_is_const_rng, ks)): raise NoLanes("not a sum of int8")
-    if (n:=_size(ks))*_largest(x) > self.most: raise NoLanes("the sum can leave the lanes")
-    if (p:=self.select(x)).op is Ops.INDEX and not any(k in p.src[0].ranges for k in ks) and _size(ks[:-1]) <= 64 and \
-       (by:=index_step(p.src[1], ks[-1])) is not None and by % self.n == 0:
-      n, rows = _rlen(ks[-1]), [_at(p.src[0], p.src[1].substitute({k: k.const_like(v) for k, v in zip(ks, (*vals, 0))}))
-                                for vals in itertools.product(*(range(_rlen(k)) for k in ks[:-1]))]
-    else:  # it is calculated, and that needs the accumulator too: all values are stored first
-      if n > 128: raise NoLanes("too many values for the stack")
-      row, by = UOp.alloc((n*self.n,), self.dt, next(self.ctx.slot), AddrSpace.REG), self.n
-      fill = _code(Lanes(self.ctx, self.lane).into(x, _at(row, _flat_index(ks)*self.n)))
-      rows = [_at(row.after(fill.end(*ks)), UOp.const(0, dtypes.weakint))]
-    acc = self.start(t:=self.temp(LANES, dtypes.int32), self.packed([]))
-    for a in rows: acc = _do("qadd", a, self.splat(1), n, by, after=[acc])
-    return t.src[0].after(_code(_do("qsums", t, after=[acc]))).index(self.lane)
-
-  def clamped(self, u:UOp) -> UOp:
-    if _rlen(self.lane) != self.n or not self.fits(u): raise NoLanes("a vector saturates to its own type")
-    fill = self.into(u, t:=self.temp())
-    return t.src[0].after(_code(fill)).index(self.lane)
-
-  def computed(self, a:UOp, w:UOp, ks:list[UOp]) -> UOp:
-    """a is not in memory as it is: the values that one output needs are stored first, in the order of w. If they do not have the lanes, all output
-    channels share them: then the loop over these is not around it, and the last axis has the vectors"""
-    lanes, steps = self, (ks:=sorted(ks, key=lambda r: -abs(index_step(w.src[1].get_idx(), r) or 0)))
-    if not (own:=self.lane in a.ranges):
-      if _rlen(k:=ks[-1]) % self.n != 0: raise NoLanes("a is not in memory, its rows are no vectors")
-      lanes = Lanes(self.ctx, UOp.range(self.n, next(self.ctx.axis), AxisType.UPCAST))
-      steps = [*ks[:-1], part:=UOp.range(_rlen(k) // self.n, next(self.ctx.axis))]
-      a = a.substitute({k: part*self.n + lanes.lane})
-    row = UOp.alloc((_size(steps)*self.n,), self.dt, next(self.ctx.slot), AddrSpace.REG)
-    fill = [lanes.into(_simplify(a, {r: r.const_like(v) for r, v in zip(steps, vals)}), _at(row, UOp.const(i*self.n, dtypes.weakint)))
-            for i, vals in enumerate(itertools.product(*(range(_rlen(r)) for r in steps)))]
-    return row.after(_code(*fill)).index(_flat_index([*ks, self.lane] if own else ks))
-
-  def steps(self, a:UOp, w:UOp, ks:list[UOp], cuts:dict[int, tuple[UOp, int, UOp]]) -> UOp:
-    """the sum as a chain, in which every step has the one before as its last source: a vector of w times a vector of a, if that has the lanes, or
-    times one value of a. cuts: what qsplit needs after so many steps"""
-    w_idx, own = w.src[1].get_idx(), self.lane in a.ranges
-    if any(index_step(w_idx, r) is None for r in ks): raise NoLanes("w")
-    *outer, k = sorted(ks, key=lambda r: -abs(unwrap(index_step(w_idx, r))))
-    def in_memory(at:dict[UOp, UOp], r:UOp, n:int) -> tuple[UOp, UOp, int, UOp]|None:
-      """(a, w, distance of the steps, gate) for n steps, None if they are not one"""
-      if (n > 1 and index_step(w_idx, k) != self.n) or (la:=_load_at(a, at)) is None or la[1] != 0: return None
-      (gate, _, p), first = la, self.zero | ({r: r.const_like(0)} if n > 1 else {})
-      if (wp:=_at(w.src[0], w_idx.substitute(at).substitute(first))).src[1].divides(self.n) is None: raise NoLanes("w is not aligned")
-      if p.op is not Ops.INDEX: return wp, wp, int(n > 1), gate
-      by = 0 if n == 1 else index_step(p.src[1], r) or 0
-      if (n > 1 and (by <= 0 or r in gate.ranges)) or (own and (self.lane in gate.ranges or index_step(p.src[1], self.lane) != 1)): return None
-      return _at(p.src[0], p.src[1].substitute(first)), wp, by, gate
-    def add(acc:UOp, at:dict[UOp, UOp], v:int, n:int, pos:int) -> UOp:
-      """n steps of the innermost axis from v on. If they are not one, both parts are added: they are joined again as far as that is possible"""
-      r = k.replace(src=(k.src[0].const_like(n),)) if n > 1 else k.const_like(0)
-      if (m:=next((c-pos for c in cuts if 0 < c-pos < n), None)) is None and (x:=in_memory(at | {k: r+v if v else r}, r, n)) is not None:
-        if pos in cuts: acc = _do("qsplit", *cuts[pos], after=[acc])
-        return UOp.native("vectors" if own else "values").call(*_uops([*x[:2], n, *x[2:]]), acc)
-      if n == 1: raise NoLanes("a is not in memory")
-      return add(add(acc, at, v, m:=m or n//2, pos), at, v+m, n-m, pos+m)
-    acc = UOp.sink()
-    for i, vals in enumerate(itertools.product(*(range(_rlen(r)) for r in outer))):
-      acc = add(acc, {r: r.const_like(v) for r, v in zip(outer, vals)}, 0, _rlen(k), i*_rlen(k))
-    return acc
-
-# ***** a sum: n steps with the same distance `by` are joined, then every run of them gets the fastest helper for it *****
-
-def _step(gate:UPat, acc:UPat, i:str="") -> UPat:
-  names = [UPat.var("a"+i), UPat.var("w"+i), UPat.cvar("n"+i), UPat.cvar("by"+i)]
-  return UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="kind"), *names, gate, acc), name="u"+i)
-def _join(ctx:Lanes, u:UOp, a:UOp, w:UOp, n:UOp, by:UOp, a1:UOp, w1:UOp, n1:UOp, by1:UOp, **_) -> UOp|None:
-  """a single step has no distance yet"""
-  if _distance(w, w1) != n.val*ctx.n or (d:=_distance(a, a1)) is None: return None
-  step = d if n.val == 1 else by.val
-  return u.replace(src=(*u.src[:3], *_uops((n.val + n1.val, step)), *u.src[5:])) if d == n.val*step and by1.val in (0, step) else None
-pm_join = PatternMatcher([
-  # nothing to add
-  (_step(UPat.const(False), UPat.var("acc")), lambda acc,**_: acc),
-  (_step(UPat.var("gate"), _step(UPat.var("gate"), UPat()), "1"), _join)])
-# all gates are true that can be
-pm_inside = PatternMatcher([(_step(UPat.var("gate"), UPat()), lambda u,gate,**_:
-  u.replace(src=(*u.src[:5], _TRUE, u.src[6])) if gate.op is not Ops.CONST else None)])
-
-def _mac(ctx:Lanes, u:UOp, helper:Helper|str, *more:UOp|int) -> UOp:
-  return _do(helper, *u.src[1:3], *more, gate=u.src[5], after=u.src[6:])
-def _mac_groups(ctx:Lanes, u:UOp, a:UOp, n:int) -> UOp|None:
-  if (g:=next((g for g in (ctx.n, ctx.n//2) if n % g == 0 and a.src[1].divides(g) is not None), None)) is None: return None
-  return _mac(ctx, u, _qrow(g, n//g, ctx.wide)) if n//g <= 2 else _mac(ctx, u, _qrow(g, None, ctx.wide), n//g)
-def _run(kind:str) -> UPat: return _is_code(kind, UPat.var("a"), UPat(), UPat.cvar("n"), UPat.cvar("by"), allow_any_len=True, name="u")
-pm_mac = PatternMatcher([
-  # a vector of a for every step: all are aligned, or at any address
-  (_run("vectors"), lambda ctx,u,a,n,by: _mac(ctx, u, _qtaps(n.val, ctx.wide), by.val*ctx.size)
-   if by.val % ctx.n == 0 and a.src[1].divides(ctx.n) is not None else None),
-  (_run("vectors"), lambda ctx,u,a,n,by: _mac(ctx, u, "qtapsu"+ctx.kind, by.val*ctx.size, n, ctx.used(ctx.size))),
-  # a value of a for every step: they are next to each other, in aligned groups or at any address, or apart
-  (_run("values"), lambda ctx,u,a,n,by: _mac_groups(ctx, u, a, n.val) if by.val == 1 else None),
-  (_run("values"), lambda ctx,u,a,n,by: _mac(ctx, u, _qrowu(n.val, ctx.wide)) if by.val == 1 and n.val > 2 else None),
-  (_run("values"), lambda ctx,u,a,n,by: _mac(ctx, u, _qcol(bool(n.val % 2), ctx.wide), (n.val-1) // 2, by.val*ctx.size)),
-])
-
-# ***** where a selected vector goes: put(dst, v, gate) stands for dst = v where gate *****
-
-def _put(dst:UOp, v:UOp, gate:UOp) -> UOp: return UOp.native("put").call(dst, v, gate)
-def _put_pool(ctx:Lanes, dst:UOp, gate:UOp, *steps:UOp) -> UOp:
-  dst = _do("vcopy", dst, ctx.splat(ctx.lo), gate=gate)
-  for cond, x in zip(steps[::2], steps[1::2]):
-    if (g:=_and(gate, cond)) is not _FALSE: dst = _do("vmax"+ctx.kind, dst, dst, ctx.value(x, g), gate=g)
-  return dst
-def _put_muls(ctx:Lanes, dst:UOp, gate:UOp, add:UOp, shift:UOp, *factors:UOp) -> UOp:
-  acc, muls = ctx.start(dst, ctx.packed([add]), gate), [ctx.value(x, gate) for x in factors]
-  for a, b in zip(muls[::2], muls[1::2]): acc = _do(_qtaps(1, ctx.wide), a, b, 0, gate=gate, after=[acc])
-  return _do("qvcopy"+ctx.kind, dst, shift, gate=gate, after=[*muls, acc])
-def _is_put(v:UPat) -> UPat: return UPat(Ops.CALL, src=(UPat.native("put"), UPat.var("dst"), v, UPat.var("gate")))
-pm_put = PatternMatcher([
-  (UPat(Ops.CALL, src=(UPat.native("put"), UPat.var("dst"), UPat(), UPat.const(False))), lambda dst: dst),
-  (_is_put(_is_code("if", UPat.var("c"), UPat.var("a"), UPat.var("b"))), lambda dst,gate,c,a,b:
-   _put(_put(dst, a, _and(gate, c)), b, _and(gate, c.logical_not()))),
-  (_is_put(_is_code("pool", name="v", allow_any_len=True)), lambda ctx,dst,gate,v: _put_pool(ctx, dst, gate, *v.src[1:])),
-  (_is_put(_is_code("muls", name="v", allow_any_len=True)), lambda ctx,dst,gate,v: _put_muls(ctx, dst, gate, *v.src[1:])),
-  (_is_put(_is_code("dot", name="v", allow_any_len=True)), lambda ctx,dst,gate,v: ctx.dot(dst, gate, v.src[1].val, v.src[2], v.src[3:])),
-  # any other name is a helper
-  (_is_put(UPat.any(_is_code("splat", UPat()), UPat(Ops.INDEX)).named("v")), lambda ctx,dst,gate,v: _do("vcopy", dst, ctx.value(v, gate), gate=gate)),
-  (_is_put(UPat(Ops.CALL, name="v")), lambda ctx,dst,gate,v: _do(v.src[0].arg.code, dst, *[ctx.value(x, gate) for x in v.src[1:]], gate=gate)),
-])
-
-# ***** which instruction calculates a vector: vec(u) stands for the values of u for consecutive lanes, saturated. Every rule replaces it by an
-# instruction, and by the vec of what that needs. An expression has no vectors if a vec is left at the end *****
-
-def _vec(u:UOp) -> UOp: return UOp.native("vec").call(u)
-def _is_vec(*src:UPat, op:Ops|tuple[Ops, ...]|None=None, dtype=None, name:str="u", **kwargs) -> UPat:
-  return UPat(Ops.CALL, src=(UPat.native("vec"), UPat(op, dtype, src or None, name=name, **kwargs)))
-def _sel(code:str, *args:UOp|int) -> UOp:
-  """a selected vector: a helper that writes it, or one of the other kinds that pm_put has. The arguments are vectors, pointers and numbers"""
-  return UOp.native(code).call(*_uops(args))
-
-def _strip(u:UOp) -> UOp:
-  """without casts that change nothing: what is left is int8 or int16, or wider and saturated"""
-  while u.op is Ops.CAST and u.dtype in dtypes.sints and u.src[0].dtype in dtypes.sints and \
-        u.dtype.min <= u.src[0].vmin and u.src[0].vmax <= u.dtype.max: u = u.src[0]
+from tinygrad.renderer.x86 import LinearContext, rdef, vdef, vreg
+from tinygrad.uop import FastEnum, Ops
+from tinygrad.uop.ops import AxisType, PatternMatcher, UOp, UPat, graph_rewrite
+from tinygrad.uop.symbolic import sym, uop_given_valid
+
+LANES, LANE_BITS, LOW_BITS, DCACHE_BYTES, REG, GRP = 16, 20, 12, 32768, AddrSpace.REG, UOp.group
+LANE_MAX, PIECE_MAX = (1 << (LANE_BITS - 1)) - 1, (1 << (LANE_BITS - 1)) - (1 << LOW_BITS)
+Helper = namedtuple('Helper', 'kind name code')
+I8, I16, I32, I64, U8, U32, F32, VOID, SINTS, WI, IS_F = (
+  getattr(dtypes, k) for k in "int8 int16 int32 int64 uint8 uint32 float32 void sints weakint is_float".split())
+_I_OP, _V_OP = (I8, I16), (I8, U8, I16)
+_W_OP, _S_OP = (*_V_OP, I32, I64), (*_V_OP, I32, F32)
+(ADD, MUL, MAX, SHR, WHERE, RANGE, REDUCE, CALL, NATIVE, INDEX, CAST, CONST, STORE, PARAM, END, NOOP, AND, XOR, CMPLT, CMPEQ, BUFFER, AFTER, TRUNC
+ ) = map(Ops.__getitem__,
+         "ADD MUL MAX SHR WHERE RANGE REDUCE CALL NATIVE INDEX CAST CONST STORE PARAM END NOOP AND XOR CMPLT CMPEQ BUFFER AFTER TRUNC".split())
+_A, _B, _C, _K, _TRUE, _FALSE, _NOOP = (*map(UPat.var, "abc"), UPat.cvar("c"), UOp.const(True), UOp.const(False), UOp(NOOP))
+_CALL = UPat(CALL, name="x")
+_ALU = "ee.vadds.%s ee.vsubs.%s ee.vmin.%s ee.vmax.%s ee.vcmp.lt.%s ee.vcmp.eq.%s ee.andq ee.orq ee.xorq ee.notq".split()
+
+# ***** 1. Orthogonal PIEOps & physical registers *****
+
+class PIEOps(FastEnum):
+  (VLD, VLD_U, VLDBC, VEXT, VZERO, VSCRATCH, VALU, QREAD, QJOIN, VLUT,  # Q-defining ops (0..9)
+   QZERO, QINIT, QMAC, VSMULAS, QTAP, QSPLIT, QSUMS, AMAC, AREAD,  # QACC-defining ops (10..18)
+   VST, VWIDE, QPACK, IF_B, IF_ELSE, IF_E) = range(25)  # side-effect / control ops
+
+(VLD, VLD_U, VLDBC, VEXT, VZERO, VSCRATCH, VALU, QREAD, QJOIN, VLUT, QZERO, QINIT, QMAC, VSMULAS, QTAP, QSPLIT, QSUMS, AMAC, AREAD,
+ VST, VWIDE, QPACK, IF_B, IF_ELSE, IF_E) = PIEOps
+_R = tuple(UOp.placeholder((1,), dtypes.uint64, i, REG) for i in range(9))
+Q, QACC = _R[:8], _R[8]
+
+def _s0(u): return u.src[0]
+def _s1(u): return u.src[1]
+def _ts(u): return u.toposort()
+def _rs(u): return u.src[1:]
+def _first(it): return next(it, None)
+def _ok(x): return x is not None
+def _pm(*r): return PatternMatcher(list(r))
+def _kv(k, v): return {k: k.const_like(v)}
+def _c(v, dt=I32): return UOp.const(v, dt) if type(v) is int else v
+def _at(b, i=0): return (_s0(b) if b.op is INDEX else b).index(_c(i, WI) if type(i) is int else i.cast(I32))
+def _void(u, op, *s): return u.ins(op, *map(_c, s), dtype=VOID)
+def _sym(u): return graph_rewrite(u, sym, name="esp32s3_sym")
+def _s(dt): return "s16" if dt == I16 else "s8"
+def _q(u): return "q%d" % (u if u in Q else rdef(u)).arg.slot
+def _sq(u, qd, lo, hi): return [q for s in u.src[lo:hi] if (q:=_q(s)) != qd]
+def _idx(u): return _s1(u).get_idx()
+def _val(u): return _s1(u).get_valid()
+def _div(u, n): return u.divides(n) is not None
+def _crng(u): return u.op is RANGE and _s0(u).op is CONST
+def _crngs(ks): return all(map(_crng, ks))
+def _sub_v(u, sub=None, ins=None):
+  if sub: u = u.substitute(sub)
+  return _sym(u if ins is None else uop_given_valid(ins, u))
+def _rlen(u): return int(u.vmax) + 1
+def _prod(ks): return prod(map(_rlen, ks))
+def _nbytes(b): return b.max_numel() * b.dtype.itemsize
+def _largest(u): return max(abs(int(u.vmin)), abs(int(u.vmax)))
+def _nat(u): return u.body.arg.code if u.op is CALL and u.body.op is NATIVE else None
+def _is_pie(u): return isinstance(_nat(u), PIEOps)
+def _fits(u):
+  if isinstance(c:=_nat(u), tuple) and c[0] == "fits": return c[1]
+def _is_red(u, op=ADD): return u.op is REDUCE and u.arg[0] is op
+def _is_idx(u, d=None): return u is not None and u.op is INDEX and (not d or u.dtype == d)
+def _and_all(ps):
+  if ps: return reduce(operator.and_, ps)
+def _sub_cond(c, sub):
+  if c is not None and (r:=_sub_v(c, sub)) is not _TRUE: return r
+def _zeros(*ks): return {k: k.const_like(0) for k in ks if k is not None}
+def _z0(u, *rs): return u.substitute(_zeros(*rs))
+def _grid(ks): return ({k: k.const_like(v) for k, v in zip(ks, vs)} for vs in product(*map(range, map(_rlen, ks))))
+def _drop(ks, x): return [k for k in ks if k is not x]
+def _next_slot(uops): return max((u.arg.slot for u in uops if u.op in {BUFFER, PARAM}), default=-1) + 1
+def _cval(u): return _cval(_s0(u)) if u.op is CAST else int(u.val) if u.op is CONST and isinstance(u.val, int) else None
+def _strip(u):
+  while (u.op is CAST and (d:=u.dtype) in SINTS and (s:=_s0(u)).dtype in SINTS
+         and d.min <= s.vmin and s.vmax <= d.max): u = s
   return u
+def _lin(ks, sub=None, dt=WI):
+  return sum(((sub[k] if sub else k).cast(dt) * _prod(ks[i+1:]) for i, k in enumerate(ks)), _c(0, dt))
+def _step(idx, r, sym_ok=False):
+  terms = [u.pop_const(MUL) for u in idx.split_uop(ADD) if r in u.ranges]
+  if all(u is r for u, _ in terms): return sum(by for _, by in terms)
+  if sym_ok and _ok(s:=_cval(_sym(idx.substitute(_kv(r, 1)) - (i0:=_z0(idx, r))))) and _cval((idx - i0 - r * s).simplify()) == 0:
+    return s
+def _wrap_if(dep, cond, ft, ff, *pin):
+  if (t:=ft(ib:=_void(dep, IF_B, cond, *pin))) is None: return
+  return _void(ib, IF_E, t) if not ff else None if (f:=ff(ie:=_void(ib, IF_ELSE, t))) is None else _void(ie, IF_E, f)
 
-def _vec_const(ctx:Lanes, u:UOp) -> UOp|None:
-  if (c:=_cval(u)) is None or (u.dtype == dtypes.uint8 and ctx.n != LANES): return None
-  return _sel("splat", c - 256 if u.dtype == dtypes.uint8 and c > 127 else max(ctx.lo, min(ctx.hi, c)))
+# ***** 2. Canonicalization & lowering context *****
 
-def _vec_load(ctx:Lanes, u:UOp) -> UOp|None:
-  buf, idx, valid = u.src[0], u.src[1].get_idx(), u.src[1].get_valid()
-  if idx.is_invalid: return _vec(u.const_like(0))  # it is never read
-  if valid is not _TRUE:
-    return None if ctx.lane in valid.ranges else _sel("if", valid.logical_not(), _vec(u.const_like(0)), _vec(buf.index(idx)))
-  if ctx.lane not in idx.ranges: return _sel(f"vdup{ctx.kind}", u) if u.dtype == ctx.dt else None
-  if index_step(idx, ctx.lane) != 1: return None
-  p = _at(buf, idx.substitute(ctx.zero))
-  if u.dtype.itemsize != ctx.dt.itemsize: return _sel("vext" if u.dtype == dtypes.int8 else "vextu", p)
-  return p if p.src[1].divides(ctx.n) is not None else _sel("vget", p, ctx.used(ctx.dt.itemsize))
+def _fround_shr(x, s):
+  if ((c:=s.arg) > 0 and (inv:=round(1.0 / c)) > 1 and not inv & inv - 1 and c * inv == 1.0
+      and (_largest(_s0(x)) * _prod(_rs(x)) if _is_red(x) and _crngs(_rs(x)) else _largest(x)) < 8388608):
+    return ((x + (inv >> 1)) >> (inv.bit_length() - 1)).cast(F32)
+_FY = UPat.var("x", SINTS).cast(F32) * UPat.cvar("s") + UPat.cvar("h")
+_FT = UPat(TRUNC, None, (_FY,), name="t")
+pm_canon = _pm(
+  ((_A ^ -1) ^ -1, lambda a: a),
+  ((_A < _FT).where(UPat.var("t") + UPat.cvar("m1"), UPat.var("t")),
+   lambda a, t, x, s, h, m1: _fround_shr(x, s) if a is _s0(t) and h.arg == 0.5 and m1.arg == -1.0 else None),
+  (UPat(WHERE, SINTS, (_A < _B, _A, _B)), lambda a, b: (a ^ -1).maximum(b ^ -1) ^ -1),
+)
 
-def _vec_table(ctx:Lanes, buf:UOp, x:UOp) -> UOp|None:
-  """buf[(x + add) >> shift]"""
-  if ctx.n == LANES: return None
-  shift = add = 0
-  while x.op is Ops.CAST: x = x.src[0]
-  if x.op in (Ops.SHR, Ops.DIV, Ops.TRUNCDIV) and (c:=_cval(x.src[1])) is not None and c > 0:
-    if x.op is not Ops.SHR and (c & (c-1) or x.src[0].vmin < 0): return None
-    x, shift = x.src[0], c if x.op is Ops.SHR else c.bit_length() - 1
-  if x.op is Ops.ADD and (c:=_cval(x.src[1])) is not None: x, add = x.src[0], c
-  if shift == 0 or add % (half:=1 << (shift-1)) != 0 or buf.max_numel() > 1 << 14 or not ctx.fits(x): return None
-  return _sel("vlut16", _vec(x), _sel("splat", 1), _sel("splat", add // half), _at(buf, UOp.const(0, dtypes.weakint)), shift-1)
+class MinCtx:
+  def __init__(self, lane, dt, c, valid=_TRUE, guards=(), gd=(), n_val=None):
+    self.lane, self.dt, (self.axis, self.slot), self.valid, self.guards, self.gd, self.n_val = lane, dt, c, valid, guards, gd, n_val
+    self.lanes, self.consts, self.last_qread = LANES // dt.itemsize, {}, ()
+    self.lane_bits, self.lane_max = (40, 0x7fffffffff) if dt == I16 else (20, 0x7ffff)
+  def rng(self, n): return UOp.range(n, next(self.axis))
+  def rngs(self, ks): return {k: self.rng(_rlen(k)) for k in ks}
+  def alloc(self, n, dt=None): return UOp.alloc((n,), dt or self.dt, next(self.slot), REG)
+  def ins(self, u, op, *s, dt=None): return u.ins(op, *map(_c, s), *self.gd, dtype=dt or self.dt)
+  def alu(self, x, op, *s, dt=None): return self.ins(x, VALU, op, *s, dt=dt)
+  def scr(self, n, *deps, dt=None): return [self.ins(_NOOP, VSCRATCH, j, *deps, dt=dt) for j in range(n)]
+  def vldu(self, p, *ex, dt=None): return self.ins(p, VLD_U, *self.scr(2, p, dt=dt), *ex, dt=dt)
+  def fits(self, u, dt=None): return (d:=dt or self.dt).min <= u.vmin and u.vmax <= d.max
+  def _memo(self, k, fn):
+    if k not in (c:=self.consts): c[k] = fn()
+    return c[k]
+  def strip_valid(self, v, drop=False):
+    if v not in (None, _TRUE): return _and_all([p for p in v.split_uop(AND) if p not in self.guards + (self.valid,) * drop])
+  def safe_valid(self, u):
+    return ((v:=self.strip_valid(_val(u))) is None or v is self.valid and _s0(u).op is PARAM
+            and _z0(_idx(u), self.lane).vmax + self.lanes <= (_cval(_s0(_s0(u))) or 0))
+  def _u32(self, key, words):
+    return self._memo(key, lambda: (b:=self.alloc(len(words), U32)).after(
+      GRP(*(_at(b, i).store(_c(w, U32)) for i, w in enumerate(words)))))
+  def const_vec(self, val, dt=None):
+    if not val: return self.ins(_NOOP, VZERO, dt=dt)
+    return self.ins(_at(self._u32(("c", d:=dt or self.dt, val),
+      [(val & 0xffff) * 0x00010001 if d == I16 else (val & 0xff) * 0x01010101] * 4)), VLD, dt=d)
+  def alloc_pieces(self, sc, shift):
+    return self.alloc(sc * LANES, I8), self._u32(("qwide", shift), [
+      0xfff00fff, 0xf00fff00, 0x0fff00ff, 0xff00fff0] + [(1 << min(12 - min(shift, 12), 6)) * 0x01010101] * 4), sc
+  def qinit(self, bias, b_load, qdep):
+    gd = self.gd
+    qdep = GRP(qdep, *self.last_qread, *gd)
+    if b_load is None:
+      if not bias: return _void(qdep, QZERO, 0)
+      b = self.lane_bits
+      v = sum((bias & (1 << b) - 1) << b * i for i in range(160 // b))
+      w = [v >> 32 * i & 0xffffffff for i in range(5)]
+      return _void(_at(self._u32(("bias", self.dt, bias), w[:4] * 2 + [w[4], w[4], 0, 0])), QINIT, qdep)
+    bi, gc = _sym(_z0(_idx(b_load), self.lane)), _and_all(self.guards)
+    rs = br if _crngs(br:=sorted(bi.ranges, key=lambda r: r.arg[1])) and _prod(br) <= 64 and (gc is None or set(gc.ranges) <= set(br)) else []
+    sb, buf = self.rngs(rs), self.alloc(_prod(rs) * 12, U32)
+    return _void(_at(buf.after(_void(_at(buf, _lin(rs, sb) * 12), QPACK, _at(b_load, bi.substitute(sb)), bias, self.lanes,
+      *(gd if not rs else () if (c:=_sub_cond(gc, sb)) is None else (c,))).end(*sb.values())), _lin(rs) * 12), QINIT, qdep)
 
-def _vec_minmax(ctx:Lanes, op:str, a:UOp, b:UOp) -> UOp:
-  if _cval(a) is not None: a, b = b, a
-  if (c:=_cval(b)) is not None and (c <= ctx.lo if op == "vmax" else c >= ctx.hi): return _vec(a)  # saturated anyway
-  return _sel(op + ctx.kind, _vec(a), _vec(b))
+def _loop_emit(ctx, cur, oks, fn, unroll=9):
+  if _prod(oks) > unroll: return fn(cur, sub:=ctx.rngs(oks)).end(*sub.values())
+  for sub in _grid(oks): cur = fn(cur, sub)
+  return cur
+def _inside_cond(cond, oks):
+  if cond is None or not (cks:=[k for k in oks if k in cond.ranges]): return
+  ps = [(p, [k for k in cks if k in p.ranges]) for p in cond.split_uop(AND)]
+  if any(_prod(pks) > 25 for _, pks in ps): return
+  if (ins:=_sym(_and_all([p.substitute(sub) for p, pks in ps for sub in _grid(pks)]))) not in (_TRUE, _FALSE): return ins
 
-def _vec_pool(ctx:Lanes, u:UOp) -> UOp|None:
-  """the maximum of a window, step by step: the steps are pairs of a gate and a vector"""
-  if not all(map(_is_const_rng, u.src[1:])): return None
-  steps: list[UOp] = []
-  for vals in itertools.product(*(range(_rlen(r)) for r in u.src[1:])):
-    x, g = _simplify(u.src[0], {r: r.const_like(v) for r, v in zip(u.src[1:], vals)}), _TRUE
-    while x.op is Ops.WHERE and ctx.lane not in x.src[0].ranges and (c:=_cval(x.src[2])) is not None and c <= ctx.lo:
-      x, g = x.src[1], _and(g, x.src[0])
-    if (c:=_cval(x)) is None or c > ctx.lo: steps += [g, _vec(x)]
-  return _sel("pool", *steps)
+# ***** 3. Clamp legalization + orthogonal UPat -> PIEOps *****
 
-def _vec_sum(ctx:Lanes, u:UOp) -> UOp|None:
-  """(a dot product + rest) >> shift, or (a*b + c*d + .. + add) >> shift"""
-  if ctx.lane not in u.ranges or (u.dtype == dtypes.int64 and ctx.n == LANES): return None
-  acc, shift = (u.src[0], _cval(u.src[1])) if u.op is Ops.SHR else (u, 0)
-  fits = None
-  if acc.op is Ops.CALL and acc.src[0].arg.code[0] == "fits": fits, acc = acc.src
-  if shift is None or not 0 <= shift < (LANE_BITS if ctx.n == LANES else 32): return None
-  sums, rest = partition(graph_rewrite(acc, sym, name="simplify sum").split_uop(Ops.ADD), lambda x: x.op is Ops.REDUCE)
-  if sums: return _sel("dot", shift, sums[0] if fits is None else fits.call(sums[0]), *rest) if len(sums) == 1 else None
-  consts, terms = partition(rest, lambda t: _cval(t) is not None)
-  add, factors, most = sum(unwrap(_cval(c)) for c in consts), [], 0
-  for t in terms:
-    a, b = t.src if t.op is Ops.MUL else (t.src[0], UOp.const(1 << c, dtypes.int32)) if t.op is Ops.SHL and (c:=_cval(t.src[1])) is not None else \
-           (t, UOp.const(1, dtypes.int32))
-    most += _largest(a) * _largest(b)
-    if _cval(a) is not None: a, b = b, a
-    n, c = 1, _cval(b)
-    while c is not None and not ctx.lo <= c <= ctx.hi and c % 2 == 0: n, c = n * 2, c // 2
-    if n > 4 or (c is not None and not ctx.lo <= c <= ctx.hi): return None  # a large factor
-    if not ctx.fits(a) or (c is None and not ctx.fits(b)): return None
-    factors += [_vec(a), _vec(b if c is None else UOp.const(c, dtypes.int32))] * n
-  return _sel("muls", add, shift, *factors) if most + abs(add) <= ctx.limit(u) else None
+def _inv(b): return _s0(b) if b.op is XOR and _cval(_s1(b)) == -1 else _c(~c) if _ok(c:=_cval(b)) else None
+pm_clamp = _pm(
+  (UPat.var("x", SINTS).cast(F32).cast(_W_OP), lambda x: x),
+  (UPat.var("x", _W_OP).cast(_W_OP), lambda x: x),
+  ((_K < _A).where(_K, _A), lambda ctx, a, c: a if a.dtype == F32 and c.arg >= ctx[1] else None),
+  (UPat(MAX, (F32, *SINTS), [_A, _B]), lambda ctx, a, b: a if _ok(
+    c:=b.arg if b.op is CONST and b.dtype == F32 else _cval(b)) and c <= ctx[0] else None),
+  (UPat(MAX, None, [_A ^ -1, _B]).or_casted() ^ -1,
+   lambda ctx, a, b: a if _ok(v:=_inv(b)) and _ok(c:=_cval(v)) and c >= ctx[1] else None),
+)
+def _unwrap_clamp(ctx, u, dt=None):
+  lh = ((d:=dt or ctx.dt).min, d.max)
+  while True:
+    if _ok(nu:=pm_clamp.rewrite(u, lh)): u = nu
+    elif u.op is CAST and u.dtype in _W_OP and _s0(u).dtype == F32 and _ok(ns:=pm_clamp.rewrite(_s0(u), lh)):
+      u = ns.cast(u.dtype)
+    else: return u
+def _sel_vlut(ctx, u, d, idx):
+  if (s0:=_s0(u)).op is not PARAM or _step(idx, ctx.lane) is not None or not (tlen:=_cval(_s0(s0))): return
+  scr = ctx.scr
+  if d.itemsize == 1 and tlen == 256:
+    if idx.op in (CAST, Ops.BITCAST) and _s0(idx).dtype.itemsize == 1: idx = _s0(idx)
+    if (vx:=_sel_vec(ctx, idx, U8 if idx.dtype == U8 else d)) is None: return
+    return ctx.ins(ctx._memo(("vwide", s0), lambda: _at((w:=ctx.alloc(256, U32)).after(_void(_at(w), VWIDE, _at(s0), *scr(4, dt=I8))))),
+                   VLUT, vx, *scr(6, vx, dt=d), dt=d)
+  if d != I16 or (ix:=_strip(idx)).op not in (SHR, Ops.DIV) or not (dc:=_cval(_s1(ix))): return
+  sh = dc if ix.op is SHR else dc.bit_length() - 1 if dc > 0 and not dc & dc - 1 else 0
+  a0, bias = _strip(_s0(ix)).pop_const()
+  if (not 2 <= sh <= 15 or type(bias) is not int or bias % (1 << (s:=sh - 1))
+      or not 32768 >> s <= (co:=bias >> s) < min(32768, 2 * tlen - (32767 >> s)) or (vx:=_sel_vec(ctx, a0)) is None): return
+  return ctx.ins(_at(s0), VLUT, vx, ctx.const_vec(1), ctx.const_vec(co), *scr(4, vx), s)
+def _sel_index(ctx, u, d):
+  idx, lane, safe, ins = _idx(u), ctx.lane, ctx.safe_valid(u), ctx.ins
+  if u.dtype != d:
+    return (ins(_at(u, idx0), VEXT, *ctx.scr(3, idx0, dt=d), dt=d)
+            if d == I16 and u.dtype == I8 and safe and _step(idx, lane) == 1 and _div(idx0:=_sym(_z0(idx, lane)), 8) else None)
+  if safe and lane not in idx.ranges: return ins(_at(u, idx), VLDBC, dt=d)
+  if (safe or _ok(ctx.n_val) and ctx.strip_valid(_val(u)) is ctx.valid) and _step(idx, lane) == 1:
+    p = _at(u, idx0:=_sym(_z0(idx, lane)))
+    return ins(p, VLD, dt=d) if safe and _div(idx0, ctx.lanes) else ctx.vldu(p, *(() if safe else (_sym(ctx.n_val * d.itemsize - 1),)), dt=d)
+  return _sel_vlut(ctx, u, d, idx)
+def _sel_vec(ctx, u, dt=None):
+  d, u = dt or ctx.dt, _strip(_unwrap_clamp(ctx, u, dt))
+  if _is_pie(u): return u if u.dtype == d else None
+  if _ok(c:=_cval(u)) and ctx.fits(u, d): return ctx.const_vec(c, d)
+  if _is_idx(u): return _sel_index(ctx, u, d)
+  if d == ctx.dt and _ok(v:=pm_emit.rewrite(u, ctx)) and _is_pie(v) and v.dtype == d: return v
 
-_INT, _A, _B = (*dtypes.sints, dtypes.uint8), UPat.var("a"), UPat.var("b")
-pm_vec = PatternMatcher([
-  (_is_vec(op=Ops.CAST), lambda u: _vec(x) if (x:=_strip(u)) is not u else None),
-  # int8 vectors have the bits of uint8 values, int16 vectors would need the values
-  (_is_vec(UPat.var("x", (dtypes.int8, dtypes.uint8)), op=Ops.BITCAST), lambda ctx,u,x: _vec(x) if ctx.n == LANES else None),
-  (_is_vec(op=(Ops.CONST, Ops.CAST)), _vec_const),
-  # the same condition for all lanes
-  (_is_vec(UPat.var("c"), _A, _B, op=Ops.WHERE, dtype=_INT), lambda ctx,u,c,a,b:
-   _sel("if", c, _vec(a.cast(u.dtype)), _vec(b.cast(u.dtype))) if ctx.lane not in c.ranges else None),
-  # memory
-  (_is_vec(op=Ops.INDEX, dtype=(dtypes.int8, dtypes.uint8, dtypes.int16)), _vec_load),
-  (_is_vec(UPat.var("buf"), UPat.var("x", dtypes.uint8).or_casted(), op=Ops.INDEX, dtype=(dtypes.int8, dtypes.uint8)), lambda ctx,u,buf,x:
-   _sel("vlut" if ctx.n == LANES else "vlutx", _vec(x), ctx.once("vwide", 256, _at(buf, UOp.const(0, dtypes.weakint))))
-   if (ctx.n == LANES or u.dtype == dtypes.int8) and buf.max_numel() == 256 else None),
-  (_is_vec(UPat.var("buf"), UPat.var("x"), op=Ops.INDEX, dtype=dtypes.int16), lambda ctx,u,buf,x: _vec_table(ctx, buf, x)),
-  # the vectors are signed: uint8 values are only copied and selected
-  (_is_vec(_A, _B, op=Ops.MAX, dtype=dtypes.sints), lambda ctx,u,a,b: _vec_minmax(ctx, "vmax", a, b)),
-  (_is_vec(_A < _B, _A, _B, op=Ops.WHERE, dtype=dtypes.sints), lambda ctx,u,a,b: _vec_minmax(ctx, "vmin", a, b)),
-  (_is_vec(UPat.var("x") < UPat.var("y"), _A, _B, op=Ops.WHERE, dtype=_INT), lambda ctx,u,x,y,a,b:
-   _sel(f"vsel{ctx.kind}", *[_vec(v) for v in (x, y, a.cast(u.dtype), b.cast(u.dtype))])
-   if all((_cval(v) is not None or v.dtype in dtypes.ints) and ctx.fits(v) for v in (x, y)) else None),
-  (_is_vec(op=Ops.REDUCE, dtype=dtypes.sints, arg=(Ops.MAX, 0)), _vec_pool),
-  (_is_vec(op=(Ops.SHR, Ops.ADD, Ops.MUL, Ops.SHL, Ops.CALL), dtype=(dtypes.int32, dtypes.int64)), _vec_sum),
-])
+# ***** 4. QACC reduction & streaming MAC lowering *****
 
-def _vec_prelu(ctx:Lanes, u:UOp, x:UOp, half:UOp, shift:UOp, a:UOp, b:UOp, pos:UOp) -> UOp|None:
-  """x < 0 ? (x*a + half) >> shift : x, or 2*x"""
-  if x not in (a, b) or half.val != (1 << shift.val) >> 1 or -half.val < ctx.lo: return None
-  if pos is not x and pos is not _sel("muls", 0, 0, x, _sel("splat", 2)): return None
-  return _sel(f"vprelu{'2'*(pos is not x)}{ctx.kind}", x, b if a is x else a, _sel("splat", -half.val), shift.val)
-pm_vec_fused = PatternMatcher([
-  (UPat(Ops.CALL, src=(UPat.any(UPat.native("vsel"), UPat.native("vsel16")), UPat.var("x"), _is_code("splat", UPat.const(0)),
-                       _is_code("muls", *map(UPat.cvar, ("half", "shift")), *map(UPat.var, ("a", "b"))), UPat.var("pos")), name="u"), _vec_prelu),
-])
+def _has_vec(ctx, *xs): return any(ctx.lane in x.ranges or _is_pie(x) for x in xs)
+class QAccSpec(namedtuple("QAccSpec", "ctx w a w_i0 a_i0 a_cond a_vec k_g g_mode g_len")):
+  def mac(self, qacc, sub, cond, n_reps=0, a_i0=None, gm=None, gl=0):
+    c, w, a, wi, ai0, _, av, _, gm0, gl0 = self
+    cg, a_i = () if cond is None else (cond,), _sub_v(ai0 if a_i0 is None else a_i0, sub, cond)
+    wp, ap = None if wi is None else _at(w, wi.substitute(sub)), _at(a, a_i)
+    if n_reps:
+      return _void(qacc, VSMULAS, wp, ap, *c.scr(3, qacc), (gm0 if gm is None else gm) << 24 | (gl or gl0) << 16 | n_reps, *cg)
+    a_u = av and not _div(a_i, c.lanes)
+    if cg and wp is not None: return _void(qacc, QMAC, wp, ap, cond, *c.scr(2, qacc), a_u + av)
+    return _void(qacc, QMAC, w if wp is None else c.ins(wp, VLD), c.vldu(ap) if a_u else c.ins(ap, VLD if av else VLDBC, *cg))
+  def tail(self, m, sub, cond, off, rem):
+    for ti in range(1 if (r3:=rem >= 3) else rem): m = self.mac(m, sub | _kv(self.k_g, off + ti), cond, r3, gm=2, gl=rem)
+    return m
+  def step(self, m, sub, cond):
+    if (kg:=self.k_g) is None: return self.mac(m, sub, cond)
+    nf, rem = divmod(_rlen(kg), gl:=self.g_len)
+    return self.tail(self.mac(m, sub, cond, nf), sub, cond, nf * gl, rem)
 
-def _load_at(x:UOp, at:dict[UOp, UOp]) -> tuple[UOp, int, UOp]|None:
-  """x with some axes fixed, as (gate, pad, pointer): it is the pad value where the gate is false. None if it is anything else"""
-  x = _simplify(x, at)
-  if x.op is Ops.CONST: return UOp.const(False), int(x.val), x
-  if (m:=next(iter(UPat.any(_LOAD, UPat.var("gate").where(_LOAD, _PAD)).match(x, {})), None)) is None: return None
-  return m.get("gate", _TRUE), int(m["pad"].val) if "pad" in m else 0, _at(m["buf"], m["idx"])
+def _unwrap_a(x):
+  if x.op is WHERE and _cval(x.src[2]) == 0 and _is_idx(ix:=_strip(_s1(x))): return _s0(x), ix
+  return (None if (v:=_val(x)) is _TRUE else v, x) if _is_idx(x) else (None, None)
+def _find_kg(ctx, bks, wi, ai, ac, small=False):
+  lanes = ctx.lanes
+  cands = [k for k in bks if _step(ai, k) == 1 and _step(wi, k) == lanes and (ac is None or k not in ac.ranges) and _div(_z0(wi, k), lanes)]
+  for m_id, gl in enumerate((lanes, lanes // 2)[:1 + small]):
+    if _ok(km:=_first(k for k in cands if not _rlen(k) % gl and _div(_z0(ai, k), gl))): return km, m_id, gl
+  if small and _ok(km:=_first(k for k in cands if _rlen(k) >= 3)): return km, 2, min(_rlen(km), lanes)
+  return None, 0, lanes
+def _coalesce(ctx, oks, n_reps, ai, wi, ac, u=0):
+  oks, coal, u = [*oks], [], u or ctx.lanes
+  while _ok(kc:=_first(k for k in oks if _step(ai, k, True) == n_reps * u
+                       and _step(wi, k, True) == n_reps * u * ctx.lanes and (ac is None or k not in ac.ranges))):
+    n_reps *= _rlen(kc)
+    coal.append(kc)
+    oks.remove(kc)
+  return oks, n_reps, coal
+def _mat_a(ctx, expr, bks, max_n=256):
+  if ctx.lane in expr.ranges or not ctx.fits(expr) or (tot:=_prod(bks)) > max_n: return
+  ln, tmp, stms = ctx.lanes, ctx.alloc(tot), list[UOp]()
+  if bks and not (n_in:=_rlen(ki:=bks[-1])) % ln and _prod(bks[:-1]) <= 8:
+    for oi, sub in enumerate(_grid(bks[:-1])):
+      lr, blk = ctx.rng(ln), ctx.rng(n_in // ln)
+      if (vm:=_sel_vec(MinCtx(lr, ctx.dt, (ctx.axis, ctx.slot), ctx.valid, ctx.guards, ctx.gd),
+                       _sub_v(expr, sub | {ki: blk * ln + lr}))) is None:
+        stms.clear()
+        break
+      stms.append(_void(_at(tmp, oi * n_in + blk * ln), VST, vm).end(blk))
+  stm = GRP(*stms) if stms else tmp.index(_lin(bks, sm:=ctx.rngs(bks))).store(expr.substitute(sm).cast(ctx.dt)).end(*sm.values())
+  ctx.last_qread = (stm,)
+  return tmp.after(stm).index(_lin(bks))
+def _qsplit_op(c, m, pw, cut): return _void(m, QSPLIT, _at(pw[0], cut * LANES), _at(pw[1]), cut, pw[2], *c.scr(3, m, dt=I8))
+def _qacc_branches(ctx, ks, w, w_i0, a_raw, bias, b_load, shift, split):
+  (c0, t0, f0), lanes = a_raw.src, ctx.lanes
+  if _ok(ksel:=_first(k for k in ks if k in c0.ranges and _rlen(k) <= 4)):
+    specs = [(_drop(ks, ksel), _sub_v(w_i0, sv:=_kv(ksel, v)), _sub_v(a_raw, sv)) for v in range(_rlen(ksel))]
+  elif (len(ks) == 1 and c0.op is CMPLT and _s0(c0) is (k0:=ks[0]) and (sp:=_cval(_s1(c0)))
+        and 0 < sp < (kl:=_rlen(k0)) and not (sp | kl) % lanes):
+    specs = [([r:=ctx.rng(n)], _sub_v(w_i0, s:={k0: r + o}), _sub_v(ex, s)) for n, o, ex in (
+      (sp, 0, t0), (kl - sp, sp, uop_given_valid(k0 >= sp, f0)))]
+  else: return
+  brs = []
+  for bks, wi, ex in specs:
+    ac, av = _unwrap_a(ex)
+    if not _is_idx(av, ctx.dt): ac, av = None, _mat_a(ctx, ex, bks, 256 if len(bks) == 1 else 64)
+    if av is None or ctx.lane in av.ranges: return
+    ai, ac = _idx(av), ctx.strip_valid(ac)
+    kg = _find_kg(ctx, bks, wi, ai, ac)[0]
+    brs.append((_drop(bks, kg), QAccSpec(ctx, w, av, wi, ai, ac, False, kg, 0, lanes), 0 if kg is None else _rlen(kg) // lanes))
+  nrs = [_prod(o) * nr for o, _, nr in brs]
+  if split and (0 in nrs or not 0 < (sc:=sum(nrs) - 1) <= 62): return
+  pw = ctx.alloc_pieces(sc, shift) if split else None
+  mac, cut_off = ctx.qinit(bias, b_load, GRP(*(_z0(i, *oks, sp.k_g) for oks, sp, _ in brs for i in (sp.w_i0, sp.a_i0)))), 0
+  for (oks, sp, nr), n_tot in zip(brs, nrs):
+    kg, sub_o = sp.k_g, ctx.rngs(oks)
+    m = sp.mac(mac, sub_o | ({kg: (rk:=ctx.rng(nr)) * lanes} if split else _zeros(kg)), _sub_cond(sp.a_cond, sub_o), 1 if split else nr)
+    mac = (_qsplit_op(ctx, m, pw, cut_off + _lin(oks, sub_o, I32) * nr + rk).end(rk) if split else m).end(*sub_o.values())
+    cut_off += n_tot
+  return mac, pw
+def _qacc_fast(sp, m_in, oks, ins=None):
+  c, w, a, wi, ai, _, av, kg, gm, gl = sp
+  ln, ai_u = c.lanes, _sub_v(ai, None, ins)
+  pair = ((w, wi), (a, ai_u))
+  if kg is None:
+    if not av or wi is None or not (pick:=_first(
+        (k, w0, wi0, a0, ai0, sa) for (w0, wi0), (a0, ai0) in (pair, pair[::-1])
+        for k in oks if _rlen(k) >= 2 and _step(wi0, k, True) == ln and _ok(sa:=_step(ai0, k, True))
+        and not sa % ln and _div(_z0(ai0, k), ln))): return
+    kt, w0, wi0, a0, ai0, sa = pick
+    z = _zeros(kt)
+    return _loop_emit(c, m_in, _drop(oks, kt), lambda cur, sub: _void(
+      cur, QTAP, _at(w0, _sub_v(wi0, sub | z)), _at(a0, _sub_v(ai0, sub | z)), *c.scr(4, cur), _rlen(kt), sa * c.dt.itemsize))
+  if gm != 1 and (o2_nr:=_coalesce(c, oks, _rlen(kg) // (u:=1 if _rlen(kg) % gl else gl), ai_u, wi, None, u))[2]:
+    return _loop_emit(c, m_in, o2_nr[0], lambda cur, sub: sp.mac(cur, sub | _zeros(kg, *o2_nr[2]), None, o2_nr[1], ai_u, gl=u))
+def _qacc_guarded(sp, oks, sub_b, cond_c, m_in):
+  if not oks: return m_in if cond_c is _FALSE else sp.step(m_in, sub_b, cond_c)
+  if _prod(oks) > 25:
+    sub = sub_b | (sr:=sp.ctx.rngs(oks))
+    return sp.step(m_in, sub, _sub_cond(cond_c, sub)).end(*sr.values())
+  ko = max(oks, key=lambda k: (_step(sp.a_i0, k, True) is None, 0 if sp.w_i0 is None else abs(_step(sp.w_i0, k, True) or 0)))
+  rem = _drop(oks, ko)
+  for v in range(_rlen(ko)):
+    if (c1:=_sub_cond(cond_c, sv:=_kv(ko, v))) is _FALSE: continue
+    ph, pr = partition(() if c1 is None else c1.split_uop(AND), lambda q: q.ranges.keys().isdisjoint(rem))
+    fn = partial(_qacc_guarded, sp, rem, sub_b | sv, _and_all(pr))
+    m_in = fn(m_in) if (c_h:=_and_all(ph)) is None else _wrap_if(m_in, c_h, fn, None)
+  return m_in
+def _qacc_split(sp, qacc, oks, shift, cuts, chunk_len):
+  c, _, _, wi, ai, ac, _, kg, gm, _ = sp
+  mac = sp.mac
+  if kg is None or gm == 1 or (n_in:=_rlen(kg)) < LANES: return
+  oks, ap = sorted(oks, key=lambda k: -abs(_step(wi, k) or 0)), c.alloc_pieces
+  if cuts and not (gm or n_in & 15) and _prod(oks) <= 9 and 0 < (sc:=len(cuts)) <= 62 and not any(v & 15 for v in cuts):
+    cm, pw = {v: i for i, v in enumerate(cuts)}, ap(sc, shift)
+    def _run(m, ins=None):
+      pend, ai_b = None, _sub_v(ai, None, ins)
+      def flush(cur, p): return mac(cur, p[0], None, p[3] >> 4, p[1]) if p else cur
+      for oi, sub_o in enumerate(_grid(oks)):
+        pos, cond = oi * n_in, _sub_cond(ac, sub_o) if ins is None else None
+        for s0, s1 in pairwise([0, *(v - pos for v in cuts if pos < v < pos + n_in), n_in]):
+          sub, d = sub_o | _kv(kg, s0), s1 - s0
+          if cond is None:
+            wi_s, ai_s = _sub_v(wi, sub), _sub_v(ai_b, sub, ins)
+            if pend and _cval((ai_s - pend[1]).simplify()) == (p3:=pend[3]) and _cval((wi_s - pend[2]).simplify()) == p3 * c.lanes:
+              pend = (*pend[:3], p3 + d)
+            else: m, pend = flush(m, pend), (sub, ai_s, wi_s, d)
+          elif cond is not _FALSE: m, pend = mac(flush(m, pend), sub, cond, d >> 4, ai_b), None
+          if _ok(ci:=cm.get(pos + s1)): m, pend = _qsplit_op(c, flush(m, pend), pw, ci), None
+      return flush(m, pend)
+    return _run(qacc) if (ins:=_inside_cond(ac, oks)) is None else _wrap_if(qacc, ins, lambda ib: _run(ib, ins), _run), pw
+  if chunk_len < LANES: return
+  if n_in & 15:
+    if gm != 2 or oks or not 0 < (sc:=-(-(n_full:=n_in & -16) // (step:=chunk_len & -16))) <= 62: return
+    pw = ap(sc, shift)
+    for ci, pos in enumerate(range(0, n_full, step)):
+      qacc = _qsplit_op(c, mac(qacc, _kv(kg, pos), ac, min(step, n_full - pos) >> 4), pw, ci)
+    return sp.tail(qacc, {}, ac, n_full, n_in & 15), pw
+  step = max(d for d in range(LANES, min(n_in, chunk_len) + 1, LANES) if not n_in % d)
+  oks, n_reps, coal = _coalesce(c, oks, n_in // step, ai, wi, ac, step)
+  if not 0 < (sc:=_prod(oks) * n_reps - 1) <= 62: return
+  pw = ap(sc, shift)
+  return _loop_emit(c, qacc, oks, lambda cur, sub_o: _qsplit_op(
+    c, mac(cur, sub:=sub_o | _zeros(*coal) | {kg: (rk:=c.rng(n_reps)) * step}, _sub_cond(ac, sub), step >> 4),
+    pw, _sym(_lin(oks, sub_o, I32) * n_reps + rk)).end(rk), 0 if ac is None else 9), pw
+def _emit_qacc_op(ctx, u, raw_buf=None):
+  lane, dt, ln, lm, fits, cm, cv = ctx.lane, ctx.dt, ctx.lanes, ctx.lane_max, ctx.fits, ctx.consts, ctx.const_vec
+  dkey, raw = ("qacc", u), raw_buf is not None
+  if dt not in _I_OP: return
+  if not raw and dkey in cm: return cm[dkey]
+  acc, shift = (_s0(u), _cval(_s1(u))) if u.op is SHR and not raw else (u, 0)
+  if shift not in range(ctx.lane_bits): return
+  def fin(mac, pw=None):
+    ctx.last_qread = (ret:=ctx.ins(mac, QJOIN, _at(pw[0]), _at(pw[1], 4), shift, pw[2], *ctx.scr(2, mac)) if pw
+                      else _void(mac, QSUMS, _at(raw_buf), ln) if raw else ctx.ins(mac, QREAD, shift),)
+    if not raw: cm[dkey] = ret
+    return ret
+  def sp_add(x): return map(_strip, x.split_uop(ADD))
+  raw_p = [*sp_add(_sym(acc if (cuts:=_fits(acc)) is None else _s1(acc)))]
+  if cuts is None: cuts = _first(c for p in raw_p if _ok(c:=_fits(p)))
+  sums, rest = partition((q for p in raw_p for q in ((p,) if _fits(p) is None else sp_add(_s1(p)))), lambda x: x.op is REDUCE)
+  ts, cs = partition((_s0(t) if t.op is CAST and t.dtype == I64 else t for t in rest), lambda t: _cval(t) is None)
+  add = abs(bias:=sum(map(_cval, cs)))
+  if not sums:
+    if raw or len(ts) != 1: return
+    ss = ts[0].src if ts[0].op is MUL else ts
+    vs = [_sel_vec(ctx, s) for s in ss if fits(s) or s.op is SHR or ("qacc", s) in cm]
+    if len(vs) != len(ss) or None in vs or not (two:=len(vs) == 2) and not shift: return
+    va, vb = vs if two else (vs[0], cv(1))
+    if _largest(va) * (_largest(vb) if two else 1) + add > lm: return
+    return fin(_void(ctx.qinit(bias, None, GRP(va, vb)), QMAC, va, vb))
+  def is_v(f, d): return _is_idx(f, d) and ctx.safe_valid(f) and _step(_idx(f), lane) == 1
+  if len(sums) != 1 or not _is_red(r0:=sums[0]) or not _crngs(ks:=_rs(r0)) or ts and (len(ts) != 1 or not is_v(ts[0], I32)): return
+  b_load, body = ts[0] if ts else None, _strip(_s0(r0))
+  if body.op is MUL:
+    f0, f1 = map(_strip, body.src)
+    if not (wa:=(f0, f1) if is_v(f0, dt) else (f1, f0) if is_v(f1, dt) else None): return
+    w, a_raw = wa
+    if not all(map(fits, body.src)) or not _div(w_i0:=_z0(_idx(w), lane), ln): return
+    one, (a_cond, a) = max(1, _largest(f0) * _largest(f1)), _unwrap_a(a_raw)
+    if a is None and a_raw.op is WHERE and _cval(a_raw.src[2]) != 0: a_cond, a = "br", a_raw
+    elif not _is_idx(a, dt): a_cond, a = None, _mat_a(ctx, a_raw, ks)
+  elif fits(body) and (ua:=_unwrap_a(body))[1] is not None: w, w_i0, (a_cond, a), one = cv(1), None, ua, max(1, _largest(body))
+  elif (tot:=_prod(ks)) <= 128 and (lane in body.ranges or any(map(_is_red, _ts(body)))) and _ok(
+      vb:=_sel_vec(ctx, body.substitute(sm:=ctx.rngs(ks)))):
+    tmp = ctx.alloc(tot * ln)
+    ctx.last_qread = (stm:=_void(_at(tmp, _lin(ks, sm) * ln), VST, vb).end(*sm.values()),)
+    w, w_i0, a_cond, a, one = cv(1), None, None, tmp.after(stm).index(_lin(ks) * ln + lane), -dt.min
+  else: return
+  split = (_prod(ks) * one + add > (lm if raw or add > lm else max(lm, 2 * lm - (dt.max << shift)))) if cuts is None else bool(cuts)
+  if raw and split: return
+  if split and (raw or dt != I8 or not 4 <= shift <= 18): return
+  if a_cond == "br":
+    if (br:=_qacc_branches(ctx, ks, w, w_i0, a, bias, b_load, shift, split)): return fin(*br)
+    a_cond, a = None, _mat_a(ctx, a, ks)
+  if not _is_idx(a, dt): return
+  a_vec, a_idx = lane in a.ranges, _idx(a)
+  a_cond = ctx.strip_valid(a_cond, a_vec)
+  if a_vec and (_step(a_idx, lane) != 1 or a_cond is not None and lane in a_cond.ranges): return
+  a_i0 = _z0(a_idx, lane)
+  qacc = ctx.qinit(bias, b_load, GRP(w if w_i0 is None else _z0(w_i0, *ks), _z0(a_i0, *ks)))
+  sp = QAccSpec(ctx, w, a, w_i0, a_i0, a_cond, a_vec, *((None, 0, ln) if a_vec or w_i0 is None else _find_kg(ctx, ks, w_i0, a_i0, a_cond, True)))
+  k_g, oks = sp.k_g, _drop(ks, sp.k_g)
+  if split:
+    return fin(*res) if (res:=_qacc_split(sp, qacc, oks, shift, cuts, (lm - max(add, 4096, 0 if b_load is None else lm >> 1)) // one)) else None
+  ins, z_g = _inside_cond(a_cond, oks), _zeros(k_g)
+  mac = ((_qacc_fast(sp, qacc, oks) if oks and a_cond is None else None) if ins is None
+         else _wrap_if(qacc, ins, lambda ib: _qacc_fast(sp, ib, oks, ins), partial(_qacc_guarded, sp, oks, z_g, a_cond)))
+  return fin(_loop_emit(ctx, qacc, oks, lambda cur, sub: cur if (c:=_sub_cond(a_cond, s:=sub | z_g)) is _FALSE
+                        else sp.step(cur, s, c), 25 if k_g is None else 9) if mac is None else mac)
+def _emit_max_reduce(ctx, r):
+  lane, dt, ln = ctx.lane, ctx.dt, ctx.lanes
+  if dt not in _I_OP or not _is_red(r, MAX) or lane not in r.ranges: return
+  x, ks, cs = _strip(_s0(r)), _rs(r), []
+  while x.op is WHERE and _cval(x.src[2]) in (dt.min, 0):
+    cs.append(_s0(x))
+    x = _strip(_s1(x))
+  if not _is_idx(x, dt) or not _crngs(ks) or _prod(ks) > 25 or _step(_idx(x), lane) != 1: return
+  if (v:=_val(x)) is not _TRUE: cs.append(v)
+  cond = _and_all(dict.fromkeys(cs))
+  if cond is not None and lane in cond.ranges or not _div(idx0:=_z0(_idx(x), lane), ln): return
+  vlo, ins = ctx.const_vec(dt.min), _inside_cond(cond, ks)
+  def _unroll(dep=None, g=True):
+    acc_u, sb = None, _s0(x) if dep is None else _s0(x).after(dep)
+    for sub in _grid(ks):
+      if (c:=_sub_cond(cond, sub) if g else None) is _FALSE: continue
+      vx = ctx.ins(_at(sb, _sub_v(idx0, sub, None if g else ins)), VLD, *(() if c is None else (c, vlo)))
+      acc_u = vx if acc_u is None else ctx.alu(acc_u, 3, vx)
+    return vlo if acc_u is None else acc_u
+  if ins is None: return _unroll()
+  acc = ctx.alloc(ln)
+  def _st(g, d): return _void(_at(acc.after(d)), VST, _unroll(d, g))
+  return ctx.ins(_at(acc.after(_wrap_if(_NOOP, ins, partial(_st, False), partial(_st, True), _z0(idx0, *ks)))), VLD)
+def _bin(ctx, alu, a, b):
+  if (not _has_vec(ctx, a, b) or alu < 6 and (ctx.dt not in _I_OP
+      or not all(ctx.fits(s) or s.op in (SHR, WHERE) or _is_pie(s) for s in (a, b)))): return
+  if _ok(va:=_sel_vec(ctx, a)) and _ok(vb:=_sel_vec(ctx, b)): return ctx.alu(va, alu, vb)
+def _emit_where(ctx, c, a, b):
+  if not _has_vec(ctx, *c.src, a, b): return
+  cdt = I8 if ctx.dt == U8 else ctx.dt
+  if None in (vs:=[_sel_vec(ctx, x, cdt if i < 2 else None) for i, x in enumerate((*c.src, a, b))]): return
+  (v0, v1, v2, v3), al = vs, ctx.alu
+  m = al(v0, 4 + (c.op is CMPEQ), v1, dt=cdt)
+  return al(al(v2, 6, m), 7, al(v3, 6, al(m, 9, dt=cdt)))
+_BIN_OP = {ADD: 0, MAX: 3, AND: 6, Ops.OR: 7, XOR: 8}
+pm_emit = _pm(
+  (UPat((CMPLT, CMPEQ), name="c").where(_A, _B), _emit_where),
+  (UPat(REDUCE, _W_OP, name="r"), _emit_max_reduce),
+  (UPat((SHR, ADD, MUL), _W_OP, name="u"),
+   lambda ctx, u: _emit_qacc_op(ctx, u) if ctx.lane in u.ranges or any(map(_is_pie, _ts(u))) else None),
+  (UPat(ADD, _W_OP, [_A, _B * _C]), lambda ctx, a, b, c: _bin(ctx, 1, a, b) if _cval(c) == -1 else None),
+  (UPat(MAX, _W_OP, [_A ^ -1, _B]).or_casted() ^ -1, lambda ctx, a, b: _bin(ctx, 2, a, v) if _ok(v:=_inv(b)) else None),
+  (UPat(tuple(_BIN_OP), _W_OP, name="u"), lambda ctx, u: _bin(ctx, _BIN_OP[u.op], *u.src)),
+  (UPat(Ops.SHL, _W_OP, (_A, _B)), lambda ctx, a, b: reduce(lambda v, _: ctx.alu(v, 0, v), range(c), v)
+   if ctx.dt in _I_OP and (c:=_cval(b)) in range(9) and _has_vec(ctx, a) and _ok(v:=_sel_vec(ctx, a)) else None),
+)
 
-def lane_count(x:UOp) -> int:
-  """int8 values are calculated 16 at a time. With an int16 value anywhere, also as the output, all are int16"""
-  return 8 if any(u.op is Ops.INDEX and u.dtype == dtypes.int16 for u in x.toposort()) else LANES
+# ***** 5. LinearScanRegallocContext + Xtensa LX7 PIE ASM table *****
 
-def _lanes(ctx:LayoutCtx, rngs:Iterable[UOp]) -> Lanes|None:
-  """one of the axes has the steps for a vector, or none if there is only one. The calls are not expanded: all other axes have to be loops"""
-  return None if len(up:=_const_rngs(AxisType.UPCAST, rngs)) > 1 else Lanes(ctx, up[0] if up else UOp.range(1, next(ctx.axis)))
+class MinLinearContext(LinearContext):
+  def __init__(self, ren, uops):
+    super().__init__(ren, uops)
+    self.spill_buf = UOp._buffer(0, I8, _next_slot(uops), REG)
+  def assign_spill_slot(self, r):
+    self.stack_size += LANES
+    return self.stack_size - LANES
+  def insert_linearized(self, uops):
+    if not self.stack_size: return uops
+    buf = UOp._buffer(self.stack_size, I8, self.spill_buf.arg.slot, REG)
+    return [buf, *(u.substitute({self.spill_buf: buf}) for u in uops)]
 
-def _lane_store(ctx:LayoutCtx, end:UOp, o:UOp, x:UOp) -> UOp|None:
-  """a whole kernel: 16 steps of the axis that is consecutive in the output, or 8 if it calculates with int16"""
-  x, idx = graph_rewrite(x, sym, name="simplify value"), o.src[1].get_idx()
-  valid = graph_rewrite(o.src[1].get_valid(), sym, name="simplify gate")
-  if (lanes:=_lanes(ctx, end.src[1:])) is None or _rlen(lanes.lane) != lane_count(end) or index_step(idx, lane:=lanes.lane) != 1: return None
-  # an axis that is no multiple of 16 was padded, its last vector is only valid in part
-  part, rest = partition(valid.split_uop(Ops.AND), lambda g: lane in g.ranges)
-  if part:
-    if len(part) != 1 or part[0].op is not Ops.CMPLT or index_step(part[0].src[0], lane) != 1 or lane in part[0].src[1].ranges: return None
-    lanes.count = graph_rewrite((part[0].src[1] - part[0].src[0].substitute(lanes.zero)).cast(dtypes.int32).minimum(lanes.n), sym)
-    x = graph_rewrite(x.substitute({part[0]: _TRUE}), sym)
-  if o.dtype == dtypes.uint8 and x.op is Ops.BITCAST: x = x.src[0]  # only the bits are stored
-  gate, dst, same = graph_rewrite(_TRUE.uand(*rest), sym), _at(o.src[0], idx.substitute(lanes.zero)), o.dtype.itemsize == lanes.dt.itemsize
-  whole = lanes.count is None and same and dst.src[1].divides(lanes.n) is not None
-  try: fill = lanes.into(x, t:=dst if whole else lanes.temp(), gate)
-  except NoLanes: return None
-  if not whole: fill = _do("vput" if same else "vnarrow", dst, t, lanes.used(o.dtype.itemsize), gate=gate, after=[fill])
-  return _code(fill).end(*[r for r in end.src[1:] if r is not lane]) if _is_do(fill) else None
+def _alloc_vreg(ctx, x):
+  if not isinstance(c:=_nat(x), PIEOps): return
+  r = ((vreg(next(ctx.vregs), x.dtype, Q),) if c.value < 10 else
+       (QACC, *Q[5:]) if c is QSPLIT else (QACC,) if c.value < 19 else None)
+  if r: return (nx:=_s1(x).ins(c, *x.src[2:], dtype=x.dtype, regs=r)), [nx]
+pm_pre_regalloc = _pm((_CALL, _alloc_vreg))
+pm_regalloc = _pm((UPat({CALL, RANGE, END}, name="x"), regalloc_rewrite))
+def _asm(ins, inp="", out="", mem=0): return '__asm__ volatile("%s" : %s : %s%s);' % (ins, out, inp, ' : "memory"' * mem)
+def _am(ins, inp="", out=""): return _asm(ins, inp, out, 1)
+def _rep_asm(body, n): return ([], 0) if n <= 0 else (body, 0) if n == 1 else (["loopgtz %[cnt], 1f", *body, "1:"], n)
+def _unld(ei, p, qd, qt, adv=0):
+  return r"{0}\nee.ld.128.usar.ip {1}, {2}, {4}\nee.vld.128.ip {3}, %[e], 0\nee.src.q {1}, {1}, {3}".format(ei, qd, p, qt, adv)
 
-def _lane_value(ctx:LayoutCtx, u:UOp, lower:Callable[[Lanes, UOp], UOp]) -> UOp|None:
-  """a value in any other kernel"""
-  if (lanes:=_lanes(ctx, u.ranges)) is None: return None
-  try: return lower(lanes, u).cast(u.dtype)
-  except NoLanes: return None
+_HELPERS = (
+  ("__min_qpack8(", r"""#ifndef __MIN_QPACK8_DEF
+#define __MIN_QPACK8_DEF
+static __attribute__((noinline)) void __min_qpack8(unsigned *_o, const int *_a, int _d) { for (int _h = 0; _h < 2; _h++, _a += 4) {
+  unsigned _l[4], _u[4]; for (int _i = 0; _i < 4; _i++) { long long _x = (long long)_a[_i]+_d; _l[_i]=(unsigned)_x; _u[_i]=_x>>32&0xffu; }
+  _o[4*_h]=_l[0]; _o[4*_h+1]=_u[0]|_l[1]<<8; _o[4*_h+2]=_l[1]>>24|_u[1]<<8|_l[2]<<16;
+  _o[4*_h+3]=_l[2]>>16|_u[2]<<16|_l[3]<<24; _o[8+_h]=_l[3]>>8|_u[3]<<24; }}
+#endif"""),
+  ("__min_qpack16(", r"""#ifndef __MIN_QPACK16_DEF
+#define __MIN_QPACK16_DEF
+static __attribute__((noinline)) void __min_qpack16(unsigned *_o, const int *_a, int _d) { for (int _h = 0; _h < 2; _h++, _a += 8) {
+  unsigned _v0=_a[0]+_d,_v1=_a[1]+_d,_v2=_a[2]+_d,_v3=_a[3]+_d,_v4=_a[4]+_d,_v5=_a[5]+_d,_v6=_a[6]+_d,_v7=_a[7]+_d;
+  _o[4*_h]=(_v0&0xfffffu)|_v1<<20; _o[4*_h+1]=(_v1>>12&0xffu)|(_v2&0xfffffu)<<8|_v3<<28;
+  _o[4*_h+2]=(_v3>>4&0xffffu)|_v4<<16; _o[4*_h+3]=(_v4>>16&0xfu)|(_v5&0xfffffu)<<4|_v6<<24; _o[8+_h]=(_v6>>8&0xfffu)|_v7<<12; }}
+#endif"""),
+  ("__min_qsplit(", r"""#ifndef __MIN_QSPLIT_DEF
+#define __MIN_QSPLIT_DEF
+static inline void __min_qsplit(void *_h, const void *_m) {
+  unsigned _v[8] __attribute__((aligned(16))), *_p = _v; int _a, _b;
+  __asm__ volatile("ee.st.qacc_l.l.128.ip %[vp], 16\nee.st.qacc_h.l.128.ip %[vp], -16\nrur.qacc_l_4 %[t0]\nrur.qacc_h_4 %[t1]\n"
+  "ee.srcmb.s8.qacc q5, %[s12], 0\nee.vst.128.ip q5, %[h], 0\nand %[t0], %[t0], %[mk]\nand %[t1], %[t1], %[mk]\n"
+  "ee.vld.128.ip q7, %[m], 0\nee.vld.128.ip q5, %[vp], 16\nee.vld.128.ip q6, %[vp], -16\nee.andq q5, q5, q7\nee.andq q6, q6, q7\n"
+  "ee.vst.128.ip q5, %[vp], 16\nee.vst.128.ip q6, %[vp], -16\nee.ld.qacc_l.l.128.ip %[vp], 16\nee.ld.qacc_h.l.128.ip %[vp], -16\n"
+  "wur.qacc_l_4 %[t0]\nwur.qacc_h_4 %[t1]" : [vp]"+r"(_p), [t0]"=&r"(_a), [t1]"=&r"(_b)
+  : [h]"r"(_h), [m]"r"(_m), [s12]"r"(12), [mk]"r"(0xfff00f) : "memory"); }
+#endif"""),
+)
+def _wa(a, lines, inp="", eo=""):
+  return '{{ const void *_w = %s, *_a = %s;%s %s }}' % (
+    a[1], a[2], ' void *_e;' if eo else '',
+    _asm("\\n".join(lines), '[cnt]"r"(%d)' % inp if type(inp) is int and inp else inp or "", '[w]"+r"(_w), [a]"+r"(_a)' + eo))
+def _asm_op(c, u, a):
+  us, dt, jn, (a0, a1, a2, a3) = u.src, u.dtype, "\\n".join, map(a.get, range(4))
+  def ci(i): return _cval(us[i])
+  def qs(*ix): return [_q(us[i]) for i in ix]
+  def ifc(i, s): return 'if (%s) %s' % (a[i], s) if i in a else s
+  if c in (IF_B, IF_ELSE, IF_E): return ('if (%s) {{' % a1, '}} else {{', '}}')[c.value - 22]
+  if c in (VZERO, QZERO): return _asm("ee.zero.%s" % ("q " + _q(u) if c is VZERO else "accx" if ci(2) else "qacc"))
+  if c is QREAD: return _asm("ee.srcmb.%s.qacc %s, %%0, 0" % (_s(dt), _q(u)), '"r"(%s)' % a1)
+  if c is AREAD: return '{{ int _v; %s *%s = _v; }}' % (_asm("rur.accx_0 %0", "", '"=r"(_v)'), a1)
+  if c is QSPLIT: return 'if (%s < %d) __min_qsplit(%s, %s);' % (a3, ci(5), a1, a2)
+  if c is QPACK: return ifc(4, "__min_qpack%d(%s, %s, %s);" % (ci(4), a0, a1, a2))
+  if c is QINIT: return _asm(r"ee.ld.qacc_l.l.128.ip %0, 16\nee.ld.qacc_h.l.128.ip %0, 16\nee.ld.qacc_l.h.32.ip %0, 4\nee.ld.qacc_h.h.32.ip %0, -36",
+                             '"a"({0}), "m"(*(const unsigned(*)[12])({0}))'.format(a0))
+  u3 = len(us) > 3 and us[3].dtype != VOID
+  if c is VALU: return _asm("%s %s, %s" % (_ALU[ci(2)].replace("%s", _s(dt)), _q(u), ", ".join(qs(1, 3) if u3 else qs(1))))
+  if c in (VLD, VLDBC):
+    v = c is VLD
+    ld = _asm("ee.%s.ip %s, %%0, 0" % ("vld.128" if v else "vldbc.%d" % (8 * dt.itemsize), qd:=_q(u)),
+              '"r"({0}), "m"(*(const char(*)[{1}])({0}))'.format(a0, 16 if v else 2))
+    return ld if not a1 else 'if (%s) {{ %s }} else {{ %s }}' % (
+      a1, ld, _asm("ee.orq {0}, {1}, {1}".format(qd, _q(us[3])) if v and u3 else "ee.zero.q " + qd))
+  if c is VEXT:
+    return ('{{ const signed char *_p = (const signed char*)(%s); if (!((unsigned)_p & 7)) {{ %s }} else {{ \
+short _t[8] __attribute__((aligned(16))); for (int _i = 0; _i < 8; _i++) _t[_i] = _p[_i]; %s }} }}' % (
+      a0, _am(r"ee.vld.l.64.ip {0}, %0, 0\nee.zero.q {2}\nee.vcmp.lt.s8 {1}, {0}, {2}\nee.vzip.8 {0}, {1}"
+              .format(qd:=_q(u), *_sq(u, qd, 2, 5)), '"r"(_p)'),
+      _am("ee.vld.128.ip %s, %%0, 0" % qd, '"r"(_t)')))
+  if c is VLD_U:
+    return '{{ const void *_p = %s; void *_e; %s }}' % (a0, _asm(
+      _unld("add %[e], %[p], %[n]" if a3 else "addi %[e], %[p], 15", "%[p]", qd:=_q(u), _sq(u, qd, 2, 4)[0]),
+      '[p]"r"(_p), "m"(*(const char(*)[16])_p)' + (', [n]"r"(%s)' % a3 if a3 else ""), '[e]"=&r"(_e)'))
+  if c is VST:
+    st_t = _am(st128:="ee.vst.128.ip %s, %%0, 0" % (qv:=_q(us[2])), '"r"(_t)')
+    if len(us) > 5 and us[4].dtype == I16:
+      return ('{{ signed char *_o = (signed char*)(%s); int _n = %s; if (_n == 8 && !((unsigned)_o & 7)) {{ %s }} else {{ \
+short _t[8] __attribute__((aligned(16))); %s for (int _i = 0; _i < _n; _i++) _o[_i] = (signed char)_t[_i]; }} }}' % (
+        a0, a2, _am(r"ee.orq {1}, {0}, {0}\nee.vunzip.8 {1}, {2}\nee.vst.l.64.ip {1}, %0, 0".format(qv, *qs(4, 5)), '"r"(_o)'), st_t))
+    if not a2: return _am(st128, '"r"(%s)' % a0)
+    return ('{{ void *_o = %s; int _n = (%s) * %d; if (!(((unsigned)_o | (unsigned)_n) & 7)) {{ if (_n) %s if (_n > 8) %s }} else {{ \
+signed char _t[16] __attribute__((aligned(16))); %s __builtin_memcpy(_o, _t, _n); }} }}' % (
+      a0, a2, us[2].dtype.itemsize, *(_am("ee.vst.%s.64.ip %s, %%0, %s" % (h, qv, o), "", '"+r"(_o)') for h, o in ("l8", "h0")), st_t))
+  if c is VWIDE:
+    return '{{ void *_o = %s; const void *_t = %s; int _n = 16; %s }}' % (a0, a1, _am(
+      "loopgtz %2, 1f\\nee.vld.128.ip {0}, %1, 16\\nee.zero.q {1}\\nee.zero.q {2}\\nee.zero.q {3}\\nee.vzip.8 {0}, {1}\\n\
+ee.vzip.16 {0}, {2}\\nee.vzip.16 {1}, {3}\\nee.vst.128.ip {0}, %0, 16\\nee.vst.128.ip {2}, %0, 16\\n\
+ee.vst.128.ip {1}, %0, 16\\nee.vst.128.ip {3}, %0, 16\\n1:".format(*qs(*range(3, 7))), "", '"+r"(_o), "+r"(_t), "+r"(_n)'))
+  if c is VLUT:
+    qd, vx = _q(u), _q(us[2])
+    if dt == I16:
+      s = _sq(u, qd, 5, 9)
+      return _am(r"ssr %[sh]\nee.vmul.s16 {5}, {1}, {3}\nee.vadds.s16 {6}, {3}, {3}\nee.vadds.s16 {5}, {5}, {4}\nssai 2\n\
+ee.vmul.s16 {7}, {5}, {3}\nee.andq {5}, {5}, {6}\nee.vcmp.eq.s16 {5}, {5}, {6}\n{2}\nee.vunzip.16 {0}, {6}\n\
+ee.xorq {6}, {6}, {0}\nee.andq {6}, {6}, {5}\nee.xorq {0}, {0}, {6}".format(
+                   qd, vx, jn("ee.ldxq.32 %s, %s, %%[t], %d, %d" % ((qd, s[1])[i >> 2], s[2], i & 3, i) for i in range(8)), *qs(3, 4), *s),
+                 '[t]"r"(%s), [sh]"r"(%d)' % (a0, ci(9)))
+    s = _sq(u, qd, 3, 9)
+    return _am(r"ee.orq {3}, {1}, {1}\nee.zero.q {4}\nee.vzip.8 {3}, {4}\n{2}\nee.vunzip.16 {0}, {5}\nee.vunzip.16 {6}, {7}\nee.vunzip.8 {0}, {6}"
+               .format(qd, vx, jn("ee.ldxq.32 %s, %s, %%0, %d, %d" % ((qd, *s[2:5])[i >> 2], s[i >> 3], i & 3, i & 7)
+                                  for i in range(16)), *s), '"r"(%s)' % a0)
+  if c is QSUMS:
+    return ('{{ unsigned _v[10] __attribute__((aligned(16))), *_o = _v; int *_s = %s; %s \
+for (int _h = 0; _h < 2; _h++, _s += %d) {{ unsigned _a=_v[4*_h],_b=_v[4*_h+1],_c=_v[4*_h+2],_d=_v[4*_h+3],_e=_v[8+_h]; %s }} }}' % (
+      a1, _am(r"ee.st.qacc_l.l.128.ip %0, 16\nee.st.qacc_h.l.128.ip %0, 16\nee.st.qacc_l.h.32.ip %0, 4\nee.st.qacc_h.h.32.ip %0, 0",
+              "", '"+r"(_o)'), (n:=ci(3)) >> 1,
+      '_s[0]=(int)_a; _s[1]=(int)((_b>>8)|(_c<<24)); _s[2]=(int)((_c>>16)|(_d<<16)); _s[3]=(int)((_d>>24)|(_e<<8));' if n == 8 else
+      '_s[0]=(int)(_a<<12)>>12; _s[1]=(int)((_a>>20|_b<<12)<<12)>>12; _s[2]=(int)(_b<<4)>>12; \
+_s[3]=(int)((_b>>28|_c<<4)<<12)>>12; _s[4]=(int)((_c>>16|_d<<16)<<12)>>12; _s[5]=(int)(_d<<8)>>12; \
+_s[6]=(int)((_d>>24|_e<<8)<<12)>>12; _s[7]=(int)_e>>12;'))
+  if c is QJOIN:
+    (w0, w1), shift, cuts = qs(6, 7), ci(4), ci(5)
+    ms = ["ee.vmulas.s8.qacc %s, %s" % (w0, w1)] * (1 << max(0, 6 - (low:=min(shift, 12))))
+    return '{{ const void *_h = %s; %s }}' % (a1, _am(jn([
+      r"ee.srcmb.s8.qacc {0}, %1, 0\nee.vld.128.ip {1}, %2, 0\nee.vld.128.ip {0}, %0, 16".format(w0, w1),
+      *(["loopgtz %3, 1f", *(["ee.vmulas.s8.qacc.ld.ip {0}, %0, 16, {0}, {1}".format(w0, w1)] if len(ms) == 1 else
+                             ms + ["ee.vld.128.ip %s, %%0, 16" % w0]), "1:"] * (cuts > 1)),
+      *ms, "ee.srcmb.s8.qacc %s, %%4, 0" % _q(u)]), '"r"(%d), "r"(%s), "r"(%d), "r"(%d)' % (low, a2, cuts - 1, shift - low), '"+r"(_h)'))
+  if c in (QMAC, AMAC):
+    if len(us) == 4: return _asm("ee.vmulas.%s.%s %s, %s" % (_s(us[2].dtype), "accx" if c is AMAC else "qacc", *qs(2, 3)))
+    if c is AMAC:
+      (q0, q1), st = qs(4, 5), _s(us[4].dtype)
+      mid, cnt = _rep_asm([r"ee.vmulas.{0}.accx.ld.ip {1}, %[w], 16, {1}, {2}\nee.vld.128.ip {2}, %[a], 16".format(st, q0, q1)], ci(6) - 1)
+      return _wa(a, [r"ee.vld.128.ip %s, %%[w], 16\nee.vld.128.ip %s, %%[a], 16" % (q0, q1),
+                     *mid, "ee.vmulas.%s.accx %s, %s" % (st, q0, q1)], cnt)
+    (qw, qa), kind, d = qs(5, 6), ci(7), us[5].dtype
+    k2 = kind == 2
+    return 'if (%s) {{ %s%s }}' % (a3, 'void *_e; ' * k2, _asm(
+      r"{0}\nee.vld.128.ip {1}, %[w], 0\nee.vmulas.{3}.qacc {1}, {2}".format(
+        ("ee.vldbc.%d.ip %s, %%[a], 0" % (8 * d.itemsize, qa), "ee.vld.128.ip %s, %%[a], 0" % qa,
+         _unld("addi %[e], %[a], 15", "%[a]", qa, qw))[kind], qw, qa, _s(d)),
+      ('[w]"r"({0}), [a]"r"({1}), "m"(*(const char(*)[16])({0}))' + ', "m"(*(const char(*)[16])({1}))' * k2).format(a1, a2),
+      '[e]"=&r"(_e)' * k2))
+  if c is QTAP:
+    qp, n_t, sb, st = (qs(4, 6), qs(5, 7)), ci(8), ci(9), _s(us[4].dtype)
+    sfx, stp, s_op = ("ip", sb, "") if abs(sb) <= 496 and not sb & 15 else ("xp", "%[s]", '[s]"r"(%d)' % sb)
+    return _wa(a, [r"ee.vld.128.{0} {2}, %[a], {1}\nee.vld.128.ip {3}, %[w], 16".format(sfx, stp, *p) for p in qp]
+               + [r"ee.vmulas.{0}.qacc.ld.{1} {3}, %[a], {2}, {3}, {4}\nee.vld.128.ip {4}, %[w], 16".format(st, sfx, stp, *qp[i & 1])
+                  for i in range(n_t - 2)] + ["ee.vmulas.%s.qacc %s, %s" % (st, *qp[i & 1]) for i in (n_t, n_t + 1)], s_op)
+  (qa, *ws), cfg, d = qs(4, 5, 6), ci(7), us[4].dtype
+  gm, g, n_reps, st, ds = cfg >> 24, cfg >> 16 & 255, cfg & 65535, _s(d), d.itemsize
+  w_ld = ["ee.vld.128.ip %s, %%[w], 16" % w for w in ws]
+  def macs(k, ll=0):
+    return ["ee.vsmulas.%s.qacc%s%s, %s, %d" % (st, ".ld.incp %s, %%[w], " % w if ll or i + 2 < k else " ", w, qa, i)
+            for i in range(k) for w in (ws[i & 1],)]
+  if (gm2:=gm == 2):
+    nf, rem = divmod(g * n_reps, lanes:=LANES // ds)
+    def ub(k, adv): return [_unld("addi %%[e], %%[a], %d" % (k * ds - 1), "%[a]", qa, ws[0], adv), *w_ld[:k], *macs(k)]
+    lp, cnt = _rep_asm(ub(lanes, 16 if nf > 1 or rem else 0), nf)
+    lines = lp + ub(rem, 0) if rem else lp
+  else:
+    ld_a, m1 = ("ee.vld.128.ip %s, %%[a], 16", "ee.vld.l.64.ip %s, %%[a], 8")[gm] % qa, macs(g, 1)
+    lp, cnt = _rep_asm([*m1, ld_a] if gm else [*m1[:-1], "ee.vsmulas.{0}.qacc.ld.incp {1}, %[a], {2}, {1}, {3}"
+                       .format(st, qa, ws[1], g - 1), w_ld[1]], n_reps - 1)
+    lines = [ld_a, *w_ld, *lp, *macs(g)]
+  return ifc(7, _wa(a, lines, cnt, ', [e]"=&r"(_e)' * gm2))
+def _missing(cur, srcs):
+  cur.update(extra:=[*dict.fromkeys(u for s in srcs if s not in cur for u in s.toposort(
+    lambda v: v not in cur and v.op not in {AFTER, END, RANGE, STORE, CALL, NATIVE}))])
+  return extra
+def _emit_pie(ctx, x):
+  if not isinstance(code:=_nat(x), PIEOps): return
+  if code is VSCRATCH: return vdef(x), []
+  if code in (IF_ELSE, IF_E) and len(ctx) > 1: ctx.pop()
+  sargs = [(i, s) for i, s in enumerate(_rs(x)) if s.dtype != VOID and s.op not in {NOOP, END} and s not in Q and vdef(s) is None]
+  extra = _missing(ctx[-1], ss:=[s for _, s in sargs])
+  if code in (IF_B, IF_ELSE): ctx.append(ctx[-1].copy())
+  stmt = UOp.native((_asm_op(code, x, {i: "{%d}" % k for k, (i, _) in enumerate(sargs)}),), dtype=VOID, fmt=True).call(*ss)
+  return r if (r:=vdef(x)) in Q else stmt, extra + [stmt]
+def _sync_scope(ctx, x):
+  if x.op is END: del ctx[max(1, len(ctx) - sum(r.op is RANGE for r in _rs(x))):]
+  ex = _missing(ctx[-1], x.src) if len(ctx) > 1 and x.op not in {END, RANGE} else []
+  ctx[-1].add(x)
+  if x.op is RANGE: ctx.append(ctx[-1].copy())
+  if ex: return x, ex + [x]
+pm_post_regalloc = _pm((_CALL, _emit_pie), (UPat(tuple(Ops), name="x"), _sync_scope))
 
-_STORE = UPat(Ops.END, src=(UPat(Ops.STORE, src=(UPat(Ops.INDEX, (dtypes.int8, dtypes.uint8, dtypes.int16), name="o"), UPat.var("x"))),),
-              allow_any_len=True, name="end")
-_SAT = UPat(Ops.SHR, (dtypes.int32, dtypes.int64)).maximum(UPat.cvar())
+# ***** 6. Thin Scheduler + D-cache locality + Renderer *****
 
-STORE_MAX = 2048  # bytes on the stack
-def _to_store(u:UOp) -> tuple[UOp, UOp, list[UOp]]|None:
-  """(w, a, axes) if only w has whole vectors in memory, like the weights of a convolution: a is stored first in that order, for all sums of it"""
-  if (mul:=_strip(u.src[0])).op is not Ops.MUL or not all(map(_is_const_rng, u.src[1:])): return None
-  for w, a in itertools.permutations(map(_strip, mul.src)):
-    if w.op is not Ops.INDEX or w.src[1].get_valid() is not _TRUE or a.dtype != w.dtype or a.dtype not in _I_OP: continue
-    ks = sorted(u.src[1:], key=lambda k: -abs(index_step(w.src[1], k) or 0))
-    if (size:=_size(ks)*w.dtype.itemsize) % SIMD_BYTES == 0 and size <= STORE_MAX and {*a.ranges} - {*ks} < {*u.ranges} and \
-       [index_step(w.src[1], k) for k in ks] == [_size(ks[i+1:]) for i in range(len(ks))] and \
-       ((la:=_load_at(a, {})) is None or la[2].op is Ops.CONST or index_step(la[2].src[1], ks[-1]) != 1 or
-        _rlen(ks[-1])*w.dtype.itemsize % SIMD_BYTES != 0): return w, a, ks
-  return None
-
-DOT_VECTORS, DOT_CALLS = 8, 16  # so many vectors are one call, and so many calls have no loop
-def _dot(ctx:LayoutCtx, u:UOp) -> UOp|None:
-  """an exact sum of products of two factors that are consecutive in memory along the same axis: a helper adds the products of two rows"""
-  if (mul:=_strip(u.src[0])).op is not Ops.MUL or any(r.axis_type is AxisType.UPCAST for r in (*u.ranges, *u.src[1:])): return None
-  loads = [x for f in mul.src if (x:=_load_at(_strip(f), {})) is not None]
-  if len(loads) != 2 or len(dts:=dedup(p.dtype for _, _, p in loads)) != 1: return None
-  vlen = SIMD_BYTES // dts[0].itemsize
-  for k in filter(_is_const_rng, u.src[1:]):
-    if _rlen(k) % vlen or any(p.op is Ops.CONST or k in gate.ranges or index_step(p.src[1], k) != 1 for gate, _, p in loads): continue
-    n = _factor(_rlen(k) // vlen, DOT_VECTORS)
-    rest, rows = k.replace(src=(k.src[0].const_like(_rlen(k) // (n*vlen)),)), list[UOp]()
-    for gate, pad, p in loads:
-      if (p:=_at(p.src[0], p.src[1].substitute({k: rest*(n*vlen)}))).src[1].divides(vlen) is None: return None
-      if gate is not _TRUE:
-        p = _ncall("({0} ? {1} : {2})", gate.load() if gate.op is Ops.INDEX else gate, p, _splat(ctx, p.dtype, pad, n*vlen),
-                   dtype=p.dtype, inline=True)
-      rows.append(p)
-    h = _qdot(n, vlen == 8)
-    row = _ncall(f"__esp32s3_{h.name}({{0}}, {{1}})", *rows, helpers=[h], dtype=dtypes.int32)
-    axes, calls = [r for x in u.src[1:] if (r:=rest if x is k else x).vmax > 0], 1
-    # short loops are unrolled: then the padding is checked outside of the loop over the outputs
-    while axes and _is_const_rng(r:=axes[-1]) and (calls:=calls*_rlen(r)) <= DOT_CALLS:
-      axes, row = axes[:-1], functools.reduce(UOp.add, [row.substitute({r: r.const_like(i)}) for i in range(_rlen(r))])
-    return u.replace(src=(row, *axes)) if axes else row
-  if (found:=_to_store(u)) is None: return None
-  w, a, ks = found
-  row = _once(ctx, ("row", a, *ks), tuple(map(_rlen, ks)), a.dtype, lambda *at: a.substitute(dict(zip(ks, at))))
-  k, first = UOp.range(_size(ks), next(ctx.axis)), w.src[1].substitute({r: r.const_like(0) for r in ks})
-  return u.replace(src=(_at(row, k).cast(u.dtype) * _at(w.src[0], first + k).cast(u.dtype), k))
-
-# from the outside to the inside: a value in one of these can be another one
-_SUM = UPat(Ops.REDUCE, dtypes.int32, arg=(Ops.ADD, 0), name="u")
-pm_lanes = PatternMatcher([
-  (_STORE, _lane_store),
-  (_SUM, lambda ctx,u: _lane_value(ctx, u, Lanes.total)),
-  ((UPat.cvar("hi") < _SAT).where(UPat.cvar("hi"), _SAT).named("u"), lambda ctx,u,hi: _lane_value(ctx, u, Lanes.clamped)),
-  (_SUM, _dot)])
-
-def _layout_ctx(sink:UOp) -> LayoutCtx:
-  uops = sink.toposort()
-  return LayoutCtx({}, itertools.count(max((u.axis_id[0] for u in uops if u.op is Ops.RANGE), default=-1) + 1),
-                   itertools.count(max((u.arg.slot for u in uops if u.op in {Ops.ALLOC, Ops.BUFFER}), default=-1) + 1))
-
-def _estimates(sink:UOp) -> Estimates:
-  uops = sink.toposort()
-  mem, alu = [u for u in uops if u.op is Ops.INDEX], [u for u in uops if u.op in GroupOp.ALU|{Ops.REDUCE}]
-  indexing = UOp.sink(*[u.src[1] for u in mem]).toposort()
-  return Estimates(sum(_size((u.src[0] if u.op is Ops.REDUCE else u).ranges) for u in alu if u not in indexing),
-                   sum(_size(u.ranges) * u.dtype.itemsize for u in mem), sum(b.max_numel() * b.dtype.itemsize for b in dedup(u.src[0] for u in mem)))
-
-def _lower_pie(sink:UOp) -> UOp|None:
-  if sink.arg.estimates is not None: return None
-  ret = graph_rewrite(sink, pm_lanes, ctx=_layout_ctx(sink), bottom_up=True, name="lanes")
-  # what is in the calls can not be counted afterwards
-  return graph_rewrite(ret.replace(arg=replace(sink.arg, estimates=_estimates(sink))) if ret is not sink else sink, pm_forget_fits, name="no lanes")
-
-# ***** Scheduler policy (owned by ESP32S3Renderer, zero leakage into core heuristic.py) *****
-
-def _apply_multicore(k):
-  """the cores share the outermost loop, but not one with 3 steps: one core would do 2 of them. It takes 20 us to start the second core"""
-  axis = next((i for i in k.upcastable_dims() if k.full_shape[i] not in (1, 3) and all(k.rngs[i] in s.src[1:] for s in k.ast.src)), None)
-  if (nc:=k.ren.global_max[0]) == 1 or axis is None or prod(s for s in k.full_shape if isinstance(s, int)) < MULTICORE_MIN_WORK: return k
-  k.apply_opt(Opt(OptOps.SPLIT, axis, (nc, AxisType.GLOBAL, True)))
-  return k
-
-def _nbytes(x:UOp) -> int: return x.src[0].max_numel() * x.src[0].dtype.itemsize
+def _opt(k, op, a, b): k.apply_opt(Opt(OptOps[op], a, b))
 def _tile_dcache(k):
-  """What every step of the outermost loop reads again, like the weights for every pixel or the values of an attention, has to stay in the data
-  cache. If it is too large, as many steps of its first loop as fit are done for all steps of the loops before it, then the next ones. These read a
-  large input again each time, so they go over a block of it that stays in the cache too, together with all the weights if these are few"""
   if len(axes:=k.upcastable_dims()) < 2: return k
-  outer, own = [k.rngs[i] for i in axes], dict[int, int]()
-  for x in k.bufs:
-    if outer[0] not in x.src[1].ranges and (first:=next((i for i, r in enumerate(outer) if r in x.src[1].ranges), None)) is not None:
-      own[first] = own.get(first, 0) + _nbytes(x)
-  if not own or own[at:=max(own, key=lambda i: own[i])] <= DCACHE_BYTES: return k
-  sizes, tk, few = [_rlen(r) for r in outer], k.copy(), own[at] <= DCACHE_BYTES * 5 // 4
-  steps = [[d for d in range(1, n + 1) if n % d == 0] for n in sizes]
-  def used(block:Sequence[int], out:bool=False) -> float:
-    return sum(_nbytes(x) * prod(n / _rlen(r) for n, r in zip(block, outer) if r in x.src[1].ranges) for x in k.bufs
-               if outer[0] in x.src[1].ranges and (out or outer[at] not in x.src[1].ranges))
-  fit = [b for b in itertools.product(*steps[:at]) if used(b, few) <= (own[at] if few else 2 * DCACHE_BYTES) and used(sizes) > 4 * DCACHE_BYTES]
-  block = max(fit, key=lambda b: (prod(b), b[-1]), default=())
-  tile = max(d for d in steps[at] if d == 1 or own[at] * d <= DCACHE_BYTES * sizes[at])
+  outer, bufs, own = [k.rngs[i] for i in axes], [(_nbytes(_s0(x).base), _s1(x).ranges) for x in k.bufs], dict[int, int]()
+  for nb, rs in bufs:
+    if outer[0] not in rs and _ok(fi:=_first(i for i, r in enumerate(outer) if r in rs)): own[fi] = own.get(fi, 0) + nb
+  if not own or (oa_b:=own[at:=max(own, key=own.__getitem__)]) <= DCACHE_BYTES: return k
+  sizes, tk, few, oa = [*map(_rlen, outer)], k.copy(), oa_b <= 40960, outer[at]
+  steps = [[d for d in range(1, n + 1) if not n % d] for n in sizes]
+  def used(blk, out=False):
+    return sum(nb * prod(n / s for n, r, s in zip(blk, outer, sizes) if r in rs) for nb, rs in bufs if outer[0] in rs and (out or oa not in rs))
+  block = max([b for b in product(*steps[:at]) if used(b, few) <= (oa_b if few else 65536)]
+              if used(sizes) > 131072 else (), key=lambda b: (prod(b), b[-1]), default=())
   try:
-    for r, n in [*zip(outer, block), *(zip(outer[at+1:], sizes[at+1:]) if block else ()), (outer[at], tile)]:
-      if n > 1: tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(r), (n, AxisType.LOOP)))
+    for r, n in [*zip(outer, block), *(zip(outer[at+1:], sizes[at+1:]) if block else ()),
+                 (oa, max(d for d in steps[at] if d == 1 or oa_b * d <= DCACHE_BYTES * sizes[at]))]:
+      if n > 1: _opt(tk, "SPLIT", tk.rngs.index(r), (n, AxisType.LOOP))
     if not block:
-      for aa, bb in reversed(list(itertools.pairwise(axes[:at+1]))): tk.apply_opt(Opt(OptOps.SWAP, aa, bb))
+      for p in pairwise(axes[at::-1]): _opt(tk, "SWAP", *p)
   except KernelOptError: return k
   return tk
-
-def _out_step(k, r:UOp) -> int: return abs(index_step(k.ast.src[0].src[0].src[0].src[1].get_idx(), r) or 0)
-
+def _turns(uops):
+  if any(u.op is PARAM and u.addrspace is AddrSpace.ALU for u in uops): return []
+  nest, ret, uses = list[UOp](), list[UOp](), dict[UOp, set[UOp]]()
+  sums = {r for u in uops if u.op is AFTER and IS_F(u.dtype) and any(x.op is STORE for x in u.src) for r in u.src}
+  for u in uops:
+    if _is_idx(u) and (b:=_s0(u).buf_uop).op is PARAM:
+      uses.setdefault(b, set()).update(
+        r for x in UOp.sink(_s1(u)).toposort(lambda x: x.op not in {RANGE, Ops.LOAD}) for r in x.src if r.op is RANGE)
+  for u in uops:
+    if (op:=u.op) in {END, Ops.BACKEDGE}: nest.pop()
+    if op is not RANGE: continue
+    if (_rlen(u) <= 4096 and u not in sums and all(_s0(r).vmin == _s0(r).vmax for r in (u, *nest))
+        and any(u in ls and ls.isdisjoint(nest[-1:]) for ls in uses.values())
+        and sum(_nbytes(b) // _prod(r for r in nest if r in ls) for b, ls in uses.items() if ls & {u, *nest}) > DCACHE_BYTES):
+      ret = [r for r in ret if r not in nest[:1]] + [u]
+    nest.append(u)
+  return ret
+def _vdt_for(dt, x):
+  if dt in _V_OP:
+    if (dt.itemsize == 1 and (ts:=_ts(x)) and not any(u.op is REDUCE for u in ts)
+        and {u.dtype for u in ts if u.op is INDEX} & {I16, I8, U8} == {I16}): return I16
+    return dt
+  if dt not in (F32, I32): return
+  return _first(f.dtype for u in _ts(x) if _is_red(u) for b in (_strip(_s0(u)),)
+               for s in (b.src if b.op is MUL else (b,)) if _is_idx(f:=_strip(s)) and f.dtype in _I_OP)
+def _emit_accx_dot(ctx, end, o, x_raw, lane):
+  if len(reds:=[*filter(_is_red, _ts(x_raw))]) != 1 or (r:=reds[0]).dtype != I32 or (mul:=_strip(_s0(r))).op is not MUL: return
+  fs, ks = [*map(_strip, mul.src)], _rs(r)
+  if not _crngs(ks) or (dt:=fs[0].dtype) not in _I_OP or any(not _is_idx(f, dt) for f in fs): return
+  m, c_all = MinCtx(end if lane is None else lane, dt, ctx), _and_all(dict.fromkeys(v for f in fs if (v:=_val(f)) is not _TRUE))
+  if ((k_in:=_first(k for k in ks if not _rlen(k) % (ln:=m.lanes) and all(_step(_idx(f), k) == 1 for f in fs))) is None
+      or c_all is not None and k_in in c_all.ranges): return
+  n_v = _rlen(k_in) // ln
+  sub_l, sub_k, acc_buf = m.rngs(() if lane is None else (lane,)), m.rngs(_drop(ks, k_in)), m.alloc(1, I32)
+  end_in = _rs(end) if end.op is END else ()
+  sub_o, end_rngs, o_rngs = sub_l | sub_k, [sub_l.get(rr, rr) for rr in end_in], sub_k.values()
+  az = _void(_NOOP, QZERO, 1, *end_rngs)
+  def _body(base, gd=()):
+    fi = [(f, _sub_v(_idx(f), sub_o | _zeros(k_in))) for f in fs]
+    if n_v >= 2 and all(_div(i, ln) for _, i in fi): return _void(base, AMAC, *(_at(f, i) for f, i in fi), *m.scr(2, base), n_v)
+    kv = m.rng(n_v)
+    return _void(base, AMAC, *(m.ins(p, VLD) if _div(i, ln) else m.vldu(p, *gd)
+                               for f, i in fi for p in (_at(_s0(f).after(*gd), i + kv * ln),))).end(kv)
+  return o.substitute(sub_l).store(x_raw.substitute(sub_l | {r: _at(acc_buf.after(_void(
+    (_body(az) if c_all is None else _wrap_if(az, c_all.substitute(sub_o), lambda ib: _body(ib, (ib,)), None, *o_rngs)).end(*o_rngs),
+    AREAD, _at(acc_buf))))})).end(*end_rngs)
+def _lower_vec_store(ctx, o, x, lane, vdt, rem):
+  od, idx, ov, lanes = o.dtype, _sym(_idx(o)), _val(o), LANES // vdt.itemsize
+  n_val = (_c(lanes) if ov is _TRUE else _sym((_s1(ov) - _z0(_s0(ov), lane)).minimum(lanes))
+           if ov.op is CMPLT and _step(_s0(ov), lane) == 1 and lane not in _s1(ov).ranges else None)
+  if od not in _V_OP or _step(idx, lane) != 1 or n_val is None: return
+  idx0 = _sym(_z0(idx, lane))
+  def _emit_split(val, guards=(), gd=(), depth=0):
+    m = MinCtx(lane, vdt, ctx, ov, guards, gd, n_val)
+    if _ok(vx:=_sel_vec(m, _unwrap_clamp(m, vc:=_sym(graph_rewrite(val, pm_canon, name="esp32s3_canon"))))):
+      tail = (n_val, *m.scr(2, vx)) if od.itemsize == 1 and vdt == I16 else [n_val] * (ov is not _TRUE or not _div(idx0, lanes))
+      return _void(_at(o, idx0), VST, vx, *tail, *gd)
+    if depth >= 3: return
+    reds = _reds(ts:=_ts(vc))
+    if (w:=_first(u for u in reversed(ts) if u.op is WHERE and lane not in (rs:=_s0(u).ranges) and not (rs.keys() & reds)
+                 and ((c2:=_cval(u.src[2])) not in (0, od.min) or c2 == 0 and lane in _s1(u).ranges and reds))) is None: return
+    ws = [u for u in ts if u.op is WHERE and _s0(u) is (w0:=_s0(w))]
+    def br(i, g): return lambda dep: _emit_split(vc.substitute({u: u.src[i] for u in ws}), (*guards, g), (dep,), depth + 1)
+    return _wrap_if(_NOOP, w0, br(1, w0), br(2, w0.logical_not()), *(gd or rem))
+  if _ok(st:=_emit_split(x)): return st.end(*rem)
+def _reds(ts): return {r for u in ts if u.op is REDUCE for r in _rs(u)}
+def _lower_qacc_scalar(ctx, o, xc, lane, vdt, rem):
+  m, ts = MinCtx(lane, vdt, ctx, _val(o)), _ts(xc)
+  ln, reds, repl = m.lanes, _reds(ts), dict[UOp, UOp]()
+  ll = m.rng(ln)
+  for raw in (False, True):
+    for u in ts if raw else reversed(ts):
+      if lane not in u.ranges or u.ranges.keys() & reds or any(u in _ts(r) for r in repl): continue
+      if not raw and u.dtype in _W_OP and m.fits(u) and any(map(_is_red, _ts(u))) and _ok(vx:=_emit_qacc_op(m, _unwrap_clamp(m, u))):
+        repl[u] = (t:=m.alloc(ln)).after(_void(_at(t), VST, vx)).index(ll).cast(u.dtype)
+      elif raw and _is_red(u) and u.dtype == I32 and _ok(dn:=_emit_qacc_op(m, u, t:=m.alloc(ln, I32))):
+        repl[u] = t.after(dn).index(ll)
+  if repl: return o.substitute(sl:={lane: ll}).store(xc.substitute(repl | sl)).end(ll, *rem)
+def _lower_store(ctx, end, o, x):
+  vdt, er = _vdt_for(o.dtype, x), _rs(end)
+  ups = [r for r in er if vdt and _crng(r) and r.arg[0] == AxisType.UPCAST and _rlen(r) == LANES // vdt.itemsize]
+  if len(ups) != 1: return _emit_accx_dot(ctx, end, o, x, None)
+  lane, rem = ups[0], _drop(er, ups[0])
+  if _ok(st:=_lower_vec_store(ctx, o, x, lane, vdt, rem)): return st
+  if vdt in _I_OP and _ok(st:=_lower_qacc_scalar(ctx, o, _sym(graph_rewrite(x, pm_canon, name="esp32s3_canon")), lane, vdt, rem)): return st
+  return _emit_accx_dot(ctx, end, o, x, lane)
+pm_store = _pm((UPat(END, None, (UPat(INDEX, _S_OP, name="o").store(UPat.var("x")),), allow_any_len=True, name="end"), _lower_store),
+               (UPat(INDEX, _S_OP, name="o").store(UPat.var("x"), name="st"),
+                lambda ctx, st, o, x: _emit_accx_dot(ctx, st, o, x, None) if not o.ranges else None))
+def _lower_min(sink):
+  if sink.arg.estimates: return
+  uops = _ts(sink)
+  ret = graph_rewrite(graph_rewrite(sink, pm_store, (count(max((u.arg[1] for u in uops if u.op is RANGE), default=-1) + 1),
+                      count(_next_slot(uops))), bottom_up=True, name="esp32s3_pie"),
+                      _pm((_CALL, lambda x: None if _fits(x) is None else _s1(x))), name="esp32s3_fits")
+  if ret is not sink: return ret.replace(arg=replace(sink.arg, estimates=Estimates()))
+_X = UOp.variable("x", F32.min, F32.max, F32)
+_ROUNDED = {"floor": _sym(_X.floor()), "round": _sym(_X.round())}
+_CLAMP_PAT = ((_H:=UPat.cvar("hi")) < (_L:=((v:=UPat.var("v", F32)) < (lo:=UPat.cvar("lo"))).where(lo, v))).where(_H, _L)
+def _clamped_int(v, lo, hi, out):
+  (v, c), dt, lv, hv = v.pop_const(), out.dtype, lo.val, hi.val
+  if not all(float(x).is_integer() for x in (lv, hv, c)) or not dt.min <= lv <= hv <= dt.max: return
+  for x, (k, r) in product([_s0(u) for u in _ts(v) if u.op is TRUNC], _ROUNDED.items()):
+    if r.substitute({_X: x}) is not v: continue
+    b = {(-128, 127): 7, (-32768, 32767): 15}.get((lo_i:=int(lv - c), hi_i:=int(hv - c)))
+    ret = UOp.native(('({{ int _r; __asm__("%s.s %%0, %%1, 0" : "=r"(_r) : "f"({0})); %s _r; }})' % (
+      k, '__asm__("clamps %%0, %%0, %d" : "+r"(_r));' % b if b else 'if (_r < {0}) _r = {0}; if (_r > {1}) _r = {1};'.format(lo_i, hi_i)),),
+      dtype=I32, fmt=True).call(x)
+    return (ret + int(c) if c else ret).cast(dt)
+class ESP32S3Renderer(ClangRenderer):
+  has_shared = packed_args = supports_float4 = False
+  code_for_workitem = {"g": "__gidx{}".format}
+  code_for_op = {k: v for k, v in ClangRenderer.code_for_op.items() if k is not Ops.SQRT} | {
+    TRUNC: lambda x, dtype: "({ float _x = %s; __builtin_fabsf(_x) < 8388608.0f ? __builtin_copysignf((float)(int)_x, _x) : _x; })" % x}
+  string_rewrite = _pm(
+    (UPat(RANGE, name="x"), lambda ctx, x: None if x not in ctx.turns else
+     "for (int {0}_by = (__turn[{1}] ^= 1) ? 1 : -1, {0} = {0}_by > 0 ? 0 : {2}; (unsigned){0} < {3}; {0} += {0}_by) {{".format(
+       ctx[x], ctx.core, (n:=_rlen(x)) - 1, n)),
+    (UPat(CALL, None, (UPat(NATIVE, name="f"),), allow_any_len=True, name="x"),
+     lambda ctx, x, f: f.arg.code[0].format(*map(ctx.__getitem__, _rs(x))) if isinstance(f.arg.code, tuple) else None),
+  ) + TCCRenderer.string_rewrite
+  pre_expand_matcher = _pm((UPat(Ops.SINK, name="sink"), _lower_min))
+  extra_matcher = pm_narrow_uint + _pm((_CLAMP_PAT.cast(_V_OP, name="out"), _clamped_int))
+  def render_buffer(self, x):
+    return ("%s *%s = __builtin_alloca_with_align(%d, 128);" % (self._render_dtype(x.dtype), self[x], sz)
+            if (sz:=_nbytes(x)) >= 1024 else super().render_buffer(x)[:-1] + " __attribute__((aligned(16)));")
+  def _render(self, uops):
+    self.turns, self.core = _turns(uops), "__gidx0" if any(u.op is Ops.SPECIAL for u in uops) else "0"
+    return super()._render(uops)
+  def render_kernel(self, function_name, kernel, bufs, uops, prefix=None):
+    self.extra_args = ["int __gidx0"] * (self.core != "0")
+    return super().render_kernel(function_name, kernel, bufs,
+      [u for u in uops if u.op is not NATIVE or not isinstance(u.arg.code, tuple)],
+      [*(prefix or ()), *["static int __turn[2];"] * bool(self.turns), *(fn for tok, fn in _HELPERS if any(tok in ln for ln in kernel))] or None)
+  def __init__(self, target=Target("NULL", "ESP32S3", "xtensa-lx7-pie,1c")):  # pylint: disable=super-init-not-called
+    from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler
+    if (nc:={"": 2, "xtensa-lx7-pie": 2, "xtensa-lx7-pie,1c": 1}.get(target.arch)) is None:
+      raise RuntimeError(f"ESP32S3Renderer only supports xtensa-lx7-pie, or xtensa-lx7-pie,1c for one core, got {target.arch}")
+    self.target, self.global_max, self.turns, self.core, self.suffix = target, (nc, 0, 0), [], "0", f"{nc}c"
+    self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler()
+    if target.device == "NULL": self.kernel_typedef = "static __attribute__((noinline)) void"
+  def supported_dtypes(self):
+    return Renderer.supported_dtypes(self) - {*dtypes.fp8s, dtypes.bfloat16, dtypes.half, dtypes.double, dtypes.long, dtypes.ulong}
+  def _render_entry(self, function_name, bufs):
+    return ("" if self.target.device == "NULL" else '__attribute__((section(".text.entry"), used)) '
+            'void __tiny_entry(const unsigned int *a, int gidx0) { %s(%s); }' % (function_name, ", ".join(
+              ["*(const %s*)&a[%d]" % (self.render_dtype(u.dtype), i) if u.addrspace is AddrSpace.ALU else "(void*)a[%d]" % i
+               for i, (_, (u, _)) in enumerate(bufs)] + ["gidx0"] * len(self.extra_args))))
+  def optimize(self, k):
+    k, st = k.copy(), _first(u for u in _ts(k.ast) if u.op is STORE)
+    if st is None or (sdt:=(so:=_s0(st)).dtype) not in _S_OP: return hand_coded_optimizations(k)
+    vdt, uops, has_up, ups = _vdt_for(sdt, sv:=_s1(st)), _ts(sv), False, k.upcastable_dims
+    rs = {u.dtype for u in uops if u.op is REDUCE}
+    def _fin_scalar():
+      if len(k.ast.src) == 1 and not rs and (st0:=_s0(k.ast)).op is END and _s0(st0).op is STORE:
+        oi0 = _idx(_s0(_s0(st0)))
+        for i, x in enumerate(loops:=ups()):
+          if (y:=max(loops[i:], key=lambda j: abs(_step(oi0, k.rngs[j]) or 0))) != x: _opt(k, "SWAP", x, y)
+        if (nc:=self.global_max[0]) > 1 and prod(s for s in k.full_shape if isinstance(s, int)) >= 8192 and (
+            cands:=[(rl, i) for i in ups() if (rl:=_rlen(k.rngs[i])) >= nc]):
+          _opt(k, "SPLIT", max(cands)[1], (nc, AxisType.GLOBAL, True))
+        return k
+      return hand_coded_optimizations(k)
+    if not vdt or sdt in _V_OP and any(IS_F(u.dtype) for u in uops) and (any(map(IS_F, rs)) or not rs & {I32, I64}):
+      return _fin_scalar()
+    lanes, oi = LANES // vdt.itemsize, _idx(so)
+    def ixs(xs): return [_idx(u) for u in xs if _is_idx(u, vdt)]
+    reds = [(u, ixs(map(_strip, b.src))) for u in uops if _is_red(u) and (b:=_strip(_s0(u))).op is MUL]
+    has_accx = any(u.dtype == I32 and len(ix) == 2 and any(_crng(r) and not _rlen(r) % lanes and all(_step(i, r) == 1 for i in ix)
+                   for r in _rs(u)) for u, ix in reds)
+    wi, ei = [i for _, ix in reds for i in ix], [] if reds else ixs(uops)
+    for mode, (i, r) in product(range(3), [(i, r) for i in ups() if _crng(r:=k.rngs[i])]):
+      rl, w1 = _rlen(r), any(_step(w, r) == 1 for w in wi)
+      sw = _step(oi, r) == 1 and (not has_accx or w1)
+      if (not rl % lanes and (w1 if mode else sw) if mode < 2
+          else rl > lanes >> 2 and sw and (reds or all(r not in e.ranges or _step(e, r) == 1 for e in ei))):
+        if rl % lanes: _opt(k, "PADTO", i, lanes)
+        _opt(k, "SPLIT", i, (lanes, AxisType.UPCAST))
+        has_up = True
+        break
+    if not (has_accx or has_up): return _fin_scalar()
+    if has_up and len(k.ast.src) == 1:
+      oi = _idx(_s0(_s0(_s0(k.ast))))
+      for i, x in enumerate(loops:=ups()):
+        if (y:=max(loops[i:], key=lambda j: abs(_step(oi, k.rngs[j]) or 0))) != x: _opt(k, "SWAP", x, y)
+      k = _tile_dcache(k)
+    if (nc:=self.global_max[0]) > 1 and prod(s for s in k.full_shape if isinstance(s, int)) >= 8192 and (
+        cands:=[(rl, i) for i in ups() if (rl:=_rlen(k.rngs[i])) >= nc]):
+      _opt(k, "SPLIT", max(cands)[1], (nc, AxisType.GLOBAL, True))
+    return k
+  def prepare_model(self, linear, inputs):
+    from tinygrad.renderer.esp32s3_model import prepare_model
+    return prepare_model(self, linear, inputs)
+  def is_two_address(self, x): return False
+  def spill(self, s, x): return _void(_at(self._lin_ctx.spill_buf, _c(s)), VST, x)
+  def fill(self, s, x, reg): return _at(self._lin_ctx.spill_buf, _c(s)).ins(VLD, dtype=x.dtype, regs=(reg,))
+  def render(self, uops):
+    if any(map(_is_pie, uops)):
+      self._lin_ctx = lc = MinLinearContext(self, uops)
+      uops = line_rewrite(uops, pm_pre_regalloc, lc)
+      uops = line_rewrite(lc.insert_linearized(line_rewrite(uops, pm_regalloc,
+        LinearScanRegallocContext(lc, [u for u in uops if u.op is not BUFFER], self))), pm_post_regalloc, [set()])  # type: ignore[arg-type]
+    return super().render(uops)
+_is_const_rng, index_step = _crng, _step
+def fits_lanes(acc:UOp, cuts:tuple[int, ...]=()) -> UOp: return UOp.native(("fits", cuts), dtype=acc.dtype).call(acc)
+pm_narrow_gate = _pm((UPat.var("g").where(UPat.var("x", _I_OP).cast(I32), UPat.cvar("pad", I32)), lambda g, x, pad:
+  g.where(x, x.const_like(pad.val)).cast(I32) if x.dtype.min <= pad.val <= x.dtype.max else None))
+def lane_count(x:UOp) -> int: return 8 if any(u.op is INDEX and u.dtype == I16 for u in _ts(x)) else LANES
 def lane_axes(k) -> list[UOp|None]:
-  """The axes that can have the vectors, the best one first: that of the output if the kernel is one store, or those of a sum in it. An exact sum of
-  products has none"""
-  n, uops, axes = lane_count(k.ast), k.ast.toposort(), list[UOp|None]()
-  if len(k.ast.src) == 1 and _STORE.match(k.ast.src[0], {}):
-    axes += [r for r in _const_rngs(AxisType.WEAK, k.ast.src[0].src[1:]) if _out_step(k, r) == 1 and _rlen(r) > n // 4]
-  # the innermost ones first
-  axes += [r for u in uops if u.op is Ops.REDUCE and u.dtype in (dtypes.int32, dtypes.int64)
-           for r in reversed(_const_rngs(AxisType.WEAK, u.ranges)) if _rlen(r) % n == 0]
+  n, uops, axes = lane_count(k.ast), _ts(k.ast), list[UOp|None]()
+  if len(k.ast.src) == 1 and _s0(k.ast).op is END and _s0(_s0(k.ast)).op is STORE:
+    oi = _idx(_s0(_s0(_s0(k.ast))))
+    axes += [r for r in _rs(_s0(k.ast)) if _crng(r) and _step(oi, r) == 1 and _rlen(r) > n // 4]
+  axes += [r for u in uops if u.op is REDUCE and u.dtype in (I32, I64) for r in reversed(_rs(u)) if _crng(r) and _rlen(r) % n == 0]
   return dedup([*axes, None])
-
 def split_lane(k, lane:UOp|None):
-  """k with the steps for a vector as an axis of their own, None if there is no vector code for it"""
   tk, m = k.copy(), lane_count(k.ast)
   if lane is not None:
     i = k.rngs.index(lane)
     if _rlen(lane) % m != 0: tk.apply_opt(Opt(OptOps.PADTO, i, m))
     tk.apply_opt(Opt(OptOps.SPLIT, i, (m, AxisType.UPCAST)))
-  tk.ast = graph_rewrite(tk.ast, sym, name="lanes")
-  return tk if any(pm_lanes.rewrite(x, ctx=_layout_ctx(tk.ast)) is not None for x in tk.ast.toposort()) else None
-
-def _outermost(k, key:Callable[[UOp], int]):
-  """the loops with the largest key are outermost"""
-  for i, x in enumerate(loops:=k.upcastable_dims()):
-    if (y:=max(loops[i:], key=lambda j: key(k.rngs[j]))) != x: k.apply_opt(Opt(OptOps.SWAP, x, y))
-  return k
-
-def _order_loops(k, lane:UOp|None):
-  """the output is written consecutively, but what _dot stores first is stored outside of the loops that do not change it"""
-  if lane is not None: return _outermost(k, functools.partial(_out_step, k))
-  stored = next((x[1] for u in k.ast.toposort() if u.op is Ops.REDUCE and (x:=_to_store(u)) is not None), None)
-  return k if stored is None else _outermost(k, lambda r: r in stored.ranges)
-
-def _optimize_esp32s3(k):
-  k = k.copy()
-  k.ast = graph_rewrite(k.ast, pm_narrow_gate, name="narrow gates")
-  for lane in lane_axes(k):
-    if (tk:=split_lane(k, lane)) is not None: return _apply_multicore(_tile_dcache(_order_loops(tk, lane)))
-  k.ast = graph_rewrite(k.ast, pm_forget_fits, name="no lanes")
-  return _apply_multicore(hand_coded_optimizations(k if k.reduceops else _outermost(k, functools.partial(_out_step, k))))
-
-# floor(x) and round(x), as they are after the symbolic rules: there are instructions for them
-_X = UOp.variable("x", dtypes.float32.min, dtypes.float32.max, dtypes.float32)
-_ROUNDED = {"floor": graph_rewrite(_X.floor(), sym), "round": graph_rewrite(_X.round(), sym)}
-_AT_LEAST = ((v:=UPat.var("v", dtypes.float32)) < UPat.cvar("lo")).where(UPat.cvar("lo"), v)
-def _clamped_int(v:UOp, lo:UOp, hi:UOp, out:UOp) -> UOp|None:
-  v, c = v.pop_const()
-  if not all(float(x).is_integer() for x in (lo.val, hi.val, c)) or not out.dtype.min <= lo.val <= hi.val <= out.dtype.max: return None
-  for x, (kind, rounded) in itertools.product([u.src[0] for u in v.toposort() if u.op is Ops.TRUNC], _ROUNDED.items()):
-    if rounded.substitute({_X: x}) is not v: continue
-    h = _to_int(kind, int(lo.val-c), int(hi.val-c))
-    ret = _ncall(f"__esp32s3_{h.name}({{0}})", x, helpers=[h], dtype=dtypes.int32)
-    return (ret + int(c) if c else ret).cast(out.dtype)
-  return None
-
-def _turns(uops:list[UOp]) -> list[UOp]:
-  """The loops that start where the last one of them stopped, in this kernel or in the one before: what was used last is still in the data cache.
-  They are outermost or read a buffer again for every step of the loop around them, and use more than the cache keeps. A table is not read in the
-  order of a loop. Not loops with many small steps: to calculate the addresses in both directions takes some 25 cycles for each. Not float sums:
-  the last bits of these depend on the order"""
-  nest, ret, uses = list[UOp](), list[UOp](), dict[UOp, set[UOp]]()
-  sums = {r for u in uops if u.op is Ops.AFTER and dtypes.is_float(u.dtype) and any(x.op is Ops.STORE for x in u.src) for r in u.src}
-  if any(u.op is Ops.PARAM and u.addrspace is AddrSpace.ALU for u in uops): return ret  # one row of a kernel, the next one is another kernel's
-  for u in uops:
-    if u.op is Ops.INDEX and u.src[0].buf_uop.op is Ops.PARAM:
-      rngs = {r for x in UOp.sink(u.src[1]).toposort(lambda x: x.op not in {Ops.RANGE, Ops.LOAD}) for r in x.src if r.op is Ops.RANGE}
-      uses[u.src[0].buf_uop] = uses.get(u.src[0].buf_uop, set()) | rngs
-  for u in uops:
-    if u.op in {Ops.END, Ops.BACKEDGE}: nest.pop()
-    if u.op is not Ops.RANGE: continue
-    if _rlen(u) <= TURN_MAX and u not in sums and all(r.src[0].vmin == r.src[0].vmax for r in (u, *nest)) and \
-       any(u in ls and not ls & {*nest[-1:]} for ls in uses.values()) and \
-       sum(b.max_numel() * b.dtype.itemsize // prod(_rlen(r) for r in nest if r in ls) for b, ls in uses.items() if ls & {u, *nest}) > DCACHE_BYTES:
-      ret = [*[r for r in ret if r not in nest[:1]], u]
-    nest.append(u)
-  return ret
-
-class ESP32S3Renderer(ClangRenderer):
-  has_shared, packed_args, supports_float4 = False, False, False
-  code_for_workitem = {"g": lambda x: f"__gidx{x}"}
-  # no libm. From 2**23 on every float is an integer, or inf or nan
-  code_for_op = {**{k: v for k, v in ClangRenderer.code_for_op.items() if k is not Ops.SQRT}, Ops.TRUNC: lambda x,dtype:
-    f"({{ float _x = {x}; __builtin_fabsf(_x) < 8388608.0f ? __builtin_copysignf((float)(int)_x, _x) : _x; }})"}
-  string_rewrite = PatternMatcher([(UPat(Ops.RANGE, name="x"), lambda ctx,x: None if x not in ctx.turns else
-    f"for (int {ctx[x]}_by = (__turn[{ctx.core}] ^= 1) ? 1 : -1, {ctx[x]} = {ctx[x]}_by > 0 ? 0 : {_rlen(x)-1}; (unsigned){ctx[x]} < {_rlen(x)}; "
-    f"{ctx[x]} += {ctx[x]}_by) {{"),
-    (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="f"),), allow_any_len=True, name="x"), lambda ctx,x,f:
-     f.arg.code[0].format(*[ctx[y] for y in x.src[1:]]) if isinstance(f.arg.code, tuple) else None)]) + TCCRenderer.string_rewrite
-  pre_expand_matcher = PatternMatcher([(UPat(Ops.SINK, name="sink"), _lower_pie)])
-  extra_matcher = pm_narrow_uint + PatternMatcher([
-    ((UPat.cvar("hi") < _AT_LEAST).where(UPat.cvar("hi"), _AT_LEAST).cast((*_I_OP, dtypes.uint8), name="out"), _clamped_int),
-  ])
-
-  def __init__(self, target:Target):
-    from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler
-    if (cores:={"": 2, "xtensa-lx7-pie": 2, "xtensa-lx7-pie,1c": 1}.get(target.arch)) is None:
-      raise RuntimeError(f"ESP32S3Renderer only supports xtensa-lx7-pie, or xtensa-lx7-pie,1c for one core, got {target.arch}")
-    self.target = target
-    self.global_max = (cores, 0, 0)
-    self.suffix = f"{self.global_max[0]}c"
-    self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler()
-    # NULL loads nothing: there a kernel is a function for the C file of a model, and it has no entry
-    if target.device == "NULL": self.kernel_typedef = "static __attribute__((noinline)) void"
-
-  def prepare_model(self, linear, inputs):
-    from tinygrad.renderer.esp32s3_model import prepare_model  # it needs this file
-    return prepare_model(self, linear, inputs)
-  def optimize(self, k): return _optimize_esp32s3(k)
-
-  def supported_dtypes(self):
-    return Renderer.supported_dtypes(self) - {*dtypes.fp8s, dtypes.bfloat16, dtypes.half, dtypes.double, dtypes.long, dtypes.ulong}
-
-  def render_buffer(self, x:UOp):
-    # GCC puts arrays between the stack pointer and the registers that it spills, and a load only reaches the first 1020 bytes
-    if (size:=x.max_numel() * x.dtype.itemsize) >= 1024:
-      return f"{self._render_dtype(x.dtype)} *{self[x]} = __builtin_alloca_with_align({size}, {SIMD_BYTES*8});"
-    return super().render_buffer(x)[:-1] + " __attribute__((aligned(16)));"
-
-  def _render(self, uops:list[UOp]):
-    self.turns, self.core = _turns(uops), "__gidx0" if any(u.op is Ops.SPECIAL for u in uops) else "0"
-    return super()._render(uops)
-
-  def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
-    hdr = [*(prefix or []), *(h.code for h in called_helpers(uops))]
-    # the direction of the last loop of each core, all kernels of a model have the same variable
-    if self.turns: hdr.append("static int __turn[2];")
-    self.extra_args = ["int __gidx0"] if self.core == "__gidx0" else []
-    return super().render_kernel(function_name, kernel, bufs, uops, hdr or None)
-
-  def _render_entry(self, function_name:str, bufs:list[tuple[str, tuple[UOp, bool]]]) -> str:
-    if self.target.device == "NULL": return ""
-    a = [f"*(const {self.render_dtype(u.dtype)}*)&a[{i}]" if u.addrspace is AddrSpace.ALU else f"(void*)a[{i}]" for i, (_, (u, _)) in enumerate(bufs)]
-    return ('__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) { '
-            f'{function_name}({", ".join([*a, *["gidx0"]*len(self.extra_args)])}); }}')
+  tk.ast = _sym(tk.ast)
+  return tk if _lower_min(tk.ast) is not None else None
+def called_helpers(uops) -> list:
+  hs = {Helper(_nat(u).name, _nat(u).name, "") for u in uops if _is_pie(u)}
+  hs |= {Helper("clamp", "clamp", "") for u in uops if u.op is CALL and _s0(u).op is NATIVE and isinstance(_s0(u).arg.code, tuple)}
+  return sorted(hs)

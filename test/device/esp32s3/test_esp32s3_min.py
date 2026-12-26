@@ -1,31 +1,24 @@
-"""Focused offline (codegen + Xtensa ELF) and live-board (bit-exact) test suite for ESP32S3MinRenderer."""
+"""Focused offline (codegen + Xtensa ELF) and live-board (bit-exact) test suite for ESP32S3Renderer."""
 import ast, unittest
 from pathlib import Path
-from typing import Any
 import numpy as np
 from tinygrad import Device, Tensor, dtypes
 from tinygrad.codegen import to_program
 from tinygrad.helpers import Context, Target
-import tinygrad.renderer.esp32s3 as esp32s3_mod
-from tinygrad.renderer.esp32s3_min import ESP32S3MinRenderer
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, _xtensa_gcc
 
-MIN_PY = Path(__file__).resolve().parents[3] / "tinygrad" / "renderer" / "esp32s3_min.py"
+MIN_PY = Path(__file__).resolve().parents[3] / "tinygrad" / "renderer" / "esp32s3.py"
 
 
 def _render_min(t:Tensor, arch:str="xtensa-lx7-pie") -> list[str]:
-  ren = ESP32S3MinRenderer(Target("NULL", "ESP32S3", arch))
+  ren = ESP32S3Renderer(Target("NULL", "ESP32S3", arch))
   srcs = []
   with Context(DEV="NULL:ESP32S3"):
-    orig = esp32s3_mod.ESP32S3Renderer
-    setattr(esp32s3_mod, "ESP32S3Renderer", type("ESP32S3Renderer", (ESP32S3MinRenderer,), {}))
-    try:
-      for si in t.schedule_linear().src:
-        if si.src and si.src[0].op.name == "SINK":
-          p = to_program(si.src[0], ren)
-          srcs.append(next(u.arg for u in p.src if u.op.name == "SOURCE"))
-    finally:
-      setattr(esp32s3_mod, "ESP32S3Renderer", orig)
+    for si in t.schedule_linear().src:
+      if si.src and si.src[0].op.name == "SINK":
+        p = to_program(si.src[0], ren)
+        srcs.append(next(u.arg for u in p.src if u.op.name == "SOURCE"))
   return srcs
 
 
@@ -106,17 +99,6 @@ class TestESP32S3MinOffline(unittest.TestCase):
 
 @unittest.skipUnless(Device.DEFAULT == "ESP32S3", "live ESP32-S3 hardware test")
 class TestESP32S3MinHardware(unittest.TestCase):
-  _orig_renderer: Any = None
-
-  @classmethod
-  def setUpClass(cls):
-    cls._orig_renderer = esp32s3_mod.ESP32S3Renderer
-    setattr(esp32s3_mod, "ESP32S3Renderer", type("ESP32S3Renderer", (ESP32S3MinRenderer,), {}))
-
-  @classmethod
-  def tearDownClass(cls):
-    setattr(esp32s3_mod, "ESP32S3Renderer", cls._orig_renderer)
-
   def test_generalized_accx_bit_exact(self):
     rng = np.random.default_rng(7)
     cases = [
