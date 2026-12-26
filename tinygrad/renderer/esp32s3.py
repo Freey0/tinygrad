@@ -945,7 +945,6 @@ class ESP32S3Renderer(ClangRenderer):
     from tinygrad.renderer.esp32s3_model import prepare_model  # it needs this file
     return prepare_model(self, linear, inputs)
   def optimize(self, k): return _optimize_esp32s3(k)
-  def helper_kinds(self, uops:Iterable[UOp]) -> set[str]: return {h.kind for h in called_helpers(uops)}  # the export compares kernels with it
 
   def supported_dtypes(self):
     return Renderer.supported_dtypes(self) - {*dtypes.fp8s, dtypes.bfloat16, dtypes.half, dtypes.double, dtypes.long, dtypes.ulong}

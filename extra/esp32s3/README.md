@@ -47,7 +47,7 @@ VIZ=-1 PYTHONPATH=. python3 extra/esp32s3/export_esp32s3.py --int8 && python3 -m
 ### Two renderers
 
 `DEV` selects the renderer, as for the other devices. One more is a class in `ESP32S3Device.renderers` and in a module that `NullDevice.renderers`
-searches. Beside what every renderer has, the export needs its `prepare_model` and `helper_kinds`. The name is that of the class without `Renderer`, and
+searches. Beside what every renderer has, the export needs its `prepare_model`. The name is that of the class without `Renderer`, and
 for the ESP32-S3 also without `ESP32S3`. For a class `ESP32S3MinRenderer`:
 
 ```bash
