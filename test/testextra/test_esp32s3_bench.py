@@ -27,6 +27,8 @@ k.elf:     file format elf32-xtensa-le
       10:\tentry\ta1, 48
       13:\tee.vsmulas.s8.qacc\tq0, q1, 2
       16:\tretw.n
+      18:\t.byte\t00
+      19:\tentry\ta1, 0x5908
 
 00000020 <r_16_64$constprop$0>:
       20:\tentry\ta1, 0x100
