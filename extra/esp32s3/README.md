@@ -60,12 +60,16 @@ PYTHONPATH=. python3 extra/esp32s3/export_esp32s3.py --out build_esp32s3_int8 --
 Drop the generated folder into your ESP-IDF project's `components/` directory and call `tiny_mlp_forward(in_ptr, out_ptr)`. To move large activation arenas into PSRAM, compile with `-DTINY_MLP_ARENA_ATTR=EXT_RAM_BSS_ATTR`.
 `TINY_MLP_WEIGHT_ATTR` does the same for the weights, for example to put them in a section of their own.
 
+An ONNX model is exported the same way: `run = OnnxRunner("model.onnx")`, then export `lambda x: run({"input": x})["output"]`.
+
 The export is what `TinyJit(model, prune=True)` captures, without running the model:
 
 - What is the same in each call is calculated once, on the host, and is a weight.
 - A Tensor that the model assigns to (a counter, a cache, the state of a stream) stays in the arena from call to call. It starts with the value that it
   has at the export, and a restart of the program sets it back. If the model makes it in its first call, it starts with the value from before that call
   changes it. An error if that is not known: make it in `__init__` then, or call the model once before the export.
+- If the model reads a value (`tolist`, `item`), as ONNX models do with the shapes in them, its first call runs on the host, and its state is set back
+  after it. What it reads only in this call is the same in the C from then on, so it must not depend on the input.
 - A bound `Variable` is an argument of the C function, after the inputs. Give it to `export_esp32s3` like an input.
 - An error, as there is no C for it: a model that writes to its input, one that copies between devices, `float16` inputs and outputs (cast them to
   `float`), and a function whose `TinyJit` has captured before.

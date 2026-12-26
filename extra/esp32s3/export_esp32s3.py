@@ -8,6 +8,7 @@ from tinygrad import Context, Device, Tensor, dtypes
 from tinygrad.codegen import create_linear, to_program
 from tinygrad.codegen.compile import compile_linear, lower_and_compile
 from tinygrad.codegen.memory import _collect_bufs
+from tinygrad.device import Buffer
 from tinygrad.dtype import AddrSpace, DType
 from tinygrad.engine.jit import JitError, _prepare_jit_inputs, prune_exports
 from tinygrad.engine.realize import capturing, link_linear, run_linear
@@ -72,11 +73,14 @@ def first_values(first:tuple[UOp, ...], second:tuple[UOp, ...], inputs:Iterable[
 @disable_gc()
 def capture(fxn:Callable[..., list[Tensor]], arch:str, args:list[Tensor|UOp]) -> tuple[UOp, list[UOp], list[Tensor]]:
   """The kernels of a call with the buffers that they use, a PARAM for each input, then the buffers that have a value before or after the call, and the
-  outputs. As TinyJit(prune=True), but nothing of the model runs, except for what is the same in each call: its state is as it was"""
+  outputs. As TinyJit(prune=True), but nothing of the model runs, except for what is the same in each call: its state is as it was. If the model reads
+  a value its first call runs too, and what that has changed is set back"""
   if capturing: raise JitError("a model can not be exported inside of a TinyJit")
   inputs, var_vals, _ = _prepare_jit_inputs(tuple(args), {})
-  def call() -> tuple[Exports, list[UOp]]:
-    capturing.append(cap:=Capture(arch))
+  unknown = JitError("the model makes state in its first call, and what it is before that call changes it is not known. "
+                     "Export a new model that has its state: make it in __init__, or call the model once before")
+  def call(cap:Capture) -> tuple[Exports, list[UOp]]:
+    capturing.append(cap)
     try: Tensor.realize(*(outs:=fxn(*args)))
     finally: capturing.clear()
     return cap.exports, [x.uop for x in outs]
@@ -84,16 +88,25 @@ def capture(fxn:Callable[..., list[Tensor]], arch:str, args:list[Tensor|UOp]) ->
   def given(exports:Exports) -> tuple[set[UOp], dict[str, int]]:  # what is different in each call, and the values of the Variables
     xs = [x for _, externs in exports for x in externs.values() if x.is_variable]
     return {*inputs, *(x.unbound() for x in xs if x.expr in var_vals)}, merge_dicts([{x.expr: x.arg.val} for x in xs if x.is_bound_var])
-  exports, outs = call()
-  # an empty buffer is never allocated, and has no value that could change
-  made = {u for _, externs in exports for u in externs.values() if u.op is Ops.BUFFER and u.max_numel() and not u.buffer.is_allocated()}
+  def pending(exports:Exports) -> set[UOp]:  # what a call has made. An empty buffer is never allocated, and has no value that could change
+    return {u for _, externs in exports for u in externs.values() if u.op is Ops.BUFFER and u.max_numel() and not u.buffer.is_allocated()}
+  try: exports, outs = call(cap:=Capture(arch))
+  except JitError:
+    # the model reads a value, like an ONNX model the shapes that it has as weights. A TinyJit allows that in the first call, that one only runs
+    if pending(cap.exports) & live(): raise  # it has kept something that was captured and has no value
+    before = {u: u.buffer.as_memoryview() for u in live() if u.device == Device.DEFAULT and u.buffer.is_allocated()}
+    Tensor.realize(*fxn(*args))
+    exports, outs = call(Capture(arch))
+    for u in dedup(b for c in _calls(exports) for b in _writes(c) if b.buffer.is_allocated()):
+      if u not in before: raise unknown
+      u.buffer.copy_from(Buffer("NPY", u.buffer.nbytes, opaque=before[u]))
+  made = pending(exports)
   if made & live():  # the model has kept something that this call has made, the calls after it are different. TinyJit captures the second one too
-    first, (exports, outs) = exports, call()
+    first, (exports, outs) = exports, call(Capture(arch))
     needed, vals = given(first)
     run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=tuple(first_values(_calls(first), _calls(exports), needed))))), vals)
     if any(u in made and not u.buffer.is_allocated() for _, externs in exports for u in externs.values()):
-      raise JitError("the model makes state in its first call, and what it is before that call changes it is not known. "
-                     "Export a new model that has its state: make it in __init__, or call the model once before")
+      raise unknown
   needed, vals = given(exports)
   (linear, bufs), = prune_exports(exports, needed, vals)
   now = live()

@@ -1,12 +1,12 @@
 """Tests of the export to C for the ESP32-S3: with DEV=ESP32S3 or MOCK+ESP32S3 (QEMU) every model also runs, on the shared device. Without a device
 the C only compiles, for which it needs xtensa-esp32s3-elf-gcc"""
-import os, pathlib, re, subprocess, sys, tempfile, unittest
+import importlib.util, os, pathlib, re, subprocess, sys, tempfile, unittest
 from typing import Callable
 from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, TinyJit, Variable, dtypes
 from tinygrad.engine.jit import JitError
-from tinygrad.helpers import DEV
+from tinygrad.helpers import DEV, unwrap
 from tinygrad.renderer import esp32s3_model
 from tinygrad.runtime.ops_esp32s3 import _xtensa_gcc
 from tinygrad.uop.ops import KernelInfo, UOp
@@ -396,6 +396,43 @@ class TestMemory(ExportTest):
       made[0].assign(x).realize()
       return ret
     with self.assertRaisesRegex(JitError, "makes state in its first call"): export_esp32s3(last, Tensor(np.ones((8, 16), dtype=np.float32)))
+
+  def test_reads_a_value(self):
+    """a TinyJit allows it in the first call. That call runs at the export, the state is as before it"""
+    x = np.ones((8, 16), dtype=np.float32)
+    def make(once:bool=True, n:Callable[[], Tensor]|None=None) -> Callable:
+      shape, count, read = Tensor([16, 8]), [] if n else [self.state(0)], list[list[int]]()
+      def f(x:Tensor) -> Tensor:
+        if not count: count.append(unwrap(n)())
+        count[0].assign(count[0] + 1)
+        if not read or not once: read.append(shape.tolist())
+        return (x * count[0]).reshape(read[0])
+      return f
+    self.check(make(), x, x + 1, x + 2, again=(model:=make()))
+    new = make()
+    for i in range(3): np.testing.assert_array_equal(model(Tensor(x + i)).numpy(), new(Tensor(x + i)).numpy())
+    for error, bad in (("cannot access tensor data", make(once=False)), ("cannot access tensor data", lambda x: x * x.sum().item()),
+                       ("cannot access tensor data", make(n=lambda: Tensor.zeros(8, 16).contiguous().realize())),
+                       ("makes state in its first call", make(n=lambda: Tensor.zeros(8, 16).contiguous()))):
+      with self.assertRaisesRegex(JitError, error): export_esp32s3(bad, Tensor(x))
+
+  @unittest.skipUnless(importlib.util.find_spec("onnx"), "requires onnx")
+  def test_onnx(self):
+    """the shape and the lengths are weights in the file, and the runner reads them in the first call"""
+    from onnx import TensorProto, helper, numpy_helper
+    from tinygrad.nn.onnx import OnnxRunner
+    nodes = [helper.make_node("Shape", ["x"], ["s"], start=0, end=1), helper.make_node("Concat", ["s", "rest"], ["shape"], axis=0),
+             helper.make_node("Reshape", ["x", "shape"], ["y"]), helper.make_node("Split", ["y", "lengths"], ["a", "b"], axis=1),
+             helper.make_node("Gemm", ["a", "w"], ["c"]), helper.make_node("Concat", ["c", "b"], ["o"], axis=1)]
+    weights = {"rest": np.array([-1]), "lengths": np.array([12, 4]), "w": np.arange(36, dtype=np.float32).reshape(12, 3) / 8}
+    x, o = [helper.make_tensor_value_info(k, TensorProto.FLOAT, v) for k, v in (("x", [8, 4, 4]), ("o", [8, 7]))]
+    graph = helper.make_graph(nodes, "g", [x], [o], [numpy_helper.from_array(v, k) for k, v in weights.items()])
+    data = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=10).SerializeToString()
+    def make() -> Callable:
+      run = OnnxRunner(Tensor(data, device="PYTHON"))
+      return lambda x: run({"x": x})["o"]
+    x = np.arange(128, dtype=np.float32).reshape(8, 4, 4)
+    self.check(make(), x, x - 50, again=make(), scalar=1)
 
   def test_part_of_a_state(self):
     def make() -> Callable:
