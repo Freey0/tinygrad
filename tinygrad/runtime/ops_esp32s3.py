@@ -141,7 +141,7 @@ class ESP32S3Compiler(Compiler):
 
 class ESP32S3Allocator(Allocator['ESP32S3Device']):
   def _alloc(self, size:int, options:BufferSpec):
-    return BufferStorage(self.dev.iface.alloc(size, psram=size > self.dev.sram_max))
+    return BufferStorage(self.dev.alloc(size, size > self.dev.sram_max))
   @suppress_finalizing
   def _free(self, storage:BufferStorage, options:BufferSpec): self.dev.iface.free(storage.buf)
   def _copyin(self, dest:int, src:memoryview):
@@ -172,8 +172,8 @@ class ESP32S3Program(Program['ESP32S3Device']):
     dev.loaded[self] = (code, at, bufs:=list[int]())
     psram, arena_off = 0, round_up(sz[".psram"], 64)
     try:
-      if sz[".psram"] or sz[".arena"]: bufs.append(psram:=iface.alloc(arena_off + sz[".arena"], psram=True))
-      bufs.append(data:=iface.alloc(sz[".data"], psram=flash and sz[".data"] > dev.sram_max))
+      if sz[".psram"] or sz[".arena"]: bufs.append(psram:=dev.alloc(arena_off + sz[".arena"], True, self))
+      bufs.append(data:=dev.alloc(sz[".data"], flash and sz[".data"] > dev.sram_max, self))
       self.entry, secs = xtensa_relocate(self.lib, {".text": at + text_off + to_code, ".flash": at, ".data": data, ".psram": psram,
                                                     ".arena": psram + arena_off})
       if sz[".psram"]: iface.write(psram, secs[".psram"])
@@ -224,6 +224,16 @@ class ESP32S3Device(Compiled):
       raise
     self.loaded: dict[ESP32S3Program, tuple[TLSFAllocator, int, list[int]]] = {}  # the memory of the code, its address, buffers for the data
     super().__init__(device, ESP32S3Allocator(self), ESP32S3Program, arch="xtensa-lx7-pie")
+
+  def alloc(self, size:int, psram:bool, loading:ESP32S3Program|None=None) -> int:
+    """What is not in use makes room if there is not enough: freed buffers that the allocator keeps, then the programs that ran the longest ago"""
+    while True:
+      try: return self.iface.alloc(size, psram=psram)
+      except RuntimeError as e:
+        if "oom" not in str(e): raise
+        if self.allocator.cache: self.allocator.free_cache()
+        elif (old:=next((p for p, (_, _, bufs) in self.loaded.items() if bufs and p is not loading), None)) is not None: self.unload(old)
+        else: raise
 
   def unload(self, prg:ESP32S3Program):
     code, at, bufs = self.loaded.pop(prg)

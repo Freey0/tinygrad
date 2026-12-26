@@ -26,6 +26,7 @@ class MockBoard:
   def __init__(self):
     self.sock, self.srv = socket.socketpair()
     self.bufs, self.top, self.psram = dict[int, bytearray](), 1 << 20, set[int]()  # by address, the next one, and those that are to be in PSRAM
+    self.room = 1 << 30  # how many bytes there are for buffers
     threading.Thread(target=self._serve, daemon=True).start()
   def transport(self): return self.sock.recv, self.sock.sendall, self.sock.close
   def stop(self):
@@ -47,6 +48,7 @@ class MockBoard:
     elif cmd == CMD_ALLOC:
       sz, _, psram = struct.unpack("<3I", p)
       at, sz = self.top, round_up(sz, 16)
+      if sum(map(len, self.bufs.values())) + sz > self.room: raise RuntimeError("oom")
       self.bufs[at], self.top = bytearray(sz), at + sz
       if psram: self.psram.add(at)
       return struct.pack("<I", at)
@@ -593,6 +595,31 @@ class TestRuntime(unittest.TestCase):
     kernel, = [e for e in events if e.device == "ESP32S3"]
     self.assertEqual(kernel.en - kernel.st, MockBoard.RUN_US)
     self.assertIsNotNone(kernel.profile_key)  # VIZ finds the code of the kernel with it
+
+  @needs_gcc
+  def test_out_of_memory(self):
+    """what is not in use makes room: first the freed buffers that the allocator keeps, then the programs that ran the longest ago"""
+    with mock_board() as board:
+      dev, size = Device["ESP32S3"], 64 << 10
+      def used() -> int: return sum(map(len, board.bufs.values()))
+      def zeros(n:int) -> Tensor: return Tensor(np.zeros(n, dtype=np.uint8)).realize()
+      for n in (8, 12, 16): Tensor(np.arange(n, dtype=np.float32)).sin().realize()  # a program of its own for each n
+      programs, before = [*dev.loaded], used()
+      zeros(size)  # nothing uses it after this, but the allocator keeps it
+      self.assertGreaterEqual(used(), before + size)
+      board.room = before + size
+      kept = zeros(size - 64)
+      self.assertEqual([*dev.loaded], programs)
+      # there is no room for the data of the next program: the first one goes, not the one that is loaded just now
+      dev.allocator.free_cache()
+      before, x = used(), Tensor(np.arange(20, dtype=np.float32)).realize()
+      board.room = used() + (used() - before)
+      y = x.sin().realize()
+      self.assertEqual([p in dev.loaded for p in programs], [False, True, True])
+      self.assertEqual(len(dev.loaded), 3)
+      # more than there is at all
+      with self.assertRaises(MemoryError): zeros(board.room)
+      del kept, y
 
   def test_board_lock(self):
     """who opens the serial port has the board until it is closed. Another one fails at once, it does not wait"""
