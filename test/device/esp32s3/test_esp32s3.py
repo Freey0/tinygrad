@@ -299,6 +299,12 @@ class TestValues(unittest.TestCase):
     for pad in (0, 100, 200):
       with self.subTest("after the cast", pad=pad):
         np.testing.assert_array_equal(conv(Tensor(x).int(), Tensor(k).permute(0, 3, 1, 2), pad).numpy(), conv_ref(x, k, pad))
+    # a window that is larger than the image: no output has all of it inside
+    x, k = rng.integers(-128, 128, (4, 4, 16), dtype=np.int8), rng.integers(-128, 128, (7, 7, 16), dtype=np.int8)
+    out = Tensor(x[None]).int().permute(0, 3, 1, 2).conv2d(Tensor(k).permute(2, 0, 1).unsqueeze(1), groups=16, padding=3).permute(0, 2, 3, 1)
+    xp = np.pad(x.astype(int), ((3, 3), (3, 3), (0, 0)))
+    ref = np.array([[(xp[i:i+7, j:j+7] * k.astype(int)).sum((0, 1)) for j in range(4)] for i in range(4)])
+    np.testing.assert_array_equal((out >> 9).clip(-128, 127).cast(dtypes.int8).numpy()[0], np.clip(ref >> 9, -128, 127))
 
   def test_gates(self):
     """an operand that is something else in a part of the rows"""

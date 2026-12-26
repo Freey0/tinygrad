@@ -435,9 +435,10 @@ class Lanes:
       def runs(pm:PatternMatcher) -> UOp:
         return graph_rewrite(graph_rewrite(steps, pm, ctx=self, name="join steps"), pm_mac, ctx=self, name="select sums")
       acc, calls, inside = self.start(dst, start, gate), runs(pm_join), _FALSE
-      # where all of a padded window is inside, the gates do not cut its rows into pieces: most outputs are there
-      if len(gates:=[u.src[1] for u in calls.toposort(gate=_is_do) if u.src[1] is not _TRUE]) > 1:
-        acc = _when(_and(gate, inside:=_TRUE.uand(*dedup(gates))), _FALSE, runs(pm_inside + pm_join), acc)
+      # where all of a padded window is inside, the gates do not cut its rows into pieces: most outputs are there, or none if the image is too small
+      if len(gates:=[u.src[1] for u in calls.toposort(gate=_is_do) if u.src[1] is not _TRUE]) > 1 and \
+         (all_in:=_and(gate, every:=_TRUE.uand(*dedup(gates)))) is not _FALSE:
+        acc, inside = _when(all_in, _FALSE, runs(pm_inside + pm_join), acc), every
       acc = _when(gate, inside, calls, acc)
       if not cuts: return _do(f"qvcopy{self.kind}", dst, shift, gate=gate, after=[acc])
       return _do(_qjoin(shift, len(cuts)), dst, pieces, wide, gate=gate, after=[acc])
