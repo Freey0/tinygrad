@@ -631,6 +631,17 @@ class TestRuntime(unittest.TestCase):
     dev.unload(prg)
 
   @needs_device
+  def test_program_with_a_lot_of_code(self):
+    """a constant that the code needs after more than 256 KB, that is as far as an instruction reaches"""
+    src = """__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int g) {
+      (void)g; __asm__ volatile(".rept 140000\\n nop\\n .endr"); *(int*)a[0] = 123456789; }"""
+    lib, out = (dev:=Device["ESP32S3"]).compiler.compile_cached(src), Tensor.zeros(1, dtype=dtypes.int32).contiguous().realize()
+    prg = dev.runtime(TinyELF(lib, "far", Target("ESP32S3"), (("out", AddrSpace.GLOBAL, dtypes.int32, (1,)),)))
+    prg(out.uop.buffer._buf)
+    self.assertEqual(out.item(), 123456789)
+    dev.unload(prg)
+
+  @needs_device
   def test_board_code_memory(self):
     # more programs than the board's 64 KB of code memory holds: the ones that ran the longest ago make room, and run again afterwards. The same in
     # flash, where each has a block of 64 KB. The data of a program in flash is in PSRAM if the buffers are

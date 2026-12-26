@@ -133,8 +133,13 @@ class ESP32S3Compiler(Compiler):
         f"{n} 0 : {{ {inputs} }}" for n, inputs in _SECTIONS.items()) +
         " /DISCARD/ : { *(.comment) *(.xtensa.info) *(.xt.*) } }\n")
       # without the limit of growth for the whole file, or in a large model the inner loops call the helpers
-      system(f"{cc} -x c -O2 --param=inline-unit-growth=1000 -ffreestanding -nostdlib -mlongcalls -T{td}/k.ld " +
-             f"-Wl,--gc-sections,--emit-relocs,--no-check-sections - -x none -lgcc -lc -o {td}/k.elf", input=src.encode())
+      cmd = (f"{cc} -x c -O2 --param=inline-unit-growth=1000 -ffreestanding -nostdlib -mlongcalls -T{td}/k.ld "
+             f"-Wl,--gc-sections,--emit-relocs,--no-check-sections - -x none -lgcc -lc -o {td}/k.elf")
+      try: system(cmd, input=src.encode())
+      except RuntimeError as e:
+        if "literal target out of range" not in str(e): raise
+        # all literals are in front of the code, and an instruction reaches them only in the 256 KB before it: in larger code they are in between
+        system(f"{cmd} -mauto-litpools", input=src.encode())
       return pathlib.Path(f"{td}/k.elf").read_bytes()
 
   def disassemble(self, lib:bytes): cpu_objdump(lib, unwrap(_xtensa_gcc()).removesuffix("gcc") + "objdump")
