@@ -91,6 +91,10 @@ def whole_model(name:str) -> Workload:
     return tuple(ret[k] for k in [*outs, *graph.states])
   return forward, make_inputs(m) + states, len(states)
 
+def paper_network(name:str) -> Workload:
+  from extra.esp32s3.memory_wall.memory_wall import workload  # that is another command, it uses this one
+  return workload(name)
+
 def _i8(seed:int, *shape:int) -> np.ndarray: return np.random.default_rng(seed).integers(-64, 64, shape, np.int8)
 
 def _conv(w:tuple[int, ...], **kwargs) -> Workload:
@@ -120,7 +124,7 @@ class Setup(NamedTuple):
 
 def compile_target(name:str, s:Setup, sub:str, **kwargs) -> tuple[Workload, TinyELF, dict[str, Any]]:
   """Writes the C and the program to a folder of the target"""
-  fn, inputs, n_states = work = L1[name]() if name in L1 else whole_model(name)
+  fn, inputs, n_states = work = L1[name]() if name in L1 else whole_model(name) if name in MODELS else paper_network(name)
   dst = s.folder(name) / sub
   stats = export_esp32s3_component(fn, *map(Tensor, inputs), out_dir=dst, sram_budget=PROFILES[s.profile].sram_budget, cores=s.cores, **kwargs)
   compiler = None

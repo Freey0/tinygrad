@@ -8,6 +8,7 @@ only for tinygrad, nothing is downloaded for them.
 - `audit.py` reads from the machine code how much memory and stack a program needs and which kernels use the vector multiply-add. It has the budgets.
 - `calibrate.py` measures what the board can do at most.
 - `results.md` has what was measured so far.
+- [`memory_wall.py`](../memory_wall/memory_wall.py) uses `bench.py` for the four networks of a paper that has measured them on an ESP32-S3 too.
 - `espdl_to_tinygrad.py` reads an `.espdl` file and says in plain tinygrad what its operators mean. The weights and the integer arithmetic are the same,
   so the outputs have to be the same, and the table says whether they are. It is not written to suit the backend: getting this fast is the compiler's
   work.
