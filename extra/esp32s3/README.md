@@ -10,9 +10,9 @@ There are five decisions, each in one place:
 | decision | where | made from |
 |---|---|---|
 | 1. which values are stored, and as which type | tinygrad's scheduler, `.contiguous()` in the model | the graph |
-| 2. which axis has the vectors | `lane_axes`, `split_lane` in `tinygrad/renderer/esp32s3.py` | the order of the output and of both factors in memory |
-| 3. the layout of the weights, and how many products fit in a sum | `lay_out`, `state_bounds` in `tinygrad/renderer/esp32s3_model.py` | the axis of 2, the values of the weights |
-| 4. the order of the loops, tiles, two cores | `_optimize_esp32s3` in the renderer | the axis of 2, the size of the cache |
+| 2. which axis has the vectors | `lane_axes`, `split_lane` in `tinygrad/runtime/support/esp32s3.py` | the order of the output and of both factors in memory |
+| 3. the layout of the weights, and how many products fit in a sum | `lay_out`, `state_bounds` in `tinygrad/runtime/support/esp32s3.py` | the axis of 2, the values of the weights |
+| 4. the order of the loops, tiles, two cores | `optimize_esp32s3` in `tinygrad/runtime/support/esp32s3.py` | the axis of 2, the size of the cache |
 | 5. the instructions | the rules `pm_vec`, `pm_put`, `pm_join` and `pm_mac` in the renderer | all of the above |
 
 3 needs to know which data never changes. This is known for an export and for `TinyJit(f, prune=True)` (section 3). All else works without it.
@@ -47,8 +47,9 @@ VIZ=-1 PYTHONPATH=. python3 extra/esp32s3/export_esp32s3.py --int8 && python3 -m
 ### Two renderers
 
 `DEV` selects the renderer, as for the other devices. One more is a class in `ESP32S3Device.renderers` and in a module that `NullDevice.renderers`
-searches. Beside what every renderer has, the export needs its `prepare_model`. The name is that of the class without `Renderer`, and
-for the ESP32-S3 also without `ESP32S3`. For a class `ESP32S3MinRenderer`:
+searches. A renderer can also set `opt_heuristic` and `model_preparer` as `(module, name)` tuples (or `None` to opt out), which subclasses of
+`ESP32S3Renderer` inherit automatically. The name is that of the class without `Renderer`, and for the ESP32-S3 also without `ESP32S3`. For a class
+`ESP32S3MinRenderer`:
 
 ```bash
 DEV=NULL:ESP32S3MIN DEBUG=7 python3 your_script.py                                                 # the code of its kernels
@@ -135,7 +136,7 @@ The options after the third colon have commas between them:
 | `flash=1` | every program runs from flash, see "Large programs" |
 
 To run a whole model as fast as its export, use `TinyJit(f, prune=True)`. With it, tinygrad knows that everything except the inputs stays as it is, and
-prepares the kernels in the same way as for an export (`tinygrad/renderer/esp32s3_model.py`): weights get the memory layout that the vector instructions
+prepares the kernels in the same way as for an export (`tinygrad/runtime/support/esp32s3.py`): weights get the memory layout that the vector instructions
 read. The kernels are the same, only what needs all calls in one function is left to the export: where the buffers are in SRAM and PSRAM, and kernels that
 take turns to do a row each. Do not change a weight after the second call, the kernels may read a copy of it.
 

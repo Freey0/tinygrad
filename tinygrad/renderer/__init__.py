@@ -1,12 +1,11 @@
 from __future__ import annotations
-from typing import Callable, Container, Generator, cast, TYPE_CHECKING
+from typing import Callable, Generator, cast
 import subprocess, pathlib, struct
 from dataclasses import dataclass, replace
 from tinygrad.helpers import prod, Target, EMULATED_DTYPES, CCACHE, getenv, diskcache_get, diskcache_put, unwrap, round_up
 from tinygrad.uop.ops import Ops, UOp, sint, ssimplify, smin, GroupOp, PatternMatcher
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.renderer.tc import TensorCore
-if TYPE_CHECKING: from tinygrad.codegen.opt.postrange import Scheduler
 
 class CompileError(Exception): pass
 
@@ -120,6 +119,8 @@ class Renderer:
   tensor_cores: list[TensorCore] = []
   pre_expand_matcher: PatternMatcher = PatternMatcher([])
   extra_matcher: PatternMatcher = PatternMatcher([])
+  opt_heuristic: tuple[str, str]|None = None
+  model_preparer: tuple[str, str]|None = None
   packed_args: bool = False
   code_for_op: dict[Ops, Callable] = {}
 
@@ -127,11 +128,6 @@ class Renderer:
 
   def __init__(self, target:Target): self.target = target
   def __reduce__(self): return self.__class__, (self.target,)
-  # the kernels of a whole model, linked to their buffers, that will only run with other inputs
-  def prepare_model(self, linear:UOp, inputs:Container[UOp]) -> UOp: return linear
-  def optimize(self, k:Scheduler) -> Scheduler:
-    from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
-    return hand_coded_optimizations(k)
   def render(self, uops:list[UOp]) -> str: raise NotImplementedError("needs a renderer")
   def asm(self, prg:UOp) -> bytes: raise NotImplementedError("needs an assembler")
   def supported_dtypes(self) -> set[DType]:

@@ -7,7 +7,7 @@ import numpy as np
 from tinygrad import Context, Device, Tensor, TinyJit, Variable, dtypes
 from tinygrad.engine.jit import JitError
 from tinygrad.helpers import DEV, Target, getenv, unwrap
-from tinygrad.renderer import esp32s3_model
+from tinygrad.runtime.support import esp32s3
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.ops_esp32s3 import ESP32S3Device, _xtensa_gcc
 from tinygrad.runtime.ops_null import NullDevice
@@ -549,7 +549,10 @@ class TestInterface(ExportTest):
     with patch.object(ESP32S3Device, "renderers", [*ESP32S3Device.renderers, ESP32S3OtherRenderer]), \
          patch.object(NullDevice, "renderers", [*NullDevice.renderers, ESP32S3OtherRenderer]):
       for dev, other in (("CPU", False), ("CPU;ESP32S3:ESP32S3", False), ("CPU;ESP32S3:OTHER", True), ("CPU;NULL:ESP32S3OTHER", True)):
-        with self.subTest(dev), Context(DEV=dev): self.assertEqual("// other" in export_esp32s3(model, x)[1], other)
+        with self.subTest(dev), Context(DEV=dev):
+          src = export_esp32s3(model, x)[1]
+          self.assertEqual("// other" in src, other)
+          self.assertIn("ee.srcmb.s8.qacc", src)
       with Context(DEV="CPU;ESP32S3:NONE"), self.assertRaisesRegex(RuntimeError, "ESP32S3 has no renderer 'NONE'"): export_esp32s3(model, x)
 
   @needs_gcc
@@ -619,7 +622,7 @@ class TestInterface(ExportTest):
       def model(x:Tensor) -> Tensor:
         for w in ws: x = (x.matmul(w.T, dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8).contiguous()
         return x
-      with Context(PARALLEL=parallel), patch.object(esp32s3_model, "prepare_model", side_effect=esp32s3_model.prepare_model) as prepare, \
+      with Context(PARALLEL=parallel), patch.object(esp32s3, "prepare_model", side_effect=esp32s3.prepare_model) as prepare, \
            patch.object(ex, "lower_and_compile", side_effect=ex.lower_and_compile) as compiled:
         to_program_cache.clear()
         ws = [Tensor(d).realize() for d in data]
@@ -636,9 +639,10 @@ class TestInterface(ExportTest):
     # the processes that compile import it too
     with tempfile.TemporaryDirectory() as td:
       env = {"PARALLEL": "2", **os.environ, "PYTHONPATH": str(pathlib.Path(ex.__file__).parents[2]), "CACHELEVEL": "0"}
-      p = subprocess.run([sys.executable, ex.__file__, "--out", td, "--name", "m"], env=env, capture_output=True, timeout=120)
-      self.assertEqual(p.returncode, 0, p.stderr.decode())
-      self.assertIn("void m_forward(", pathlib.Path(td, "m.c").read_text())
+      for extra, token in (([], "void m_forward("), (["--int8"], "ee.vmulas.s8.accx")):
+        p = subprocess.run([sys.executable, ex.__file__, *extra, "--out", td, "--name", "m"], env=env, capture_output=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertIn(token, pathlib.Path(td, "m.c").read_text())
 
   @needs_gcc
   def test_component(self):

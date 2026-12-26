@@ -1,8 +1,6 @@
 import functools, itertools
 from dataclasses import replace
 from typing import Callable, Iterable, Iterator, NamedTuple, Sequence
-from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
-from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.helpers import Target, dedup, partition, prod, unwrap
 from tinygrad.renderer import Estimates, Renderer
@@ -11,7 +9,7 @@ from tinygrad.uop.ops import AxisType, GroupOp, Ops, PatternMatcher, UOp, UPat, 
 from tinygrad.uop.symbolic import invalid_gate, sym, uop_given_valid
 
 # ESP32-S3 Xtensa LX7 + 128-bit PIE SIMD hardware parameters
-SIMD_BYTES, DCACHE_BYTES, TURN_MAX, MULTICORE_MIN_WORK = 16, 32768, 4096, 8192
+SIMD_BYTES, DCACHE_BYTES, TURN_MAX = 16, 32768, 4096
 
 # ***** the C helpers. A call takes the definitions of the helpers in it along *****
 
@@ -799,85 +797,6 @@ def _lower_pie(sink:UOp) -> UOp|None:
   # what is in the calls can not be counted afterwards
   return graph_rewrite(ret.replace(arg=replace(sink.arg, estimates=_estimates(sink))) if ret is not sink else sink, pm_forget_fits, name="no lanes")
 
-# ***** Scheduler policy (owned by ESP32S3Renderer, zero leakage into core heuristic.py) *****
-
-def _apply_multicore(k):
-  """the cores share the outermost loop, but not one with 3 steps: one core would do 2 of them. It takes 20 us to start the second core"""
-  axis = next((i for i in k.upcastable_dims() if k.full_shape[i] not in (1, 3) and all(k.rngs[i] in s.src[1:] for s in k.ast.src)), None)
-  if (nc:=k.ren.global_max[0]) == 1 or axis is None or prod(s for s in k.full_shape if isinstance(s, int)) < MULTICORE_MIN_WORK: return k
-  k.apply_opt(Opt(OptOps.SPLIT, axis, (nc, AxisType.GLOBAL, True)))
-  return k
-
-def _nbytes(x:UOp) -> int: return x.src[0].max_numel() * x.src[0].dtype.itemsize
-def _tile_dcache(k):
-  """What every step of the outermost loop reads again, like the weights for every pixel or the values of an attention, has to stay in the data
-  cache. If it is too large, as many steps of its first loop as fit are done for all steps of the loops before it, then the next ones. These read a
-  large input again each time, so they go over a block of it that stays in the cache too, together with all the weights if these are few"""
-  if len(axes:=k.upcastable_dims()) < 2: return k
-  outer, own = [k.rngs[i] for i in axes], dict[int, int]()
-  for x in k.bufs:
-    if outer[0] not in x.src[1].ranges and (first:=next((i for i, r in enumerate(outer) if r in x.src[1].ranges), None)) is not None:
-      own[first] = own.get(first, 0) + _nbytes(x)
-  if not own or own[at:=max(own, key=lambda i: own[i])] <= DCACHE_BYTES: return k
-  sizes, tk, few = [_rlen(r) for r in outer], k.copy(), own[at] <= DCACHE_BYTES * 5 // 4
-  steps = [[d for d in range(1, n + 1) if n % d == 0] for n in sizes]
-  def used(block:Sequence[int], out:bool=False) -> float:
-    return sum(_nbytes(x) * prod(n / _rlen(r) for n, r in zip(block, outer) if r in x.src[1].ranges) for x in k.bufs
-               if outer[0] in x.src[1].ranges and (out or outer[at] not in x.src[1].ranges))
-  fit = [b for b in itertools.product(*steps[:at]) if used(b, few) <= (own[at] if few else 2 * DCACHE_BYTES) and used(sizes) > 4 * DCACHE_BYTES]
-  block = max(fit, key=lambda b: (prod(b), b[-1]), default=())
-  tile = max(d for d in steps[at] if d == 1 or own[at] * d <= DCACHE_BYTES * sizes[at])
-  try:
-    for r, n in [*zip(outer, block), *(zip(outer[at+1:], sizes[at+1:]) if block else ()), (outer[at], tile)]:
-      if n > 1: tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(r), (n, AxisType.LOOP)))
-    if not block:
-      for aa, bb in reversed(list(itertools.pairwise(axes[:at+1]))): tk.apply_opt(Opt(OptOps.SWAP, aa, bb))
-  except KernelOptError: return k
-  return tk
-
-def _out_step(k, r:UOp) -> int: return abs(index_step(k.ast.src[0].src[0].src[0].src[1].get_idx(), r) or 0)
-
-def lane_axes(k) -> list[UOp|None]:
-  """The axes that can have the vectors, the best one first: that of the output if the kernel is one store, or those of a sum in it. An exact sum of
-  products has none"""
-  n, uops, axes = lane_count(k.ast), k.ast.toposort(), list[UOp|None]()
-  if len(k.ast.src) == 1 and _STORE.match(k.ast.src[0], {}):
-    axes += [r for r in _const_rngs(AxisType.WEAK, k.ast.src[0].src[1:]) if _out_step(k, r) == 1 and _rlen(r) > n // 4]
-  # the innermost ones first
-  axes += [r for u in uops if u.op is Ops.REDUCE and u.dtype in (dtypes.int32, dtypes.int64)
-           for r in reversed(_const_rngs(AxisType.WEAK, u.ranges)) if _rlen(r) % n == 0]
-  return dedup([*axes, None])
-
-def split_lane(k, lane:UOp|None):
-  """k with the steps for a vector as an axis of their own, None if there is no vector code for it"""
-  tk, m = k.copy(), lane_count(k.ast)
-  if lane is not None:
-    i = k.rngs.index(lane)
-    if _rlen(lane) % m != 0: tk.apply_opt(Opt(OptOps.PADTO, i, m))
-    tk.apply_opt(Opt(OptOps.SPLIT, i, (m, AxisType.UPCAST)))
-  tk.ast = graph_rewrite(tk.ast, sym, name="lanes")
-  return tk if any(pm_lanes.rewrite(x, ctx=_layout_ctx(tk.ast)) is not None for x in tk.ast.toposort()) else None
-
-def _outermost(k, key:Callable[[UOp], int]):
-  """the loops with the largest key are outermost"""
-  for i, x in enumerate(loops:=k.upcastable_dims()):
-    if (y:=max(loops[i:], key=lambda j: key(k.rngs[j]))) != x: k.apply_opt(Opt(OptOps.SWAP, x, y))
-  return k
-
-def _order_loops(k, lane:UOp|None):
-  """the output is written consecutively, but what _dot stores first is stored outside of the loops that do not change it"""
-  if lane is not None: return _outermost(k, functools.partial(_out_step, k))
-  stored = next((x[1] for u in k.ast.toposort() if u.op is Ops.REDUCE and (x:=_to_store(u)) is not None), None)
-  return k if stored is None else _outermost(k, lambda r: r in stored.ranges)
-
-def _optimize_esp32s3(k):
-  k = k.copy()
-  k.ast = graph_rewrite(k.ast, pm_narrow_gate, name="narrow gates")
-  for lane in lane_axes(k):
-    if (tk:=split_lane(k, lane)) is not None: return _apply_multicore(_tile_dcache(_order_loops(tk, lane)))
-  k.ast = graph_rewrite(k.ast, pm_forget_fits, name="no lanes")
-  return _apply_multicore(hand_coded_optimizations(k if k.reduceops else _outermost(k, functools.partial(_out_step, k))))
-
 # floor(x) and round(x), as they are after the symbolic rules: there are instructions for them
 _X = UOp.variable("x", dtypes.float32.min, dtypes.float32.max, dtypes.float32)
 _ROUNDED = {"floor": graph_rewrite(_X.floor(), sym), "round": graph_rewrite(_X.round(), sym)}
@@ -929,22 +848,19 @@ class ESP32S3Renderer(ClangRenderer):
   extra_matcher = pm_narrow_uint + PatternMatcher([
     ((UPat.cvar("hi") < _AT_LEAST).where(UPat.cvar("hi"), _AT_LEAST).cast((*_I_OP, dtypes.uint8), name="out"), _clamped_int),
   ])
+  opt_heuristic = ("tinygrad.runtime.support.esp32s3", "optimize_esp32s3")
+  model_preparer = ("tinygrad.runtime.support.esp32s3", "prepare_model")
 
   def __init__(self, target:Target):
-    from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler
     if (cores:={"": 2, "xtensa-lx7-pie": 2, "xtensa-lx7-pie,1c": 1}.get(target.arch)) is None:
       raise RuntimeError(f"ESP32S3Renderer only supports xtensa-lx7-pie, or xtensa-lx7-pie,1c for one core, got {target.arch}")
+    from tinygrad.runtime.support.compiler_esp32s3 import ESP32S3Compiler
     self.target = target
     self.global_max = (cores, 0, 0)
     self.suffix = f"{self.global_max[0]}c"
     self.compiler = ESP32S3Compiler(only_c=target.device == "NULL")
     # NULL loads nothing: there a kernel is a function for the C file of a model, and it has no entry
     if target.device == "NULL": self.kernel_typedef = "static __attribute__((noinline)) void"
-
-  def prepare_model(self, linear, inputs):
-    from tinygrad.renderer.esp32s3_model import prepare_model  # it needs this file
-    return prepare_model(self, linear, inputs)
-  def optimize(self, k): return _optimize_esp32s3(k)
 
   def supported_dtypes(self):
     return Renderer.supported_dtypes(self) - {*dtypes.fp8s, dtypes.bfloat16, dtypes.half, dtypes.double, dtypes.long, dtypes.ulong}

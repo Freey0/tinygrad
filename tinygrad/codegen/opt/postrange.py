@@ -4,7 +4,7 @@ from dataclasses import replace
 from typing import cast
 from tinygrad.uop.ops import Ops, GroupOp, UOp, KernelInfo, graph_rewrite, AxisType, ssimplify, identity_element, axis_colors
 from tinygrad.dtype import dtypes
-from tinygrad.helpers import ceildiv, colored, getenv, DEBUG, NOOPT, round_up, prod, get_single_element, ALLOW_TF32, count, Context
+from tinygrad.helpers import ceildiv, colored, fromimport, getenv, DEBUG, NOOPT, round_up, prod, get_single_element, ALLOW_TF32, count, Context
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError, check
 from tinygrad.codegen.simplify import pm_flatten_range
 from tinygrad.renderer import Renderer
@@ -252,6 +252,11 @@ class Scheduler:
   @property
   def group_for_reduces(self) -> int: return len(self.axes_of(AxisType.WARP, AxisType.LOCAL, reduce=True))
 
+def optimize_scheduler(k:Scheduler) -> Scheduler:
+  if k.ren.opt_heuristic is not None: return fromimport(*k.ren.opt_heuristic)(k)
+  from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
+  return hand_coded_optimizations(k)
+
 def apply_opts(ast:UOp, ren:Renderer, beam:int=0) -> UOp:
   if ast.arg.optimized: return ast
   k = Scheduler(ast, ren)
@@ -266,5 +271,5 @@ def apply_opts(ast:UOp, ren:Renderer, beam:int=0) -> UOp:
   elif not NOOPT and ki.applied_opts == ():
     # NOTE: hand_coded_optimizations doesn't support multiblock opts yet
     if not any(u.op is Ops.STAGE for u in ast.backward_slice):
-      k = ren.optimize(k)
+      k = optimize_scheduler(k)
   return k.get_optimized_ast(name_override=ki.name if ki.name != "test" else None)

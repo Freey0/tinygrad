@@ -5,7 +5,7 @@ from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, TinyJit, Variable, dtypes
 from tinygrad.codegen import do_to_program, to_program
-from tinygrad.codegen.opt.postrange import Scheduler
+from tinygrad.codegen.opt.postrange import Scheduler, optimize_scheduler
 from tinygrad.codegen.opt.search import get_kernel_actions
 from tinygrad.device import Compiled
 from tinygrad.dtype import AddrSpace
@@ -102,7 +102,7 @@ def program(t:Tensor) -> UOp: return programs(t)[-1]
 def code(prg:UOp) -> str: return prg.src[2].arg
 def loops(prg:UOp) -> list[int]: return [int(u.vmax)+1 for u in prg.src[1].src if u.op is Ops.RANGE]
 def helpers(prg:UOp) -> int: return len(called_helpers(prg.src[1].src))  # how many different ones it calls
-def optimized(body:UOp) -> Scheduler: return (ren:=Device.renderer_for(Device.DEFAULT)).optimize(Scheduler(body, ren))
+def optimized(body:UOp) -> Scheduler: return optimize_scheduler(Scheduler(body, Device.renderer_for(Device.DEFAULT)))
 
 class TestCodegen(unittest.TestCase):
   """the code of a kernel, without a device"""
@@ -127,6 +127,28 @@ class TestCodegen(unittest.TestCase):
     # a typo does not mean two cores
     for arch in ("1c", "xtensa-lx7-pie,1C", "xtensa-lx7-pie, 1c", "xtensa-lx7-pie,1core"):
       with self.assertRaisesRegex(RuntimeError, "only supports xtensa-lx7-pie"): ESP32S3Renderer(Target("ESP32S3", "ESP32S3", arch))
+
+  def test_null_without_ops_import(self):
+    """DEV=NULL:ESP32S3 and subclasses overriding __init__ still get PIE heuristics without importing ops_esp32s3"""
+    import os, pathlib, subprocess, sys
+    script = (
+      "import sys\n"
+      "from tinygrad import Tensor, dtypes\n"
+      "from tinygrad.codegen import to_program\n"
+      "from tinygrad.helpers import Target\n"
+      "from tinygrad.renderer import Compiler\n"
+      "from tinygrad.renderer.esp32s3 import ESP32S3Renderer\n"
+      "ast = (Tensor.empty(8, 16, dtype=dtypes.int8).matmul(Tensor.empty(16, 32, dtype=dtypes.int8), dtype=dtypes.int32) >> 6)"
+      ".clip(-128, 127).cast(dtypes.int8).schedule_linear().src[0].body\n"
+      "class Custom(ESP32S3Renderer):\n"
+      "  def __init__(self, target): self.target, self.global_max, self.compiler = target, (1, 0, 0), Compiler()\n"
+      "for ren in (ESP32S3Renderer(Target('NULL', 'ESP32S3')), Custom(Target('NULL', 'ESP32S3'))):\n"
+      "  assert 'ee.vmulas.s8.qacc' in to_program(ast, ren).src[2].arg\n"
+      "assert 'tinygrad.runtime.ops_esp32s3' not in sys.modules\n"
+    )
+    env = {**os.environ, "DEV": "NULL:ESP32S3", "PYTHONPATH": str(pathlib.Path(__file__).resolve().parents[3]), "CACHELEVEL": "0"}
+    p = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60)
+    self.assertEqual(p.returncode, 0, p.stderr)
 
   def test_cores(self):
     def cores(ast:UOp) -> int: return prod(int(r.vmax)+1 for r in optimized(ast).rngs if r.axis_type is AxisType.GLOBAL)
@@ -245,7 +267,7 @@ class TestCodegen(unittest.TestCase):
     for t, token in (((E(8, 16).matmul(E(16, 32), dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8), "ee.vmulas.s8.qacc"),
                      (E(64, 256).matmul(E(64, 256).T, dtype=dtypes.int32), "__gidx0")):
       k = Scheduler(t.schedule_linear().src[0].body, ren)
-      ours, *actions = [code(to_program(x.get_optimized_ast(), ren)) for x in (ren.optimize(k), *get_kernel_actions(k).values())]
+      ours, *actions = [code(to_program(x.get_optimized_ast(), ren)) for x in (optimize_scheduler(k), *get_kernel_actions(k).values())]
       self.assertIn(token, ours)
       self.assertIn(ours, actions)
 
