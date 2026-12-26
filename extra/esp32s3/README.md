@@ -145,3 +145,14 @@ seconds = run(*[buf._buf for buf in buffers], wait=True)  # inputs, then outputs
 ## 4. Benchmark: whole models vs ESP-DL, and what a change of the compiler does to them
 
 See [`espdl_bench`](espdl_bench/README.md). `bench.py check` needs no board.
+
+## 5. MLPerf Tiny
+
+[`mlperf_tiny.py`](mlperf_tiny/mlperf_tiny.py) makes a firmware from each of five reference models of MLPerf Tiny (speech, images, sound) and lets the
+official test program run against it, on a board or in QEMU. For the sixth, the streaming wakeword, it calculates only the accuracy: its official test
+needs more hardware.
+
+```bash
+PYTHONPATH=. python3 extra/esp32s3/mlperf_tiny/mlperf_tiny.py --help
+PYTHONPATH=. python3 extra/esp32s3/mlperf_tiny/submission.py --help    # what a submission wants, from the results of a board
+```

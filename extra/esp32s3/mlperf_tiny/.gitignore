@@ -1,0 +1,3 @@
+build/
+# the repo ignores all .txt
+!CMakeLists.txt

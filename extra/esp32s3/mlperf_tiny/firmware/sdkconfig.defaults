@@ -1,0 +1,13 @@
+# after rpc_firmware/sdkconfig.defaults and espdl_bench/sdkconfig.board
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+# weights that do not fit in the internal memory are read from PSRAM, it is faster than flash
+CONFIG_SPIRAM_RODATA=y
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+# the weights of vww and ad need almost all of the internal memory: ESP-IDF's own functions leave it. Nothing here writes to the flash, so they can
+CONFIG_FREERTOS_PLACE_FUNCTIONS_INTO_FLASH=y
+CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH=y
+CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y
+CONFIG_SPI_FLASH_ROM_IMPL=y
+# what ESP-IDF itself prints. Not to USB: its console there waits for a clock that QEMU does not have
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y

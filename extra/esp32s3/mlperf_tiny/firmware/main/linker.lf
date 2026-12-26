@@ -1,0 +1,10 @@
+# the official buffer for a test file: it is as large as the largest one, and not used while the time counts
+[scheme:bss_in_psram]
+entries:
+    bss -> extern_ram
+    common -> extern_ram
+
+[mapping:official]
+archive: libmain.a
+entries:
+    internally_implemented (bss_in_psram)
