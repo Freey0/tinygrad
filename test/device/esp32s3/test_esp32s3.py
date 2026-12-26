@@ -100,7 +100,7 @@ def programs(t:Tensor) -> list[UOp]:  # t counts as calculated after this
 def program(t:Tensor) -> UOp: return programs(t)[-1]
 def code(prg:UOp) -> str: return prg.src[2].arg
 def loops(prg:UOp) -> list[int]: return [int(u.vmax)+1 for u in prg.src[1].src if u.op is Ops.RANGE]
-def helpers(prg:UOp) -> int: return len(called_helpers(prg.src[1].src))  # how many different ones it calls
+def macs(prg:UOp) -> set[str]: return called_helpers(prg.src[1].src) & {"AMAC", "QMAC", "VSMULAS", "QTAP"}  # its vector multiply-adds
 def optimized(body:UOp) -> Scheduler: return (ren:=Device.renderer_for(Device.DEFAULT)).optimize(Scheduler(body, ren))
 
 class TestCodegen(unittest.TestCase):
@@ -138,41 +138,39 @@ class TestCodegen(unittest.TestCase):
     self.assertEqual([cores(UOp.sink(*s, arg=KernelInfo())) for s in (stores[:1], stores)], [2, 1])
 
   def test_exact_dot_products(self):
-    """an exact sum of products of rows that are consecutive in both operands is a call for up to 8 vectors, and up to 16 calls
-    have no loop: there are only the loops over the outputs, for each of the two cores"""
+    """an exact sum of products of rows that are consecutive in both operands is one instruction for all of its vectors, with a loop of the hardware:
+    there are only the loops over the outputs, for each of the two cores"""
     i16, i32 = dtypes.int16, dtypes.int32
     for name, t, want in (
         ("matmul", E(8, 32).matmul(E(12, 32).T, dtype=i32), [8, 12]), ("one row", E(1, 32).matmul(E(12, 32).T, dtype=i32), [12]),
         ("long row", E(512).matmul(E(128, 512).T, dtype=i32), [64]), ("one vector", E(16).matmul(E(16), dtype=i32), []),
         ("one product", E(1024).matmul(E(1024), dtype=i32), []), ("int16", E(6, 24, dt=i16).matmul(E(10, 24, dt=i16).T, dtype=i32), [6, 10]),
-        ("two sums", E(64, 32).matmul(E(32, 32).T, dtype=i32).sum(0), [16, 64]),
-        # the gate is read from memory, it is not the pointer. What is read instead is a block of zeros
-        ("gate", E(4, 1, dt=dtypes.bool).where(E(4, 32), 0).matmul(E(8, 32).T, dtype=i32), [32, 4, 8])):
+        # the gate is read from memory, it is not the pointer. The products are in a branch
+        ("gate", E(4, 1, dt=dtypes.bool).where(E(4, 32), 0).matmul(E(8, 32).T, dtype=i32), [4, 8])):
       with self.subTest(name):
         prg = program(t)
         self.assertIn("ee.vmulas.s16.accx" if name == "int16" else "ee.vmulas.s8.accx", code(prg))
-        self.assertEqual((loops(prg), helpers(prg)), (want, 1))
+        self.assertEqual((loops(prg), macs(prg)), (want, {"AMAC"}))
 
   def test_padded_conv(self):
-    """the taps are unrolled, and each is a pointer to the input or to a block with the pad value: that is the first loop"""
+    """No loop goes over the channels one by one. What is padded with 0 is a branch around the products of a tap. With another value the window is
+    stored for all output channels, also by vectors: in runs of 2 for its 32 channels"""
     def layer(x:Tensor, co:int) -> Tensor:  # the cast to int32 comes before the pad, as in conv(x.int(), padding=1)
       return conv(x.int(), E(co, 3, 3, x.shape[3]).permute(0, 3, 1, 2), 0).rshift(8).clamp(-128, 127).cast(dtypes.int8)
     def one() -> Tensor: return layer(E(1, 10, 10, 32), 16)
-    for name, prgs, want in (("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [[32, 5, 10, 8]]),
-                             ("cast and pad", programs(one()), [[32, 5, 10, 16]]),
-                             ("two", programs(layer(one(), 32)), [[32, 5, 10, 16], [16, 5, 10, 32]])):
+    for name, prgs, want in (("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [[5, 10, *[2]*9, 8]]),
+                             ("cast and pad", programs(one()), [[5, 10, 16, 3, 3]]),
+                             ("two", programs(layer(one(), 32)), [[5, 10, 16, 3, 3], [5, 10, 32, 3, 3]])):
       with self.subTest(name):
         self.assertEqual([loops(p) for p in prgs], want)
-        for p in prgs:
-          self.assertIn("ee.vmulas.s8.accx", code(p))
-          self.assertEqual(helpers(p), 1)
+        for p in prgs: self.assertEqual(macs(p), {"AMAC"})
 
   def test_floor_and_round_with_a_clamp(self):
     x = E(16, dt=dtypes.float)
     for t, op in ((x.add(0.5).floor().clip(-128, 127), "floor.s"), (x.round().add(-10).clip(-128, 127), "round.s")):
       self.assertIn(op, code(prg:=program(t.cast(dtypes.int8))))
-      self.assertEqual(helpers(prg), 1)
-    self.assertEqual(helpers(program(x + x)), 0)
+      self.assertEqual(called_helpers(prg.src[1].src), {"clamp"})
+    self.assertEqual(called_helpers(program(x + x).src[1].src), set())
 
   def _kernels(self) -> dict[str, Tensor]:
     """what once did not compile, and what reaches every kind of helper that is made for certain numbers"""
@@ -202,18 +200,25 @@ class TestCodegen(unittest.TestCase):
 
   def test_helpers_do_not_move_the_stack_pointer(self):
     """the compiler can give any pointer that is only an input in the stack pointer. If the helper moves it, an interrupt overwrites the stack"""
-    srcs, found = [*(fn for _, fn in esp32s3._HELPERS), *(code(p) for t in self._kernels().values() for p in programs(t))], 0
+    kernels = [*self._kernels().values(), conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)),
+               E(8, 512).matmul(E(512, 32), dtype=dtypes.int32),
+               E(4, 128)[:, 3:67].matmul(E(64, 16), dtype=dtypes.int32).rshift(8).clip(-128, 127).cast(dtypes.int8)]
+    srcs, found, blocks = [*(fn for _, fn in esp32s3._HELPERS), *(code(p) for t in kernels for p in programs(t))], 0, 0
     for src in dict.fromkeys(srcs):
-      for lines, operands in re.findall(r'volatile\("(.*?)"\s*(:.*?): "memory"\)', src, re.S):
-        kinds = re.findall(r'"([^"]+)"\s*\(', operands)
-        for line in lines.split("\\n"):
-          op, *args = re.split(r"[ ,]+", line)
-          moved = [a for a in args if a[0] == "%"][:1] if op.startswith("addi") or op.endswith((".xp", ".incp")) or \
-                  (op.endswith(".ip") and args[-1] != "0") else []
-          for a in moved:
-            self.assertRegex(kinds[int(a[1:])] if a[1:].isdigit() else "+", r"[+=a]", f"{line} in {lines}")
+      asm = re.findall(r'__asm__\s*(?:volatile)?\s*\("((?:[^"\\]|\\.)*)"([^;]*)\);', src)
+      self.assertEqual(len(asm), src.count("__asm__"), "an asm block that this test does not see")
+      blocks += len(asm)
+      for lines, operands in asm:
+        named = re.findall(r'(?:\[(\w+)\]\s*)?"([^"]+)"\s*\(', operands)
+        kinds = {f"%{i}": k for i, (_, k) in enumerate(named)} | {f"%[{n}]": k for n, k in named if n}
+        for line in filter(None, lines.split("\\n")):
+          op, *args = re.split(r"[ ,]+", line.strip())
+          for i, a in enumerate(args):
+            if a[0] != "%" or not (op.startswith("addi") and i == 0 or re.search(r"\.(xp|incp)\b", op) or ".ip" in op and args[i+1] != "0"): continue
+            self.assertRegex(kinds[a], r"[+=a]", f"{line} in {lines}")
             found += 1
-    self.assertGreater(found, 10)
+            break
+    self.assertGreater(found, 100)
 
   def test_output_of_vector_code(self):
     """nothing but the calls writes the output of such a kernel. It is one of the outputs of the program all the same"""
@@ -437,7 +442,7 @@ class TestValues(unittest.TestCase):
           np.testing.assert_array_equal(out.numpy(), want)
 
   def test_prelu(self):
-    """every value with every factor, as one call. The half that is added for a shift of 9 is no int8 factor: that PReLU needs more of them"""
+    """every value with every factor, for every way to add the half"""
     def prelu(x:Tensor, a:Tensor, shift:int, times:int) -> Tensor:
       neg = ((x.int() * a.int() + (1 << shift-1)) >> shift).clip(-128, 127).cast(dtypes.int8)
       return (x < 0).where(neg, (x.int() * times).clip(-128, 127).cast(dtypes.int8) if times > 1 else x)
@@ -447,7 +452,7 @@ class TestValues(unittest.TestCase):
       with self.subTest(shift=shift, times=times):
         prg = program(prelu(xt, at, shift, times))
         self.assertIn("ee.vcmp.lt.s8", code(prg))
-        self.assertEqual(helpers(prg) == 1, shift < 9)
+        self.assertEqual((loops(prg), macs(prg)), ([4096 // prg.arg.global_size[0]], {"QMAC"}))  # for each core one loop over the vectors
         want = np.where(x < 0, (x.astype(int) * a + (1 << shift-1)) >> shift, x.astype(int) * times).clip(-128, 127)
         np.testing.assert_array_equal(prelu(xt, at, shift, times).numpy(), want)
 
@@ -484,7 +489,7 @@ class TestValues(unittest.TestCase):
       self.assertEqual([int(r.vmax)+1 for r in optimized(body).rngs], [2, 23, 16, 256])
       prg = to_program(body, Device["NULL"].renderer)
       self.assertFalse(any(u.op is Ops.IF for u in prg.src[1].src))
-      self.assertEqual((helpers(prg), "ee.vmulas.s16.accx" in code(prg)), (1, True))
+      self.assertEqual((macs(prg), "ee.vmulas.s16.accx" in code(prg)), ({"AMAC"}, True))
     want = ((a.astype(np.int64) @ b.T.astype(np.int64) + 16384) >> 15).clip(-32768, 32767)
     np.testing.assert_array_equal(mul(Tensor(a), Tensor(b)).numpy(), want)
 

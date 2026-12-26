@@ -12,19 +12,23 @@ There are five decisions, each in one place:
 | 1. which values are stored, and as which type | tinygrad's scheduler, `.contiguous()` in the model | the graph |
 | 2. which axis has the vectors | `lane_axes`, `split_lane` in `tinygrad/renderer/esp32s3.py` | the order of the output and of both factors in memory |
 | 3. the layout of the weights, and how many products fit in a sum | `lay_out`, `state_bounds` in `tinygrad/renderer/esp32s3_model.py` | the axis of 2, the values of the weights |
-| 4. the order of the loops, tiles, two cores | `_optimize_esp32s3` in the renderer | the axis of 2, the size of the cache |
-| 5. the instructions | the rules `pm_vec`, `pm_put`, `pm_join` and `pm_mac` in the renderer | all of the above |
+| 4. the order of the loops, tiles, two cores | `ESP32S3Renderer.optimize` | the axis of 2, the size of the cache |
+| 5. the instructions | the rules `pm_store` and `pm_emit` in the renderer | all of the above |
 
 3 needs to know which data never changes. This is known for an export and for `TinyJit(f, prune=True)` (section 3). All else works without it.
 
-- `Lanes` lowers an expression for 16 `int8` values at a time, or 8 with `int16`: the rules `pm_vec` select an instruction for every operation, and
-  `pm_put` says where its result goes and turns it into calls (`_do`), that `_code` writes down in the order in which they need each other.
-- A sum of products is a chain of steps in the graph: `pm_join` joins the steps that are next to each other, and `pm_mac` selects the helper for every
-  run of them. A new helper for sums is one more rule there. These sums are in QACC, that has a sum for each of the 16 values, but of only 20 bits:
-  for results that are shifted and stored as `int8`.
-- An exact `int32` sum of products (`_dot`) is in ACCX, that has one sum of 40 bits. It needs no `Lanes`: a helper multiplies two rows that are
-  consecutive in memory, and the loops around it are tinygrad's. For a matmul that is not exported this is the case if the weights are transposed.
-- Every instruction sequence is a C helper (`Helper`), and a call takes its definition along.
+- `pm_store` lowers a store for 16 `int8` values at a time, or 8 with `int16`: `_sel_vec` and its rules `pm_emit` select an instruction for every
+  operation. An instruction is a UOp whose value is a vector register. tinygrad's register allocator gives it a real one, and `_asm_op` writes it as inline
+  assembly. Where there is no instruction for something, the store stays as it is, and is scalar code.
+- The instructions saturate, tinygrad's operations wrap around. So a vector stands for the values of an expression cut to the range of its type, and a rule
+  that needs the exact ones asks `ctx.fits()` first.
+- A sum of products that is shifted and stored as `int8` or `int16` is in QACC (`_emit_qacc_op`). It has a sum for each of the 16 values, but of only 20
+  bits, or 8 of 40 bits, and each step saturates. If the range of the values, or the weights (`_fitting_cuts` in decision 3), do not say that a sum fits,
+  `_qacc_split` stores it in pieces and adds these up. What decision 3 says is only true for the order in which the weights are in memory.
+- An exact `int32` sum of products (`_emit_accx_dot`) can be in ACCX, that has one sum of 40 bits: one instruction multiplies two rows that are consecutive
+  in memory, and the loops around it are tinygrad's.
+- A condition that is the same for the whole vector, like the padding of an image, is a branch (`MinCtx.branch`). It is never left out: outside of it, the
+  index can be outside of the buffer.
 - What only an export needs is in `extra/esp32s3`: `export_esp32s3.py` places the buffers in SRAM and PSRAM and writes the C, `row_schedule.py` lets kernels
   that follow each other take turns to do one row each.
 

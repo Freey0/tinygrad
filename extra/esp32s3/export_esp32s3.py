@@ -172,7 +172,7 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
   def compiled(kernels:Iterable[UOp]) -> list[UOp]:
     """the programs of these kernels, compiled at the same time"""
     with Context(DEV=target): return [c.body for c in lower_and_compile(UOp(Ops.LINEAR, src=tuple(k.call() for k in kernels))).src]
-  def helpers(kernels:list[UOp]) -> list[set[str]]: return [{h.kind for h in called_helpers(prg.src[1].src)} for prg in compiled(kernels)]
+  def helpers(kernels:list[UOp]) -> list[set[str]]: return [called_helpers(prg.src[1].src) for prg in compiled(kernels)]
   with cpu_profile("esp32s3 codegen"):
     linked, turns = interleave_rows(linked, [*out_bufs, *state.values()], helpers)
     compiled(c.body for c in linked.src)  # compile_net finds them in the cache
