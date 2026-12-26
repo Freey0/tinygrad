@@ -1,5 +1,5 @@
 import io, itertools, re, socket, struct, tempfile, threading, unittest
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, redirect_stdout, suppress
 from dataclasses import replace
 from unittest.mock import patch
 import numpy as np
@@ -120,8 +120,8 @@ class TestCodegen(unittest.TestCase):
 
   def test_target(self):
     # the results of BEAM are not the same for QEMU and the chip, and for one core and two
-    from test.mockgpu.esp32s3.qemu import MockESP32S3Renderer
-    self.assertEqual([MockESP32S3Renderer(Target("ESP32S3", "", f"xtensa-lx7-pie{cores}", interface=iface)).suffix
+    from test.mockgpu.esp32s3.qemu import MOCKS
+    self.assertEqual([MOCKS["ESP32S3Renderer"](Target("ESP32S3", "", f"xtensa-lx7-pie{cores}", interface=iface)).suffix
                       for cores, iface in (("", ""), (",1c", ""), ("", "MOCK"))], ["2c", "1c", "MOCK_2c"])
     # a typo does not mean two cores
     for arch in ("1c", "xtensa-lx7-pie,1C", "xtensa-lx7-pie, 1c", "xtensa-lx7-pie,1core"):
@@ -199,6 +199,14 @@ class TestCodegen(unittest.TestCase):
     with Context(DEV="ESP32S3::xtensa-lx7-pie"):
       for name, t in self._kernels().items():  # nothing but libgcc and libc is linked: a call of libm is an error
         with self.subTest(name): self.assertGreater(len(program(t).src[3].arg), 0)
+
+  @needs_gcc
+  def test_disassembly(self):
+    """what DEBUG=7 and VIZ show of a kernel that stays C, nothing calls it"""
+    prg = program(E(8, 32).matmul(E(8, 32).T, dtype=dtypes.int32))
+    self.assertEqual(prg.src[3].arg, code(prg).encode())
+    with redirect_stdout(out:=io.StringIO()): Device.renderer_for(Device.DEFAULT).compiler.disassemble(prg.src[3].arg)
+    self.assertRegex(out.getvalue(), rf"<{prg.src[0].arg.function_name}>:\n(.*\n)*.*ee\.vmulas\.s8\.accx")
 
   def test_helpers_do_not_move_the_stack_pointer(self):
     """the compiler can give any pointer that is only an input in the stack pointer. If the helper moves it, an interrupt overwrites the stack"""

@@ -1,14 +1,16 @@
 """Tests of the export to C for the ESP32-S3: with DEV=ESP32S3 or MOCK+ESP32S3 (QEMU) every model also runs, on the shared device. Without a device
 the C only compiles, for which it needs xtensa-esp32s3-elf-gcc"""
-import importlib.util, os, pathlib, re, subprocess, sys, tempfile, unittest
+import contextlib, importlib.util, io, os, pathlib, re, subprocess, sys, tempfile, unittest
 from typing import Callable
 from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, TinyJit, Variable, dtypes
 from tinygrad.engine.jit import JitError
-from tinygrad.helpers import DEV, unwrap
+from tinygrad.helpers import DEV, Target, unwrap
 from tinygrad.renderer import esp32s3_model
-from tinygrad.runtime.ops_esp32s3 import _xtensa_gcc
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer
+from tinygrad.runtime.ops_esp32s3 import ESP32S3Device, _xtensa_gcc
+from tinygrad.runtime.ops_null import NullDevice
 from tinygrad.uop.ops import KernelInfo, UOp
 from extra.esp32s3 import export_esp32s3 as ex
 from extra.esp32s3.espdl_bench.audit import PROFILES, audit
@@ -31,7 +33,7 @@ class ExportTest(unittest.TestCase):
   def setUp(self):
     self.dev, self.rng = DEV.value, np.random.default_rng(123)
     self.cores = 1 if Device.DEFAULT == "ESP32S3" and DEV.arch.endswith(",1c") else 2
-    self.enterContext(Context(DEV="CPU", PARALLEL=0))
+    self.enterContext(Context(DEV=[Target("CPU"), *DEV.value], PARALLEL=0))
 
   def ints(self, *shape:int, lo=-32, hi=32, dt=np.int8) -> np.ndarray: return self.rng.integers(lo, hi, shape, dtype=dt)
   def w(self, *shape:int, **kwargs) -> Tensor: return Tensor(self.ints(*shape, **kwargs)).realize()
@@ -535,7 +537,30 @@ class TestKernels(ExportTest):
       prgs = [c.body for c in f.captured.src[0].src]
     self.assertEqual({body(p.src[2].arg, p.src[0].arg.function_name) for p in prgs}, {body(src, k["name"]) for k in stats["kernels"]})
 
+class ESP32S3OtherRenderer(ESP32S3Renderer):
+  """a second one for the same device"""
+  def render_kernel(self, *args, **kwargs): return "// other\n" + super().render_kernel(*args, **kwargs)
+
 class TestInterface(ExportTest):
+  def test_renderer_of_dev(self):
+    """DEV names it for the chip or for NULL. Without a name it is the first one of the chip"""
+    w, x = self.w(16, 16), Tensor(self.ints(4, 16))
+    def model(x:Tensor) -> Tensor: return req(x.matmul(w, dtype=dtypes.int32), 6)
+    with patch.object(ESP32S3Device, "renderers", [*ESP32S3Device.renderers, ESP32S3OtherRenderer]), \
+         patch.object(NullDevice, "renderers", [*NullDevice.renderers, ESP32S3OtherRenderer]):
+      for dev, other in (("CPU", False), ("CPU;ESP32S3:ESP32S3", False), ("CPU;ESP32S3:OTHER", True), ("CPU;NULL:ESP32S3OTHER", True)):
+        with self.subTest(dev), Context(DEV=dev): self.assertEqual("// other" in export_esp32s3(model, x)[1], other)
+      with Context(DEV="CPU;ESP32S3:NONE"), self.assertRaisesRegex(RuntimeError, "ESP32S3 has no renderer 'NONE'"): export_esp32s3(model, x)
+
+  @needs_gcc
+  def test_disassembly(self):
+    """DEBUG=7 shows the model as it runs"""
+    w = self.w(16, 16)
+    header, src, stats = export_esp32s3(lambda x: req(x.matmul(w, dtype=dtypes.int32), 6), Tensor(self.ints(4, 16)), cores=1)
+    with Context(DEBUG=7), contextlib.redirect_stdout(out:=io.StringIO()): esp32s3_program(header, src, stats["signature"])
+    for name in ("model_forward", stats["kernels"][0]["name"]): self.assertRegex(out.getvalue(), rf"<{name}[^+]*>:\n")
+    self.assertIn("ee.vsmulas.s8.qacc", out.getvalue())
+
   def test_types(self):
     """the C types of the inputs and outputs, and which of them have to be aligned: what the vectors read and write"""
     def export(f:Callable, x:np.ndarray) -> tuple[str, list[str]]:

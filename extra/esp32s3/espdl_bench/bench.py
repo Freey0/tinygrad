@@ -19,7 +19,7 @@ from typing import Any, NamedTuple
 import numpy as np
 from tinygrad import Context, Tensor
 from tinygrad.dtype import AddrSpace, _to_np_dtype, dtypes
-from tinygrad.helpers import PARALLEL, Target, cache_dir, fetch, prod, unwrap
+from tinygrad.helpers import DEV, PARALLEL, Target, cache_dir, fetch, prod, unwrap
 from tinygrad.renderer import TinyELF
 from tinygrad.runtime.ops_esp32s3 import CMD_PING, ESP32S3Compiler, ESP32S3Device, ESP32S3Program, RPCIface, _open_serial, lock_name
 from tinygrad.runtime.support.system import System
@@ -122,6 +122,10 @@ class Setup(NamedTuple):
   def folder(self, name:str) -> pathlib.Path:  # one for each setup: their results are never compared
     return self.out / (f"{name}_{self.cores}core" + f"_{self.profile}" * (self.profile != "psram_only") + "_qemu" * self.qemu)
 
+def on_cpu() -> Context:
+  """The model is on the CPU, but the renderer that DEV names for the ESP32-S3 stays. BEAM has no chip here on which it could time anything"""
+  return Context(DEV=[Target("CPU"), *DEV.value], BEAM=0)
+
 def compile_target(name:str, s:Setup, sub:str, **kwargs) -> tuple[Workload, TinyELF, dict[str, Any]]:
   """Writes the C and the program to a folder of the target"""
   fn, inputs, n_states = work = L1[name]() if name in L1 else whole_model(name) if name in MODELS else paper_network(name)
@@ -178,7 +182,7 @@ def build(engines:list[str]) -> None:
 
 def check_target(name:str, s:Setup) -> tuple[bool, Audit, Audit|None]:
   """If the C is the same as in the last run, and what is in the machine code now and was then"""
-  with Context(DEV="CPU", BEAM=0): _, prg, stats = compile_target(name, s, "check")  # there is no chip here on which BEAM could time anything
+  with on_cpu(): _, prg, stats = compile_target(name, s, "check")
   now = audit(prg, stats, PROFILES[s.profile])
   if not (last:=s.folder(name) / "model/program.pkl").exists(): return False, now, None
   return all(stats[x].read_text() == (last.parent / stats[x].name).read_text() for x in ("header", "source")), now, \
@@ -378,7 +382,7 @@ class Built(NamedTuple):
   timed: TinyELF|None    # the same with the cycles of each kernel
 
 def build_target(name:str, s:Setup, iters:int, kernels:bool) -> Built:
-  with Context(DEV="CPU", BEAM=0):  # as in check
+  with on_cpu():
     work, prg, stats = compile_target(name, s, "model")
     return Built(prg, stats, *work[1:], reference(work, iters), compile_target(name, s, "timed", profile_kernels=True)[1] if kernels else None)
 

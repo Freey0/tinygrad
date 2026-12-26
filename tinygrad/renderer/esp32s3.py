@@ -5,7 +5,7 @@ from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.helpers import Target, dedup, partition, prod, unwrap
-from tinygrad.renderer import Compiler, Estimates, Renderer
+from tinygrad.renderer import Estimates, Renderer
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, pm_narrow_uint
 from tinygrad.uop.ops import AxisType, GroupOp, Ops, PatternMatcher, UOp, UPat, graph_rewrite
 from tinygrad.uop.symbolic import invalid_gate, sym, uop_given_valid
@@ -937,7 +937,7 @@ class ESP32S3Renderer(ClangRenderer):
     self.target = target
     self.global_max = (cores, 0, 0)
     self.suffix = f"{self.global_max[0]}c"
-    self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler()
+    self.compiler = ESP32S3Compiler(only_c=target.device == "NULL")
     # NULL loads nothing: there a kernel is a function for the C file of a model, and it has no entry
     if target.device == "NULL": self.kernel_typedef = "static __attribute__((noinline)) void"
 
@@ -945,6 +945,7 @@ class ESP32S3Renderer(ClangRenderer):
     from tinygrad.renderer.esp32s3_model import prepare_model  # it needs this file
     return prepare_model(self, linear, inputs)
   def optimize(self, k): return _optimize_esp32s3(k)
+  def helper_kinds(self, uops:Iterable[UOp]) -> set[str]: return {h.kind for h in called_helpers(uops)}  # the export compares kernels with it
 
   def supported_dtypes(self):
     return Renderer.supported_dtypes(self) - {*dtypes.fp8s, dtypes.bfloat16, dtypes.half, dtypes.double, dtypes.long, dtypes.ulong}

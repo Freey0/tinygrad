@@ -125,8 +125,12 @@ def xtensa_relocate(elf:bytes, addrs:dict[str, int]) -> tuple[int, dict[str, byt
   return addrs[".text"] + libc.Elf32_Ehdr.from_buffer_copy(elf).e_entry, {n: bytes(out[start:start+size]) for start, size, n in found}
 
 class ESP32S3Compiler(Compiler):
-  def __init__(self): super().__init__("compile_esp32s3_elf")
-  def compile(self, src:str) -> bytes:
+  def __init__(self, only_c:bool=False):
+    # only_c: the C of a kernel is its program, an export puts it into the file of a model. gcc only runs to show the machine code
+    super().__init__(None if only_c else "compile_esp32s3_elf")
+    self.only_c = only_c
+  def compile(self, src:str) -> bytes: return src.encode() if self.only_c else self.link(src)
+  def link(self, src:str, flags:str="") -> bytes:
     if (cc:=_xtensa_gcc()) is None: raise CompileError("xtensa-esp32s3-elf-gcc not found")
     with tempfile.TemporaryDirectory() as td:
       pathlib.Path(f"{td}/k.ld").write_text("ENTRY(__tiny_entry)\nSECTIONS { " + " ".join(
@@ -134,7 +138,7 @@ class ESP32S3Compiler(Compiler):
         " /DISCARD/ : { *(.comment) *(.xtensa.info) *(.xt.*) } }\n")
       # without the limit of growth for the whole file, or in a large model the inner loops call the helpers
       cmd = (f"{cc} -x c -O2 --param=inline-unit-growth=1000 -ffreestanding -nostdlib -mlongcalls -T{td}/k.ld "
-             f"-Wl,--gc-sections,--emit-relocs,--no-check-sections - -x none -lgcc -lc -o {td}/k.elf")
+             f"-Wl,--gc-sections,--emit-relocs,--no-check-sections {flags} - -x none -lgcc -lc -o {td}/k.elf")
       try: system(cmd, input=src.encode())
       except RuntimeError as e:
         if "literal target out of range" not in str(e): raise
@@ -142,7 +146,10 @@ class ESP32S3Compiler(Compiler):
         system(f"{cmd} -mauto-litpools", input=src.encode())
       return pathlib.Path(f"{td}/k.elf").read_bytes()
 
-  def disassemble(self, lib:bytes): cpu_objdump(lib, unwrap(_xtensa_gcc()).removesuffix("gcc") + "objdump")
+  def disassemble(self, lib:bytes):
+    # nothing calls this kernel, gcc and the linker would leave it out
+    if self.only_c: lib = self.link(lib.decode(), "-fkeep-static-functions -Wl,--no-gc-sections")
+    cpu_objdump(lib, unwrap(_xtensa_gcc()).removesuffix("gcc") + "objdump")
 
 class ESP32S3Allocator(Allocator['ESP32S3Device']):
   def _alloc(self, size:int, options:BufferSpec):

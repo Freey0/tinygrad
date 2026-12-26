@@ -35,6 +35,29 @@ There are five decisions, each in one place:
 DEV=NULL:ESP32S3 DEBUG=4 python3 -c "from tinygrad import Tensor, dtypes; Tensor.empty(8, 32, dtype=dtypes.int8).matmul(Tensor.empty(8, 32, dtype=dtypes.int8).T, dtype=dtypes.int32).realize()"
 ```
 
+With `DEBUG=7` the machine code comes after the C, and with `VIZ=1` it is there for each kernel, next to its rewrites. This needs
+`xtensa-esp32s3-elf-gcc`. Both also work for an export. In a whole model gcc knows the arguments of every call and makes other code of most kernels
+(`r_16_32$constprop$0`): what runs on the board is what `esp32s3_program` prints with `DEBUG=7`.
+
+```bash
+DEBUG=7 PYTHONPATH=. python3 extra/esp32s3/export_esp32s3.py --int8                                # each kernel of a model
+VIZ=-1 PYTHONPATH=. python3 extra/esp32s3/export_esp32s3.py --int8 && python3 -m tinygrad.viz.cli -q "View Disassembly"
+```
+
+### Two renderers
+
+`DEV` selects the renderer, as for the other devices. One more is a class in `ESP32S3Device.renderers` and in a module that `NullDevice.renderers`
+searches. Beside what every renderer has, the export needs its `prepare_model` and `helper_kinds`. The name is that of the class without `Renderer`, and
+for the ESP32-S3 also without `ESP32S3`. For a class `ESP32S3MinRenderer`:
+
+```bash
+DEV=NULL:ESP32S3MIN DEBUG=7 python3 your_script.py                                                 # the code of its kernels
+DEV=MOCK+ESP32S3:MIN python3 your_script.py                                                        # in QEMU, or SERIAL+ESP32S3:MIN::port=..
+DEV=ESP32S3:MIN PYTHONPATH=. python3 extra/esp32s3/espdl_bench/bench.py check                      # whole models, against the last run
+```
+
+A script that exports on the CPU keeps the name with `DEV="CPU;ESP32S3:MIN"`.
+
 ### Run the real Xtensa code in QEMU
 
 `DEV=MOCK+ESP32S3` compiles kernels with `xtensa-esp32s3-elf-gcc` and runs the real Xtensa machine code, PIE assembly included, in

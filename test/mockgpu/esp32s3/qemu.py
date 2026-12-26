@@ -3,7 +3,7 @@
 import atexit, contextlib, functools, hashlib, os, pathlib, shutil, socket, subprocess, tempfile
 from tinygrad.device import Compiled
 from tinygrad.helpers import Target, diskcache, system, temp, unwrap
-from tinygrad.renderer.esp32s3 import ESP32S3Renderer
+from tinygrad.renderer import Renderer
 from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, ESP32S3Device, RPCIface, _xtensa_gcc
 
 ROOT = pathlib.Path(__file__).parents[3]
@@ -84,7 +84,7 @@ def start_qemu():
 class QEMUCompiler(ESP32S3Compiler):
   def compile_cached(self, src:str) -> bytes: return super().compile_cached(LDXQ_32 + src)
 
-class MockESP32S3Renderer(ESP32S3Renderer):
+class MockRenderer(Renderer):
   def __init__(self, target:Target):
     super().__init__(target)
     # a process with DEV=MOCK can compile for the board too. The results of BEAM are not the same for both, the suffix is in the key of its cache
@@ -93,4 +93,7 @@ class MockESP32S3Renderer(ESP32S3Renderer):
 class MOCKIface(RPCIface):
   def __init__(self, dev:ESP32S3Device|None=None, device_id:int=0): super().__init__(*start_qemu())
 
-ESP32S3Device.ifaces, ESP32S3Device.renderers = [*ESP32S3Device.ifaces, MOCKIface], [MockESP32S3Renderer]
+# every renderer of the device keeps its name: DEV selects it as on the board, and the processes that compile find the class here
+MOCKS = {r.__name__: type(r.__name__, (MockRenderer, r), {"__module__": __name__}) for r in ESP32S3Device.renderers}
+globals().update(MOCKS)
+ESP32S3Device.ifaces, ESP32S3Device.renderers = [*ESP32S3Device.ifaces, MOCKIface], [*MOCKS.values()]
