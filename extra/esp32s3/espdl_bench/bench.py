@@ -159,7 +159,7 @@ def idf(project:str, build:pathlib.Path, dst:pathlib.Path, *defaults:str) -> Non
                  *([f"-DSDKCONFIG_DEFAULTS={';'.join(str(HERE / x) for x in defaults)}"] if defaults else []), "build", "merge-bin")
   if r.returncode:
     (build / "failed.txt").write_text(r.stdout + r.stderr)
-    errors = [x for x in (r.stdout + r.stderr).splitlines() if re.search("error|overflow|too small", x, re.I)]
+    errors = [x for x in (r.stdout + r.stderr).splitlines() if re.search(r"error( at .*)?:|overflow|too small", x, re.I)]
     raise RuntimeError(f"{errors[0] if errors else 'idf.py failed'} ({build}/failed.txt)")
   shutil.copyfile(build / "merged-binary.bin", dst)
 
