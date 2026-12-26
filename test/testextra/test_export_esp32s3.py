@@ -363,6 +363,26 @@ class TestMemory(ExportTest):
         new = make(first, step)
         for i in range(3): np.testing.assert_array_equal(model(Tensor(x + i)).numpy(), new(Tensor(x + i)).numpy())
 
+  def test_made_in_the_model(self):
+    """a constant from a list is the same in each call, random numbers are not"""
+    x = np.arange(32, dtype=np.float32).reshape(8, 4)
+    self.check(lambda x: (x + Tensor([1.0, 2.0, 3.0, 4.0]), x[[3, 1]], x.gather(0, Tensor([[7, 0, 1, 2]]))), x)
+    def rand(x:Tensor) -> Tensor: return x + Tensor.rand(8, 4)
+    Tensor.manual_seed(3)
+    want = [rand(Tensor(x)).numpy() for _ in range(3)]
+    self.assertFalse(np.array_equal(want[0], want[1]))
+    self.addCleanup(Tensor.manual_seed)
+    Tensor.manual_seed(3)
+    header, src, stats = export_esp32s3(rand, Tensor(x), cores=self.cores)
+    if not RUNS: return
+    with Context(DEV=self.dev):
+      f = (dev:=Device["ESP32S3"]).runtime(esp32s3_program(header, src, stats["signature"], compiler=dev.compiler))
+      for ref in want:
+        xt, out = Tensor(x).realize(), Tensor(np.zeros(32, dtype=np.float32)).realize()
+        f(xt.uop.base.buffer._buf, out.uop.base.buffer._buf)
+        np.testing.assert_allclose(out.numpy(), ref.flatten(), 1e-6)
+      dev.unload(f)
+
   def test_unknown_first_value(self):
     made: list[Tensor] = []
     def last(x:Tensor) -> Tensor:

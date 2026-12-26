@@ -21,8 +21,9 @@ from extra.export_model import compile_net, iter_kernel_calls
 
 def _move(u:UOp, old:str, new:str) -> UOp:
   """the same for another device"""
-  return u.substitute({x: x.replace(arg=replace(x.arg, device=new)) for x in u.toposort(enter_calls=True)
-                       if getattr(x.arg, "device", None) == old}, enter_calls=True)
+  # the argument of a COPY is the device itself
+  return u.substitute({x: x.replace(arg=new if x.op is Ops.COPY else replace(x.arg, device=new)) for x in u.toposort(enter_calls=True)
+                       if old == (x.arg if x.op is Ops.COPY else getattr(x.arg, "device", None))}, enter_calls=True)
 
 class Capture:
   """The kernels that a model realizes, scheduled for the ESP32-S3 and not compiled. What they read and write stays on the host"""
