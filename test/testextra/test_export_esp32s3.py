@@ -491,6 +491,12 @@ class TestInterface(ExportTest):
     for _ in range(3): captured(x)
     with self.assertRaisesRegex(JitError, "TinyJit in the model"): export_esp32s3(captured, x)
     with self.assertRaisesRegex(JitError, "writes to its input"): export_esp32s3(lambda x: x.assign(x + 1).realize() * 2, x)
+    @TinyJit
+    def outer(x:Tensor) -> Tensor:
+      export_esp32s3(lambda x: x * 2, x)
+      return (x + 1).realize()
+    outer(x)
+    with self.assertRaisesRegex(JitError, "inside of a TinyJit"): outer(x)
 
   def test_compiles_in_parallel(self):
     from tinygrad.codegen import to_program_cache

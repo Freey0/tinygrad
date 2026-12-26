@@ -7,11 +7,12 @@ from tinygrad import Context, Device, Tensor, dtypes
 from tinygrad.codegen import create_linear, to_program
 from tinygrad.codegen.compile import lower_and_compile
 from tinygrad.dtype import AddrSpace, DType
-from tinygrad.engine.jit import JitError, _TinyJit
-from tinygrad.engine.realize import link_linear
-from tinygrad.helpers import Target, cpu_profile, dedup, prod, round_up, unwrap
+from tinygrad.engine.jit import JitError, _prepare_jit_inputs, prune_exports
+from tinygrad.engine.realize import capturing
+from tinygrad.helpers import Target, cpu_profile, dedup, disable_gc, merge_dicts, prod, round_up, unwrap
 from tinygrad.renderer import Compiler, TinyELF
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer, called_helpers
+from tinygrad.tensor import all_tensors
 from tinygrad.uop.ops import Ops, UOp
 from extra.esp32s3.row_schedule import CACHE, interleave_rows, writes
 from extra.export_model import compile_net, iter_kernel_calls
@@ -21,20 +22,35 @@ def _move(u:UOp, old:str, new:str) -> UOp:
   return u.substitute({x: x.replace(arg=replace(x.arg, device=new)) for x in u.toposort(enter_calls=True)
                        if getattr(x.arg, "device", None) == old}, enter_calls=True)
 
-class ExportJit(_TinyJit):
-  """The capture of TinyJit for another machine: the kernels are scheduled for the ESP32-S3 and not compiled, and what they read and write stays on
-  the host. Nothing of the model runs, except for what is the same in each call: its state is as it was"""
-  def __init__(self, fxn:Callable, arch:str):
-    super().__init__(fxn, prune=True)
+class Capture:
+  """The kernels that a model realizes, scheduled for the ESP32-S3 and not compiled. What they read and write stays on the host"""
+  def __init__(self, arch:str):
     self.arch = arch
+    self.exports: list[tuple[UOp, dict[UOp, UOp]]] = []
 
   def add_export(self, fn:UOp, externs:tuple[UOp, ...]):
     host = Device.DEFAULT
     # the schedule depends on the device: a kernel for the ESP32-S3 never gets a part of a buffer, which could be unaligned.
     # No device is opened if DEV has the arch
     with Context(DEV=f"ESP32S3::{self.arch}", NO_MEMORY_PLANNER=1): linear = _move(create_linear(_move(fn, host, "ESP32S3")), "ESP32S3", host)
-    self._exports.append((linear, {x.as_extern(i): x for i, x in enumerate(externs)}))
+    self.exports.append((linear, {x.as_extern(i): x for i, x in enumerate(externs)}))
 
+@disable_gc()
+def capture(fxn:Callable[..., list[Tensor]], arch:str, args:list[Tensor|UOp]) -> tuple[UOp, list[UOp], list[Tensor]]:
+  """The kernels of a call with the buffers that they use, a PARAM for each input, then the buffers that have a value before or after the call, and the
+  outputs. As TinyJit(prune=True), but nothing of the model runs, except for what is the same in each call: its state is as it was"""
+  if capturing: raise JitError("a model can not be exported inside of a TinyJit")
+  inputs, var_vals, _ = _prepare_jit_inputs(tuple(args), {})
+  capturing.append(cap:=Capture(arch))
+  try: Tensor.realize(*(outs:=fxn(*args)))
+  finally: capturing.clear()
+  variables = [x for _, externs in cap.exports for x in externs.values() if x.is_variable]
+  (linear, bufs), = prune_exports(cap.exports, {*inputs, *(x.unbound() for x in variables if x.expr in var_vals)},
+                                  merge_dicts([{x.expr: x.arg.val} for x in variables if x.is_bound_var]))
+  live = {u for ref in list(all_tensors) if (t:=ref()) is not None for u in t.uop.toposort() if u.op is Ops.BUFFER}
+  held = [u for u in bufs.values() if u.op is Ops.BUFFER and u not in inputs and (u in live or u.buffer.is_allocated())]
+  params = {u: UOp.param(i, u.dtype, u.max_numel(), u.device) for i, u in enumerate(inputs)}
+  return linear.substitute({e: params.get(u, u) for e, u in bufs.items()}, walk=True), held, outs
 
 def ctype(dt:DType) -> str:
   if (name:={dtypes.float32: "float", dtypes.float64: "double", dtypes.bool: "bool"}.get(dt)) is not None: return name
@@ -137,19 +153,16 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
   target = f"NULL:ESP32S3:{arch}"  # only the C of the kernels
   args = [x.clone() if isinstance(x, Tensor) else x for x in inputs]
   in_ts = [x for x in args if isinstance(x, Tensor)]
-  with cpu_profile("esp32s3 linearize"):
-    linear, _, held, ret = ExportJit(forward, arch).capture(*args).src
-    linked = link_linear(linear, [*(x.uop.base for x in in_ts), *held.src])
+  with cpu_profile("esp32s3 linearize"): linked, held, outs = capture(forward, arch, args)
   if not linked.src: raise JitError("the outputs are the same in each call. A TinyJit in the model that has captured already can not be exported")
   if any(c.body.op is not Ops.SINK for c in linked.src): raise JitError("only kernels can be exported, this model copies between devices")
-  outs, written = [Tensor(x) for x in ret.src], {c.src[1+u.src[0].buf_uop.arg.slot].base for c in linked.src for u in c.body.toposort()
-                                                if u.op is Ops.STORE}
+  written = {c.src[1+u.src[0].buf_uop.arg.slot].base for c in linked.src for u in c.body.toposort() if u.op is Ops.STORE}
   if any(x.op is Ops.PARAM for x in written): raise JitError("the model writes to its input")
   for x in (*in_ts, *outs): ctype(x.dtype)
   with Context(DEV=target): ren = Device.renderer_for("NULL")
   out_bufs = [o.uop.base.buffer for o in outs]
   # what a call writes and the next one reads
-  state = {id(x.buffer.base): x.buffer for x in held.src if x in written and x.buffer not in out_bufs}
+  state = {id(x.buffer.base): x.buffer for x in held if x in written and x.buffer not in out_bufs}
   # if the model is on an ESP32-S3 the JIT has done this already
   if not isinstance(Device.renderer_for(Device.DEFAULT), ESP32S3Renderer):
     with cpu_profile("esp32s3 prepare"): linked = ren.prepare_model(linked, ())
