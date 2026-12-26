@@ -7,13 +7,14 @@ from tinygrad import Context, Device, Tensor, TinyJit, Variable, dtypes
 from tinygrad.codegen import do_to_program, to_program
 from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.codegen.opt.search import get_kernel_actions
+from tinygrad.device import Compiled
 from tinygrad.dtype import AddrSpace
 from tinygrad.engine.realize import runtime_cache
 from tinygrad.helpers import DEV, Target, prod, round_up
 from tinygrad.renderer import TinyELF, esp32s3
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer, called_helpers
 from tinygrad.runtime.ops_esp32s3 import (CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE, ESP32S3Compiler, ESP32S3Device,
-                                          RPC_VERSION, RPCIface, SERIALIface, TCPIface, _xtensa_gcc, rpc_pack, rpc_read, xtensa_relocate)
+                                          RPC_VERSION, RPCIface, SERIALIface, TCPIface, _open_tcp, _xtensa_gcc, rpc_pack, rpc_read, xtensa_relocate)
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, PatternMatcher, UOp, UPat
 
 needs_device = unittest.skipUnless(Device.DEFAULT == "ESP32S3", "needs DEV=MOCK+ESP32S3 (QEMU) or DEV=ESP32S3:::port=.. (a board)")
@@ -574,6 +575,14 @@ class TestRuntime(unittest.TestCase):
         board.sock.settimeout(10)
         done.set()
         self.assertEqual(after.call(CMD_EXEC, b"next"), b"next")
+
+  def test_tcp_timeouts(self):
+    """a host that is not there is noticed soon, but a kernel has the time that it has on every device"""
+    host, port = self.enterContext(socket.create_server(("127.0.0.1", 0))).getsockname()
+    with patch("socket.create_connection", side_effect=socket.create_connection) as connect: recv, _, close = _open_tcp(f"{host}:{port}")
+    self.addCleanup(close)
+    self.assertLessEqual(connect.call_args.kwargs["timeout"], 2)
+    self.assertEqual(recv.__self__.gettimeout(), Compiled.wait_timeout_ms / 1000)
 
   def test_tcp(self):
     """the tensors are in the board's buffers"""

@@ -6,7 +6,7 @@ from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, TinyJit, Variable, dtypes
 from tinygrad.engine.jit import JitError
-from tinygrad.helpers import DEV, Target, unwrap
+from tinygrad.helpers import DEV, Target, getenv, unwrap
 from tinygrad.renderer import esp32s3_model
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.ops_esp32s3 import ESP32S3Device, _xtensa_gcc
@@ -627,7 +627,7 @@ class TestInterface(ExportTest):
       self.assertGreater(max(len(c.args[0].src) for c in compiled.call_args_list), 1)
       self.assertEqual(prepare.call_count, 1)
       return src
-    srcs = [export(0), export(2)]
+    srcs = [export(0), export(getenv("PARALLEL", 2))]  # there are places where no process can be started: PARALLEL=0
     if RUNS:  # on the device itself the JIT prepares the weights
       with Context(DEV=self.dev): srcs.append(export(0))
     self.assertEqual(len(set(srcs)), 1)
@@ -635,7 +635,7 @@ class TestInterface(ExportTest):
   def test_script(self):
     # the processes that compile import it too
     with tempfile.TemporaryDirectory() as td:
-      env = {**os.environ, "PYTHONPATH": str(pathlib.Path(ex.__file__).parents[2]), "PARALLEL": "2", "CACHELEVEL": "0"}
+      env = {"PARALLEL": "2", **os.environ, "PYTHONPATH": str(pathlib.Path(ex.__file__).parents[2]), "CACHELEVEL": "0"}
       p = subprocess.run([sys.executable, ex.__file__, "--out", td, "--name", "m"], env=env, capture_output=True, timeout=120)
       self.assertEqual(p.returncode, 0, p.stderr.decode())
       self.assertIn("void m_forward(", pathlib.Path(td, "m.c").read_text())

@@ -142,7 +142,13 @@ def compile_target(name:str, s:Setup, sub:str, **kwargs) -> tuple[Workload, Tiny
 def _share_cpus(jobs:int) -> None: PARALLEL.value = share if (share:=PARALLEL.value // jobs) > 1 else 0
 
 def in_pool(fn:Callable, names:list[str], jobs:int, *args) -> Iterator[tuple[str, Any]]:
-  """fn(name, *args) for some names at the same time, in their order, with the error instead if there is one"""
+  """fn(name, *args) for some names at the same time, in their order, with the error instead if there is one. PARALLEL=0: one by one in this process"""
+  if not PARALLEL:
+    for n in names:
+      try: ret = fn(n, *args)
+      except Exception as e: ret = e
+      yield n, ret
+    return
   jobs = max(1, min(jobs, len(names)))
   # each of them compiles its kernels in processes too
   with concurrent.futures.ProcessPoolExecutor(jobs, multiprocessing.get_context("spawn"), _share_cpus, (jobs,)) as pool:

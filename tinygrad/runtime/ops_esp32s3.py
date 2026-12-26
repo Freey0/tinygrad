@@ -64,7 +64,8 @@ def _open_serial(port:str, baud:int, timeout:float=Compiled.wait_timeout_ms/1000
 
 def _open_tcp(addr:str, timeout:float=Compiled.wait_timeout_ms/1000):
   host, port = addr.rsplit(":", 1)
-  sock = socket.create_connection((host, int(port)), timeout=timeout)
+  sock = socket.create_connection((host, int(port)), timeout=2)  # a host that is not there says nothing. A kernel can take longer to answer
+  sock.settimeout(timeout)
   sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
   return sock.recv, sock.sendall, sock.close
 

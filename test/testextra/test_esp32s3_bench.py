@@ -237,7 +237,7 @@ class TestCommands(unittest.TestCase):
     self.dir = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
   def bench(self, *args) -> tuple[int, str]:
     p = subprocess.run([sys.executable, "extra/esp32s3/espdl_bench/bench.py", *map(str, args)], capture_output=True, text=True, cwd=ROOT,
-                       env={**os.environ, "PYTHONPATH": "."})
+                       env={"PARALLEL": "2", **os.environ, "PYTHONPATH": "."})
     return p.returncode, p.stdout + p.stderr
 
   def test_audit(self):
