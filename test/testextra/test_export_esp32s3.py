@@ -97,6 +97,11 @@ class TestModels(ExportTest):
       return nhwc((z < 0).where(((z * slope.int() + 8) >> 4).clip(-128, 127), z).cast(dtypes.int8))
     self.assertLanes(self.check(f, self.image(6, 5, 16), weights=("flash", "psram"))[1])
 
+  def test_weights_that_are_all_zero(self):
+    # the program does not read what they are multiplied with
+    a, zeros, bias = self.w(16, 16, 1, 1), Tensor(np.zeros((16, 16, 1, 1), np.int8)).realize(), self.w(16, lo=-500, hi=500, dt=np.int32)
+    self.check(lambda x: nhwc(req(stored(req(nchw(x.int()).conv2d(a), 5)).int().conv2d(zeros, bias), 3)), self.image(4, 5, 16), scalar=1)
+
   def test_sums_that_do_not_fit_in_a_lane(self):
     """a lane has 20 bits. What can leave them is done in pieces, or as exact sums if the pieces do not help"""
     def conv(w:Tensor, shift:int, *args, **kwargs) -> Callable: return lambda x: nhwc(req(nchw(x.int()).conv2d(w, *args, **kwargs), shift))

@@ -219,8 +219,10 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
       "copied": [(a, placed[a][1], bufs[a][0]) for a, at in copies.items() if at == step]})
     rec["calls"] += 1
     names = {p.arg.slot: a for a, p in zip(kargs, to_program(k.body, ren).kernel_params) if a in bufs}
-    narrow |= {names[u.arg.slot] for u in k.body.toposort() if u.op is Ops.PARAM and u.dtype in (*dtypes.int8s, *dtypes.int16s)}
+    # a program does not read everything that its kernel does: what is multiplied with weights that are all 0 is not needed
+    narrow |= {names[u.arg.slot] for u in k.body.toposort() if u.op is Ops.PARAM and u.arg.slot in names and u.dtype in dtypes.int8s+dtypes.int16s}
     for slot, begin, need, stores in _accesses(k.body):
+      if slot not in names: continue
       tier, array, off = place(a:=names[slot])
       _, _, start, had, was = rec["bufs"].get(a, (tier, array, off + begin, 0, False))
       start = min(start, off + begin)
