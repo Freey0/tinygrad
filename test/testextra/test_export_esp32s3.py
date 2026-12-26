@@ -345,6 +345,33 @@ class TestMemory(ExportTest):
       return f
     self.memory(make, 3, 0, scalar=1)
 
+  def test_state_from_the_first_call(self):
+    """a new model counts from the start, also if the counter is not realized before it changes. The export does not count itself"""
+    zeros, x = lambda: Tensor.zeros(8, 16), np.ones((8, 16), dtype=np.float32)
+    def make(first:Callable[[], Tensor], step:Callable[[Tensor, Tensor], Tensor]) -> Callable:
+      made: dict[int, Tensor] = {}
+      def layer(i:int, x:Tensor) -> Tensor:
+        if i not in made: made[i] = first()
+        return x * made[i].assign(step(made[i], x))
+      return lambda x: layer(1, layer(0, x) + 1)
+    def count(n:Tensor, x:Tensor) -> Tensor: return n + 1
+    def mean(n:Tensor, x:Tensor) -> Tensor: return n * 0.5 + x
+    for name, first, step in (("const", zeros, count), ("contiguous", lambda: zeros().contiguous(), count), ("clone", lambda: zeros().clone(), count),
+                              ("realized", lambda: zeros().contiguous().realize(), count), ("mean", lambda: zeros().contiguous(), mean)):
+      with self.subTest(name):
+        self.check(make(first, step), x, x + 1, x + 2, again=(model:=make(first, step)))
+        new = make(first, step)
+        for i in range(3): np.testing.assert_array_equal(model(Tensor(x + i)).numpy(), new(Tensor(x + i)).numpy())
+
+  def test_unknown_first_value(self):
+    made: list[Tensor] = []
+    def last(x:Tensor) -> Tensor:
+      if not made: made.append(x.clone())
+      Tensor.realize(ret:=(x - made[0]).contiguous())
+      made[0].assign(x).realize()
+      return ret
+    with self.assertRaisesRegex(JitError, "makes state in its first call"): export_esp32s3(last, Tensor(np.ones((8, 16), dtype=np.float32)))
+
   def test_part_of_a_state(self):
     def make() -> Callable:
       s = self.state(np.arange(16))

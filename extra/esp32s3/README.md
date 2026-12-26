@@ -64,7 +64,8 @@ The export is what `TinyJit(model, prune=True)` captures, without running the mo
 
 - What is the same in each call is calculated once, on the host, and is a weight.
 - A Tensor that the model assigns to (a counter, a cache, the state of a stream) stays in the arena from call to call. It starts with the value that it
-  has at the export, and a restart of the program sets it back.
+  has at the export, and a restart of the program sets it back. If the model makes it in its first call, it starts with the value from before that call
+  changes it. An error if that is not known: make it in `__init__` then, or call the model once before the export.
 - A bound `Variable` is an argument of the C function, after the inputs. Give it to `export_esp32s3` like an input.
 - An error, as there is no C for it: a model that writes to its input, one that copies between devices, `float16` inputs and outputs (cast them to
   `float`), and a function whose `TinyJit` has captured before.

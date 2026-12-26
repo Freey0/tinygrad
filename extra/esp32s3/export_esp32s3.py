@@ -1,15 +1,17 @@
 """Export a tinygrad model as a standalone ESP32-S3 C/H component (ESP-IDF / Arduino / PlatformIO)."""
 from __future__ import annotations
 import itertools, pathlib, re, sys
+from collections import Counter
 from dataclasses import replace
 from typing import Any, Callable, Iterable, Iterator
 from tinygrad import Context, Device, Tensor, dtypes
 from tinygrad.codegen import create_linear, to_program
-from tinygrad.codegen.compile import lower_and_compile
+from tinygrad.codegen.compile import compile_linear, lower_and_compile
+from tinygrad.codegen.memory import _collect_bufs
 from tinygrad.dtype import AddrSpace, DType
 from tinygrad.engine.jit import JitError, _prepare_jit_inputs, prune_exports
-from tinygrad.engine.realize import capturing
-from tinygrad.helpers import Target, cpu_profile, dedup, disable_gc, merge_dicts, prod, round_up, unwrap
+from tinygrad.engine.realize import capturing, link_linear, run_linear
+from tinygrad.helpers import Target, cpu_profile, dedup, disable_gc, flatten, merge_dicts, prod, round_up, unwrap
 from tinygrad.renderer import Compiler, TinyELF
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer, called_helpers
 from tinygrad.tensor import all_tensors
@@ -35,22 +37,67 @@ class Capture:
     with Context(DEV=f"ESP32S3::{self.arch}", NO_MEMORY_PLANNER=1): linear = _move(create_linear(_move(fn, host, "ESP32S3")), "ESP32S3", host)
     self.exports.append((linear, {x.as_extern(i): x for i, x in enumerate(externs)}))
 
+Exports = list[tuple[UOp, dict[UOp, UOp]]]
+
+def _calls(exports:Exports) -> tuple[UOp, ...]:
+  return link_linear(UOp(Ops.LINEAR, src=tuple(flatten(l.substitute(externs, walk=True).src for l, externs in exports)))).src
+def _writes(c:UOp) -> list[UOp]:
+  return dedup(b for u in c.body.toposort() if u.op is Ops.STORE for b in _collect_bufs(c.src[1+u.src[0].buf_uop.arg.slot]))
+def _in_place(c:UOp, i:int, j:int) -> UOp:
+  """the kernel of a call, if its argument i is the same buffer as j"""
+  slots = [k - (k > i) for k in range(len(c.src) - 1)]
+  slots[i] = slots[j]
+  return c.body.substitute({p: p.replace(arg=replace(p.arg, slot=slots[p.arg.slot])) for p in c.body.toposort() if p.op is Ops.PARAM}, walk=True)
+
+def first_values(first:tuple[UOp, ...], second:tuple[UOp, ...], inputs:Iterable[UOp]) -> list[UOp]:
+  """The first call of a model can make state, like a cache or the counter of rand. These are the calls that give it the value that it has before it is
+  changed. The last writes to it are the changes, as many as the second call has. Nothing is left out that would need an input or a change"""
+  left, changes = [Counter(b for c in calls for b in _writes(c)) for calls in (first, second)]
+  late, ret = set(inputs), list[UOp]()  # late: it depends on an input or a change
+  for c in first:
+    args, out = c.src[1:], _writes(c)
+    if (b:=next((b for b in out if left[b] <= changes[b]), None)) is not None:
+      # n = zeros, n.assign(n + 1) is a kernel that reads the zeros and writes n. In the second call it reads n: the zeros are the first value of n
+      again = next(x.body for x in second if b in _writes(x))
+      ret += [b.store_call(a) for i, a in enumerate(args) if a.op is Ops.BUFFER and a not in {*late, *out} and b in args
+              and _in_place(c, i, args.index(b)) is again]
+    elif late.isdisjoint(x for a in args for x in _collect_bufs(a)):
+      ret.append(c)
+      out = []
+    late.update(out)
+    left.subtract(_writes(c))
+  return ret
+
 @disable_gc()
 def capture(fxn:Callable[..., list[Tensor]], arch:str, args:list[Tensor|UOp]) -> tuple[UOp, list[UOp], list[Tensor]]:
   """The kernels of a call with the buffers that they use, a PARAM for each input, then the buffers that have a value before or after the call, and the
   outputs. As TinyJit(prune=True), but nothing of the model runs, except for what is the same in each call: its state is as it was"""
   if capturing: raise JitError("a model can not be exported inside of a TinyJit")
   inputs, var_vals, _ = _prepare_jit_inputs(tuple(args), {})
-  capturing.append(cap:=Capture(arch))
-  try: Tensor.realize(*(outs:=fxn(*args)))
-  finally: capturing.clear()
-  variables = [x for _, externs in cap.exports for x in externs.values() if x.is_variable]
-  (linear, bufs), = prune_exports(cap.exports, {*inputs, *(x.unbound() for x in variables if x.expr in var_vals)},
-                                  merge_dicts([{x.expr: x.arg.val} for x in variables if x.is_bound_var]))
-  live = {u for ref in list(all_tensors) if (t:=ref()) is not None for u in t.uop.toposort() if u.op is Ops.BUFFER}
-  held = [u for u in bufs.values() if u.op is Ops.BUFFER and u not in inputs and (u in live or u.buffer.is_allocated())]
+  def call() -> tuple[Exports, list[UOp]]:
+    capturing.append(cap:=Capture(arch))
+    try: Tensor.realize(*(outs:=fxn(*args)))
+    finally: capturing.clear()
+    return cap.exports, [x.uop for x in outs]
+  def live() -> set[UOp]: return {u for ref in list(all_tensors) if (t:=ref()) is not None for u in t.uop.toposort() if u.op is Ops.BUFFER}
+  def given(exports:Exports) -> tuple[set[UOp], dict[str, int]]:  # what is different in each call, and the values of the Variables
+    xs = [x for _, externs in exports for x in externs.values() if x.is_variable]
+    return {*inputs, *(x.unbound() for x in xs if x.expr in var_vals)}, merge_dicts([{x.expr: x.arg.val} for x in xs if x.is_bound_var])
+  exports, outs = call()
+  made = {u for _, externs in exports for u in externs.values() if u.op is Ops.BUFFER and not u.buffer.is_allocated()}
+  if made & live():  # the model has kept something that this call has made, the calls after it are different. TinyJit captures the second one too
+    first, (exports, outs) = exports, call()
+    needed, vals = given(first)
+    run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=tuple(first_values(_calls(first), _calls(exports), needed))))), vals)
+    if any(u in made and not u.buffer.is_allocated() for _, externs in exports for u in externs.values()):
+      raise JitError("the model makes state in its first call, and what it is before that call changes it is not known. "
+                     "Export a new model that has its state: make it in __init__, or call the model once before")
+  needed, vals = given(exports)
+  (linear, bufs), = prune_exports(exports, needed, vals)
+  now = live()
+  held = [u for u in bufs.values() if u.op is Ops.BUFFER and u not in inputs and (u in now or u.buffer.is_allocated())]
   params = {u: UOp.param(i, u.dtype, u.max_numel(), u.device) for i, u in enumerate(inputs)}
-  return linear.substitute({e: params.get(u, u) for e, u in bufs.items()}, walk=True), held, outs
+  return linear.substitute({e: params.get(u, u) for e, u in bufs.items()}, walk=True), held, [Tensor(x) for x in outs]
 
 def ctype(dt:DType) -> str:
   if (name:={dtypes.float32: "float", dtypes.float64: "double", dtypes.bool: "bool"}.get(dt)) is not None: return name
