@@ -274,6 +274,16 @@ class TestRows(ExportTest):
   @unittest.skipIf(Device.DEFAULT == "ESP32S3" and DEV.arch.endswith(",1c"), "needs both cores")
   def test_residual_on_two_cores(self): self.in_turns(2)
 
+  def test_windows_without_padding(self):
+    """both factors of a depthwise conv are vectors then: its loops have to be the same for one row, where the steps between the rows are not known"""
+    ws = [self.w(*s) for s in ((16, 16, 3, 3), (16, 1, 3, 3), (16, 16, 1, 1), (16, 1, 3, 3))]
+    def f(x:Tensor) -> Tensor:
+      a = stored(req(nchw(x.int()).conv2d(ws[0]), 7))
+      b = stored(req(stored(req(a.int().conv2d(ws[1], groups=16), 6)).int().conv2d(ws[2]), 6))
+      return nhwc(req(b.int().conv2d(ws[3], groups=16), 6))
+    stats = self.check(f, self.image(100, 100, 16))[2]
+    self.assertEqual([k["turn"] for k in stats["kernels"]], [0]*4)
+
   def test_small_values(self):
     stats = self.check(self.residual(), self.image(12, 10, 16), scalar=1)[2]  # the one that reads the concat
     self.assertEqual({k["turn"] for k in stats["kernels"]}, {None})

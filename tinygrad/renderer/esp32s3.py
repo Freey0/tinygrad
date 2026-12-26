@@ -456,7 +456,8 @@ def _emit_qacc_op(ctx, u, raw_buf=None):
   w = w_i0 = a_cond = None
   if body.op is MUL:
     f0, f1 = map(_strip, body.src)
-    wa = _first((f, g) for f, g in ((f0, f1), (f1, f0)) if is_v(f, dt) and _div(_z0(_idx(f), lane), ln))
+    wa = min(((f, g) for f, g in ((f0, f1), (f1, f0)) if is_v(f, dt) and _div(_z0(_idx(f), lane), ln)), default=None,  # the weights have no gaps
+             key=lambda fg: (i:=_z0(_idx(fg[0]), *[r for r in fg[0].ranges if r not in ks])).vmax - i.vmin)
     if wa is None or not all(map(fits, body.src)): return
     (w, a_raw), w_i0 = wa, _z0(_idx(wa[0]), lane)
     ks.sort(key=lambda k: -abs(_step(w_i0, k) or 0))  # fits_lanes counts the steps in this order
@@ -592,10 +593,10 @@ _HELPERS = (
 #define __ESP32S3_QPACK_DEF
 /* the _n values _a[_i*_s] + _d as the lanes of QACC, of 20 or 40 bits */
 static __attribute__((noinline)) void __esp32s3_qpack(unsigned *_o, const int *_a, int _d, int _n, int _s) {
-  int _b = 320 / _n;
-  for (int _h = 0; _h < 2; _h++) { unsigned long long _v = 0; unsigned _t[5]; int _j = 0, _k = 0;
-    while (_j < 5) { _v |= (((long long)*_a+_d) & ((1ll << _b) - 1)) << _k; _a += _s; for (_k += _b; _k >= 32; _k -= 32, _v >>= 32) _t[_j++] = _v; }
-    __builtin_memcpy(_o + 4*_h, _t, 16); _o[8+_h] = _t[4]; }}
+  for (int _h = 0; _h < 2; _h++, _o += 4) { unsigned _p[8];  /* parts of 20 bits, a lane of 40 has two */
+    for (int _i = 0; _i < 8; _a += _s) { long long _v = (long long)*_a + _d; _p[_i++] = _v & 0xfffff; if (_n == 8) _p[_i++] = _v >> 20 & 0xfffff; }
+    _o[0] = _p[0] | _p[1] << 20; _o[1] = _p[1] >> 12 | _p[2] << 8 | _p[3] << 28; _o[2] = _p[3] >> 4 | _p[4] << 16;
+    _o[3] = _p[4] >> 16 | _p[5] << 4 | _p[6] << 24; _o[8-3*_h] = _p[6] >> 8 | _p[7] << 12; }}
 #endif"""),
   ("__esp32s3_qsplit(", r"""#ifndef __ESP32S3_QSPLIT_DEF
 #define __ESP32S3_QSPLIT_DEF
@@ -624,8 +625,8 @@ def _asm_op(c, u, a):
   if c is AREAD: return '{{ int _v; %s *%s = _v; }}' % (_asm("rur.accx_0 %0", "", '"=r"(_v)'), a1)
   if c is QSPLIT: return 'if (%s < %d) __esp32s3_qsplit(%s, %s);' % (a3, ci(5), a1, a2)
   if c is QPACK: return ifc(5, "__esp32s3_qpack(%s, %s, %s, %d, %s);" % (a0, a1, a2, ci(4), a[4]))
-  if c is QINIT: return '{{ const unsigned *_p = %s; %s }}' % (a0, _am(
-    r"ee.ld.qacc_l.l.128.ip %0, 16\nee.ld.qacc_h.l.128.ip %0, 16\nee.ld.qacc_l.h.32.ip %0, 4\nee.ld.qacc_h.h.32.ip %0, 0", "", '"+r"(_p)'))
+  if c is QINIT: return _asm(r"ee.ld.qacc_l.l.128.ip %0, 16\nee.ld.qacc_h.l.128.ip %0, 16\nee.ld.qacc_l.h.32.ip %0, 4\nee.ld.qacc_h.h.32.ip %0, -36",
+                             '"a"({0}), "m"(*(const unsigned(*)[10])({0}))'.format(a0))  # "r" can be the stack pointer
   u3 = len(us) > 3 and us[3].dtype != VOID
   if c is VALU: return _asm("%s %s, %s" % (_ALU[ci(2)].replace("%s", _s(dt)), _q(u), ", ".join(qs(1, 3) if u3 else qs(1))))
   if c in (VLD, VLDBC):

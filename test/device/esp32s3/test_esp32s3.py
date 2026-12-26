@@ -204,8 +204,10 @@ class TestCodegen(unittest.TestCase):
     """the compiler can give any pointer that is only an input in the stack pointer. If the helper moves it, an interrupt overwrites the stack"""
     kernels = [*self._kernels().values(), conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)),
                E(8, 512).matmul(E(512, 32), dtype=dtypes.int32),
-               E(4, 128)[:, 3:67].matmul(E(64, 16), dtype=dtypes.int32).rshift(8).clip(-128, 127).cast(dtypes.int8)]
+               E(4, 128)[:, 3:67].matmul(E(64, 16), dtype=dtypes.int32).rshift(8).clip(-128, 127).cast(dtypes.int8),
+               (E(8, 16).matmul(E(16, 32), dtype=dtypes.int32) + 128).rshift(8).clip(-128, 127).cast(dtypes.int8)]
     srcs, found, blocks = [*(fn for _, fn in esp32s3._HELPERS), *(code(p) for t in kernels for p in programs(t))], 0, 0
+    self.assertTrue(any("ee.ld.qacc_l.l.128.ip %0" in src for src in srcs))  # the start of a sum, often the first thing on the stack
     for src in dict.fromkeys(srcs):
       asm = re.findall(r'__asm__\s*(?:volatile)?\s*\("((?:[^"\\]|\\.)*)"([^;]*)\);', src)
       self.assertEqual(len(asm), src.count("__asm__"), "an asm block that this test does not see")
