@@ -85,7 +85,8 @@ def capture(fxn:Callable[..., list[Tensor]], arch:str, args:list[Tensor|UOp]) ->
     xs = [x for _, externs in exports for x in externs.values() if x.is_variable]
     return {*inputs, *(x.unbound() for x in xs if x.expr in var_vals)}, merge_dicts([{x.expr: x.arg.val} for x in xs if x.is_bound_var])
   exports, outs = call()
-  made = {u for _, externs in exports for u in externs.values() if u.op is Ops.BUFFER and not u.buffer.is_allocated()}
+  # an empty buffer is never allocated, and has no value that could change
+  made = {u for _, externs in exports for u in externs.values() if u.op is Ops.BUFFER and u.max_numel() and not u.buffer.is_allocated()}
   if made & live():  # the model has kept something that this call has made, the calls after it are different. TinyJit captures the second one too
     first, (exports, outs) = exports, call()
     needed, vals = given(first)

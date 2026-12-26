@@ -383,6 +383,11 @@ class TestMemory(ExportTest):
         np.testing.assert_allclose(out.numpy(), ref.flatten(), 1e-6)
       dev.unload(f)
 
+  def test_empty_buffer(self):
+    """a cache that starts empty is never allocated, that does not make it a state"""
+    past = Tensor.zeros(0, 4).contiguous()
+    self.check(lambda x: past.cat(x) + 1, np.arange(32, dtype=np.float32).reshape(8, 4))
+
   def test_unknown_first_value(self):
     made: list[Tensor] = []
     def last(x:Tensor) -> Tensor:
