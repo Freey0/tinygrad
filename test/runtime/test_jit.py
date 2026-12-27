@@ -438,6 +438,16 @@ class TestJitPrune(unittest.TestCase):
       x = (Tensor.arange(10, dtype=dtypes.int32) + i * 10).clone().realize()
       np.testing.assert_equal(jf(x).numpy(), x.numpy()[2:5] + 1)
 
+  def test_prune_copy_from_npy(self):
+    # NPY has no renderers, and its copy is the first thing that is kept, or the only one
+    w = Tensor([1., 2.]).realize()
+    for name, f, add in (("kernel", lambda x: (x.to(Device.DEFAULT) + w).realize(), [1, 2]), ("copy", lambda x: x.to(Device.DEFAULT).realize(), 0)):
+      with self.subTest(name):
+        jf = TinyJit(f, prune=True)
+        for i in range(4):
+          x = np.full(2, i, np.float32)
+          np.testing.assert_equal(jf(Tensor(x, device="NPY").realize()).numpy(), x + add)
+
   def test_prune_variable(self):
     w, k = Tensor([1, 2]).realize(), Variable("k", 1, 10).bind(3)
     jf = TinyJit(lambda v: ((w*k).contiguous()+v).realize(), prune=True)

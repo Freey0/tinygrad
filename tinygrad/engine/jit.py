@@ -28,8 +28,9 @@ def prune_exports(exports:list[tuple[UOp, dict[UOp, UOp]]], needed:set[UOp], var
     else: onetime.append(si)
   if DEBUG >= 1: print(f"pruned from {len(linear.src)} -> {len(kept)} kernels")
   run_linear(link_linear(compile_linear(linear.replace(src=tuple(onetime)))), var_vals)
-  linear = linear.replace(src=tuple(kept))
-  if isinstance(dev:=linear.device, str): linear = prepare_model(Device.renderer_for(dev), linear, inputs)
+  # only the kernels have a renderer: the source of a copy can be a device without one, like NPY
+  linear, devs = linear.replace(src=tuple(kept)), {si.device for si in kept if si.body.op is Ops.SINK}
+  if len(devs) == 1 and isinstance(dev:=devs.pop(), str): linear = prepare_model(Device.renderer_for(dev), linear, inputs)
   externs = {u.as_extern(i): u for i,u in enumerate(linear.toposort()) if u.op is Ops.BUFFER or u.is_variable}
   return [(linear.substitute({u: e for e,u in externs.items()}, walk=True), externs)]
 
