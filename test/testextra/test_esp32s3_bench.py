@@ -1,5 +1,5 @@
 """Tests of the benchmark: the rules without any tools, the rest needs xtensa-esp32s3-elf-gcc, and Espressif's QEMU for what runs on the board"""
-import contextlib, io, json, os, pathlib, struct, subprocess, sys, tempfile, threading, unittest, zlib
+import contextlib, io, json, os, pathlib, re, struct, subprocess, sys, tempfile, threading, unittest, zlib
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import numpy as np
@@ -63,6 +63,11 @@ class TestRules(unittest.TestCase):
     # a function that calls itself counts once
     self.assertEqual(parse_objdump(OBJDUMP.replace("10 <helper>", "20 <r_16_64$constprop$0>"))["r_16_64$constprop$0"]["depth_bytes"], 256)
 
+  def test_objdump_of_constants(self):
+    # what is in front of the first function are the constants of all of them, and some look like the start of a function with a large frame
+    constants = "\n00000000 <__tiny_entry-0xbfc>:\n       0:\t.byte\t00\n       1:\tentry\ta1, 28800\n       4:\tee.vmulas.s8.qacc\tq0, q1\n"
+    self.assertEqual(parse_objdump(constants + OBJDUMP), parse_objdump(OBJDUMP))
+
   def test_traffic(self):
     signature = (("input0", None, dtypes.int8, (4096,)), ("output0", None, dtypes.int8, (4096,)))
     def kernel(*bufs:tuple, turn:int|None=None, copied:tuple=(), swings:bool=False) -> dict:
@@ -105,8 +110,9 @@ class TestRules(unittest.TestCase):
   def test_what_a_kernel_does(self):
     def macs(f, *shapes:tuple, dtype=dtypes.int8) -> dict:
       xs = [Tensor.ones(*s, dtype=dtype).contiguous().realize() for s in shapes]
-      k, = export_esp32s3(f, *xs, sram_budget=0, cores=1)[2]["kernels"]
+      *before, k = export_esp32s3(f, *xs, sram_budget=0, cores=1)[2]["kernels"]
       self.assertEqual(sorted(x[-1] for x in k["bufs"].values()), [*[False]*len(xs), True])  # it only writes its output
+      for x in before: self.assertFalse(any(x["macs"].values()))  # one factor is stored in the order in which the sum reads it
       return {t: n for t, n in k["macs"].items() if n}
     def mul(a:Tensor, b:Tensor) -> Tensor: return a.matmul(b, dtype=dtypes.int32)
     self.assertEqual(macs(mul, (8, 16), (16, 32)), {"int8": 8*16*32})
@@ -302,7 +308,8 @@ class TestCommands(unittest.TestCase):
     for n in ("l1_matmul_64x64", "l1_conv1x1_32x64"):
       self.assertLessEqual({"tinygrad", "ok", "0"}, set(cells(text, n)))
       self.assertEqual(sorted(np.load(self.dir/f"{n}_1core_coexist_qemu/tinygrad.npz")), ["out", "psram", "sram", "us"])
-    self.assertEqual(text.count("| 100.0 |"), 2, text)  # the only kernel of each has all of the time
+    # the kernels of each have all of the time together
+    self.assertAlmostEqual(sum(map(float, re.findall(r"^\| [rE]_\w+ \| [\d.]+ \| ([\d.]+) \|", text, re.M))), 200, delta=.3, msg=text)
     # these are not the results of a board, and two cores have their own too
     self.assertNotIn("| 0 |", self.bench("report", *args[:2], "--out", self.dir)[1])
     self.assertEqual(self.bench("run", "l1_matmul", "--port", "qemu", "--cores", 2, "--iters", 1, "--out", self.dir)[0], 0)

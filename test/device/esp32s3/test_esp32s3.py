@@ -12,7 +12,7 @@ from tinygrad.dtype import AddrSpace
 from tinygrad.engine.realize import runtime_cache
 from tinygrad.helpers import DEV, Target, prod, round_up
 from tinygrad.renderer import TinyELF, esp32s3
-from tinygrad.renderer.esp32s3 import ESP32S3Renderer, called_helpers
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer, PIEOps, _native
 from tinygrad.runtime.ops_esp32s3 import (CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE, ESP32S3Compiler, ESP32S3Device,
                                           RPC_VERSION, RPCIface, SERIALIface, TCPIface, _open_tcp, _xtensa_gcc, rpc_pack, rpc_read, xtensa_relocate)
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, PatternMatcher, UOp, UPat
@@ -27,6 +27,7 @@ class MockBoard:
   def __init__(self):
     self.sock, self.srv = socket.socketpair()
     self.bufs, self.top, self.psram = dict[int, bytearray](), 1 << 20, set[int]()  # by address, the next one, and those that are to be in PSRAM
+    self.room = 1 << 30  # how many bytes there are for buffers
     threading.Thread(target=self._serve, daemon=True).start()
   def transport(self): return self.sock.recv, self.sock.sendall, self.sock.close
   def stop(self):
@@ -48,6 +49,7 @@ class MockBoard:
     elif cmd == CMD_ALLOC:
       sz, _, psram = struct.unpack("<3I", p)
       at, sz = self.top, round_up(sz, 16)
+      if sum(map(len, self.bufs.values())) + sz > self.room: raise RuntimeError("oom")
       self.bufs[at], self.top = bytearray(sz), at + sz
       if psram: self.psram.add(at)
       return struct.pack("<I", at)
@@ -100,8 +102,11 @@ def programs(t:Tensor) -> list[UOp]:  # t counts as calculated after this
   return [to_program(c.body, ren) for c in t.schedule_linear().src]
 def program(t:Tensor) -> UOp: return programs(t)[-1]
 def code(prg:UOp) -> str: return prg.src[2].arg
-def loops(prg:UOp) -> list[int]: return [int(u.vmax)+1 for u in prg.src[1].src if u.op is Ops.RANGE]
-def helpers(prg:UOp) -> int: return len(called_helpers(prg.src[1].src))  # how many different ones it calls
+# a branch is a loop with one step or none
+def loops(prg:UOp) -> list[int]: return [int(u.vmax)+1 for u in prg.src[1].src if u.op is Ops.RANGE and u.vmax > 0]
+def instructions(prg:UOp) -> set[str]:  # its vector instructions, and if it has a clamp
+  return {x.name if isinstance(x, PIEOps) else "clamp" for u in prg.src[0].toposort() if (x:=_native(u)) is not None}
+def macs(prg:UOp) -> set[str]: return {x.removesuffix("_ROW") for x in instructions(prg)} & {"AMAC", "QMAC", "VSMULAS", "QTAP"}
 def optimized(body:UOp) -> Scheduler: return optimize_scheduler(Scheduler(body, Device.renderer_for(Device.DEFAULT)))
 
 class TestCodegen(unittest.TestCase):
@@ -116,7 +121,7 @@ class TestCodegen(unittest.TestCase):
       if isinstance(p.src[0], itertools.repeat): return orders(next(p.src[0]))
       return sum(map(orders, p.src[0])) if p.is_any else sum(prod(map(orders, srcs)) for srcs in p.src)
     pats = [p for o in (ESP32S3Renderer, esp32s3) for pm in vars(o).values() if isinstance(pm, PatternMatcher) for p, _ in pm.patterns]
-    self.assertGreater(len(ours:=[p for p in pats if p.location[0] == esp32s3.__file__]), 40)
+    self.assertGreater(len(ours:=[p for p in pats if p.location[0] == esp32s3.__file__]), 20)
     for p in ours: self.assertLess(orders(p), 100, f"the pattern at {p.location} has too many orders")
 
   def test_target(self):
@@ -161,41 +166,39 @@ class TestCodegen(unittest.TestCase):
     self.assertEqual([cores(UOp.sink(*s, arg=KernelInfo())) for s in (stores[:1], stores)], [2, 1])
 
   def test_exact_dot_products(self):
-    """an exact sum of products of rows that are consecutive in both operands is a call for up to 8 vectors, and up to 16 calls
-    have no loop: there are only the loops over the outputs, for each of the two cores"""
+    """an exact sum of products of rows that are consecutive in both operands is one instruction for all of its vectors, with a loop of the hardware:
+    there are only the loops over the outputs, for each of the two cores"""
     i16, i32 = dtypes.int16, dtypes.int32
     for name, t, want in (
         ("matmul", E(8, 32).matmul(E(12, 32).T, dtype=i32), [8, 12]), ("one row", E(1, 32).matmul(E(12, 32).T, dtype=i32), [12]),
         ("long row", E(512).matmul(E(128, 512).T, dtype=i32), [64]), ("one vector", E(16).matmul(E(16), dtype=i32), []),
         ("one product", E(1024).matmul(E(1024), dtype=i32), []), ("int16", E(6, 24, dt=i16).matmul(E(10, 24, dt=i16).T, dtype=i32), [6, 10]),
-        ("two sums", E(64, 32).matmul(E(32, 32).T, dtype=i32).sum(0), [16, 64]),
-        # the gate is read from memory, it is not the pointer. What is read instead is a block of zeros
-        ("gate", E(4, 1, dt=dtypes.bool).where(E(4, 32), 0).matmul(E(8, 32).T, dtype=i32), [32, 4, 8])):
+        # the gate is read from memory, it is not the pointer. The products are in a branch
+        ("gate", E(4, 1, dt=dtypes.bool).where(E(4, 32), 0).matmul(E(8, 32).T, dtype=i32), [4, 8])):
       with self.subTest(name):
         prg = program(t)
         self.assertIn("ee.vmulas.s16.accx" if name == "int16" else "ee.vmulas.s8.accx", code(prg))
-        self.assertEqual((loops(prg), helpers(prg)), (want, 1))
+        self.assertEqual((loops(prg), macs(prg)), (want, {"AMAC"}))
 
   def test_padded_conv(self):
-    """the taps are unrolled, and each is a pointer to the input or to a block with the pad value: that is the first loop"""
+    """No loop goes over the channels one by one. What is padded with 0 is a branch around the products of a tap. With another value the window is
+    stored for all output channels, also by vectors: in runs of 2 for its 32 channels"""
     def layer(x:Tensor, co:int) -> Tensor:  # the cast to int32 comes before the pad, as in conv(x.int(), padding=1)
       return conv(x.int(), E(co, 3, 3, x.shape[3]).permute(0, 3, 1, 2), 0).rshift(8).clamp(-128, 127).cast(dtypes.int8)
     def one() -> Tensor: return layer(E(1, 10, 10, 32), 16)
-    for name, prgs, want in (("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [[32, 5, 10, 8]]),
-                             ("cast and pad", programs(one()), [[32, 5, 10, 16]]),
-                             ("two", programs(layer(one(), 32)), [[32, 5, 10, 16], [16, 5, 10, 32]])):
+    for name, prgs, want in (("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [[5, 10, 3, 3, 2, 8]]),
+                             ("cast and pad", programs(one()), [[5, 10, 16, 3, 3]]),
+                             ("two", programs(layer(one(), 32)), [[5, 10, 16, 3, 3], [5, 10, 32, 3, 3]])):
       with self.subTest(name):
         self.assertEqual([loops(p) for p in prgs], want)
-        for p in prgs:
-          self.assertIn("ee.vmulas.s8.accx", code(p))
-          self.assertEqual(helpers(p), 1)
+        for p in prgs: self.assertEqual(macs(p), {"AMAC"})
 
   def test_floor_and_round_with_a_clamp(self):
     x = E(16, dt=dtypes.float)
     for t, op in ((x.add(0.5).floor().clip(-128, 127), "floor.s"), (x.round().add(-10).clip(-128, 127), "round.s")):
       self.assertIn(op, code(prg:=program(t.cast(dtypes.int8))))
-      self.assertEqual(helpers(prg), 1)
-    self.assertEqual(helpers(program(x + x)), 0)
+      self.assertEqual(instructions(prg), {"clamp"})
+    self.assertEqual(instructions(program(x + x)), set())
 
   def _kernels(self) -> dict[str, Tensor]:
     """what once did not compile, and what reaches every kind of helper that is made for certain numbers"""
@@ -233,17 +236,26 @@ class TestCodegen(unittest.TestCase):
 
   def test_helpers_do_not_move_the_stack_pointer(self):
     """the compiler can give any pointer that is only an input in the stack pointer. If the helper moves it, an interrupt overwrites the stack"""
-    srcs, found = [*(h.code for h in esp32s3._HELPERS.values()), *(code(p) for t in self._kernels().values() for p in programs(t))], 0
+    kernels = [*self._kernels().values(), conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)),
+               E(8, 512).matmul(E(512, 32), dtype=dtypes.int32),
+               E(4, 128)[:, 3:67].matmul(E(64, 16), dtype=dtypes.int32).rshift(8).clip(-128, 127).cast(dtypes.int8),
+               (E(8, 16).matmul(E(16, 32), dtype=dtypes.int32) + 128).rshift(8).clip(-128, 127).cast(dtypes.int8)]
+    srcs, found, blocks = [code(p) for t in kernels for p in programs(t)], 0, 0
+    self.assertTrue(any("ee.ld.qacc_l.l.128.ip %0" in src for src in srcs))  # the start of a sum, often the first thing on the stack
     for src in dict.fromkeys(srcs):
-      for lines, operands in re.findall(r'volatile\("(.*?)"\s*(:.*?): "memory"\)', src, re.S):
-        kinds = re.findall(r'"([^"]+)"\s*\(', operands)
-        for line in lines.split("\\n"):
-          op, *args = re.split(r"[ ,]+", line)
-          moved = [a for a in args if a[0] == "%"][:1] if op.startswith("addi") or op.endswith((".xp", ".incp")) or \
-                  (op.endswith(".ip") and args[-1] != "0") else []
-          for a in moved:
-            self.assertRegex(kinds[int(a[1:])] if a[1:].isdigit() else "+", r"[+=a]", f"{line} in {lines}")
+      asm = re.findall(r'__asm__\s*(?:volatile)?\s*\("((?:[^"\\]|\\.)*)"([^;]*)\);', src)
+      self.assertEqual(len(asm), src.count("__asm__"), "an asm block that this test does not see")
+      blocks += len(asm)
+      for lines, operands in asm:
+        named = re.findall(r'(?:\[(\w+)\]\s*)?"([^"]+)"\s*\(', operands)
+        kinds = {f"%{i}": k for i, (_, k) in enumerate(named)} | {f"%[{n}]": k for n, k in named if n}
+        for line in filter(None, lines.split("\\n")):
+          op, *args = re.split(r"[ ,]+", line.strip())
+          for i, a in enumerate(args):
+            if a[0] != "%" or not (op.startswith("addi") and i == 0 or re.search(r"\.(xp|incp)\b", op) or ".ip" in op and args[i+1] != "0"): continue
+            self.assertRegex(kinds[a], r"[+=a]", f"{line} in {lines}")
             found += 1
+            break
     self.assertGreater(found, 100)
 
   def test_output_of_vector_code(self):
@@ -468,7 +480,7 @@ class TestValues(unittest.TestCase):
           np.testing.assert_array_equal(out.numpy(), want)
 
   def test_prelu(self):
-    """every value with every factor, as one call. The half that is added for a shift of 9 is no int8 factor: that PReLU needs more of them"""
+    """every value with every factor, for every way to add the half"""
     def prelu(x:Tensor, a:Tensor, shift:int, times:int) -> Tensor:
       neg = ((x.int() * a.int() + (1 << shift-1)) >> shift).clip(-128, 127).cast(dtypes.int8)
       return (x < 0).where(neg, (x.int() * times).clip(-128, 127).cast(dtypes.int8) if times > 1 else x)
@@ -478,7 +490,7 @@ class TestValues(unittest.TestCase):
       with self.subTest(shift=shift, times=times):
         prg = program(prelu(xt, at, shift, times))
         self.assertIn("ee.vcmp.lt.s8", code(prg))
-        self.assertEqual(helpers(prg) == 1, shift < 9)
+        self.assertEqual((loops(prg)[-1:], macs(prg)), ([4096 // prg.arg.global_size[0]], {"QMAC"}))  # for each core one loop over the vectors
         want = np.where(x < 0, (x.astype(int) * a + (1 << shift-1)) >> shift, x.astype(int) * times).clip(-128, 127)
         np.testing.assert_array_equal(prelu(xt, at, shift, times).numpy(), want)
 
@@ -501,10 +513,38 @@ class TestValues(unittest.TestCase):
     for pixels, turns in ((100, [50]), (4, [3]), (800, [3, 80])):  # two cores
       x, w = rng.integers(-128, 128, (pixels, 256), dtype=np.int8), rng.integers(-128, 128, (9, 256, 16), dtype=np.int8)
       with self.subTest(pixels=pixels):
-        with Context(DEV="NULL:ESP32S3"): (ren:=Device["NULL"].renderer).render(list(program(conv(E(*x.shape), E(*w.shape))).src[1].src))
-        self.assertEqual([int(r.vmax)+1 for r in ren.turns], turns)
+        with Context(DEV="NULL:ESP32S3"): src = code(program(conv(E(*x.shape), E(*w.shape))))
+        self.assertEqual([int(n) for n in re.findall(r"_by = \(__turn\[gidx0\] .*; \(unsigned\)\w+ < (\d+)", src)], turns)
         want = ((np.einsum("pi,bio->pbo", x.astype(np.int32), w.astype(np.int32)) + 256) >> 9).clip(-128, 127)
         for _ in range(2): np.testing.assert_array_equal(conv(Tensor(x), Tensor(w)).numpy(), want)  # forward and back
+
+  def test_two_sums_in_a_kernel(self):
+    # both would need ACCX, and there is no loop that keeps them apart
+    def two(o1:UOp, o2:UOp, *ps:UOp) -> UOp:
+      def dot(x:UOp, y:UOp, i:int) -> UOp:
+        return (x.index(r:=UOp.range(64, i)).cast(dtypes.int32) * y.index(r).cast(dtypes.int32)).reduce(r, arg=(Ops.ADD, 0))
+      stores = [o.index(UOp.const(0, dtypes.weakint)).store(dot(*ps[2*i:2*i+2], i)) for i, o in enumerate((o1, o2))]
+      return UOp.sink(*stores, arg=KernelInfo(name="two"))
+    a, b, c, d = np.random.default_rng(3).integers(-100, 100, (4, 64), dtype=np.int8)
+    outs = [Tensor.empty(1, dtype=dtypes.int32) for _ in range(2)]
+    outs = outs[0].custom_kernel(outs[1], *[Tensor(x).realize() for x in (a, b, c, d)], fxn=two)[:2]
+    self.assertEqual([int(x.numpy()[0]) for x in outs], [int(a.astype(int) @ b), int(c.astype(int) @ d)])
+
+  def test_two_sums_that_fit(self):
+    """a kernel with two stores has no vector code. What fits_lanes says is not in its C either, also if nothing optimizes the kernel"""
+    def two(o1:UOp, o2:UOp, x:UOp, *ws:UOp) -> UOp:
+      stores = list[UOp]()
+      for o, w in zip((o1, o2), ws):
+        j, r = UOp.range(16, 2*len(stores)), UOp.range(32, 2*len(stores)+1)
+        acc = (x.index(r).cast(dtypes.int32) * w.index(r*16 + j).cast(dtypes.int32)).reduce(r, arg=(Ops.ADD, 0))
+        stores.append(o.index(j).store((esp32s3.fits_lanes(acc) >> 3).cast(dtypes.int8)).end(j))
+      return UOp.sink(*stores, arg=KernelInfo(name="two"))
+    x, *ws = [np.random.default_rng(i).integers(-5, 5, s, dtype=np.int8) for i, s in enumerate((32, (32, 16), (32, 16)))]
+    for noopt in (0, 1):
+      with self.subTest(noopt=noopt), Context(NOOPT=noopt):
+        outs = [Tensor.empty(16, dtype=dtypes.int8) for _ in range(2)]
+        outs = outs[0].custom_kernel(outs[1], *[Tensor(v.flatten()).realize() for v in (x, *ws)], fxn=two)[:2]
+        for out, w in zip(outs, ws): np.testing.assert_array_equal(out.numpy(), (x.astype(int) @ w) >> 3)
 
   def test_cores_share_an_odd_loop(self):
     # one core does 23 rows and the other one 22: no step has a condition, that would be slow
@@ -515,7 +555,7 @@ class TestValues(unittest.TestCase):
       self.assertEqual([int(r.vmax)+1 for r in optimized(body).rngs], [2, 23, 16, 256])
       prg = to_program(body, Device["NULL"].renderer)
       self.assertFalse(any(u.op is Ops.IF for u in prg.src[1].src))
-      self.assertEqual((helpers(prg), "ee.vmulas.s16.accx" in code(prg)), (1, True))
+      self.assertEqual((macs(prg), "ee.vmulas.s16.accx" in code(prg)), ({"AMAC"}, True))
     want = ((a.astype(np.int64) @ b.T.astype(np.int64) + 16384) >> 15).clip(-32768, 32767)
     np.testing.assert_array_equal(mul(Tensor(a), Tensor(b)).numpy(), want)
 
@@ -552,6 +592,18 @@ class TestValues(unittest.TestCase):
       ys = [(np.einsum("ncyx,oc->nyxo", x.astype(int), w[:, :, 0, 0].astype(int)) + b) >> 7 for w, b in data]
       np.testing.assert_array_equal(f(Tensor(x).realize()).numpy(), np.concatenate(ys, 3).clip(-128, 127))
     self.assertTrue(any("ee.srcmb.s8.qacc" in code(c.body) for c in f.captured.src[0].src))
+
+  def test_prune_small_products(self):
+    # int8 weights are stored as int16 for a result of int16. If the data is int8 too, the product has no cast around its factors
+    rng = np.random.default_rng(13)
+    xs, wn = rng.integers(-128, 128, (3, 4, 64), dtype=np.int8), rng.integers(-3, 4, (64, 16), dtype=np.int8)
+    w = Tensor(wn).realize()
+    for dtype in (dtypes.int16, dtypes.int32):
+      with self.subTest(dtype=dtype):
+        @TinyJit(prune=True)
+        def f(x:Tensor) -> Tensor: return ((x.matmul(w, dtype=dtype).int() + 4) >> 3).clip(-32768, 32767).cast(dtypes.int16).realize()
+        for x in xs: np.testing.assert_array_equal(f(Tensor(x).realize()).numpy(), (x.astype(int) @ wn.astype(int) + 4) >> 3)
+        self.assertTrue(any("ee.vsmulas.s16.qacc" in code(c.body) for c in f.captured.src[0].src))
 
   def test_prune_keeps_state(self):
     # a state is not a weight, and an input neither: these are not laid out once and for all, also if they are the factors of a matmul
@@ -627,6 +679,31 @@ class TestRuntime(unittest.TestCase):
     kernel, = [e for e in events if e.device == "ESP32S3"]
     self.assertEqual(kernel.en - kernel.st, MockBoard.RUN_US)
     self.assertIsNotNone(kernel.profile_key)  # VIZ finds the code of the kernel with it
+
+  @needs_gcc
+  def test_out_of_memory(self):
+    """what is not in use makes room: first the freed buffers that the allocator keeps, then the programs that ran the longest ago"""
+    with mock_board() as board:
+      dev, size = Device["ESP32S3"], 64 << 10
+      def used() -> int: return sum(map(len, board.bufs.values()))
+      def zeros(n:int) -> Tensor: return Tensor(np.zeros(n, dtype=np.uint8)).realize()
+      for n in (8, 12, 16): Tensor(np.arange(n, dtype=np.float32)).sin().realize()  # a program of its own for each n
+      programs, before = [*dev.loaded], used()
+      zeros(size)  # nothing uses it after this, but the allocator keeps it
+      self.assertGreaterEqual(used(), before + size)
+      board.room = before + size
+      kept = zeros(size - 64)
+      self.assertEqual([*dev.loaded], programs)
+      # there is no room for the data of the next program: the first one goes, not the one that is loaded just now
+      dev.allocator.free_cache()
+      before, x = used(), Tensor(np.arange(20, dtype=np.float32)).realize()
+      board.room = used() + (used() - before)
+      y = x.sin().realize()
+      self.assertEqual([p in dev.loaded for p in programs], [False, True, True])
+      self.assertEqual(len(dev.loaded), 3)
+      # more than there is at all
+      with self.assertRaises(MemoryError): zeros(board.room)
+      del kept, y
 
   def test_board_lock(self):
     """who opens the serial port has the board until it is closed. Another one fails at once, it does not wait"""

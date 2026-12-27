@@ -22,7 +22,8 @@ def parse_objdump(out:str) -> dict[str, dict[str, Any]]:
   """Every function: its stack frame, and with all that it calls: if it uses PIE or alloca, and its stack"""
   funcs: dict[str, dict[str, Any]] = {}
   for line in out.splitlines():
-    if (m:=re.match(r"[0-9a-f]+ <([^>]+)>:$", line)) is not None:
+    # <__tiny_entry-0xbfc> are the constants in front of the first function, some of them look like instructions
+    if (m:=re.match(r"[0-9a-f]+ <([^>]+)>:$", line)) is not None and "-0x" not in m[1]:
       f = funcs[m[1]] = {"frame_bytes": 0, "uses_pie": False, "uses_alloca": False, "callees": set()}
     elif funcs and re.match(r"\s*[0-9a-f]+:\s", line):
       # only the first instruction: the bytes that fill up the end can look like another one. A large frame is in hex

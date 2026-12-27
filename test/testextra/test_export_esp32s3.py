@@ -81,7 +81,7 @@ class TestModels(ExportTest):
     a, b, c = self.w(32, 16), self.w(16, 16), self.w(16, 64)
     _, src, _ = self.check(lambda x: (x.matmul(a, dtype=dtypes.int32) // 64).clip(-128, 127).cast(dtypes.int8).matmul(b, dtype=dtypes.int32),
                            self.ints(4, 32, lo=-64, hi=64), weights=("flash", "psram"))
-    self.assertIn("ee.vmulas.s8", src)
+    self.assertRegex(src, r"ee\.vs?mulas\.s8")
     self.check(lambda x: x.matmul(c.T, dtype=dtypes.int32), self.ints(64, 64, lo=-64, hi=64))  # for two cores
     # the vector code needs aligned buffers: this part is copied
     self.check(lambda x: x[1:33].contiguous().matmul(a, dtype=dtypes.int32), self.ints(48, lo=-64, hi=64))
@@ -225,6 +225,28 @@ class TestModels(ExportTest):
     self.assertEqual([name for name, *_ in stats["signature"]], ["input0", "input1", "output0"])
     if _xtensa_gcc() is not None: esp32s3_program(header, src, stats["signature"])
 
+class TestSums(ExportTest):
+  """what is only known here, where the values of the weights are: which sums fit in the lanes, and how the weights are stored"""
+  def test_order_of_a_sum(self):
+    """This sum goes down to -370000 and comes back to 30000. In the other order it would be at the limit of a lane, 524287, before it goes down:
+    a loop that goes back every second time, because it reads less from the flash then, can not be one of its loops"""
+    def spread(total:int, n:int) -> np.ndarray: return np.array([total // n + (i < total % n) for i in range(n)], np.int8).reshape(-1, 5)
+    ws = np.zeros((32, 176, 5, 5), np.int8)
+    ws[:, :, 0], ws[:, :, 4] = -spread(3937, 176*5), spread(3149, 176*5)
+    w, b = Tensor(ws).realize(), Tensor(np.full((1, 32, 1, 1), 130000, np.int32)).realize()
+    def f(x:Tensor) -> Tensor: return nhwc(req(stored(x.maximum(0)).conv2d(w, dtype=dtypes.int32, dilation=2) + b, 8))
+    src = self.check(f, np.full((1, 176, 10, 10), 127, np.int8))[1]
+    self.assertIn("ee.vsmulas.s8.qacc", src)
+    self.assertNotIn("__esp32s3_qsplit", src)  # it is known that the sum fits
+
+  def test_few_outputs(self):
+    """the weights of a layer with less outputs than lanes are stored as they are, not as a vector for each input"""
+    for n_in, n_out in ((1024, 4), (1024, 3), (4096, 1), (64, 2)):
+      with self.subTest(n_in=n_in, n_out=n_out):
+        w = self.w(n_in, n_out)
+        stats = self.check(lambda x, w=w: req(x.matmul(w, dtype=dtypes.int32), 9), self.ints(4, n_in), scalar=1)[2]
+        self.assertEqual(stats["flash_weight_bytes"], n_in*n_out)
+
 class TestRows(ExportTest):
   """kernels that take turns to do a row each, with a few rows of the values between them: for values that do not fit in the cache"""
   def residual(self) -> Callable:
@@ -253,6 +275,16 @@ class TestRows(ExportTest):
   def test_residual(self): self.in_turns(1, weights=("flash", "psram"))
   @unittest.skipIf(Device.DEFAULT == "ESP32S3" and DEV.arch.endswith(",1c"), "needs both cores")
   def test_residual_on_two_cores(self): self.in_turns(2)
+
+  def test_windows_without_padding(self):
+    """both factors of a depthwise conv are vectors then: its loops have to be the same for one row, where the steps between the rows are not known"""
+    ws = [self.w(*s) for s in ((16, 16, 3, 3), (16, 1, 3, 3), (16, 16, 1, 1), (16, 1, 3, 3))]
+    def f(x:Tensor) -> Tensor:
+      a = stored(req(nchw(x.int()).conv2d(ws[0]), 7))
+      b = stored(req(stored(req(a.int().conv2d(ws[1], groups=16), 6)).int().conv2d(ws[2]), 6))
+      return nhwc(req(b.int().conv2d(ws[3], groups=16), 6))
+    stats = self.check(f, self.image(100, 100, 16))[2]
+    self.assertEqual([k["turn"] for k in stats["kernels"]], [0]*4)
 
   def test_small_values(self):
     stats = self.check(self.residual(), self.image(12, 10, 16), scalar=1)[2]  # the one that reads the concat
@@ -453,7 +485,7 @@ class TestMemory(ExportTest):
         s.assign(req(s.matmul(w, dtype=dtypes.int32), 7) + x // 4).realize()
         return s.matmul(w, dtype=dtypes.int32)
       return f
-    self.memory(make, 3, 640, x)
+    self.memory(make, 3, 16*16 + 8*16, x)  # both kernels read the weights in the same order: they are there once
 
   def test_state_in_place_of_weights(self):
     first = self.ints(8, 32)  # weights with rows of two vectors would be laid out again
@@ -639,7 +671,7 @@ class TestInterface(ExportTest):
     # the processes that compile import it too
     with tempfile.TemporaryDirectory() as td:
       env = {"PARALLEL": "2", **os.environ, "PYTHONPATH": str(pathlib.Path(ex.__file__).parents[2]), "CACHELEVEL": "0"}
-      for extra, token in (([], "void m_forward("), (["--int8"], "ee.vmulas.s8.accx")):
+      for extra, token in (([], "void m_forward("), (["--int8"], "ee.vsmulas.s8.qacc")):
         p = subprocess.run([sys.executable, ex.__file__, *extra, "--out", td, "--name", "m"], env=env, capture_output=True, timeout=120)
         self.assertEqual(p.returncode, 0, p.stderr.decode())
         self.assertIn(token, pathlib.Path(td, "m.c").read_text())

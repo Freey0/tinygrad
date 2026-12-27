@@ -21,10 +21,21 @@ SECTIONS {
   _heap_start = ALIGN(16); _heap_end = ORIGIN(dram) + LENGTH(dram);
 }"""
 
-# ee.ldxq.32 loads the word before in QEMU 9.2.2 (espressif/qemu issue 162). This macro has the name of the instruction, _ is the instruction itself.
-# The firmware ends with code 84 if a newer QEMU does it right: then this has to go
-LDXQ_32 = r"""__asm__(".macro ee.ldxq.32 qu,qs,as,sel4,sel8\n addi \\as,\\as,4\n"
-  " _ee.ldxq.32 \\qu,\\qs,\\as,\\sel4,\\sel8\n addi \\as,\\as,-4\n .endm");
+# What QEMU 9.2.2 does wrong. These macros have the names of the instructions, _ is the instruction itself. The firmware ends with code 84 if a newer
+# QEMU does one of them right: then its macro has to go.
+# ee.ldxq.32 loads the word before (espressif/qemu issue 162). ee.vadds and ee.vsubs stop one above the lowest value, at -127, the chip at -128 (TRM
+# 1.8.76): they are done lane by lane, below the stack, where nothing else writes as long as there are no interrupts
+QEMU_FIXES = r"""__asm__(".macro ee.ldxq.32 qu,qs,as,sel4,sel8\n addi \\as,\\as,4\n"
+  " _ee.ldxq.32 \\qu,\\qs,\\as,\\sel4,\\sel8\n addi \\as,\\as,-4\n .endm\n"
+  ".macro tg_lane op,at,ld,st,bits\n \\ld a2,a1,\\at\n \\ld a3,a1,\\at+16\n sext a2,a2,\\bits\n sext a3,a3,\\bits\n"
+  " \\op a2,a2,a3\n clamps a2,a2,\\bits\n \\st a2,a1,\\at\n .endm\n"
+  ".macro tg_sat op,step,ld,st,bits,qa,qx,qy\n addi a1,a1,-128\n s32i a2,a1,32\n s32i a3,a1,36\n"
+  " ee.vst.128.ip \\qx,a1,16\n ee.vst.128.ip \\qy,a1,-16\n .set at,0\n .rept 16/\\step\n tg_lane \\op,at,\\ld,\\st,\\bits\n"
+  " .set at,at+\\step\n .endr\n l32i a2,a1,32\n l32i a3,a1,36\n ee.vld.128.ip \\qa,a1,0\n addi a1,a1,64\n addi a1,a1,64\n .endm\n"
+  ".macro ee.vadds.s8 qa,qx,qy\n tg_sat add,1,l8ui,s8i,7,\\qa,\\qx,\\qy\n .endm\n"
+  ".macro ee.vsubs.s8 qa,qx,qy\n tg_sat sub,1,l8ui,s8i,7,\\qa,\\qx,\\qy\n .endm\n"
+  ".macro ee.vadds.s16 qa,qx,qy\n tg_sat add,2,l16ui,s16i,15,\\qa,\\qx,\\qy\n .endm\n"
+  ".macro ee.vsubs.s16 qa,qx,qy\n tg_sat sub,2,l16ui,s16i,15,\\qa,\\qx,\\qy\n .endm");
 """
 
 @functools.cache
@@ -70,7 +81,7 @@ def start_qemu():
       if (ret:=sock.recv(n)): return ret
     code = proc.wait()
     err.seek(0)
-    raise RuntimeError(f"QEMU ended with code {code} (81: break, 82: exception, 83: double exception, 84: see LDXQ_32) {err.read().decode()}")
+    raise RuntimeError(f"QEMU ended with code {code} (81: break, 82: exception, 83: double exception, 84: see QEMU_FIXES) {err.read().decode()}")
   def send(data:bytes):
     with contextlib.suppress(ConnectionError): sock.sendall(data)  # it has ended: recv says why
   def close():
@@ -82,7 +93,7 @@ def start_qemu():
   return recv, send, close
 
 class QEMUCompiler(ESP32S3Compiler):
-  def compile_cached(self, src:str) -> bytes: return super().compile_cached(LDXQ_32 + src)
+  def compile_cached(self, src:str) -> bytes: return super().compile_cached(QEMU_FIXES + src)
 
 class MockRenderer(Renderer):
   def __init__(self, target:Target):

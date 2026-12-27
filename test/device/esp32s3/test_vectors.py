@@ -1,0 +1,489 @@
+"""The vector code of the renderer: which instructions a kernel gets, and that its values are those of the CPU backend"""
+import unittest
+from unittest.mock import patch
+import numpy as np
+from tinygrad import Context, Device, Tensor, dtypes
+from tinygrad.codegen import to_program, to_program_cache
+from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
+from tinygrad.helpers import Target
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer
+from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, _xtensa_gcc
+from tinygrad.uop.ops import AxisType, Ops
+
+def _render(t:Tensor, arch:str="xtensa-lx7-pie") -> list[str]:
+  ren = ESP32S3Renderer(Target("NULL", "ESP32S3", arch))
+  with Context(DEV="NULL:ESP32S3"): return [to_program(c.body, ren).src[2].arg for c in t.schedule_linear().src if c.body.op is Ops.SINK]
+
+def _qconv2d_nhwc(x:Tensor, w_khwkc:Tensor, bias:Tensor|None=None, stride:int=1, pad:int=0, shift:int=7) -> Tensor:
+  n, h, w, ci = x.shape
+  kh, kw, _, co = w_khwkc.shape
+  xp = x.pad(((0, 0), (pad, pad), (pad, pad), (0, 0))) if pad else x
+  cols = xp.permute(0, 3, 1, 2)._pool((kh, kw), stride, 1).permute(0, 2, 3, 4, 5, 1).reshape(n, -1, kh * kw * ci)
+  oh, ow = (h + 2 * pad - kh) // stride + 1, (w + 2 * pad - kw) // stride + 1
+  y = cols.matmul(w_khwkc.reshape(kh * kw * ci, co), dtype=dtypes.int32).reshape(n, oh, ow, co)
+  if bias is not None: y = y + bias
+  return ((y + (1 << (shift - 1))) >> shift).clip(-128, 127).cast(dtypes.int8)
+
+
+def _qprelu(x:Tensor, slope:Tensor, shift:int=7) -> Tensor:
+  neg = ((x.cast(dtypes.int32) * slope.cast(dtypes.int32) + (1 << (shift - 1))) >> shift).clip(-128, 127).cast(dtypes.int8)
+  return (x < 0).where(neg, x)
+
+class TestVectorCode(unittest.TestCase):
+  def test_instructions(self):
+    """the vector instructions of a kernel, and that its code compiles. None has a bias: only an export knows its values, any int32 fits in no lane"""
+    comp = ESP32S3Compiler() if _xtensa_gcc() else None
+    e8 = lambda *s: Tensor.empty(*s, dtype=dtypes.int8)  # noqa: E731
+    e16 = lambda *s: Tensor.empty(*s, dtype=dtypes.int16)  # noqa: E731
+    cases = [
+      ("i8_vadds", lambda: (e8(64).int() + e8(64).int()).clip(-128, 127).cast(dtypes.int8),
+       ["ee.vadds.s8"]),
+      ("i16_vmin", lambda: e16(64).minimum(e16(64)),
+       ["ee.vmin.s16"]),
+      ("prelu_emergent", lambda: _qprelu(e8(64), e8(64), 7),
+       ["ee.vmulas.s8.qacc", "ee.vcmp.lt.s8", "ee.andq", "ee.xorq"]),
+      ("vld_unaligned", lambda: (e8(80)[3:67].int() + e8(64).int()).clip(-128, 127).cast(dtypes.int8),
+       ["ee.ld.128.usar.ip", "ee.src.q", "ee.vadds.s8"]),
+      ("maxpool_padded",
+       lambda: e8(1, 8, 8, 16).pad(((0, 0), (1, 1), (1, 1), (0, 0)), value=-128)
+       .permute(0, 3, 1, 2)._pool((3, 3), 2, 1).permute(0, 2, 3, 1, 4, 5).max((-2, -1)),
+       ["ee.vmax.s8"]),
+      ("avgpool_qacc", lambda: (e8(1, 8, 8, 16).sum((1, 2), dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8),
+       ["ee.vmulas.s8.qacc", "ee.srcmb.s8.qacc"]),
+      ("conv1x1_vsmulas_2c", lambda: _qconv2d_nhwc(e8(1, 16, 16, 32), e8(1, 1, 32, 16)),
+       ["ee.vsmulas.s8.qacc", "__gidx0"]),
+      ("conv3x3_fused_prelu", lambda: _qprelu(_qconv2d_nhwc(e8(1, 8, 8, 16), e8(3, 3, 16, 16), pad=1), e8(16)),
+       ["ee.vsmulas.s8.qacc", "ee.srcmb.s8.qacc", "ee.vcmp.lt.s8"]),
+      ("qsplit_qjoin_wide", lambda: (e8(4, 256).matmul(e8(256, 16), dtype=dtypes.int32) >> 8).clip(-128, 127).cast(dtypes.int8),
+       ["ee.st.qacc_l.l.128.ip", "ee.srcmb.s8.qacc"]),
+      ("accx_i8_n30_2c", lambda: (e8(32, 16).matmul(e8(30, 16).T, dtype=dtypes.int32) >> 7).cast(dtypes.int8),
+       ["ee.vmulas.s8.accx", "rur.accx_0", "__gidx0"]),
+      ("accx_i16_odd_2c", lambda: (e16(45, 256).matmul(e16(16, 256).T, dtype=dtypes.int32) >> 8).cast(dtypes.int16),
+       ["ee.vmulas.s16.accx", "rur.accx_0", "__gidx0"]),
+      ("accx_i32_out_i8", lambda: e8(8, 32).matmul(e8(12, 32).T, dtype=dtypes.int32),
+       ["ee.vmulas.s8.accx", "rur.accx_0"]),
+      ("accx_i32_out_i16", lambda: e16(8, 16).matmul(e16(12, 16).T, dtype=dtypes.int32),
+       ["ee.vmulas.s16.accx", "rur.accx_0"]),
+      ("accx_unaligned_k", lambda: (e8(8, 20)[:, :16].matmul(e8(10, 16).T, dtype=dtypes.int32) >> 6).cast(dtypes.int8),
+       ["ee.ld.128.usar.ip", "ee.vmulas.s8.accx"]),
+      ("accx_linear_n1", lambda: (e8(16, 64).matmul(e8(1, 64).T, dtype=dtypes.int32) >> 7).cast(dtypes.int8),
+       ["ee.vmulas.s8.accx", "rur.accx_0"]),
+    ]
+    for name, fn, must_contain in cases:
+      with self.subTest(name=name):
+        srcs = _render(fn())
+        self.assertTrue(srcs, f"{name}: no kernel rendered")
+        full = "\n".join(srcs)
+        for tok in must_contain:
+          self.assertIn(tok, full, f"{name}: missing {tok}")
+        if comp is not None:
+          for s in srcs:
+            self.assertGreater(len(comp.compile(s)), 0)
+
+  def test_estimates(self):
+    """BEAM leaves out what has more operations than its best kernel: what is in the instructions counts too"""
+    ren = ESP32S3Renderer(Target("NULL", "ESP32S3", "xtensa-lx7-pie"))
+    def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
+    with Context(DEV="NULL:ESP32S3"):
+      for name, t, least in (("add", (e8(4096).int() + e8(4096).int()).clip(-128, 127).cast(dtypes.int8), 4096),
+                             ("matmul", e8(64, 64).matmul(e8(64, 32), dtype=dtypes.int32), 64*64*32)):
+        with self.subTest(name):
+          prg = to_program(t.schedule_linear().src[-1].body, ren)
+          self.assertIn("ee.", prg.src[2].arg)
+          self.assertGreaterEqual(prg.src[0].arg.estimates.ops, least)
+
+i8, i16, i32, i64, u8 = dtypes.int8, dtypes.int16, dtypes.int32, dtypes.int64, dtypes.uint8
+def I(*s, lo=-128, hi=128, dt=np.int8, seed=0): return np.random.default_rng(seed + sum(s)).integers(lo, hi, s, dtype=dt)
+def I16(*s, lim=32768, seed=0): return I(*s, lo=-lim, hi=lim, dt=np.int16, seed=seed)
+def full(v, *s, dt=np.int8): return np.full(s, v, dtype=dt)
+def updown(n, k=16): return np.where(np.arange(n)[:, None] < n // 2, full(100, n, k), full(-100, n, k))  # the sum goes far up and comes back
+GATE, U8 = np.array([[True], [False], [True], [False]]), I(256, lo=0, hi=256, dt=np.uint8, seed=9)
+
+def rq(y, s=7, dt=i8, half=True): return ((y + (1 << s-1) if half else y) >> s).clip(dt.min, dt.max).cast(dt)
+def nchw(x): return x.permute(0, 3, 1, 2)
+def nhwc(x): return x.permute(0, 2, 3, 1)
+def lut(t, x): return Tensor(t.uop.index(x.uop))
+def pool(x, k, pad=0, val=0, stride=1):
+  return nchw(x.pad(((0, 0), (pad, pad), (pad, pad), (0, 0)), value=val) if pad else x)._pool((k, k), stride, 1).permute(0, 2, 3, 1, 4, 5)
+def qconv(x, w, pad=0, shift=7, val=0, clip=True):  # w: kh kw ci co
+  (n, h, wd, ci), (kh, kw, _, co) = x.shape, w.shape
+  xp = x.pad(((0, 0), (pad, pad), (pad, pad), (0, 0)), value=val) if pad else x
+  cols = nchw(xp)._pool((kh, kw), 1, 1).permute(0, 2, 3, 4, 5, 1).reshape(n, -1, kh*kw*ci)
+  y = cols.matmul(w.reshape(kh*kw*ci, co), dtype=i32).reshape(n, h+2*pad-kh+1, wd+2*pad-kw+1, co)
+  return rq(y, shift) if clip else (y >> shift).cast(i8)
+
+# the cases of TestVectorValues that no kernel has vector code for. It is no error if one of them gets some
+SCALAR = """
+add_const_wrap add_i16_wrap add_i8_100 add_i8_wrap and_unfit bool_where_vec cast_i32_i8 cast_i32_i8_add cat3 clip_wide cmp_unfit conv3x3_64
+conv5x5_96 conv_co24 conv_co40 conv_co5 conv_co8 dw_conv24 float_cast float_to_i64 i16_mul_wrap i16_pos i16_to_i8_trunc lut_cat_three
+lut_mix16_odd lut_pad_in lut_u8_as_i16 lut_u8_as_i16_mul max_unfit_add mul_factor_unfit mul_i16_wrap mul_i8_wrap neg_i8 or_unfit pad_store
+prelu_unclipped round_shr_f2 shl_i16_wrap shl_i8_wrap shl_unfit shr_nocast softmax store_cat_short sub_i8_wrap sum16_add_wrap sum16_i16_wrap
+sum16_long_wrap sum16_pool_wrap sum16_wrap sum8_wrap sum_many u8_add u8_i8_cmp u8_lt u8_max u8i16_add u8i16_add_shr u8i16_mul u8i16_neg u8i16_or
+u8i16_shl u8i16_sub u8i16_sum u8i16_table u8i16_where u8i16_xor where_unfit_add xor_unfit
+""".split()
+
+@unittest.skipUnless(Device.DEFAULT == "ESP32S3", "needs DEV=MOCK+ESP32S3 (QEMU) or a board")
+class TestVectorValues(unittest.TestCase):
+  def same(self, name, f, *xs):
+    """the values of the CPU backend, and vector code"""
+    with self.subTest(name):
+      with Context(DEV="CPU"): want = f(*[Tensor(x, device="CPU").realize() for x in xs]).numpy()
+      ts = [Tensor(x).realize() for x in xs]
+      codes = [to_program(c.body, Device[Device.DEFAULT].renderer).src[2].arg for c in f(*ts).schedule_linear().src]
+      np.testing.assert_array_equal(f(*ts).numpy(), want)
+      self.assertTrue(name in SCALAR or any("ee." in x for x in codes), "only scalar code")
+
+  def test_wrapping(self):
+    """what does not fit in the type wraps around, the instructions saturate"""
+    case = self.same
+    case("add_i8_wrap", lambda a, b: a + b, I(64), I(64, seed=1))
+    case("add_i8_100", lambda a, b: a + b, full(100, 64), full(100, 64))
+    case("add_i16_wrap", lambda a, b: a + b, I16(64), I16(64, seed=1))
+    case("sub_i8_wrap", lambda a, b: a - b, I(64), I(64, seed=1))
+    case("mul_i8_wrap", lambda a, b: a * b, I(64), I(64, seed=1))
+    case("mul_i16_wrap", lambda a, b: a * b, I16(64), I16(64, seed=1))
+    case("shl_i8_wrap", lambda a: a.lshift(1), I(64))
+    case("shl_i16_wrap", lambda a: a.lshift(3), I16(64))
+    case("add_const_wrap", lambda a: a + 100, I(64))
+    case("neg_i8", lambda a: -a, I(64))
+    case("cast_i32_i8", lambda a: (a.int() * 3).cast(i8), I(64))
+    case("cast_i32_i8_add", lambda a, b: (a.int() + b.int()).cast(i8), I(64), I(64, seed=1))
+    case("shr_nocast", lambda a, b: (a.int() * b.int() >> 3).cast(i8), I(64), I(64, seed=1))
+    case("conv_noclip", lambda x, w: qconv(x, w, shift=3, clip=False), I(1, 4, 4, 16), I(1, 1, 16, 16, seed=1))
+    case("float_cast", lambda a: a.int().float().cast(i32), I(64))
+    case("float_to_i64", lambda a: a.cast(i64).rshift(2).clip(-128, 127).cast(i8), I16(64, lim=300).astype(np.float32))
+    case("u8_add", lambda a, b: a + b, I(64, lo=0, hi=256, dt=np.uint8), I(64, lo=0, hi=256, dt=np.uint8, seed=2))
+    case("u8_max", lambda a, b: a.maximum(b), I(64, lo=0, hi=256, dt=np.uint8), I(64, lo=0, hi=256, dt=np.uint8, seed=2))
+    case("u8_lt", lambda a, b, c, d: (a < b).where(c, d), I(64, lo=0, hi=256, dt=np.uint8), I(64, lo=0, hi=256, dt=np.uint8, seed=2), I(64, seed=3),
+         I(64, seed=4))
+    case("u8_i8_cmp", lambda a, c, d: (a < 100).where(c, d), I(64, lo=0, hi=256, dt=np.uint8), I(64, seed=3), I(64, seed=4))
+
+  def test_wrapping_uint8_in_int16(self):
+    """a lane of int16 has room for the exact value of an operation of uint8, but it wraps around too. The constant -1 is 255 there"""
+    a, b, c, d = I(64, lo=0, hi=256, dt=np.uint8, seed=1), I(64, lo=0, hi=256, dt=np.uint8, seed=2), I16(64, seed=3), I16(64, seed=4)
+    def case(name, f): self.same(name, lambda a, b, c, d: f(a, b).where(c, d), a, b, c, d)
+    case("u8i16_add", lambda a, b: a + b < 100)
+    case("u8i16_sub", lambda a, b: a - b < 100)
+    case("u8i16_mul", lambda a, b: a * b < 100)
+    case("u8i16_shl", lambda a, b: a.lshift(2) < b)
+    case("u8i16_neg", lambda a, b: -a < b)
+    case("u8i16_add_shr", lambda a, b: (a + b).rshift(1) < 60)
+    case("u8i16_or", lambda a, b: a | -2 < b)
+    case("u8i16_xor", lambda a, b: a ^ -2 < b)
+    case("u8i16_max", lambda a, b: a.maximum(b) < 100)
+    case("u8i16_not", lambda a, b: a.bitwise_not() < b)
+    self.same("u8i16_where", lambda a, b, c, d: ((c < 3).where(a, -1) < b).where(c, d), a, b, c, d)
+    self.same("u8i16_sum", lambda a, c: ((a & 1).sum(0, dtype=u8) - 5 < 20).where(c, 0), a.reshape(4, 16), c[:16])
+    self.same("u8i16_table", lambda t, a, b: lut(t, a + b).cast(i16), I(256), a, b)
+    self.same("u8_where_const", lambda a, c: (c < 3).where(a, -1), a, I(64, seed=5))
+
+  def test_conditions(self):
+    """one value of a bool buffer for a whole vector, or one for each lane"""
+    case = self.same
+    case("bool_where", lambda c, a, b: c.where(a, b), np.array([[True], [False]]), I(2, 32), I(2, 32, seed=1))
+    case("bool_where4", lambda c, a, b: c.where(a, b), np.array([[False], [True], [False], [True]]), I(4, 16), I(4, 16, seed=1))
+    case("bool_where_vec", lambda c, a, b: c.where(a, b), I(4, 16, lo=0, hi=2) != 0, I(4, 16), I(4, 16, seed=1))
+    case("bool_gate_matmul", lambda c, a, w: rq(c.where(a, 0).matmul(w, dtype=i32)), GATE, I(4, 32), I(32, 16, seed=1))
+    case("bool_gate_exact", lambda c, a, w: c.where(a, 0).matmul(w.T, dtype=i32), GATE, I(4, 32), I(8, 32, seed=1))
+
+  def test_bias(self):
+    """a bias that does not fit in a lane, or only with the sum"""
+    case = self.same
+    case("bias_big", lambda x, w, b: rq(x.matmul(w, dtype=i32) + b, 13, half=False), full(0, 4, 16), I(16, 16), full(600000, 16, dt=np.int32))
+    case("bias_big_neg", lambda x, w, b: rq(x.matmul(w, dtype=i32) + b, 13, half=False), I(4, 16), I(16, 16), full(-900000, 16, dt=np.int32))
+    case("bias_small", lambda x, w, b: rq(x.matmul(w, dtype=i32) + b, 9), I(4, 16), I(16, 16), I(16, lo=-5000, hi=5000, dt=np.int32))
+    case("bias_i32_max", lambda x, w, b: rq(x.matmul(w, dtype=i32) + b, 18), full(127, 4, 16), full(127, 16, 16),
+         full(2 ** 31 - 1 - 300000, 16, dt=np.int32))
+    case("bias_i16layer", lambda x, w, b: rq(x.int().matmul(w.int(), dtype=i64) + b, 15, i16), I16(4, 16, lim=3000), I16(16, 16, lim=3000),
+         I(16, lo=-10 ** 8, hi=10 ** 8, dt=np.int32))
+
+  def test_values_in_between(self):
+    """a value that does not fit is not cut before it is used"""
+    case = self.same
+    case("residual", lambda x, w, s: ((x.matmul(w, dtype=i32) >> 7) + s).clip(-128, 127).cast(i8), I(4, 16, lo=60), I(16, 16, lo=60),
+         I(4, 16, lo=-128, hi=-60, seed=2))
+    case("residual_rnd", lambda x, w, s: ((x.matmul(w, dtype=i32) >> 7) + s).clip(-128, 127).cast(i8), I(4, 16), I(16, 16), I(4, 16, seed=2))
+    case("and_unfit", lambda a, b: (a.int() + b.int() & 15).cast(i8), I(64), I(64, seed=1))
+    case("or_unfit", lambda a, b: (a.int() + b.int() | 15).clip(-128, 127).cast(i8), I(64), I(64, seed=1))
+    case("xor_unfit", lambda a, b: (a.int() * 3 ^ b.int()).clip(-128, 127).cast(i8), I(64), I(64, seed=1))
+    case("mul_factor_unfit", lambda a, b, c: rq((a.int() * b.int() >> 4) * c.int(), 9), I(64), I(64, seed=1), I(64, seed=2))
+    case("cmp_unfit", lambda a, b, c: (a.int() * b.int() >> 5 < c.int()).where(a, b), I(64), I(64, seed=1), I(64, seed=2))
+    case("where_unfit_add", lambda a, b, c: ((a < b).where(a.int() * 2, b.int() * 2) + c.int()).clip(-128, 127).cast(i8), I(64), I(64, seed=1),
+         I(64, seed=2))
+    case("shl_unfit", lambda a, b, c: ((a.int() * b.int() >> 5).lshift(1) + c).clip(-128, 127).cast(i8), I(64), I(64, seed=1), I(64, seed=2))
+    case("max_unfit_add", lambda a, b, c: ((a.int() * b.int() >> 5).maximum(0) + c).clip(-128, 127).cast(i8), I(64), I(64, seed=1), I(64, seed=2))
+    case("prelu_unclipped", lambda a, b, c: ((y := (a.int() * b.int() >> 5)) < 0).where(y >> 2, y).clip(-128, 127).cast(i8), I(64), I(64, seed=1),
+         I(64, seed=2))
+
+  def test_average_pools(self):
+    """what is outside of the image does not count, also in a last vector that is not full"""
+    case = self.same
+    for ch in (16, 24, 32, 40):
+      for pad in (0, 1):
+        case(f"avg_{ch}_{pad}", lambda x, pad=pad: rq(pool(x.int(), 3, pad).sum((-1, -2)), 3), I(1, 6, 5, ch))
+    case("avg_i8pad", lambda x: rq(pool(x, 3, 1).sum((-1, -2), dtype=i32), 3, half=False), I(1, 6, 5, 24))
+    case("avg_i16", lambda x: rq(pool(x, 3, 1).sum((-1, -2), dtype=i64), 3, i16), I16(1, 6, 5, 20, lim=3000))
+
+  def test_max_pools(self):
+    """the value of the padding counts"""
+    case = self.same
+    for ch in (16, 24, 32):
+      for val in (0, -128, -5, 3):
+        case(f"maxpad_{ch}_{val}", lambda x, val=val: pool(x, 3, 1, val).max((-1, -2)), full(-7, 1, 6, 5, ch))
+      case(f"maxpad_rnd_{ch}", lambda x: pool(x, 3, 1, 0).max((-1, -2)), I(1, 6, 5, ch, lo=-128, hi=2))
+    case("maxpool_after", lambda x: pool(x.maximum(-20), 3, 1, -128).max((-1, -2)), I(1, 6, 5, 16))
+    case("maxpool_5", lambda x: pool(x, 5, 2, -128).max((-1, -2)), I(1, 8, 8, 16))
+    case("maxpool_7", lambda x: pool(x, 7, 3, -128).max((-1, -2)), I(1, 8, 8, 16))
+    case("maxpool_i16", lambda x: pool(x, 3, 1, 0).max((-1, -2)), I(1, 6, 5, 16, lo=-3000, hi=1, dt=np.int16))
+
+  def test_tables(self):
+    """a lookup that is padded or one part of a concat reads nothing outside of its index"""
+    case = self.same
+    case("lut", lambda t, x: lut(t, x.bitcast(u8)), I(256), I(4, 16))
+    case("lut_pad", lambda t, x: lut(t, x.bitcast(u8)).pad(((1, 1), (0, 0))), I(256, lo=1), I(4, 16))
+    case("lut_padh", lambda t, x: lut(t, x.bitcast(u8)).pad(((1, 1), (16, 0))), I(256, lo=1), I(4, 16))
+    case("lut_cat", lambda t, x, y: lut(t, x.bitcast(u8)).cat(lut(t, y.bitcast(u8)), dim=0), I(256), I(4, 16), I(4, 16, seed=5))
+    case("lut_cath", lambda t, x, y: lut(t, x.bitcast(u8)).cat(lut(t, y.bitcast(u8)), dim=1), I(256), I(4, 16), I(4, 16, seed=5))
+    case("lut_i16", lambda t, x: lut(t, x.int() + 32784 >> 5), I16(2049), np.linspace(-32768, 32767, 64).astype(np.int16))
+    case("lut_i16_pad", lambda t, x: lut(t, x.int() + 32784 >> 5).reshape(4, 16).pad(((1, 1), (0, 0))), I16(2049),
+         np.linspace(-32768, 32767, 64).astype(np.int16))
+    case("lut_conv", lambda t, x, w: lut(t, rq(x.matmul(w, dtype=i32)).bitcast(u8)), I(256), I(4, 16), I(16, 16, seed=5))
+
+  def test_rows_of_a_sum(self):
+    """sums over rows that start anywhere"""
+    case = self.same
+    for n in (4, 5, 9):
+      case(f"taps_unal_{n}", lambda w, x, n=n: rq((w.int() * x[3:3 + 16 * n].reshape(n, 16).int()).sum(0)), I(n, 16), I(200, seed=1))
+      case(f"taps_al_{n}", lambda w, x, n=n: rq((w.int() * x[16:16 + 16 * n].reshape(n, 16).int()).sum(0)), I(n, 16), I(200, seed=1))
+      case(f"taps_rev_{n}", lambda w, x, n=n: rq((x[3:3 + 16 * n].reshape(n, 16).int() * w.int()).sum(0)), I(n, 16), I(200, seed=1))
+    case("dw_conv", lambda x, w: rq((pool(x.int(), 3, 1) * w.permute(2, 0, 1).int()).sum((-1, -2)), 8), I(1, 6, 5, 16), I(3, 3, 16, seed=1))
+    case("dw_conv24", lambda x, w: rq((pool(x.int(), 3, 1) * w.permute(2, 0, 1).int()).sum((-1, -2)), 8), I(1, 6, 5, 24), I(3, 3, 24, seed=1))
+    case("dw_conv_stack", lambda x, w, t: rq((pool(x.int(), 3, 1) * w.permute(2, 0, 1).int()).sum((-1, -2)), 8).maximum(t), I(1, 6, 5, 16),
+         I(3, 3, 16, seed=1), I(16, seed=9))
+
+  def test_convs_of_small_images(self):
+    """all of them have padding, some have nothing else"""
+    case = self.same
+    for h in (1, 2, 3):
+      for ch in (16, 32):
+        case(f"conv_h{h}_{ch}", lambda x, w: qconv(x, w, 1, 10), I(1, h, 6, ch), I(3, 3, ch, 16, seed=1))
+    case("conv_w1", lambda x, w: qconv(x, w, 1, 10), I(1, 6, 1, 16), I(3, 3, 16, 16, seed=1))
+    case("conv_1x1img", lambda x, w: qconv(x, w, 1, 10), I(1, 1, 1, 16), I(3, 3, 16, 16, seed=1))
+
+  def test_channels_of_convs(self):
+    """also those that fill no vector"""
+    case = self.same
+    for ch in (3, 8, 17, 24):
+      case(f"conv_ch{ch}", lambda x, w: qconv(x, w, 1, 10), I(1, 4, 5, ch), I(3, 3, ch, 16, seed=1))
+    for co in (5, 8, 16, 24, 40):
+      case(f"conv_co{co}", lambda x, w: qconv(x, w, 1, 10), I(1, 4, 5, 16), I(3, 3, 16, co, seed=1))
+
+  def test_padded_convs(self):
+    case = self.same
+    case("conv_padval", lambda x, w: qconv(x, w, 1, 10, val=-110), I(1, 4, 5, 16), I(3, 3, 16, 16, seed=1))
+    case("conv5x5", lambda x, w: qconv(x, w, 2, 11), I(1, 7, 6, 16), I(5, 5, 16, 16, seed=1))
+    case("conv5x5_96", lambda x, w: qconv(x, w, 2, 12), full(127, 1, 3, 3, 96), full(100, 5, 5, 96, 16))
+    case("conv3x3_64", lambda x, w: qconv(x, w, 1, 11), full(-128, 1, 5, 5, 64), I(3, 3, 64, 32, lo=100, seed=1))
+
+  def test_int16(self):
+    """a sum of int32 wraps around, one of int64 does not"""
+    case = self.same
+    case("i16_wrap_sum", lambda a, b: ((a.int() * b.int()).sum(0) >> 15).clip(-32768, 32767).cast(i16), full(30000, 4, 16, dt=np.int16),
+         full(30000, 4, 16, dt=np.int16))
+    case("i16_sum64", lambda a, b: ((a.int() * b.int()).sum(0, dtype=i64) >> 15).clip(-32768, 32767).cast(i16), full(30000, 4, 16, dt=np.int16),
+         full(30000, 4, 16, dt=np.int16))
+    case("i16_mm", lambda a, b: (a.int() @ b.int() >> 15).clip(-32768, 32767).cast(i16), I16(4, 16), I16(16, 16, seed=1))
+    case("i16_mm_small", lambda a, b: (a.int() @ b.int() >> 12).clip(-32768, 32767).cast(i16), I16(4, 16, lim=3000), I16(16, 16, lim=3000, seed=1))
+    case("i16_mul_wrap", lambda a, b, c: (a.int() * b.int() * c.int() >> 12).clip(-32768, 32767).cast(i16), I16(64, lim=3000),
+         I16(64, lim=3000, seed=1), I16(64, lim=3000, seed=2))
+
+  def test_small_types_of_a_sum(self):
+    """a sum of int16 or int8 wraps around, also if it is cast to int32 before the shift. If it can not, it has vector code"""
+    case, x, w = self.same, I(4, 64, lo=90), I(64, 16, lo=90)
+    case("sum16_wrap", lambda x, w: rq(x.matmul(w, dtype=i16).int()), x, w)
+    case("sum16_add_wrap", lambda x, w: rq(x.matmul(w, dtype=i16)), x, w)
+    case("sum16_long_wrap", lambda x, w: rq(x.matmul(w, dtype=i16).int()), I(4, 512), I(512, 16))
+    case("sum16_pool_wrap", lambda x: rq(x.sum(0, dtype=i16).int(), 9), I(512, 16, lo=100))
+    case("sum16_i16_wrap", lambda x, w: rq(x.clip(-100, 100).matmul(w, dtype=i16).int(), 3, i16), I16(4, 16), I16(16, 16, seed=1))
+    case("sum8_wrap", lambda x: rq(x.sum(0, dtype=i8).int(), 1), I(5, 16))
+    case("sum16_fits", lambda x, w: rq((x & 3).matmul(w, dtype=i16).int(), 5), I(4, 64), I(64, 16, seed=1))
+    case("sum16_pool_fits", lambda x: rq(x.sum(0, dtype=i16).int(), 6), I(64, 16, lo=100))
+
+  def test_long_sums(self):
+    """sums that need the pieces of QSPLIT, with every shift"""
+    case = self.same
+    for sh in (4, 5, 6, 7, 9):
+      for n in (128, 512, 1024):
+        case(f"updown_s{sh}_{n}", lambda x, w, sh=sh: rq(x.matmul(w, dtype=i32), sh), full(120, 2, n), updown(n))
+    case("wide_cut", lambda x, w: rq(x.matmul(w, dtype=i32), 9), I(4, 1024), I(1024, 32, seed=1))
+    case("wide_max", lambda x, w: rq(x.matmul(w, dtype=i32), 12), full(127, 4, 512), full(127, 512, 16))
+    case("wide_odd", lambda x, w: rq(x.matmul(w, dtype=i32), 11), I(4, 300), I(300, 16, seed=1))
+
+  def test_elementwise(self):
+    case = self.same
+    case("minmax", lambda a, b: a.maximum(b).minimum(50), I(64), I(64, seed=1))
+    case("satadd", lambda a, b: (a.int() + b.int()).clip(-128, 127).cast(i8), I(64), I(64, seed=1))
+    case("satsub", lambda a, b: (a.int() - b.int()).clip(-128, 127).cast(i8), I(64), I(64, seed=1))
+    case("clip_narrow", lambda a, b: (a.int() + b.int()).clip(-100, 90).cast(i8), I(64), I(64, seed=1))
+    case("clip_wide", lambda a, b: (a.int() + b.int()).clip(-1000, 900).cast(i8), I(64), I(64, seed=1))
+    case("clip_i16_in_i8", lambda a, w: (a.matmul(w, dtype=i32) >> 3).clip(-32768, 32767).cast(i16), I(4, 16), I(16, 16, seed=1))
+    case("round_shr_f", lambda a: (a.float() * 0.25 + 0.5).floor().clip(-128, 127).cast(i8), I(64))
+    case("round_shr_f2", lambda a: (a.int().float() * 2.0 ** (-32) + 0.5).floor().clip(-128, 127).cast(i8), I(64))
+    case("round_shr_i16", lambda a: (a.float() * 0.0625 + 0.5).floor().clip(-128, 127).cast(i8), I16(64))
+    case("round_mm_f", lambda a, w: (a.matmul(w, dtype=i32).float() * 2.0 ** (-7) + 0.5).floor().clip(-128, 127).cast(i8), I(4, 16),
+         I(16, 16, seed=1))
+    case("pad_store", lambda a: a.pad(((1, 1), (3, 4))), I(4, 9))
+    case("pad_val", lambda a: a.pad(((1, 1), (16, 0)), value=9), I(4, 16))
+    case("cat3", lambda a, b, c: a.cat(b, c, dim=1), I(3, 24), I(3, 8), I(3, 17))
+    case("shrink", lambda a: a[1:5, 3:35].contiguous(), I(6, 40))
+    case("shrink_add", lambda a, b: (a[1:5, 3:35].int() + b[:, 5:37].int()).clip(-128, 127).cast(i8), I(6, 40), I(4, 40, seed=2))
+    case("shrink_end", lambda a: (a[:, 8:].int() * 2).clip(-128, 127).cast(i8), I(3, 37))
+    case("odd_len", lambda a, b: (a.int() + b.int()).clip(-128, 127).cast(i8), I(7, 37), I(7, 37, seed=1))
+    case("lt16", lambda a, b: (a.int() + b.int()).clip(-128, 127).cast(i8), I(5, 11), I(5, 11, seed=1))
+    case("i16_i8_mix", lambda a, b: (a.int() + b.int()).clip(-32768, 32767).cast(i16), I(5, 24), I16(5, 24, seed=1))
+    case("i16_to_i8", lambda a: (a.int() >> 4).clip(-128, 127).cast(i8), I16(5, 24, seed=1))
+    case("i16_to_i8_trunc", lambda a: a.cast(i8), I16(5, 24, seed=1))
+    case("i16_to_i8_vst", lambda a: a.clip(-128, 127).cast(i8), I16(5, 20, lim=3276, seed=1))
+    case("i16_pos", lambda a, b: a.minimum(b) + b.maximum(a) // 2, I16(5, 24, lim=9000, seed=1), I16(5, 24, lim=9000, seed=2))
+
+  def test_branches(self):
+    """values that are used in a branch, in both and after them"""
+    case = self.same
+    case("branch_reuse", lambda c, a, b, d: (lambda q: c.where((q.int() + d).clip(-128, 127).cast(i8), q.minimum(d)).maximum(q))(a.maximum(b)), GATE,
+         I(4, 16), I(4, 16, seed=1), I(4, 16, seed=2))
+    case("branch_two", lambda c, e, a, b, d: c.where(e.where(a, b), d).maximum(a).minimum(b), GATE, np.array([[True], [True], [False], [False]]),
+         I(4, 16), I(4, 16, seed=1), I(4, 16, seed=2))
+    case("branch_conv_prelu", lambda x, w, s: (lambda y: (y < 0).where(rq(y.int() * s.int(), 7), y))(qconv(x, w, 1, 10)), I(1, 6, 5, 16),
+         I(3, 3, 16, 16, seed=1), I(16, seed=4))
+    case("branch_conv_res", lambda x, w: (qconv(x, w, 1, 10).int() + x).clip(-128, 127).cast(i8), I(1, 6, 5, 16), I(3, 3, 16, 16, seed=1))
+    case("branch_conv_cat", lambda x, w: qconv(x, w, 1, 10).cat(x, dim=3), I(1, 6, 5, 16), I(3, 3, 16, 16, seed=1))
+    case("branch_conv_avgsub", lambda x, w: (qconv(x, w, 1, 10).int() - rq(pool(x.int(), 3, 1).sum((-1, -2)), 3)).clip(-128, 127).cast(i8),
+         I(1, 6, 5, 16), I(3, 3, 16, 16, seed=1))
+    def sat(x): return x.clip(-128, 127).cast(i8)
+    def many(*a):  # more values than there are registers
+      m = [a[i].maximum(a[(i + 1) % 8]) for i in range(8)]
+      y = sat(m[0].int() + m[1]).maximum(m[2]).minimum(m[3]).maximum(sat(m[4].int() - m[5]))
+      return y.minimum(sat(m[6].int() + m[7])).maximum(m[0].minimum(m[7]))
+    case("many_live", many, *[I(64, seed=i) for i in range(8)])
+    case("many_live_lut",
+         lambda t, *a: lut(t, a[0].maximum(a[1]).bitcast(u8)).maximum(a[2].minimum(a[3])).minimum(a[0].maximum(a[4])).maximum(a[1].minimum(a[3])),
+         I(256), *[I(64, seed=i) for i in range(5)])
+
+  def test_more_sums(self):
+    case = self.same
+    case("mean", lambda x: (x.int().sum(0).float() * 0.03 + 0.5).floor().clip(-128, 127).cast(i8), I(49, 16))
+    case("sum_i32", lambda x: x.int().sum((0, 1)), I(12, 16, 32))
+    case("sum_many", lambda x: x.int().sum(0), full(-128, 5000, 16))
+    case("mm_i32", lambda a, b: a.matmul(b, dtype=i32), I(64, 16), I(16, 32, seed=1))
+    case("mm_i32_t", lambda a, b: a.matmul(b.T, dtype=i32), I(8, 48), I(12, 48, seed=1))
+    case("conv_i32", lambda x, w: nhwc(nchw(x.int()).conv2d(w.int(), padding=1)), I(1, 5, 6, 16), I(8, 16, 3, 3, seed=1))
+    case("conv_i32_pad", lambda x, w: nhwc(nchw(x).pad(((0, 0), (0, 0), (1, 1), (1, 1)), value=-110).conv2d(w, dtype=i32)), I(1, 5, 6, 16),
+         I(8, 16, 3, 3, seed=1))
+    case("mm_cat", lambda a, b, w: rq(a.cat(b, dim=1).matmul(w, dtype=i32), 8), I(4, 16), I(4, 32), I(48, 32, seed=3))
+    case("mm_cond", lambda c, a, b, w: rq(c.where(a, b).matmul(w, dtype=i32), 8), GATE, I(4, 32), I(4, 32, seed=1), I(32, 16, seed=3))
+    case("mm_cond_lane", lambda c, a, b, w: rq(c.where(a, b).matmul(w, dtype=i32), 8), I(4, 32, lo=0, hi=2) != 0, I(4, 32), I(4, 32, seed=1),
+         I(32, 16, seed=3))
+    case("two_mm", lambda a, b, w: (rq(a.matmul(w, dtype=i32), 8).int() + rq(b.matmul(w, dtype=i32), 8)).clip(-128, 127).cast(i8), I(4, 32),
+         I(4, 32, seed=1), I(32, 16, seed=3))
+    case("softmax", lambda x: (x.float() * 0.05).softmax(1).mul(127).round().clip(-128, 127).cast(i8), I(8, 32))
+    case("mm_neg_shift0", lambda a, w: a.matmul(w, dtype=i32).clip(-128, 127).cast(i8), I(4, 16, lo=-3, hi=4), I(16, 16, lo=-3, hi=4, seed=3))
+
+  def test_tables_and_stores(self):
+    """bytes in kernels with int16 lanes, and stores that are partly or never valid"""
+    case = self.same
+    case("lut_pad_both", lambda t, x: lut(t, x.bitcast(u8)).pad(((1, 1), (5, 6))), I(256), I(5, 21))
+    case("lut_pad_in", lambda t, x: lut(t, x.pad(((1, 1), (5, 6))).bitcast(u8)), I(256), I(5, 21))
+    case("lut_cat_three", lambda t, x, y: lut(t, x.bitcast(u8)).cat(y, lut(t, y.bitcast(u8)), dim=1), I(256), I(5, 16), I(5, 24, seed=2))
+    case("lut_cat_in", lambda t, x, y: lut(t, x.cat(y, dim=1).bitcast(u8)), I(256), I(5, 16), I(5, 24, seed=2))
+    case("lut_i8_as_i16", lambda t, x: (lut(t, x).int() << 8).cast(i16), I(256), U8[:64])
+    case("lut_i8_as_i16_raw", lambda t, x: lut(t, x).cast(i16), I(256), U8[:64])
+    case("lut_u8_as_i16", lambda t, x: lut(t, x).cast(i16), U8, I(256, lo=0, hi=256, dt=np.uint8, seed=3)[:64])
+    case("lut_u8_as_i16_mul", lambda t, x, a: rq(lut(t, x).int() * a, 7, i16), U8, I(256, lo=0, hi=256, dt=np.uint8, seed=3)[:64],
+         I16(64, lim=128))
+    case("lut_mix16", lambda x, t, u, a, b: (x.int() << 8).cast(i16).cat((lut(t, u).int() << 8).cast(i16), (u < 200).where(a, b), dim=1), I(4, 16),
+         I(256), U8[:64].reshape(4, 16), I16(4, 16, lim=3000), I16(4, 16, lim=3000, seed=2))
+    case("lut_mix16_odd", lambda x, t, u: (x.int() << 8).cast(i16).cat((lut(t, u).int() << 8).cast(i16), dim=1), I(4, 13), I(256),
+         U8[:52].reshape(4, 13))
+    case("lut_i16_512", lambda t, x: lut(t, x.int() + 32784 >> 5), I16(2049), np.linspace(-32768, 32767, 512).astype(np.int16))
+    case("lut_i16_branch", lambda c, t, x, y: c.where(lut(t, x.int() + 32784 >> 5), y), GATE, I16(2049), I16(4, 64), I16(4, 64, seed=3))
+    for sh in (3, 4, 5, 6):
+      case(f"split_shift{sh}", lambda a, w, sh=sh: rq(a.matmul(w, dtype=i32), sh),
+           np.stack([updown(512, 1)[:, 0], full(127, 512), full(-128, 512)]), full(-128, 512, 16))
+    for sh in (4, 5):
+      case(f"split_shift{sh}_rand", lambda a, w, sh=sh: rq(a.matmul(w, dtype=i32), sh), I(4, 512), I(512, 16, seed=1))
+    case("max_pad2", lambda x: pool(x.pad(((0, 0), (1, 1), (1, 1), (0, 0)), value=-7), 3, 1, -7).max((-1, -2)), I(1, 6, 5, 16, hi=-20))
+    case("max_pad_two_vals", lambda x: pool(x.pad(((0, 0), (1, 1), (1, 1), (0, 0)), value=-7), 3, 1, 9).max((-1, -2)), I(1, 6, 5, 16, hi=-20))
+    case("max_pad_stride", lambda x: pool(x, 3, 1, -128, 2).max((-1, -2)), I(1, 8, 8, 16))
+    case("store_len", lambda x: (x.int() * 3).clip(-128, 127).cast(i8).pad(((0, 0), (0, 40))), I(3, 20))
+    case("store_cat_short", lambda x, y, z: x.cat(y, z, dim=1).maximum(-90), I(3, 2), I(3, 3, seed=1), I(3, 60, seed=2))
+
+  def test_options_of_beam(self):
+    """BEAM can make vectors out of the loops of an exact sum. They are no lanes of a vector: every step has its own sum"""
+    rng = np.random.default_rng(0)
+    a, b, w = [rng.integers(-20, 20, s, dtype=np.int8) for s in ((8, 32), (12, 32), (32, 16))]
+    def split(axis, n): return Opt(OptOps.SPLIT, axis, (n, AxisType.UPCAST))
+    models = {"both rows": (lambda a, b, w: a.matmul(b.T, dtype=i32), [(0, 2), (0, 4), (1, 4)]),
+              "one row": (lambda a, b, w: a.matmul(w, dtype=i32), [(0, 2), (0, 4), (1, 4)]),
+              "padded": (lambda a, b, w: a.pad(((1, 1), (0, 0))).matmul(b.T, dtype=i32), [(0, 2), (0, 5), (1, 4)])}
+    for name, (f, opts) in models.items():
+      with Context(DEV="CPU"): want = f(*[Tensor(x, device="CPU") for x in (a, b, w)]).numpy()
+      for some in ([], *[[o] for o in opts], [(0, 2), (1, 3)]):
+        def optimize(k, some=some):
+          k = k.copy()
+          for axis, n in some: k.apply_opt(split(axis, n))
+          return k
+        with self.subTest(name, opts=some), patch("tinygrad.codegen.opt.postrange.optimize_scheduler", optimize), Context(PARALLEL=0):
+          to_program_cache.clear()
+          try: got = f(*[Tensor(x).realize() for x in (a, b, w)]).numpy()
+          except KernelOptError: continue  # not every split is possible
+          np.testing.assert_array_equal(got, want)
+    to_program_cache.clear()
+
+  def test_generalized_accx_bit_exact(self):
+    rng = np.random.default_rng(7)
+    cases = [
+      ("i8_32x30x16",
+       lambda: ((a:=rng.integers(-64, 64, (32, 16), dtype=np.int8)), (b:=rng.integers(-64, 64, (30, 16), dtype=np.int8)),
+                (Tensor(a).matmul(Tensor(b).T, dtype=dtypes.int32) >> 7).cast(dtypes.int8),
+                ((a.astype(np.int32) @ b.astype(np.int32).T) >> 7).astype(np.int8))),
+      ("i16_45x16x256",
+       lambda: ((a:=rng.integers(-128, 128, (45, 256), dtype=np.int16)), (b:=rng.integers(-128, 128, (16, 256), dtype=np.int16)),
+                (Tensor(a).matmul(Tensor(b).T, dtype=dtypes.int32) >> 8).cast(dtypes.int16),
+                ((a.astype(np.int32) @ b.astype(np.int32).T) >> 8).astype(np.int16))),
+      ("i32_8x12x32_i8in",
+       lambda: ((a:=rng.integers(-128, 127, (8, 32), dtype=np.int8)), (b:=rng.integers(-128, 127, (12, 32), dtype=np.int8)),
+                Tensor(a).matmul(Tensor(b).T, dtype=dtypes.int32),
+                a.astype(np.int32) @ b.astype(np.int32).T)),
+      ("i32_8x12x16_i16in",
+       lambda: ((a:=rng.integers(-512, 512, (8, 16), dtype=np.int16)), (b:=rng.integers(-512, 512, (12, 16), dtype=np.int16)),
+                Tensor(a).matmul(Tensor(b).T, dtype=dtypes.int32),
+                a.astype(np.int32) @ b.astype(np.int32).T)),
+      ("i8_unaligned_k",
+       lambda: ((a:=rng.integers(-64, 64, (8, 20), dtype=np.int8)), (b:=rng.integers(-64, 64, (10, 16), dtype=np.int8)),
+                (Tensor(a)[:, :16].matmul(Tensor(b).T, dtype=dtypes.int32) >> 6).cast(dtypes.int8),
+                ((a[:, :16].astype(np.int32) @ b.astype(np.int32).T) >> 6).astype(np.int8))),
+      ("i8_linear_n1",
+       lambda: ((a:=rng.integers(-64, 64, (16, 64), dtype=np.int8)), (b:=rng.integers(-64, 64, (1, 64), dtype=np.int8)),
+                (Tensor(a).matmul(Tensor(b).T, dtype=dtypes.int32) >> 7).cast(dtypes.int8),
+                ((a.astype(np.int32) @ b.astype(np.int32).T) >> 7).astype(np.int8))),
+    ]
+    for name, fn in cases:
+      with self.subTest(name=name):
+        _, _, t, ref = fn()
+        np.testing.assert_array_equal(t.numpy(), ref)
+
+  def test_fused_conv3x3_prelu_and_qsplit_bit_exact(self):
+    rng = np.random.default_rng(11)
+    x = rng.integers(-64, 64, (1, 8, 8, 16), dtype=np.int8)
+    w = rng.integers(-64, 64, (3, 3, 16, 16), dtype=np.int8)
+    b = rng.integers(-512, 512, (16,), dtype=np.int32)
+    s = rng.integers(1, 64, (16,), dtype=np.int8)
+    got = _qprelu(_qconv2d_nhwc(Tensor(x), Tensor(w), Tensor(b), pad=1, shift=8), Tensor(s), shift=7).numpy()
+    xp = np.pad(x.astype(np.int32), ((0, 0), (1, 1), (1, 1), (0, 0)))
+    acc = np.zeros((1, 8, 8, 16), dtype=np.int32)
+    for dy in range(3):
+      for dx in range(3):
+        acc += np.einsum("nhwc,co->nhwo", xp[:, dy:dy+8, dx:dx+8, :], w[dy, dx].astype(np.int32))
+    y = np.clip((acc + b + 128) >> 8, -128, 127).astype(np.int8)
+    ref = np.where(y < 0, np.clip((y.astype(np.int32) * s.astype(np.int32) + 64) >> 7, -128, 127).astype(np.int8), y)
+    np.testing.assert_array_equal(got, ref)
