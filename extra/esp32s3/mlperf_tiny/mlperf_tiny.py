@@ -25,7 +25,7 @@ from typing import NamedTuple
 import numpy as np
 from tinygrad import Context, Tensor
 from tinygrad.helpers import unwrap
-from extra.esp32s3.espdl_bench.bench import board, flash, idf, in_pool, kb, table_head, table_row
+from extra.esp32s3.espdl_bench.bench import board, flash, idf, in_pool, kb, on_cpu, table_head, table_row
 from extra.esp32s3.export_esp32s3 import export_esp32s3_component
 from extra.esp32s3.mlperf_tiny.data import OUT, calibration_set, detections, labels, official, recording, test_set, windows
 from extra.esp32s3.mlperf_tiny.models import Int8Model, Model, load, load_sww, quantize, run_float
@@ -96,7 +96,7 @@ def build(name:str) -> None:
   b = BENCHMARKS[name]
   # each model has its own folder, so two builds at the same time do not mix them. It is empty: ESP-IDF does not notice all changes of the settings
   shutil.rmtree(tmp:=OUT / name, ignore_errors=True)
-  with Context(DEV="CPU", BEAM=0):
+  with on_cpu():
     m = int8_model(name)
     st = export_esp32s3_component(Int8Model(m), Tensor(np.zeros((1, *m.shape[1:]), np.int8)), out_dir=tmp / "model", cores=1)
   io = {"TH_MODEL_VERSION": f'"{b.id}"', "RAW_T": C_TYPE[b.raw], "ZERO": b.zero, "STEP": f"{b.step:.12f}f", "OUTPUT_T": "float"}

@@ -10,9 +10,9 @@ There are five decisions, each in one place:
 | decision | where | made from |
 |---|---|---|
 | 1. which values are stored, and as which type | tinygrad's scheduler, `.contiguous()` in the model | the graph |
-| 2. which axis has the vectors | `lane_axes`, `split_lane` in `tinygrad/renderer/esp32s3.py` | the order of the output and of both factors in memory |
-| 3. the layout of the weights, and how many products fit in a sum | `lay_out`, `state_bounds` in `tinygrad/renderer/esp32s3_model.py` | the axis of 2, the values of the weights |
-| 4. the order of the loops, tiles, two cores | `ESP32S3Renderer.optimize` | the axis of 2, the size of the cache |
+| 2. which axis has the vectors | `lane_axes`, `split_lane` in `tinygrad/runtime/support/esp32s3.py` | the order of the output and of both factors in memory |
+| 3. the layout of the weights, and how many products fit in a sum | `lay_out`, `state_bounds` in `tinygrad/runtime/support/esp32s3.py` | the axis of 2, the values of the weights |
+| 4. the order of the loops, tiles, two cores | `optimize_esp32s3` in `tinygrad/runtime/support/esp32s3.py` | the axis of 2, the size of the cache |
 | 5. the instructions | the rules `pm_store` and `pm_vector` in the renderer | all of the above |
 
 3 needs to know which data never changes. This is known for an export and for `TinyJit(f, prune=True)` (section 3). All else works without it.
@@ -42,6 +42,30 @@ There are five decisions, each in one place:
 DEV=NULL:ESP32S3 DEBUG=4 python3 -c "from tinygrad import Tensor, dtypes; Tensor.empty(8, 32, dtype=dtypes.int8).matmul(Tensor.empty(8, 32, dtype=dtypes.int8).T, dtype=dtypes.int32).realize()"
 ```
 
+With `DEBUG=7` the machine code comes after the C, and with `VIZ=1` it is there for each kernel, next to its rewrites. This needs
+`xtensa-esp32s3-elf-gcc`. Both also work for an export. In a whole model gcc knows the arguments of every call and makes other code of most kernels
+(`r_16_32$constprop$0`): what runs on the board is what `esp32s3_program` prints with `DEBUG=7`.
+
+```bash
+DEBUG=7 PYTHONPATH=. python3 extra/esp32s3/export_esp32s3.py --int8                                # each kernel of a model
+VIZ=-1 PYTHONPATH=. python3 extra/esp32s3/export_esp32s3.py --int8 && python3 -m tinygrad.viz.cli -q "View Disassembly"
+```
+
+### Two renderers
+
+`DEV` selects the renderer, as for the other devices. One more is a class in `ESP32S3Device.renderers` and in a module that `NullDevice.renderers`
+searches. A renderer can also set `opt_heuristic` and `model_preparer` as `(module, name)` tuples (or `None` to opt out), which subclasses of
+`ESP32S3Renderer` inherit automatically. The name is that of the class without `Renderer`, and for the ESP32-S3 also without `ESP32S3`. For a class
+`ESP32S3MinRenderer`:
+
+```bash
+DEV=NULL:ESP32S3MIN DEBUG=7 python3 your_script.py                                                 # the code of its kernels
+DEV=MOCK+ESP32S3:MIN python3 your_script.py                                                        # in QEMU, or SERIAL+ESP32S3:MIN::port=..
+DEV=ESP32S3:MIN PYTHONPATH=. python3 extra/esp32s3/espdl_bench/bench.py check                      # whole models, against the last run
+```
+
+A script that exports on the CPU keeps the name with `DEV="CPU;ESP32S3:MIN"`.
+
 ### Run the real Xtensa code in QEMU
 
 `DEV=MOCK+ESP32S3` compiles kernels with `xtensa-esp32s3-elf-gcc` and runs the real Xtensa machine code, PIE assembly included, in
@@ -67,11 +91,16 @@ PYTHONPATH=. python3 extra/esp32s3/export_esp32s3.py --out build_esp32s3_int8 --
 Drop the generated folder into your ESP-IDF project's `components/` directory and call `tiny_mlp_forward(in_ptr, out_ptr)`. To move large activation arenas into PSRAM, compile with `-DTINY_MLP_ARENA_ATTR=EXT_RAM_BSS_ATTR`.
 `TINY_MLP_WEIGHT_ATTR` does the same for the weights, for example to put them in a section of their own.
 
+An ONNX model is exported the same way: `run = OnnxRunner("model.onnx")`, then export `lambda x: run({"input": x})["output"]`.
+
 The export is what `TinyJit(model, prune=True)` captures, without running the model:
 
 - What is the same in each call is calculated once, on the host, and is a weight.
 - A Tensor that the model assigns to (a counter, a cache, the state of a stream) stays in the arena from call to call. It starts with the value that it
-  has at the export, and a restart of the program sets it back.
+  has at the export, and a restart of the program sets it back. If the model makes it in its first call, it starts with the value from before that call
+  changes it. An error if that is not known: make it in `__init__` then, or call the model once before the export.
+- If the model reads a value (`tolist`, `item`), as ONNX models do with the shapes in them, its first call runs on the host, and its state is set back
+  after it. What it reads only in this call is the same in the C from then on, so it must not depend on the input.
 - A bound `Variable` is an argument of the C function, after the inputs. Give it to `export_esp32s3` like an input.
 - An error, as there is no C for it: a model that writes to its input, one that copies between devices, `float16` inputs and outputs (cast them to
   `float`), and a function whose `TinyJit` has captured before.
@@ -114,7 +143,7 @@ The options after the third colon have commas between them:
 | `flash=1` | every program runs from flash, see "Large programs" |
 
 To run a whole model as fast as its export, use `TinyJit(f, prune=True)`. With it, tinygrad knows that everything except the inputs stays as it is, and
-prepares the kernels in the same way as for an export (`tinygrad/renderer/esp32s3_model.py`): weights get the memory layout that the vector instructions
+prepares the kernels in the same way as for an export (`tinygrad/runtime/support/esp32s3.py`): weights get the memory layout that the vector instructions
 read. The kernels are the same, only what needs all calls in one function is left to the export: where the buffers are in SRAM and PSRAM, and kernels that
 take turns to do a row each. Do not change a weight after the second call, the kernels may read a copy of it.
 

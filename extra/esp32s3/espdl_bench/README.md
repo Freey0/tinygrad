@@ -36,7 +36,7 @@ python3 $bench check --profile coexist l1      # with another budget of memory
 It exports the models, compiles them and compares with the last `run`: whether the C is the same, the size of the code, the memory and the stack that it
 needs, and how many of the kernels with a sum use the vector multiply-add. What changed is `before -> now`. It ends with 1 if a model does not compile or
 needs more than its budget. The last line has the arguments to measure the models that changed. The new C is in `build/<model>_1core/check`, the one of
-the last run in `build/<model>_1core/model`.
+the last run in `build/<model>_1core/model`. With `PARALLEL=0` it starts no other processes for this, and `--jobs` does nothing.
 
 For the difference kernel by kernel, record with the old code and replay with the new one, with tinygrad's own tool:
 

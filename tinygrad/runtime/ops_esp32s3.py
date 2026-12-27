@@ -1,12 +1,13 @@
 from __future__ import annotations
-import contextlib, functools, os, pathlib, select, shutil, socket, struct, tempfile, threading, zlib
+import contextlib, os, pathlib, select, socket, struct, threading, zlib
 from typing import Callable
 from tinygrad.device import Allocator, BufferSpec, BufferStorage, Compiled, Program
 from tinygrad.dtype import AddrSpace
-from tinygrad.helpers import DEV, cpu_objdump, cpu_profile, round_up, suppress_finalizing, system, unwrap
-from tinygrad.renderer import CompileError, Compiler, TinyELF
+from tinygrad.helpers import DEV, cpu_profile, round_up, suppress_finalizing, unwrap
+from tinygrad.renderer import TinyELF
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.autogen import libc
+from tinygrad.runtime.support.compiler_esp32s3 import ESP32S3Compiler, _SECTIONS, _xtensa_gcc  # noqa: F401
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator
 
@@ -64,7 +65,8 @@ def _open_serial(port:str, baud:int, timeout:float=Compiled.wait_timeout_ms/1000
 
 def _open_tcp(addr:str, timeout:float=Compiled.wait_timeout_ms/1000):
   host, port = addr.rsplit(":", 1)
-  sock = socket.create_connection((host, int(port)), timeout=timeout)
+  sock = socket.create_connection((host, int(port)), timeout=2)  # a host that is not there says nothing. A kernel can take longer to answer
+  sock.settimeout(timeout)
   sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
   return sock.recv, sock.sendall, sock.close
 
@@ -102,17 +104,6 @@ class RPCIface:
   def read(self, addr:int, sz:int) -> bytes:
     return b"".join(self.call(CMD_READ, struct.pack("<2I", addr + p, min(4096, sz - p))) for p in range(0, sz, 4096))
 
-@functools.cache
-def _xtensa_gcc() -> str|None:
-  return shutil.which("xtensa-esp32s3-elf-gcc") or next((str(p) for p in sorted(
-    pathlib.Path.home().glob(".espressif/tools/xtensa-esp-elf/*/xtensa-esp-elf/bin/xtensa-esp32s3-elf-gcc"), reverse=True)), None)
-
-# the sections of a program. A kernel has .text, that is loaded to IRAM, and .data. A whole model (extra/esp32s3/export_esp32s3.py) says that its
-# weights are in .flash or .psram, its buffers in .arena: PSRAM too, but there is nothing to write. elf_loader has no place for a section without
-# content, so there is always a word in .data
-_SECTIONS = {".text": "*(.literal*) *(.text.entry) *(.text*)", ".data": "*(.rodata*) *(.data*) *(.bss*) *(COMMON) LONG(0)",
-             ".flash": "*(.flash)", ".psram": "*(.psram)", ".arena": "*(.arena)"}
-
 def xtensa_relocate(elf:bytes, addrs:dict[str, int]) -> tuple[int, dict[str, bytes]]:
   """The address of the entry, and the sections as they are at addrs. The compiler links each section at 0"""
   assert all(a % 4 == 0 for a in addrs.values()), f"Xtensa sections must be 4-byte aligned: {addrs}"
@@ -123,21 +114,6 @@ def xtensa_relocate(elf:bytes, addrs:dict[str, int]) -> tuple[int, dict[str, byt
     name = next(n for start, _, n in reversed(found) if start <= to)
     out[at:at+4] = struct.pack("<I", (struct.unpack_from("<I", out, at)[0] + addrs[name]) & 0xFFFFFFFF)
   return addrs[".text"] + libc.Elf32_Ehdr.from_buffer_copy(elf).e_entry, {n: bytes(out[start:start+size]) for start, size, n in found}
-
-class ESP32S3Compiler(Compiler):
-  def __init__(self): super().__init__("compile_esp32s3_elf")
-  def compile(self, src:str) -> bytes:
-    if (cc:=_xtensa_gcc()) is None: raise CompileError("xtensa-esp32s3-elf-gcc not found")
-    with tempfile.TemporaryDirectory() as td:
-      pathlib.Path(f"{td}/k.ld").write_text("ENTRY(__tiny_entry)\nSECTIONS { " + " ".join(
-        f"{n} 0 : {{ {inputs} }}" for n, inputs in _SECTIONS.items()) +
-        " /DISCARD/ : { *(.comment) *(.xtensa.info) *(.xt.*) } }\n")
-      # without the limit of growth for the whole file, or in a large model the inner loops call the helpers
-      system(f"{cc} -x c -O2 --param=inline-unit-growth=1000 -ffreestanding -nostdlib -mlongcalls -T{td}/k.ld " +
-             f"-Wl,--gc-sections,--emit-relocs,--no-check-sections - -x none -lgcc -lc -o {td}/k.elf", input=src.encode())
-      return pathlib.Path(f"{td}/k.elf").read_bytes()
-
-  def disassemble(self, lib:bytes): cpu_objdump(lib, unwrap(_xtensa_gcc()).removesuffix("gcc") + "objdump")
 
 class ESP32S3Allocator(Allocator['ESP32S3Device']):
   def _alloc(self, size:int, options:BufferSpec):

@@ -246,8 +246,8 @@ def in_chains(calls:list[UOp]) -> list[UOp]:
         all(i in order for i in range(n) if wr[i] & (rd[n] | wr[n]) or wr[n] & rd[i]) else None
   return [calls[j] for j in order]
 
-def interleave_rows(linear:UOp, outputs:list[Buffer], helpers:Callable[[list[UOp]], list[set[str]]]) -> tuple[UOp, list[tuple[int, int]]]:
-  """helpers: the kinds of the C helpers that each of these kernels calls.
+def interleave_rows(linear:UOp, outputs:list[Buffer], instructions:Callable[[list[UOp]], list[set[str]]]) -> tuple[UOp, list[tuple[int, int]]]:
+  """instructions: the vector instructions in the code of each of these kernels.
   Also returns the parts of the new list of calls that are done in turns, as their first call and their number"""
   if any(c.op is not Ops.CALL or c.body.op is not Ops.SINK for c in linear.src): return linear, []
   calls, kept = list(linear.src), set[Key](id(b.base) for b in outputs)
@@ -261,11 +261,11 @@ def interleave_rows(linear:UOp, outputs:list[Buffer], helpers:Callable[[list[UOp
   # most groups are the same in both orders
   @functools.cache
   def group(*ks:RowKernel) -> Group|None: return _group(ks, uses, kept)
-  _, ret, parts = max((_interleaved(order, kernels, group, helpers) for order in (calls, in_chains(calls))), key=lambda x: x[0])
+  _, ret, parts = max((_interleaved(order, kernels, group, instructions) for order in (calls, in_chains(calls))), key=lambda x: x[0])
   return linear.replace(src=tuple(ret)), parts
 
 def _interleaved(calls:list[UOp], kernels:dict[UOp, RowKernel|None], group:Callable[..., Group|None],
-                 helpers:Callable[[list[UOp]], list[set[str]]]) -> tuple[float, list[UOp], list[tuple[int, int]]]:
+                 instructions:Callable[[list[UOp]], list[set[str]]]) -> tuple[float, list[UOp], list[tuple[int, int]]]:
   """the same for this order of the calls, with the microseconds that it gains"""
   ks = [kernels[c] for c in calls]
   while True:
@@ -286,7 +286,7 @@ def _interleaved(calls:list[UOp], kernels:dict[UOp, RowKernel|None], group:Calla
       j = i
     # it has to be as good as the kernel for all rows
     rows = [(i+n, c) for i, cs, _ in blocks for n, c in enumerate(cs)]
-    used = helpers([x for i, c in rows for x in (c.body, calls[i].body)])
+    used = instructions([x for i, c in rows for x in (c.body, calls[i].body)])
     if (bad:=next((i for (i, _), one, whole in zip(rows, used[::2], used[1::2]) if one != whole), None)) is None: break
     ks[bad] = None
   ret, parts = list[UOp](), list[tuple[int, int]]()

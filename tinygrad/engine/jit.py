@@ -7,7 +7,7 @@ from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, 
 from tinygrad.uop.ops import UOp, Ops
 from tinygrad.engine.realize import capturing, link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
-from tinygrad.codegen import create_linear
+from tinygrad.codegen import create_linear, prepare_model
 from tinygrad.codegen.memory import memory_plan_rewrite, _collect_bufs
 from tinygrad.nn.state import get_parameters, get_state_dict, safe_save, safe_load_metadata
 from tinygrad.uop.movement import mop_cleanup
@@ -29,7 +29,7 @@ def prune_exports(exports:list[tuple[UOp, dict[UOp, UOp]]], needed:set[UOp], var
   if DEBUG >= 1: print(f"pruned from {len(linear.src)} -> {len(kept)} kernels")
   run_linear(link_linear(compile_linear(linear.replace(src=tuple(onetime)))), var_vals)
   linear = linear.replace(src=tuple(kept))
-  if isinstance(dev:=linear.device, str): linear = Device.renderer_for(dev).prepare_model(linear, inputs)
+  if isinstance(dev:=linear.device, str): linear = prepare_model(Device.renderer_for(dev), linear, inputs)
   externs = {u.as_extern(i): u for i,u in enumerate(linear.toposort()) if u.op is Ops.BUFFER or u.is_variable}
   return [(linear.substitute({u: e for e,u in externs.items()}, walk=True), externs)]
 

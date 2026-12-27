@@ -1,26 +1,102 @@
-"""What the compiler does with all kernels of a model on an ESP32-S3, once it is known which data never changes: when a model is exported, and for
-TinyJit(prune=True). Kernels are joined and split, weights get the memory layout that their kernel reads consecutively, and the kernels are told which
-sums fit in the vector accumulator with these weights."""
+"""ESP32-S3 scheduler optimization and model-level preparation (used by export and TinyJit(prune=True)).
+Kernels are joined and split, weights get the memory layout that their kernel reads consecutively, and the kernels are told which sums fit in the
+vector accumulator with these weights."""
 import hashlib, itertools, sys
 from bisect import bisect_right
 from dataclasses import replace
 from functools import partial
 from typing import Callable, Container, Iterable, NamedTuple, Sequence, cast
-from tinygrad.codegen.compile import compile_linear
-from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.codegen import simplify_axes
+from tinygrad.codegen.compile import compile_linear
+from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
+from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
+from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.codegen.simplify import pm_flatten_range
 from tinygrad.device import Buffer
 from tinygrad.dtype import dtypes
 from tinygrad.engine.realize import link_linear, run_linear
-from tinygrad.helpers import ceildiv, partition, prod, round_up
-from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_BITS, LANE_MAX, LANES, PIECE_MAX, _axis_step, _const_value, _is_const_range, \
-                                      _size, _strip_casts, fits_lanes, lane_axes, lane_count, pm_narrow_gate, split_lane
-from tinygrad.uop.ops import Ops, UOp, graph_rewrite
+from tinygrad.helpers import ceildiv, dedup, partition, prod, round_up
+from tinygrad.renderer import Renderer
+from tinygrad.renderer.esp32s3 import (DCACHE_BYTES, I32, I64, LANE_BITS, LANE_MAX, LANES, PIECE_MAX, SIGNED, SMALL, _axis_step, _bytes, _const_value,
+  _index, _is_const_range, _is_pie, _lower_sink, _rows_of_products, _simplify, _size, _strip_casts, fits_lanes, lane_count, pm_forget_fits)
+from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, UOp, UPat, graph_rewrite
 from tinygrad.uop.render import syms
 from tinygrad.uop.symbolic import parse_valid, sym
 
-_SMALL = (dtypes.int8, dtypes.uint8, dtypes.int16)
+# ***** the order of the loops *****
+
+pm_narrow_gate = PatternMatcher([
+  # conv(x.int(), padding=1) pads after the cast. The cast goes outside the condition if the pad value fits: then the factor of the sum is narrow
+  (UPat.var("cond").where(UPat.var("x", SIGNED).cast(I32), UPat.cvar("pad", I32)), lambda cond,x,pad:
+   cond.where(x, x.const_like(pad.val)).cast(I32) if x.dtype.min <= pad.val <= x.dtype.max else None),
+  # a condition around a product belongs to the factor with its axes. The other one is the weights
+  (UPat.var("cond").where(UPat(Ops.MUL, dtypes.sints, (UPat.var("a"), UPat.var("b"))), UPat.cvar("c")), lambda cond,a,b,c: next(
+    (cond.where(x, x.const_like(0)) * y for x, y in ((a, b), (b, a)) if c.val == 0 and cond.ranges.keys() <= x.ranges.keys()), None)),
+])
+def _share(k:Scheduler) -> Scheduler:
+  """The cores share the outermost loop, if all stores are in it. It takes 20 us to start the second core, and of 3 steps one core would do 2"""
+  if (cores:=(k.ren.global_max or (1,))[0]) == 1 or prod(s for s in k.full_shape if isinstance(s, int)) < 8192: return k
+  axis = next((i for i in k.upcastable_dims() if k.full_shape[i] not in (1, 3) and all(k.rngs[i] in end.src[1:] for end in k.ast.src)), None)
+  if axis is not None: k.apply_opt(Opt(OptOps.SPLIT, axis, (cores, AxisType.GLOBAL, True)))
+  return k
+def _output_index(k:Scheduler) -> UOp|None:
+  end = k.ast.src[0]
+  return _index(end.src[0].src[0]) if len(k.ast.src) == 1 and end.op is Ops.END and end.src[0].op is Ops.STORE else None
+def _order_loops(k:Scheduler) -> Scheduler:
+  """the output is written consecutively: the loop with the largest step is outermost. But a factor that is stored first is not stored again"""
+  if (index:=_output_index(k)) is None: return k
+  found = [x for u in k.ast.toposort() if (x:=_rows_of_products(u, k.rngs)) is not None and x[0]]
+  first = found[0][1].ranges if found and all(r.arg[0] is not AxisType.UPCAST for r in k.rngs) else ()
+  for i, axis in enumerate(loops:=k.upcastable_dims()):
+    if (best:=max(loops[i:], key=lambda j: (k.rngs[j] in first, abs(_axis_step(index, k.rngs[j]) or 0)))) != axis:
+      k.apply_opt(Opt(OptOps.SWAP, axis, best))
+  return k
+def _tile_dcache(k:Scheduler) -> Scheduler:
+  """What the outermost loop reads again in every step should still be in the data cache: only a part of it is used at a time, for a block of steps"""
+  if len(axes:=k.upcastable_dims()) < 2: return k
+  loops, bufs, again = [k.rngs[i] for i in axes], [(_bytes(x.src[0].base), x.src[1].ranges) for x in k.bufs], dict[int, int]()
+  for size, ranges in bufs:
+    if loops[0] not in ranges and (i:=next((i for i, r in enumerate(loops) if r in ranges), None)) is not None: again[i] = again.get(i, 0) + size
+  if not again or (most:=again[at:=max(again, key=again.__getitem__)]) <= DCACHE_BYTES: return k
+  sizes, is_small = [_size(r) for r in loops], most <= 40960
+  divisors = [[d for d in range(1, n + 1) if n % d == 0] for n in sizes]
+  def used(block, everything=False):
+    """how much of the buffers that the outermost loop goes through is used in a block"""
+    return sum(size * prod(n / full for n, r, full in zip(block, loops, sizes) if r in ranges) for size, ranges in bufs
+               if loops[0] in ranges and (everything or loops[at] not in ranges))
+  blocks = [b for b in itertools.product(*divisors[:at]) if used(b, is_small) <= (most if is_small else 65536)] if used(sizes) > 131072 else []
+  block, ret = max(blocks, key=lambda b: (prod(b), b[-1]), default=()), k.copy()
+  part = max(d for d in divisors[at] if d == 1 or most * d <= DCACHE_BYTES * sizes[at])
+  try:
+    for r, n in (*zip(loops, block), *(zip(loops[at+1:], sizes[at+1:]) if block else ()), (loops[at], part)):
+      if n > 1: ret.apply_opt(Opt(OptOps.SPLIT, ret.rngs.index(r), (n, AxisType.LOOP)))
+    for inner, outer in itertools.pairwise(() if block else axes[at::-1]): ret.apply_opt(Opt(OptOps.SWAP, inner, outer))
+  except KernelOptError: return k
+  return ret
+def lane_axes(k:Scheduler) -> list[UOp|None]:
+  """The axes that can have the vectors, the best one first: that of the output, or those of a sum. An exact sum of products has none"""
+  n, index = lane_count(k.ast), _output_index(k)
+  def axes(ranges): return [r for r in sorted(ranges, key=lambda r: r.arg) if _is_const_range(r) and r.arg[0] is AxisType.WEAK]
+  return dedup([*(r for r in (axes(k.ast.src[0].src[1:]) if index is not None else ()) if _axis_step(index, r) == 1 and _size(r) > n // 4),
+                *(r for u in k.ast.toposort() if u.op is Ops.REDUCE and u.dtype in (I32, I64) for r in reversed(axes(u.ranges)) if _size(r) % n == 0),
+                None])
+def split_lane(k:Scheduler, lane:UOp|None) -> Scheduler|None:
+  """k with the steps for a vector as an axis of their own, None if there is no vector code for it"""
+  ret, n = k.copy(), lane_count(k.ast)
+  if lane is not None:
+    axis = k.rngs.index(lane)
+    if _size(lane) % n: ret.apply_opt(Opt(OptOps.PADTO, axis, n))
+    ret.apply_opt(Opt(OptOps.SPLIT, axis, (n, AxisType.UPCAST)))
+  ret.ast = _simplify(ret.ast)
+  return ret if (lowered:=_lower_sink(ret.ast)) is not None and any(map(_is_pie, lowered.toposort())) else None
+def optimize_esp32s3(k:Scheduler) -> Scheduler:
+  (k:=k.copy()).ast = graph_rewrite(k.ast, pm_narrow_gate, name="narrow gates")
+  if (with_lanes:=next((x for lane in lane_axes(k) if (x:=split_lane(k, lane)) is not None), None)) is not None:
+    return _share(_tile_dcache(_order_loops(with_lanes)))
+  k.ast = graph_rewrite(k.ast, pm_forget_fits, name="no lanes")
+  return _share(hand_coded_optimizations(k if k.reduceops else _order_loops(k)))
+
+# ***** a whole model *****
 
 # Most steps get the call of a kernel and a function for the data of its constant buffers. They return the calls that take its place
 ConstData = Callable[[int], memoryview|None]
@@ -39,7 +115,7 @@ def evaluate(u:UOp, axes:Sequence[UOp]) -> list[int]|None:
 def split_concat(c:UOp, const:ConstData) -> list[UOp]:
   """A concat along the consecutive axis whose parts are no whole vectors, like 48, 24 and 24 channels: a kernel for each part, up to where the
   next one starts at a multiple of 16 from its own start"""
-  if len(ends:=c.body.src) != 1 or (st:=ends[0].src[0]).op is not Ops.STORE or st.src[0].dtype not in _SMALL: return [c]
+  if len(ends:=c.body.src) != 1 or (st:=ends[0].src[0]).op is not Ops.STORE or st.src[0].dtype not in SMALL: return [c]
   for o in ends[0].ended_ranges:
     if _axis_step(st.src[0].src[1], o) != 1: continue
     starts, cuts = {u.src[1].val for u in st.toposort() if u.op is Ops.CMPLT and u.src[0] is o and u.src[1].op is Ops.CONST}, [0]
@@ -106,7 +182,7 @@ def _stored(f:UOp, new:UOp, steps:Steps, lane:UOp|None=None, n:int=1) -> UOp:
 
 PACK_READS = 8  # storing a factor is worth it if every value is read more often than this
 
-def lay_out(ren:ESP32S3Renderer, bounds:dict[Buffer, tuple[int, int]], onetime:list[UOp], c:UOp, const:ConstData) -> list[UOp]:
+def lay_out(ren:Renderer, bounds:dict[Buffer, tuple[int, int]], onetime:list[UOp], c:UOp, const:ConstData) -> list[UOp]:
   """The axis for the vectors and the layout of the factors are one decision. For every axis that is possible, all factors get the layout that its
   instructions read consecutively, and the first axis that has instructions then is taken. A kernel stores a factor in its layout. For a constant one,
   like the weights of a convolution, it is one of the onetime kernels. For data that is read again and again, like in an attention, it runs each time:
@@ -132,7 +208,7 @@ def lay_out(ren:ESP32S3Renderer, bounds:dict[Buffer, tuple[int, int]], onetime:l
       at = pos.valid(x.f.src[1].get_valid()) if constant else pos
       if x.f.op is Ops.INDEX and at is x.f.src[1] and (not constant or (dt, size) == (x.f.dtype, params[0].max_numel())): continue
       # the zeros behind the values of a constant are in its memory too
-      values = [int(x.f.vmin), int(x.f.vmax), *[0]*(size > params[0].max_numel())] if constant and dt in _SMALL else None
+      values = [int(x.f.vmin), int(x.f.vmax), *[0]*(size > params[0].max_numel())] if constant and dt in SMALL else None
       moved[x.f] = p.replace(arg=replace(p.arg, slot=slot, vmin_vmax=(min(values), max(values)) if values else None)).index(at)
       value = x.f.substitute({u: u.replace(arg=replace(u.arg, slot=i+1, vmin_vmax=None)) for i, u in enumerate(params)}, walk=True)
       store = _stored(value, p.index(pos), steps, *((lane, n) if constant else ()))
@@ -201,18 +277,18 @@ def state_bounds(bounds:dict[Buffer, tuple[int, int]], body:UOp, args:Sequence[U
   def buf(p:UOp) -> Buffer|None: return b if (b:=_memory(args[p.arg.slot])) is not None and not b.is_allocated() else None
   stores, known = {u.src[0].src[0]: u for u in body.toposort() if u.op is Ops.STORE and u.src[0].op is Ops.INDEX}, dict[UOp, UOp]()
   for u in _loads(body):
-    if u.dtype not in _SMALL or (p:=u.src[0]) in stores: continue
+    if u.dtype not in SMALL or (p:=u.src[0]) in stores: continue
     b = (min(d), max(d)) if (d:=const(p.arg.slot)) is not None else None if (k:=buf(p)) is None else bounds.get(k)
     if b is not None: known[p] = p.replace(arg=replace(p.arg, vmin_vmax=b))
   for p, st in stores.items():
-    if p.op is not Ops.PARAM or p.dtype not in _SMALL or (k:=buf(p)) is None: continue
+    if p.op is not Ops.PARAM or p.dtype not in SMALL or (k:=buf(p)) is None: continue
     lo, hi, old = int((v:=st.src[1].substitute(known)).vmin), int(v.vmax), bounds.get(k)
     bounds[k] = (lo, hi) if old is None else (min(lo, old[0]), max(hi, old[1]))
   return body.substitute(known)
 
 def state_fits(body:UOp, const:ConstData, moved:dict[UOp, UOp]) -> UOp:
   """The kernel with its factors in their new places. It is told which sums fit in the narrow lanes of the vector accumulator"""
-  shrs = [u for u in body.toposort() if u.op is Ops.SHR and u.dtype in (dtypes.int32, dtypes.int64)]
+  shrs = [u for u in body.toposort() if u.op is Ops.SHR and u.dtype in (I32, I64)]
   fits = {u: n for u in shrs if (n:=_fitting_cuts(u, const, lane_count(body), moved)) is not None}
   body = body.substitute({u: u.replace(src=(fits_lanes(u.src[0], n), u.src[1])) for u, n in fits.items()}).substitute(moved, walk=True)
   # what has only one value is not read at all
@@ -225,7 +301,7 @@ def share_constants(first:dict[tuple, UOp], c:UOp, const:ConstData) -> list[UOp]
     return a if (d:=const(slot)) is None else first.setdefault((a.dtype, d.nbytes, hashlib.sha256(d).digest()), a)
   return [c.replace(src=(c.body, *[shared(slot, a) for slot, a in enumerate(c.src[1:])]))]
 
-def prepare_model(ren:ESP32S3Renderer, linear:UOp, inputs:Container[UOp]) -> UOp:
+def prepare_model(ren:Renderer, linear:UOp, inputs:Container[UOp]) -> UOp:
   """linear: the calls of all kernels, linked to their buffers"""
   if any(c.op is not Ops.CALL or c.body.op is not Ops.SINK for c in linear.src): return linear
   read, onetime = dict[UOp, memoryview](), list[UOp]()  # reading it from a board takes a while

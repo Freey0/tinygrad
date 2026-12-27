@@ -392,7 +392,6 @@ class TestVectorValues(unittest.TestCase):
     models = {"both rows": (lambda a, b, w: a.matmul(b.T, dtype=i32), [(0, 2), (0, 4), (1, 4)]),
               "one row": (lambda a, b, w: a.matmul(w, dtype=i32), [(0, 2), (0, 4), (1, 4)]),
               "padded": (lambda a, b, w: a.pad(((1, 1), (0, 0))).matmul(b.T, dtype=i32), [(0, 2), (0, 5), (1, 4)])}
-    ren = Device[Device.DEFAULT].renderer
     for name, (f, opts) in models.items():
       with Context(DEV="CPU"): want = f(*[Tensor(x, device="CPU") for x in (a, b, w)]).numpy()
       for some in ([], *[[o] for o in opts], [(0, 2), (1, 3)]):
@@ -400,7 +399,7 @@ class TestVectorValues(unittest.TestCase):
           k = k.copy()
           for axis, n in some: k.apply_opt(split(axis, n))
           return k
-        with self.subTest(name, opts=some), patch.object(ren, "optimize", optimize), Context(PARALLEL=0):
+        with self.subTest(name, opts=some), patch("tinygrad.codegen.opt.postrange.optimize_scheduler", optimize), Context(PARALLEL=0):
           to_program_cache.clear()
           try: got = f(*[Tensor(x).realize() for x in (a, b, w)]).numpy()
           except KernelOptError: continue  # not every split is possible

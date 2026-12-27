@@ -1,19 +1,20 @@
 import io, itertools, re, socket, struct, tempfile, threading, unittest
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, redirect_stdout, suppress
 from dataclasses import replace
 from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, TinyJit, Variable, dtypes
 from tinygrad.codegen import do_to_program, to_program
-from tinygrad.codegen.opt.postrange import Scheduler
+from tinygrad.codegen.opt.postrange import Scheduler, optimize_scheduler
 from tinygrad.codegen.opt.search import get_kernel_actions
+from tinygrad.device import Compiled
 from tinygrad.dtype import AddrSpace
 from tinygrad.engine.realize import runtime_cache
 from tinygrad.helpers import DEV, Target, prod, round_up
 from tinygrad.renderer import TinyELF, esp32s3
-from tinygrad.renderer.esp32s3 import ESP32S3Renderer, called_helpers
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer, PIEOps, _native
 from tinygrad.runtime.ops_esp32s3 import (CMD_ALLOC, CMD_EXEC, CMD_FREE, CMD_PING, CMD_READ, CMD_RESET, CMD_WRITE, ESP32S3Compiler, ESP32S3Device,
-                                          RPC_VERSION, RPCIface, SERIALIface, TCPIface, _xtensa_gcc, rpc_pack, rpc_read, xtensa_relocate)
+                                          RPC_VERSION, RPCIface, SERIALIface, TCPIface, _open_tcp, _xtensa_gcc, rpc_pack, rpc_read, xtensa_relocate)
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, PatternMatcher, UOp, UPat
 
 needs_device = unittest.skipUnless(Device.DEFAULT == "ESP32S3", "needs DEV=MOCK+ESP32S3 (QEMU) or DEV=ESP32S3:::port=.. (a board)")
@@ -103,9 +104,10 @@ def program(t:Tensor) -> UOp: return programs(t)[-1]
 def code(prg:UOp) -> str: return prg.src[2].arg
 # a branch is a loop with one step or none
 def loops(prg:UOp) -> list[int]: return [int(u.vmax)+1 for u in prg.src[1].src if u.op is Ops.RANGE and u.vmax > 0]
-def macs(prg:UOp) -> set[str]:  # its vector multiply-adds
-  return {x.removesuffix("_ROW") for x in called_helpers(prg.src[0].toposort())} & {"AMAC", "QMAC", "VSMULAS", "QTAP"}
-def optimized(body:UOp) -> Scheduler: return (ren:=Device.renderer_for(Device.DEFAULT)).optimize(Scheduler(body, ren))
+def instructions(prg:UOp) -> set[str]:  # its vector instructions, and if it has a clamp
+  return {x.name if isinstance(x, PIEOps) else "clamp" for u in prg.src[0].toposort() if (x:=_native(u)) is not None}
+def macs(prg:UOp) -> set[str]: return {x.removesuffix("_ROW") for x in instructions(prg)} & {"AMAC", "QMAC", "VSMULAS", "QTAP"}
+def optimized(body:UOp) -> Scheduler: return optimize_scheduler(Scheduler(body, Device.renderer_for(Device.DEFAULT)))
 
 class TestCodegen(unittest.TestCase):
   """the code of a kernel, without a device"""
@@ -124,12 +126,34 @@ class TestCodegen(unittest.TestCase):
 
   def test_target(self):
     # the results of BEAM are not the same for QEMU and the chip, and for one core and two
-    from test.mockgpu.esp32s3.qemu import MockESP32S3Renderer
-    self.assertEqual([MockESP32S3Renderer(Target("ESP32S3", "", f"xtensa-lx7-pie{cores}", interface=iface)).suffix
+    from test.mockgpu.esp32s3.qemu import MOCKS
+    self.assertEqual([MOCKS["ESP32S3Renderer"](Target("ESP32S3", "", f"xtensa-lx7-pie{cores}", interface=iface)).suffix
                       for cores, iface in (("", ""), (",1c", ""), ("", "MOCK"))], ["2c", "1c", "MOCK_2c"])
     # a typo does not mean two cores
     for arch in ("1c", "xtensa-lx7-pie,1C", "xtensa-lx7-pie, 1c", "xtensa-lx7-pie,1core"):
       with self.assertRaisesRegex(RuntimeError, "only supports xtensa-lx7-pie"): ESP32S3Renderer(Target("ESP32S3", "ESP32S3", arch))
+
+  def test_null_without_ops_import(self):
+    """DEV=NULL:ESP32S3 and subclasses overriding __init__ still get PIE heuristics without importing ops_esp32s3"""
+    import os, pathlib, subprocess, sys
+    script = (
+      "import sys\n"
+      "from tinygrad import Tensor, dtypes\n"
+      "from tinygrad.codegen import to_program\n"
+      "from tinygrad.helpers import Target\n"
+      "from tinygrad.renderer import Compiler\n"
+      "from tinygrad.renderer.esp32s3 import ESP32S3Renderer\n"
+      "ast = (Tensor.empty(8, 16, dtype=dtypes.int8).matmul(Tensor.empty(16, 32, dtype=dtypes.int8), dtype=dtypes.int32) >> 6)"
+      ".clip(-128, 127).cast(dtypes.int8).schedule_linear().src[0].body\n"
+      "class Custom(ESP32S3Renderer):\n"
+      "  def __init__(self, target): self.target, self.global_max, self.compiler = target, (1, 0, 0), Compiler()\n"
+      "for ren in (ESP32S3Renderer(Target('NULL', 'ESP32S3')), Custom(Target('NULL', 'ESP32S3'))):\n"
+      "  assert 'ee.vmulas.s8.qacc' in to_program(ast, ren).src[2].arg\n"
+      "assert 'tinygrad.runtime.ops_esp32s3' not in sys.modules\n"
+    )
+    env = {**os.environ, "DEV": "NULL:ESP32S3", "PYTHONPATH": str(pathlib.Path(__file__).resolve().parents[3]), "CACHELEVEL": "0"}
+    p = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60)
+    self.assertEqual(p.returncode, 0, p.stderr)
 
   def test_cores(self):
     def cores(ast:UOp) -> int: return prod(int(r.vmax)+1 for r in optimized(ast).rngs if r.axis_type is AxisType.GLOBAL)
@@ -173,8 +197,8 @@ class TestCodegen(unittest.TestCase):
     x = E(16, dt=dtypes.float)
     for t, op in ((x.add(0.5).floor().clip(-128, 127), "floor.s"), (x.round().add(-10).clip(-128, 127), "round.s")):
       self.assertIn(op, code(prg:=program(t.cast(dtypes.int8))))
-      self.assertEqual(called_helpers(prg.src[0].toposort()), {"clamp"})
-    self.assertEqual(called_helpers(program(x + x).src[0].toposort()), set())
+      self.assertEqual(instructions(prg), {"clamp"})
+    self.assertEqual(instructions(program(x + x)), set())
 
   def _kernels(self) -> dict[str, Tensor]:
     """what once did not compile, and what reaches every kind of helper that is made for certain numbers"""
@@ -201,6 +225,14 @@ class TestCodegen(unittest.TestCase):
     with Context(DEV="ESP32S3::xtensa-lx7-pie"):
       for name, t in self._kernels().items():  # nothing but libgcc and libc is linked: a call of libm is an error
         with self.subTest(name): self.assertGreater(len(program(t).src[3].arg), 0)
+
+  @needs_gcc
+  def test_disassembly(self):
+    """what DEBUG=7 and VIZ show of a kernel that stays C, nothing calls it"""
+    prg = program(E(8, 32).matmul(E(8, 32).T, dtype=dtypes.int32))
+    self.assertEqual(prg.src[3].arg, code(prg).encode())
+    with redirect_stdout(out:=io.StringIO()): Device.renderer_for(Device.DEFAULT).compiler.disassemble(prg.src[3].arg)
+    self.assertRegex(out.getvalue(), rf"<{prg.src[0].arg.function_name}>:\n(.*\n)*.*ee\.vmulas\.s8\.accx")
 
   def test_helpers_do_not_move_the_stack_pointer(self):
     """the compiler can give any pointer that is only an input in the stack pointer. If the helper moves it, an interrupt overwrites the stack"""
@@ -247,7 +279,7 @@ class TestCodegen(unittest.TestCase):
     for t, token in (((E(8, 16).matmul(E(16, 32), dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8), "ee.vmulas.s8.qacc"),
                      (E(64, 256).matmul(E(64, 256).T, dtype=dtypes.int32), "__gidx0")):
       k = Scheduler(t.schedule_linear().src[0].body, ren)
-      ours, *actions = [code(to_program(x.get_optimized_ast(), ren)) for x in (ren.optimize(k), *get_kernel_actions(k).values())]
+      ours, *actions = [code(to_program(x.get_optimized_ast(), ren)) for x in (optimize_scheduler(k), *get_kernel_actions(k).values())]
       self.assertIn(token, ours)
       self.assertIn(ours, actions)
 
@@ -590,6 +622,14 @@ class TestRuntime(unittest.TestCase):
         done.set()
         self.assertEqual(after.call(CMD_EXEC, b"next"), b"next")
 
+  def test_tcp_timeouts(self):
+    """a host that is not there is noticed soon, but a kernel has the time that it has on every device"""
+    host, port = self.enterContext(socket.create_server(("127.0.0.1", 0))).getsockname()
+    with patch("socket.create_connection", side_effect=socket.create_connection) as connect: recv, _, close = _open_tcp(f"{host}:{port}")
+    self.addCleanup(close)
+    self.assertLessEqual(connect.call_args.kwargs["timeout"], 2)
+    self.assertEqual(recv.__self__.gettimeout(), Compiled.wait_timeout_ms / 1000)
+
   def test_tcp(self):
     """the tensors are in the board's buffers"""
     with mock_board(): np.testing.assert_equal(Tensor(a:=np.arange(5000, dtype=np.float32)).numpy(), a)
@@ -676,6 +716,17 @@ class TestRuntime(unittest.TestCase):
       prg(out.uop.buffer._buf)
       got.append(out.item())
     self.assertEqual(got, [1, 2, 3])
+    dev.unload(prg)
+
+  @needs_device
+  def test_program_with_a_lot_of_code(self):
+    """a constant that the code needs after more than 256 KB, that is as far as an instruction reaches"""
+    src = """__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int g) {
+      (void)g; __asm__ volatile(".rept 140000\\n nop\\n .endr"); *(int*)a[0] = 123456789; }"""
+    lib, out = (dev:=Device["ESP32S3"]).compiler.compile_cached(src), Tensor.zeros(1, dtype=dtypes.int32).contiguous().realize()
+    prg = dev.runtime(TinyELF(lib, "far", Target("ESP32S3"), (("out", AddrSpace.GLOBAL, dtypes.int32, (1,)),)))
+    prg(out.uop.buffer._buf)
+    self.assertEqual(out.item(), 123456789)
     dev.unload(prg)
 
   @needs_device

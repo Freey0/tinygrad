@@ -1,17 +1,19 @@
 """Export a tinygrad model as a standalone ESP32-S3 C/H component (ESP-IDF / Arduino / PlatformIO)."""
 from __future__ import annotations
 import itertools, pathlib, re, sys
+from collections import Counter
 from dataclasses import replace
 from typing import Any, Callable, Iterable, Iterator
 from tinygrad import Context, Device, Tensor, dtypes
-from tinygrad.codegen import create_linear, to_program
-from tinygrad.codegen.compile import lower_and_compile
+from tinygrad.codegen import create_linear, prepare_model, to_program
+from tinygrad.codegen.compile import compile_linear, lower_and_compile
+from tinygrad.codegen.memory import _collect_bufs
+from tinygrad.device import Buffer, renderer_name, select_renderer
 from tinygrad.dtype import AddrSpace, DType
 from tinygrad.engine.jit import JitError, _prepare_jit_inputs, prune_exports
-from tinygrad.engine.realize import capturing
-from tinygrad.helpers import Target, cpu_profile, dedup, disable_gc, merge_dicts, prod, round_up, unwrap
+from tinygrad.engine.realize import capturing, link_linear, run_linear
+from tinygrad.helpers import DEBUG, DEV, Target, cpu_profile, dedup, disable_gc, flatten, merge_dicts, prod, round_up, unwrap
 from tinygrad.renderer import Compiler, TinyELF
-from tinygrad.renderer.esp32s3 import ESP32S3Renderer, called_helpers
 from tinygrad.tensor import all_tensors
 from tinygrad.uop.ops import Ops, UOp
 from extra.esp32s3.row_schedule import CACHE, interleave_rows, writes
@@ -19,38 +21,103 @@ from extra.export_model import compile_net, iter_kernel_calls
 
 def _move(u:UOp, old:str, new:str) -> UOp:
   """the same for another device"""
-  return u.substitute({x: x.replace(arg=replace(x.arg, device=new)) for x in u.toposort(enter_calls=True)
-                       if getattr(x.arg, "device", None) == old}, enter_calls=True)
+  # the argument of a COPY is the device itself
+  return u.substitute({x: x.replace(arg=new if x.op is Ops.COPY else replace(x.arg, device=new)) for x in u.toposort(enter_calls=True)
+                       if old == (x.arg if x.op is Ops.COPY else getattr(x.arg, "device", None))}, enter_calls=True)
+
+def targets(arch:str) -> tuple[Target, Target]:
+  """The ESP32-S3 and NULL, both with the renderer that DEV names for one of them, or else the first one of the ESP32-S3. No device is opened: they have
+  the arch"""
+  t = next((t for t in DEV.value if t.device in {"ESP32S3", "NULL"} and t.renderer), Target("ESP32S3"))
+  ren = type(select_renderer(Target(t.device, t.renderer, arch)))
+  return Target("ESP32S3", renderer_name(ren, "ESP32S3"), arch), Target("NULL", renderer_name(ren, "NULL"), arch)
 
 class Capture:
   """The kernels that a model realizes, scheduled for the ESP32-S3 and not compiled. What they read and write stays on the host"""
-  def __init__(self, arch:str):
-    self.arch = arch
+  def __init__(self, chip:Target):
+    self.chip = chip
     self.exports: list[tuple[UOp, dict[UOp, UOp]]] = []
 
   def add_export(self, fn:UOp, externs:tuple[UOp, ...]):
     host = Device.DEFAULT
     # the schedule depends on the device: a kernel for the ESP32-S3 never gets a part of a buffer, which could be unaligned.
-    # No device is opened if DEV has the arch
-    with Context(DEV=f"ESP32S3::{self.arch}", NO_MEMORY_PLANNER=1): linear = _move(create_linear(_move(fn, host, "ESP32S3")), "ESP32S3", host)
+    with Context(DEV=self.chip, NO_MEMORY_PLANNER=1): linear = _move(create_linear(_move(fn, host, "ESP32S3")), "ESP32S3", host)
     self.exports.append((linear, {x.as_extern(i): x for i, x in enumerate(externs)}))
 
+Exports = list[tuple[UOp, dict[UOp, UOp]]]
+
+def _calls(exports:Exports) -> tuple[UOp, ...]:
+  return link_linear(UOp(Ops.LINEAR, src=tuple(flatten(l.substitute(externs, walk=True).src for l, externs in exports)))).src
+def _writes(c:UOp) -> list[UOp]:
+  return dedup(b for u in c.body.toposort() if u.op is Ops.STORE for b in _collect_bufs(c.src[1+u.src[0].buf_uop.arg.slot]))
+def _in_place(c:UOp, i:int, j:int) -> UOp:
+  """the kernel of a call, if its argument i is the same buffer as j"""
+  slots = [k - (k > i) for k in range(len(c.src) - 1)]
+  slots[i] = slots[j]
+  return c.body.substitute({p: p.replace(arg=replace(p.arg, slot=slots[p.arg.slot])) for p in c.body.toposort() if p.op is Ops.PARAM}, walk=True)
+
+def first_values(first:tuple[UOp, ...], second:tuple[UOp, ...], inputs:Iterable[UOp]) -> list[UOp]:
+  """The first call of a model can make state, like a cache or the counter of rand. These are the calls that give it the value that it has before it is
+  changed. The last writes to it are the changes, as many as the second call has. Nothing is left out that would need an input or a change"""
+  left, changes = [Counter(b for c in calls for b in _writes(c)) for calls in (first, second)]
+  late, ret = set(inputs), list[UOp]()  # late: it depends on an input or a change
+  for c in first:
+    args, out = c.src[1:], _writes(c)
+    if (b:=next((b for b in out if left[b] <= changes[b]), None)) is not None:
+      # n = zeros, n.assign(n + 1) is a kernel that reads the zeros and writes n. In the second call it reads n: the zeros are the first value of n
+      again = next(x.body for x in second if b in _writes(x))
+      ret += [b.store_call(a) for i, a in enumerate(args) if a.op is Ops.BUFFER and a not in {*late, *out} and b in args
+              and _in_place(c, i, args.index(b)) is again]
+    elif late.isdisjoint(x for a in args for x in _collect_bufs(a)):
+      ret.append(c)
+      out = []
+    late.update(out)
+    left.subtract(_writes(c))
+  return ret
+
 @disable_gc()
-def capture(fxn:Callable[..., list[Tensor]], arch:str, args:list[Tensor|UOp]) -> tuple[UOp, list[UOp], list[Tensor]]:
+def capture(fxn:Callable[..., list[Tensor]], chip:Target, args:list[Tensor|UOp]) -> tuple[UOp, list[UOp], list[Tensor]]:
   """The kernels of a call with the buffers that they use, a PARAM for each input, then the buffers that have a value before or after the call, and the
-  outputs. As TinyJit(prune=True), but nothing of the model runs, except for what is the same in each call: its state is as it was"""
+  outputs. As TinyJit(prune=True), but nothing of the model runs, except for what is the same in each call: its state is as it was. If the model reads
+  a value its first call runs too, and what that has changed is set back"""
   if capturing: raise JitError("a model can not be exported inside of a TinyJit")
   inputs, var_vals, _ = _prepare_jit_inputs(tuple(args), {})
-  capturing.append(cap:=Capture(arch))
-  try: Tensor.realize(*(outs:=fxn(*args)))
-  finally: capturing.clear()
-  variables = [x for _, externs in cap.exports for x in externs.values() if x.is_variable]
-  (linear, bufs), = prune_exports(cap.exports, {*inputs, *(x.unbound() for x in variables if x.expr in var_vals)},
-                                  merge_dicts([{x.expr: x.arg.val} for x in variables if x.is_bound_var]))
-  live = {u for ref in list(all_tensors) if (t:=ref()) is not None for u in t.uop.toposort() if u.op is Ops.BUFFER}
-  held = [u for u in bufs.values() if u.op is Ops.BUFFER and u not in inputs and (u in live or u.buffer.is_allocated())]
+  unknown = JitError("the model makes state in its first call, and what it is before that call changes it is not known. "
+                     "Export a new model that has its state: make it in __init__, or call the model once before")
+  def call(cap:Capture) -> tuple[Exports, list[UOp]]:
+    capturing.append(cap)
+    try: Tensor.realize(*(outs:=fxn(*args)))
+    finally: capturing.clear()
+    return cap.exports, [x.uop for x in outs]
+  def live() -> set[UOp]: return {u for ref in list(all_tensors) if (t:=ref()) is not None for u in t.uop.toposort() if u.op is Ops.BUFFER}
+  def given(exports:Exports) -> tuple[set[UOp], dict[str, int]]:  # what is different in each call, and the values of the Variables
+    xs = [x for _, externs in exports for x in externs.values() if x.is_variable]
+    return {*inputs, *(x.unbound() for x in xs if x.expr in var_vals)}, merge_dicts([{x.expr: x.arg.val} for x in xs if x.is_bound_var])
+  def pending(exports:Exports) -> set[UOp]:  # what a call has made. An empty buffer is never allocated, and has no value that could change
+    return {u for _, externs in exports for u in externs.values() if u.op is Ops.BUFFER and u.max_numel() and not u.buffer.is_allocated()}
+  try: exports, outs = call(cap:=Capture(chip))
+  except JitError:
+    # the model reads a value, like an ONNX model the shapes that it has as weights. A TinyJit allows that in the first call, that one only runs
+    if pending(cap.exports) & live(): raise  # it has kept something that was captured and has no value
+    before = {u: u.buffer.as_memoryview() for u in live() if u.device == Device.DEFAULT and u.buffer.is_allocated()}
+    Tensor.realize(*fxn(*args))
+    exports, outs = call(Capture(chip))
+    for u in dedup(b for c in _calls(exports) for b in _writes(c) if b.buffer.is_allocated()):
+      if u not in before: raise unknown
+      u.buffer.copy_from(Buffer("NPY", u.buffer.nbytes, opaque=before[u]))
+  made = pending(exports)
+  if made & live():  # the model has kept something that this call has made, the calls after it are different. TinyJit captures the second one too
+    first, (exports, outs) = exports, call(Capture(chip))
+    needed, vals = given(first)
+    run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=tuple(first_values(_calls(first), _calls(exports), needed))))), vals)
+    if any(u in made and not u.buffer.is_allocated() for _, externs in exports for u in externs.values()):
+      raise unknown
+  needed, vals = given(exports)
+  (linear, bufs), = prune_exports(exports, needed, vals)
+  now = live()
+  held = [u for u in bufs.values() if u.op is Ops.BUFFER and u not in inputs and (u in now or u.buffer.is_allocated())]
   params = {u: UOp.param(i, u.dtype, u.max_numel(), u.device) for i, u in enumerate(inputs)}
-  return linear.substitute({e: params.get(u, u) for e, u in bufs.items()}, walk=True), held, outs
+  return linear.substitute({e: params.get(u, u) for e, u in bufs.items()}, walk=True), held, [Tensor(x) for x in outs]
 
 def ctype(dt:DType) -> str:
   if (name:={dtypes.float32: "float", dtypes.float64: "double", dtypes.bool: "bool"}.get(dt)) is not None: return name
@@ -149,32 +216,31 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
       if (first:=new.get(x.uop)) is not None: return first.clone()
       return new.setdefault(x.uop, x.clone() if x.uop.is_virtual or x.uop.storage_base.op in {Ops.BUFFER, Ops.ALLOC} else x.contiguous())
     return [own(x) for x in ([ret] if isinstance(ret, Tensor) else ret)]
-  arch = "xtensa-lx7-pie,1c" if cores == 1 else "xtensa-lx7-pie"
-  target = f"NULL:ESP32S3:{arch}"  # only the C of the kernels
+  chip, target = targets("xtensa-lx7-pie,1c" if cores == 1 else "xtensa-lx7-pie")  # NULL makes only the C of the kernels
   args = [x.clone() if isinstance(x, Tensor) else x for x in inputs]
   in_ts = [x for x in args if isinstance(x, Tensor)]
-  with cpu_profile("esp32s3 linearize"): linked, held, outs = capture(forward, arch, args)
+  with cpu_profile("esp32s3 linearize"): linked, held, outs = capture(forward, chip, args)
   if not linked.src: raise JitError("the outputs are the same in each call. A TinyJit in the model that has captured already can not be exported")
   if any(c.body.op is not Ops.SINK for c in linked.src): raise JitError("only kernels can be exported, this model copies between devices")
   written = {c.src[1+u.src[0].buf_uop.arg.slot].base for c in linked.src for u in c.body.toposort() if u.op is Ops.STORE}
   if any(x.op is Ops.PARAM for x in written): raise JitError("the model writes to its input")
   for x in (*in_ts, *outs): ctype(x.dtype)
-  with Context(DEV=target): ren = Device.renderer_for("NULL")
+  ren: Any = select_renderer(target)
   out_bufs = [o.uop.base.buffer for o in outs]
   # what a call writes and the next one reads
   state = {id(x.buffer.base): x.buffer for x in held if x in written and x.buffer not in out_bufs}
   # if the model is on an ESP32-S3 the JIT has done this already
-  if not isinstance(Device.renderer_for(Device.DEFAULT), ESP32S3Renderer):
-    with cpu_profile("esp32s3 prepare"): linked = ren.prepare_model(linked, ())
+  if Device.renderer_for(Device.DEFAULT).model_preparer != ren.model_preparer:
+    with cpu_profile("esp32s3 prepare"): linked = prepare_model(ren, linked, ())
   # from here on nothing runs on the host, the device of a kernel says who compiles it
   linked = linked.replace(src=tuple(c.replace(src=(_move(c.body, Device.DEFAULT, "NULL"), *c.src[1:])) for c in linked.src))
   num_kernels = len(linked.src)
   def compiled(kernels:Iterable[UOp]) -> list[UOp]:
     """the programs of these kernels, compiled at the same time"""
     with Context(DEV=target): return [c.body for c in lower_and_compile(UOp(Ops.LINEAR, src=tuple(k.call() for k in kernels))).src]
-  def helpers(kernels:list[UOp]) -> list[set[str]]: return [called_helpers(prg.src[0].toposort()) for prg in compiled(kernels)]
+  def instructions(kernels:list[UOp]) -> list[set[str]]: return [{*re.findall(r"ee\.[\w.]+", prg.src[2].arg)} for prg in compiled(kernels)]
   with cpu_profile("esp32s3 codegen"):
-    linked, turns = interleave_rows(linked, [*out_bufs, *state.values()], helpers)
+    linked, turns = interleave_rows(linked, [*out_bufs, *state.values()], instructions)
     compiled(c.body for c in linked.src)  # compile_net finds them in the cache
     functions, statements, bufs, weights = compile_net(linked, out_bufs, renderer=ren)
   ins, outs_n, syms = [f"input{i}" for i in range(len(in_ts))], [f"output{i}" for i in range(len(out_bufs))], {}
@@ -323,7 +389,10 @@ def esp32s3_program(header:str, source:str, signature:tuple, model_name:str="mod
          + ("#define CONFIG_SPIRAM_RODATA 1\n" if weights == "psram" else "") + header + smp + source.removeprefix(include) +
          '__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int g) { (void)g; '
          + (f"_tg_run2 = (void*)a[{len(signature)}]; " if smp else "") + f"{model_name}_forward({args}); }}\n")
-  return TinyELF((compiler or ESP32S3Compiler()).compile_cached(src), model_name, Target("ESP32S3"), signature)
+  lib = (compiler:=compiler or ESP32S3Compiler()).compile_cached(src)
+  # as for a kernel, but this is what runs: gcc knows the arguments of all calls here, and makes other code of a kernel than for the kernel alone
+  if DEBUG >= 7: compiler.disassemble(lib)
+  return TinyELF(lib, model_name, Target("ESP32S3"), signature)
 
 def export_esp32s3_component(model:Any, *inputs:Tensor|UOp, out_dir:str|pathlib.Path, model_name:str="model", sram_budget:int=196608,
                              cores:int=2, profile_kernels:bool=False) -> dict[str, Any]:
@@ -343,7 +412,7 @@ if __name__ == "__main__":
   p.add_argument("--name", default="tiny_mlp")
   p.add_argument("--int8", action="store_true")
   args = p.parse_args()
-  with Context(DEV="CPU"):
+  with Context(DEV=[Target("CPU"), *DEV.value]):
     if args.int8:
       w, x = Tensor.randint(32, 16, low=-64, high=64, dtype=dtypes.int8).realize(), Tensor.zeros(4, 32, dtype=dtypes.int8)
       def demo_fn(x:Tensor) -> Tensor: return x.matmul(w, dtype=dtypes.int32)

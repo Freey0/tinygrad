@@ -3,11 +3,9 @@ import functools, itertools, operator, re
 from bisect import bisect_right
 from copy import copy
 from dataclasses import replace
-from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
-from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import Target, dedup, partition, prod
-from tinygrad.renderer import Compiler, Estimates, Renderer
+from tinygrad.renderer import Estimates, Renderer
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, pm_narrow_uint
 from tinygrad.renderer.x86 import ISARenderer, LinearContext, vdef, vreg
 from tinygrad.uop import FastEnum, GroupOp, Ops
@@ -756,66 +754,7 @@ def _lower_sink(sink):
   ret = graph_rewrite(graph_rewrite(sink, pm_store, counters, bottom_up=True, name="vector code"), pm_forget_fits, name="forget what fits")
   return None if ret is sink else ret.replace(arg=replace(sink.arg, estimates=_estimates(uops)))
 
-# ***** 7. the order of the loops *****
-
-pm_narrow_gate = PatternMatcher([
-  # conv(x.int(), padding=1) pads after the cast. The cast goes outside the condition if the pad value fits: then the factor of the sum is narrow
-  (UPat.var("cond").where(UPat.var("x", SIGNED).cast(I32), UPat.cvar("pad", I32)), lambda cond,x,pad:
-   cond.where(x, x.const_like(pad.val)).cast(I32) if x.dtype.min <= pad.val <= x.dtype.max else None),
-  # a condition around a product belongs to the factor with its axes. The other one is the weights
-  (UPat.var("cond").where(UPat(Ops.MUL, dtypes.sints, (A, B)), UPat.cvar("c")), lambda cond,a,b,c: next(
-    (cond.where(x, x.const_like(0)) * y for x, y in ((a, b), (b, a)) if c.val == 0 and cond.ranges.keys() <= x.ranges.keys()), None)),
-])
-def _output_index(k):
-  end = k.ast.src[0]
-  return _index(end.src[0].src[0]) if len(k.ast.src) == 1 and end.op is Ops.END and end.src[0].op is Ops.STORE else None
-def _order_loops(k):
-  """the output is written consecutively: the loop with the largest step is outermost. But a factor that is stored first is not stored again"""
-  if (index:=_output_index(k)) is None: return k
-  found = [x for u in k.ast.toposort() if (x:=_rows_of_products(u, k.rngs)) is not None and x[0]]
-  first = found[0][1].ranges if found and all(r.arg[0] is not AxisType.UPCAST for r in k.rngs) else ()
-  for i, axis in enumerate(loops:=k.upcastable_dims()):
-    if (best:=max(loops[i:], key=lambda j: (k.rngs[j] in first, abs(_axis_step(index, k.rngs[j]) or 0)))) != axis:
-      k.apply_opt(Opt(OptOps.SWAP, axis, best))
-  return k
-def _tile_dcache(k):
-  """What the outermost loop reads again in every step should still be in the data cache: only a part of it is used at a time, for a block of steps"""
-  if len(axes:=k.upcastable_dims()) < 2: return k
-  loops, bufs, again = [k.rngs[i] for i in axes], [(_bytes(x.src[0].base), x.src[1].ranges) for x in k.bufs], dict[int, int]()
-  for size, ranges in bufs:
-    if loops[0] not in ranges and (i:=next((i for i, r in enumerate(loops) if r in ranges), None)) is not None: again[i] = again.get(i, 0) + size
-  if not again or (most:=again[at:=max(again, key=again.__getitem__)]) <= DCACHE_BYTES: return k
-  sizes, is_small = [_size(r) for r in loops], most <= 40960
-  divisors = [[d for d in range(1, n + 1) if n % d == 0] for n in sizes]
-  def used(block, everything=False):
-    """how much of the buffers that the outermost loop goes through is used in a block"""
-    return sum(size * prod(n / full for n, r, full in zip(block, loops, sizes) if r in ranges) for size, ranges in bufs
-               if loops[0] in ranges and (everything or loops[at] not in ranges))
-  blocks = [b for b in itertools.product(*divisors[:at]) if used(b, is_small) <= (most if is_small else 65536)] if used(sizes) > 131072 else []
-  block, ret = max(blocks, key=lambda b: (prod(b), b[-1]), default=()), k.copy()
-  part = max(d for d in divisors[at] if d == 1 or most * d <= DCACHE_BYTES * sizes[at])
-  try:
-    for r, n in (*zip(loops, block), *(zip(loops[at+1:], sizes[at+1:]) if block else ()), (loops[at], part)):
-      if n > 1: ret.apply_opt(Opt(OptOps.SPLIT, ret.rngs.index(r), (n, AxisType.LOOP)))
-    for inner, outer in itertools.pairwise(() if block else axes[at::-1]): ret.apply_opt(Opt(OptOps.SWAP, inner, outer))
-  except KernelOptError: return k
-  return ret
-def lane_axes(k) -> list[UOp|None]:
-  """The axes that can have the vectors, the best one first: that of the output, or those of a sum. An exact sum of products has none"""
-  n, index = lane_count(k.ast), _output_index(k)
-  def axes(ranges): return [r for r in sorted(ranges, key=lambda r: r.arg) if _is_const_range(r) and r.arg[0] is AxisType.WEAK]
-  return dedup([*(r for r in (axes(k.ast.src[0].src[1:]) if index is not None else ()) if _axis_step(index, r) == 1 and _size(r) > n // 4),
-                *(r for u in k.ast.toposort() if u.op is Ops.REDUCE and u.dtype in (I32, I64) for r in reversed(axes(u.ranges)) if _size(r) % n == 0),
-                None])
-def split_lane(k, lane:UOp|None):
-  """k with the steps for a vector as an axis of their own, None if there is no vector code for it"""
-  ret, n = k.copy(), lane_count(k.ast)
-  if lane is not None:
-    axis = k.rngs.index(lane)
-    if _size(lane) % n: ret.apply_opt(Opt(OptOps.PADTO, axis, n))
-    ret.apply_opt(Opt(OptOps.SPLIT, axis, (n, AxisType.UPCAST)))
-  ret.ast = _simplify(ret.ast)
-  return ret if (lowered:=_lower_sink(ret.ast)) is not None and any(map(_is_pie, lowered.toposort())) else None
+# ***** 7. the renderer *****
 
 def _back_and_forth(uops):
   """The loops that read more than the data cache holds: every second time they go backwards, because what they read last is still there"""
@@ -842,8 +781,6 @@ def _back_and_forth(uops):
     nest.append(u)
   return ret
 
-# ***** 8. the renderer *****
-
 _X = UOp.variable("x", F32.min, F32.max, F32)
 _ROUNDED = {"floor": _simplify(_X.floor()), "round": _simplify(_X.round())}
 _HIGH, _LOW = UPat.cvar("high"), ((value:=UPat.var("value", F32)) < (low:=UPat.cvar("low"))).where(low, value)
@@ -859,9 +796,6 @@ def _clamped_int(value, low, high, out):
     ret = UOp.native(('({{ int _r; __asm__("%s.s %%0, %%1, 0" : "=r"(_r) : "f"({0})); %s _r; }})' % (name, clamp),), dtype=I32, fmt=True).call(x)
     return (ret + int(add) if add else ret).cast(dtype)
   return None
-def called_helpers(uops) -> set[str]:
-  """the vector instructions of a kernel, and if it has a clamp"""
-  return {code.name if isinstance(code, PIEOps) else "clamp" for u in uops if (code:=_native(u)) is not None}
 
 class ESP32S3Renderer(ClangRenderer, ISARenderer):
   has_shared = packed_args = supports_float4 = False
@@ -878,35 +812,20 @@ class ESP32S3Renderer(ClangRenderer, ISARenderer):
      f.arg.code[0].format(*[ctx[s] for s in x.src[1:]]) if isinstance(f.arg.code, tuple) else None),
   ]) + TCCRenderer.string_rewrite
   pre_expand_matcher = PatternMatcher([(UPat(Ops.SINK, name="sink"), _lower_sink)])
+  opt_heuristic = ("tinygrad.runtime.support.esp32s3", "optimize_esp32s3")
+  model_preparer = ("tinygrad.runtime.support.esp32s3", "prepare_model")
   pre_isel_matcher = isel_matcher = PatternMatcher([])
   pre_regalloc_matcher, post_regalloc_matcher, linear_ctx_type = pm_pre_regalloc, pm_post_regalloc, VectorLinearContext
   extra_matcher = pm_narrow_uint + PatternMatcher([((_HIGH < _LOW).where(_HIGH, _LOW).cast(SMALL, name="out"), _clamped_int)])
   def __init__(self, target=Target("NULL", "ESP32S3", "xtensa-lx7-pie,1c")):  # pylint: disable=super-init-not-called
-    from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler
+    from tinygrad.runtime.support.compiler_esp32s3 import ESP32S3Compiler
     if (cores:={"": 2, "xtensa-lx7-pie": 2, "xtensa-lx7-pie,1c": 1}.get(target.arch)) is None:
       raise RuntimeError(f"ESP32S3Renderer only supports xtensa-lx7-pie, or xtensa-lx7-pie,1c for one core, got {target.arch}")
     self.target, self.global_max, self.suffix = target, (cores, 0, 0), f"{cores}c"
-    self.compiler = Compiler() if target.device == "NULL" else ESP32S3Compiler()
+    self.compiler = ESP32S3Compiler(only_c=target.device == "NULL")
     if target.device == "NULL": self.kernel_typedef = "static __attribute__((noinline)) void"
   def supported_dtypes(self):
     return Renderer.supported_dtypes(self) - {*dtypes.fp8s, dtypes.bfloat16, dtypes.half, dtypes.double, dtypes.long, dtypes.ulong}
-
-  def optimize(self, k):
-    k = k.copy()
-    k.ast = graph_rewrite(k.ast, pm_narrow_gate, name="narrow gates")
-    if (with_lanes:=next((x for lane in lane_axes(k) if (x:=split_lane(k, lane)) is not None), None)) is not None:
-      return self._share(_tile_dcache(_order_loops(with_lanes)))
-    k.ast = graph_rewrite(k.ast, pm_forget_fits, name="no lanes")
-    return self._share(hand_coded_optimizations(k if k.reduceops else _order_loops(k)))
-  def _share(self, k):
-    """The cores share the outermost loop, if all stores are in it. It takes 20 us to start the second core, and of 3 steps one core would do 2"""
-    if (cores:=self.global_max[0]) == 1 or prod(s for s in k.full_shape if isinstance(s, int)) < 8192: return k
-    axis = next((i for i in k.upcastable_dims() if k.full_shape[i] not in (1, 3) and all(k.rngs[i] in end.src[1:] for end in k.ast.src)), None)
-    if axis is not None: k.apply_opt(Opt(OptOps.SPLIT, axis, (cores, AxisType.GLOBAL, True)))
-    return k
-  def prepare_model(self, linear, inputs):
-    from tinygrad.renderer.esp32s3_model import prepare_model
-    return prepare_model(self, linear, inputs)
 
   def spill(self, slot, x): return slot.ins(PIEOps.VST, x, UOp.const(0, I32), NOTHING, dtype=VOID)
   def fill(self, slot, x, reg): return slot.ins(PIEOps.VLD, NOTHING, dtype=x.dtype, regs=(reg,))

@@ -1,14 +1,16 @@
 """Tests of the export to C for the ESP32-S3: with DEV=ESP32S3 or MOCK+ESP32S3 (QEMU) every model also runs, on the shared device. Without a device
 the C only compiles, for which it needs xtensa-esp32s3-elf-gcc"""
-import os, pathlib, re, subprocess, sys, tempfile, unittest
+import contextlib, importlib.util, io, os, pathlib, re, subprocess, sys, tempfile, unittest
 from typing import Callable
 from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, TinyJit, Variable, dtypes
 from tinygrad.engine.jit import JitError
-from tinygrad.helpers import DEV
-from tinygrad.renderer import esp32s3_model
-from tinygrad.runtime.ops_esp32s3 import _xtensa_gcc
+from tinygrad.helpers import DEV, Target, getenv, unwrap
+from tinygrad.runtime.support import esp32s3
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer
+from tinygrad.runtime.ops_esp32s3 import ESP32S3Device, _xtensa_gcc
+from tinygrad.runtime.ops_null import NullDevice
 from tinygrad.uop.ops import KernelInfo, UOp
 from extra.esp32s3 import export_esp32s3 as ex
 from extra.esp32s3.espdl_bench.audit import PROFILES, audit
@@ -31,7 +33,7 @@ class ExportTest(unittest.TestCase):
   def setUp(self):
     self.dev, self.rng = DEV.value, np.random.default_rng(123)
     self.cores = 1 if Device.DEFAULT == "ESP32S3" and DEV.arch.endswith(",1c") else 2
-    self.enterContext(Context(DEV="CPU", PARALLEL=0))
+    self.enterContext(Context(DEV=[Target("CPU"), *DEV.value], PARALLEL=0))
 
   def ints(self, *shape:int, lo=-32, hi=32, dt=np.int8) -> np.ndarray: return self.rng.integers(lo, hi, shape, dtype=dt)
   def w(self, *shape:int, **kwargs) -> Tensor: return Tensor(self.ints(*shape, **kwargs)).realize()
@@ -377,6 +379,95 @@ class TestMemory(ExportTest):
       return f
     self.memory(make, 3, 0, scalar=1)
 
+  def test_state_from_the_first_call(self):
+    """a new model counts from the start, also if the counter is not realized before it changes. The export does not count itself"""
+    zeros, x = lambda: Tensor.zeros(8, 16), np.ones((8, 16), dtype=np.float32)
+    def make(first:Callable[[], Tensor], step:Callable[[Tensor, Tensor], Tensor]) -> Callable:
+      made: dict[int, Tensor] = {}
+      def layer(i:int, x:Tensor) -> Tensor:
+        if i not in made: made[i] = first()
+        return x * made[i].assign(step(made[i], x))
+      return lambda x: layer(1, layer(0, x) + 1)
+    def count(n:Tensor, x:Tensor) -> Tensor: return n + 1
+    def mean(n:Tensor, x:Tensor) -> Tensor: return n * 0.5 + x
+    for name, first, step in (("const", zeros, count), ("contiguous", lambda: zeros().contiguous(), count), ("clone", lambda: zeros().clone(), count),
+                              ("realized", lambda: zeros().contiguous().realize(), count), ("mean", lambda: zeros().contiguous(), mean)):
+      with self.subTest(name):
+        self.check(make(first, step), x, x + 1, x + 2, again=(model:=make(first, step)))
+        new = make(first, step)
+        for i in range(3): np.testing.assert_array_equal(model(Tensor(x + i)).numpy(), new(Tensor(x + i)).numpy())
+
+  def test_made_in_the_model(self):
+    """a constant from a list is the same in each call, random numbers are not"""
+    x = np.arange(32, dtype=np.float32).reshape(8, 4)
+    self.check(lambda x: (x + Tensor([1.0, 2.0, 3.0, 4.0]), x[[3, 1]], x.gather(0, Tensor([[7, 0, 1, 2]]))), x)
+    def rand(x:Tensor) -> Tensor: return x + Tensor.rand(8, 4)
+    Tensor.manual_seed(3)
+    want = [rand(Tensor(x)).numpy() for _ in range(3)]
+    self.assertFalse(np.array_equal(want[0], want[1]))
+    self.addCleanup(Tensor.manual_seed)
+    Tensor.manual_seed(3)
+    header, src, stats = export_esp32s3(rand, Tensor(x), cores=self.cores)
+    if not RUNS: return
+    with Context(DEV=self.dev):
+      f = (dev:=Device["ESP32S3"]).runtime(esp32s3_program(header, src, stats["signature"], compiler=dev.compiler))
+      for ref in want:
+        xt, out = Tensor(x).realize(), Tensor(np.zeros(32, dtype=np.float32)).realize()
+        f(xt.uop.base.buffer._buf, out.uop.base.buffer._buf)
+        np.testing.assert_allclose(out.numpy(), ref.flatten(), 1e-6)
+      dev.unload(f)
+
+  def test_empty_buffer(self):
+    """a cache that starts empty is never allocated, that does not make it a state"""
+    past = Tensor.zeros(0, 4).contiguous()
+    self.check(lambda x: past.cat(x) + 1, np.arange(32, dtype=np.float32).reshape(8, 4))
+
+  def test_unknown_first_value(self):
+    made: list[Tensor] = []
+    def last(x:Tensor) -> Tensor:
+      if not made: made.append(x.clone())
+      Tensor.realize(ret:=(x - made[0]).contiguous())
+      made[0].assign(x).realize()
+      return ret
+    with self.assertRaisesRegex(JitError, "makes state in its first call"): export_esp32s3(last, Tensor(np.ones((8, 16), dtype=np.float32)))
+
+  def test_reads_a_value(self):
+    """a TinyJit allows it in the first call. That call runs at the export, the state is as before it"""
+    x = np.ones((8, 16), dtype=np.float32)
+    def make(once:bool=True, n:Callable[[], Tensor]|None=None) -> Callable:
+      shape, count, read = Tensor([16, 8]), [] if n else [self.state(0)], list[list[int]]()
+      def f(x:Tensor) -> Tensor:
+        if not count: count.append(unwrap(n)())
+        count[0].assign(count[0] + 1)
+        if not read or not once: read.append(shape.tolist())
+        return (x * count[0]).reshape(read[0])
+      return f
+    self.check(make(), x, x + 1, x + 2, again=(model:=make()))
+    new = make()
+    for i in range(3): np.testing.assert_array_equal(model(Tensor(x + i)).numpy(), new(Tensor(x + i)).numpy())
+    for error, bad in (("cannot access tensor data", make(once=False)), ("cannot access tensor data", lambda x: x * x.sum().item()),
+                       ("cannot access tensor data", make(n=lambda: Tensor.zeros(8, 16).contiguous().realize())),
+                       ("makes state in its first call", make(n=lambda: Tensor.zeros(8, 16).contiguous()))):
+      with self.assertRaisesRegex(JitError, error): export_esp32s3(bad, Tensor(x))
+
+  @unittest.skipUnless(importlib.util.find_spec("onnx"), "requires onnx")
+  def test_onnx(self):
+    """the shape and the lengths are weights in the file, and the runner reads them in the first call"""
+    from onnx import TensorProto, helper, numpy_helper
+    from tinygrad.nn.onnx import OnnxRunner
+    nodes = [helper.make_node("Shape", ["x"], ["s"], start=0, end=1), helper.make_node("Concat", ["s", "rest"], ["shape"], axis=0),
+             helper.make_node("Reshape", ["x", "shape"], ["y"]), helper.make_node("Split", ["y", "lengths"], ["a", "b"], axis=1),
+             helper.make_node("Gemm", ["a", "w"], ["c"]), helper.make_node("Concat", ["c", "b"], ["o"], axis=1)]
+    weights = {"rest": np.array([-1]), "lengths": np.array([12, 4]), "w": np.arange(36, dtype=np.float32).reshape(12, 3) / 8}
+    x, o = [helper.make_tensor_value_info(k, TensorProto.FLOAT, v) for k, v in (("x", [8, 4, 4]), ("o", [8, 7]))]
+    graph = helper.make_graph(nodes, "g", [x], [o], [numpy_helper.from_array(v, k) for k, v in weights.items()])
+    data = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=10).SerializeToString()
+    def make() -> Callable:
+      run = OnnxRunner(Tensor(data, device="PYTHON"))
+      return lambda x: run({"x": x})["o"]
+    x = np.arange(128, dtype=np.float32).reshape(8, 4, 4)
+    self.check(make(), x, x - 50, again=make(), scalar=1)
+
   def test_part_of_a_state(self):
     def make() -> Callable:
       s = self.state(np.arange(16))
@@ -478,7 +569,33 @@ class TestKernels(ExportTest):
       prgs = [c.body for c in f.captured.src[0].src]
     self.assertEqual({body(p.src[2].arg, p.src[0].arg.function_name) for p in prgs}, {body(src, k["name"]) for k in stats["kernels"]})
 
+class ESP32S3OtherRenderer(ESP32S3Renderer):
+  """a second one for the same device"""
+  def render_kernel(self, *args, **kwargs): return "// other\n" + super().render_kernel(*args, **kwargs)
+
 class TestInterface(ExportTest):
+  def test_renderer_of_dev(self):
+    """DEV names it for the chip or for NULL. Without a name it is the first one of the chip"""
+    w, x = self.w(16, 16), Tensor(self.ints(4, 16))
+    def model(x:Tensor) -> Tensor: return req(x.matmul(w, dtype=dtypes.int32), 6)
+    with patch.object(ESP32S3Device, "renderers", [*ESP32S3Device.renderers, ESP32S3OtherRenderer]), \
+         patch.object(NullDevice, "renderers", [*NullDevice.renderers, ESP32S3OtherRenderer]):
+      for dev, other in (("CPU", False), ("CPU;ESP32S3:ESP32S3", False), ("CPU;ESP32S3:OTHER", True), ("CPU;NULL:ESP32S3OTHER", True)):
+        with self.subTest(dev), Context(DEV=dev):
+          src = export_esp32s3(model, x)[1]
+          self.assertEqual("// other" in src, other)
+          self.assertIn("ee.srcmb.s8.qacc", src)
+      with Context(DEV="CPU;ESP32S3:NONE"), self.assertRaisesRegex(RuntimeError, "ESP32S3 has no renderer 'NONE'"): export_esp32s3(model, x)
+
+  @needs_gcc
+  def test_disassembly(self):
+    """DEBUG=7 shows the model as it runs"""
+    w = self.w(16, 16)
+    header, src, stats = export_esp32s3(lambda x: req(x.matmul(w, dtype=dtypes.int32), 6), Tensor(self.ints(4, 16)), cores=1)
+    with Context(DEBUG=7), contextlib.redirect_stdout(out:=io.StringIO()): esp32s3_program(header, src, stats["signature"])
+    for name in ("model_forward", stats["kernels"][0]["name"]): self.assertRegex(out.getvalue(), rf"<{name}[^+]*>:\n")
+    self.assertIn("ee.vsmulas.s8.qacc", out.getvalue())
+
   def test_types(self):
     """the C types of the inputs and outputs, and which of them have to be aligned: what the vectors read and write"""
     def export(f:Callable, x:np.ndarray) -> tuple[str, list[str]]:
@@ -537,7 +654,7 @@ class TestInterface(ExportTest):
       def model(x:Tensor) -> Tensor:
         for w in ws: x = (x.matmul(w.T, dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8).contiguous()
         return x
-      with Context(PARALLEL=parallel), patch.object(esp32s3_model, "prepare_model", side_effect=esp32s3_model.prepare_model) as prepare, \
+      with Context(PARALLEL=parallel), patch.object(esp32s3, "prepare_model", side_effect=esp32s3.prepare_model) as prepare, \
            patch.object(ex, "lower_and_compile", side_effect=ex.lower_and_compile) as compiled:
         to_program_cache.clear()
         ws = [Tensor(d).realize() for d in data]
@@ -545,7 +662,7 @@ class TestInterface(ExportTest):
       self.assertGreater(max(len(c.args[0].src) for c in compiled.call_args_list), 1)
       self.assertEqual(prepare.call_count, 1)
       return src
-    srcs = [export(0), export(2)]
+    srcs = [export(0), export(getenv("PARALLEL", 2))]  # there are places where no process can be started: PARALLEL=0
     if RUNS:  # on the device itself the JIT prepares the weights
       with Context(DEV=self.dev): srcs.append(export(0))
     self.assertEqual(len(set(srcs)), 1)
@@ -553,10 +670,11 @@ class TestInterface(ExportTest):
   def test_script(self):
     # the processes that compile import it too
     with tempfile.TemporaryDirectory() as td:
-      env = {**os.environ, "PYTHONPATH": str(pathlib.Path(ex.__file__).parents[2]), "PARALLEL": "2", "CACHELEVEL": "0"}
-      p = subprocess.run([sys.executable, ex.__file__, "--out", td, "--name", "m"], env=env, capture_output=True, timeout=120)
-      self.assertEqual(p.returncode, 0, p.stderr.decode())
-      self.assertIn("void m_forward(", pathlib.Path(td, "m.c").read_text())
+      env = {"PARALLEL": "2", **os.environ, "PYTHONPATH": str(pathlib.Path(ex.__file__).parents[2]), "CACHELEVEL": "0"}
+      for extra, token in (([], "void m_forward("), (["--int8"], "ee.vsmulas.s8.qacc")):
+        p = subprocess.run([sys.executable, ex.__file__, *extra, "--out", td, "--name", "m"], env=env, capture_output=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertIn(token, pathlib.Path(td, "m.c").read_text())
 
   @needs_gcc
   def test_component(self):
