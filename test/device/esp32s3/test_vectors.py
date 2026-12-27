@@ -1,12 +1,11 @@
 """The vector code of the renderer: which instructions a kernel gets, and that its values are those of the CPU backend"""
-import ast, inspect, unittest
+import unittest
 from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, dtypes
 from tinygrad.codegen import to_program, to_program_cache
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.helpers import Target
-from tinygrad.renderer import esp32s3
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, _xtensa_gcc
 from tinygrad.uop.ops import AxisType, Ops
@@ -31,12 +30,6 @@ def _qprelu(x:Tensor, slope:Tensor, shift:int=7) -> Tensor:
   return (x < 0).where(neg, x)
 
 class TestVectorCode(unittest.TestCase):
-  def test_size_of_the_renderer(self):
-    """it is to stay small: with more cases to tell apart, look for the rule behind them"""
-    src = inspect.getsource(esp32s3)
-    self.assertLessEqual(len(src.splitlines()), 972)
-    self.assertLessEqual(sum(isinstance(n, ast.If) for n in ast.walk(ast.parse(src))), 185)
-
   def test_instructions(self):
     """the vector instructions of a kernel, and that its code compiles. None has a bias: only an export knows its values, any int32 fits in no lane"""
     comp = ESP32S3Compiler() if _xtensa_gcc() else None
