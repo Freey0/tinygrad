@@ -1,6 +1,7 @@
 import unittest
 import pickle
-from tinygrad.helpers import diskcache_get, diskcache_put, diskcache, CACHELEVEL
+from unittest.mock import patch
+from tinygrad.helpers import diskcache_get, diskcache_put, diskcache, srccache_get, srccache_put, CACHELEVEL
 
 def remote_get(table,q,k): q.put(diskcache_get(table, k))
 def remote_put(table,k,v): diskcache_put(table, k, v)
@@ -19,6 +20,17 @@ class DiskCache(unittest.TestCase):
     diskcache_put(table, "k", ("complex", 123, "object"))
     ret = diskcache_get(table, "k")
     self.assertEqual(ret, ("complex", 123, "object"))
+
+  def test_srccache(self):
+    """what was written by other source code is not even unpickled: that can fail, for example if an enum has fewer members now"""
+    class Val:
+      def __init__(self, text): self.text = text
+      def toposort(self, enter_calls): return []
+      def __reduce__(self): return int, (self.text,)  # int("x") fails
+    srccache_put("test_srccache", "k", Val("7"))
+    self.assertEqual(srccache_get("test_srccache", "k"), 7)
+    with patch("tinygrad.helpers.source_key", return_value="other"): srccache_put("test_srccache", "k", Val("x"))
+    self.assertIsNone(srccache_get("test_srccache", "k"))
 
   def test_getotherprocess(self):
     table = "test_getotherprocess"

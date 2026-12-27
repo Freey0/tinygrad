@@ -408,7 +408,7 @@ if getenv("DEBUG_GC"):
 cache_dir: str = os.path.join(getenv("XDG_CACHE_HOME", os.path.expanduser("~/Library/Caches" if OSX else "~/.cache")), "tinygrad")
 CACHEDB: str = getenv("CACHEDB", os.path.abspath(os.path.join(cache_dir, "cache.db")))
 
-VERSION = 25
+VERSION = 26
 _db_connection = threading.local()
 def db_connection():
   if (conn:=getattr(_db_connection, "conn", None)) is None:
@@ -452,8 +452,12 @@ def diskcache_put(table:str, key:dict|str|int, val:Any, prepickled=False):
   return val
 
 source_key = functools.cache(lambda: hashlib.sha256(repr(sorted((str(p), p.stat().st_mtime_ns) for p in BASEDIR.rglob("*.py"))).encode()).hexdigest())
-def srccache_get(table:str, key:dict|str|int): return hit[-1] if (hit:=diskcache_get(table, key)) and hit[0] == source_key() else None
-def srccache_put(table:str, key:dict|str|int, val:Any): return diskcache_put(table, key, (source_key(), [*val.toposort(enter_calls=True)], val))[-1]
+def srccache_get(table:str, key:dict|str|int):
+  # other source code can have pickled what is not here any more, such as a member of an enum
+  return pickle.loads(hit[1])[-1] if (hit:=diskcache_get(table, key)) and hit[0] == source_key() else None
+def srccache_put(table:str, key:dict|str|int, val:Any):
+  diskcache_put(table, key, (source_key(), pickle.dumps(([*val.toposort(enter_calls=True)], val))))
+  return val
 
 def diskcache(func:Callable[..., T]):
   def wrapper(*args, **kwargs) -> T:
