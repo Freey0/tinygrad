@@ -266,7 +266,7 @@ class VectorContext:
     self.lanes, self.lane_bits = LANES // dtype.itemsize, 40 if dtype == I16 else LANE_BITS
     self.guards, self.deps = tuple[UOp, ...](), tuple[UOp, ...]()  # the conditions around this code, and what makes an instruction stay in them
     self.last_sum = tuple[UOp, ...]()  # there is one QACC: the next sum starts after these
-    self.values, self.tables = dict[UOp, UOp](), dict[tuple|UOp, UOp]()  # the sums that are done
+    self.values, self.tables = dict[UOp, UOp|None](), dict[tuple|UOp, UOp]()  # what _vector has done, None if there are no instructions for it
   def with_lane(self, lane):
     (ret:=copy(self)).lane, ret.values = lane, {}
     return ret
@@ -359,10 +359,12 @@ def _vector(ctx, u, dtype=None):
   if dtype != ctx.dtype or ctx.lane not in u.ranges: return None
   # the constant -1 is 255 in an operation of uint8, but not in a lane of int16
   if dtypes.is_unsigned(u.dtype) and dtype != u.dtype and any(x.vmin < 0 for x in u.src): return None
+  if u in ctx.values: return ctx.values[u]
   before = ctx.last_sum, {**ctx.values}
-  if (ret:=pm_vector.rewrite(u, ctx)) is not None and _is_pie(ret) and ret.dtype == dtype: return ret
-  ctx.last_sum, ctx.values = before  # what is not used does not have to be done before the next sum
-  return None
+  # what is not used does not have to be done before the next sum
+  if (ret:=pm_vector.rewrite(u, ctx)) is None or not _is_pie(ret) or ret.dtype != dtype: ret, (ctx.last_sum, ctx.values) = None, before
+  ctx.values[u] = ret
+  return ret
 def _store_vector(ctx, value, store, depth=0):
   """store(context, vector) for a value. A condition that is the same for all lanes can be a branch, with a store on each side"""
   value = _simplify(graph_rewrite(value, pm_canonical, name="canonical form"))
@@ -570,16 +572,15 @@ def _sum_parts(ctx, body, axes):
 
 def _emit_sum(ctx, u, exact=None):
   """(a sum + addend) >> shift, saturated. Or the sums as they are, as int32 in the buffer exact. The chip saturates QACC at every step"""
-  if exact is None and u in ctx.values: return ctx.values[u]
   acc, shift = (u.src[0], _const_value(u.src[1])) if u.op is Ops.SHR and exact is None else (u, 0)
   if ctx.dtype not in SIGNED or acc.dtype not in dtypes.sints or shift not in range(ctx.lane_bits): return None
   def finish(acc, pieces=None):
     if exact is not None:
       ret = _unpack(ctx, exact, _at((buf:=ctx.alloc(12, U32)).after(ctx.ins(PIEOps.QSTORE, _at(buf), after=[acc]))))
-    elif pieces is None: ret = ctx.values[u] = ctx.ins(PIEOps.QREAD, acc, shift, dtype=ctx.dtype)
+    elif pieces is None: ret = ctx.ins(PIEOps.QREAD, acc, shift, dtype=ctx.dtype)
     else:
       high, table, n = pieces
-      ret = ctx.values[u] = ctx.ins(PIEOps.QJOIN, acc, high, _at(table, 4), shift, n, dtype=ctx.dtype, scratch=3)
+      ret = ctx.ins(PIEOps.QJOIN, acc, high, _at(table, 4), shift, n, dtype=ctx.dtype, scratch=3)
     ctx.last_sum = (ret,)
     return ret
   sums, rest, add, cuts = _sum_terms(acc)

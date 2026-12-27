@@ -6,7 +6,7 @@ from tinygrad import Context, Device, Tensor, dtypes
 from tinygrad.codegen import to_program, to_program_cache
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.helpers import Target
-from tinygrad.renderer.esp32s3 import ESP32S3Renderer
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer, VectorContext
 from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, _xtensa_gcc
 from tinygrad.uop.ops import AxisType, Ops
 
@@ -91,6 +91,16 @@ class TestVectorCode(unittest.TestCase):
           prg = to_program(t.schedule_linear().src[-1].body, ren)
           self.assertIn("ee.", prg.src[2].arg)
           self.assertGreaterEqual(prg.src[0].arg.estimates.ops, least)
+
+  def test_values_that_are_used_twice(self):
+    """they are lowered once: a chain of n of them takes n steps, not 2**n"""
+    def steps(n:int) -> int:
+      y, x = Tensor.empty(256, dtype=dtypes.int8), Tensor.empty(256, dtype=dtypes.int8)
+      for i in range(n): y = (x < 3*i - 20).where(y.maximum(7*i - 100), y)
+      with patch.object(VectorContext, "ins", autospec=True, side_effect=VectorContext.ins) as ins: src, = _render(y)
+      self.assertIn("ee.vmax.s8", src)
+      return ins.call_count
+    self.assertLess(steps(10), 3*steps(5))
 
 i8, i16, i32, i64, u8 = dtypes.int8, dtypes.int16, dtypes.int32, dtypes.int64, dtypes.uint8
 def I(*s, lo=-128, hi=128, dt=np.int8, seed=0): return np.random.default_rng(seed + sum(s)).integers(lo, hi, s, dtype=dt)
@@ -385,6 +395,9 @@ class TestVectorValues(unittest.TestCase):
          I(32, 16, seed=3))
     case("two_mm", lambda a, b, w: (rq(a.matmul(w, dtype=i32), 8).int() + rq(b.matmul(w, dtype=i32), 8)).clip(-128, 127).cast(i8), I(4, 32),
          I(4, 32, seed=1), I(32, 16, seed=3))
+    case("mm_twice", lambda a, b, w: ((y := rq(a.matmul(w, dtype=i32), 8)) < b).where(y.maximum(-20), y ^ b), I(4, 32), I(4, 16, seed=1),
+         I(32, 16, seed=3))
+    case("pool_twice", lambda x, b: ((y := pool(x, 3, 1).max((4, 5))) < b).where(y.maximum(-20), y ^ b), I(1, 6, 6, 32), I(1, 6, 6, 32, seed=1))
     case("softmax", lambda x: (x.float() * 0.05).softmax(1).mul(127).round().clip(-128, 127).cast(i8), I(8, 32))
     case("mm_neg_shift0", lambda a, w: a.matmul(w, dtype=i32).clip(-128, 127).cast(i8), I(4, 16, lo=-3, hi=4), I(16, 16, lo=-3, hi=4, seed=3))
 
