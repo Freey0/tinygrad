@@ -25,6 +25,7 @@ SECTIONS {
 # QEMU does one of them right: then its macro has to go.
 # ee.ldxq.32 loads the word before (espressif/qemu issue 162). ee.vadds and ee.vsubs stop one above the lowest value, at -127, the chip at -128 (TRM
 # 1.8.76): they are done lane by lane, below the stack, where nothing else writes as long as there are no interrupts
+# 32 bits: if the result has another sign than both operands (of a difference: the second one inverted), it is the limit on the side of the first one
 QEMU_FIXES = r"""__asm__(".macro ee.ldxq.32 qu,qs,as,sel4,sel8\n addi \\as,\\as,4\n"
   " _ee.ldxq.32 \\qu,\\qs,\\as,\\sel4,\\sel8\n addi \\as,\\as,-4\n .endm\n"
   ".macro tg_lane op,at,ld,st,bits\n \\ld a2,a1,\\at\n \\ld a3,a1,\\at+16\n sext a2,a2,\\bits\n sext a3,a3,\\bits\n"
@@ -35,7 +36,22 @@ QEMU_FIXES = r"""__asm__(".macro ee.ldxq.32 qu,qs,as,sel4,sel8\n addi \\as,\\as,
   ".macro ee.vadds.s8 qa,qx,qy\n tg_sat add,1,l8ui,s8i,7,\\qa,\\qx,\\qy\n .endm\n"
   ".macro ee.vsubs.s8 qa,qx,qy\n tg_sat sub,1,l8ui,s8i,7,\\qa,\\qx,\\qy\n .endm\n"
   ".macro ee.vadds.s16 qa,qx,qy\n tg_sat add,2,l16ui,s16i,15,\\qa,\\qx,\\qy\n .endm\n"
-  ".macro ee.vsubs.s16 qa,qx,qy\n tg_sat sub,2,l16ui,s16i,15,\\qa,\\qx,\\qy\n .endm");
+  ".macro ee.vsubs.s16 qa,qx,qy\n tg_sat sub,2,l16ui,s16i,15,\\qa,\\qx,\\qy\n .endm\n"
+  ".macro tg_lane32 op,at\n l32i a2,a1,\\at\n l32i a3,a1,\\at+16\n \\op a4,a2,a3\n .ifc \\op,sub\n neg a3,a3\n addi a3,a3,-1\n .endif\n"
+  " xor a3,a3,a4\n xor a5,a4,a2\n and a5,a5,a3\n movi a3,-1\n srli a3,a3,1\n srai a2,a2,31\n xor a2,a2,a3\n movltz a4,a2,a5\n"
+  " s32i a4,a1,\\at\n .endm\n"
+  ".macro tg_sat32 op,qa,qx,qy\n addi a1,a1,-128\n s32i a2,a1,32\n s32i a3,a1,36\n s32i a4,a1,40\n s32i a5,a1,44\n"
+  " ee.vst.128.ip \\qx,a1,16\n ee.vst.128.ip \\qy,a1,-16\n .set at,0\n .rept 4\n tg_lane32 \\op,at\n .set at,at+4\n .endr\n"
+  " l32i a2,a1,32\n l32i a3,a1,36\n l32i a4,a1,40\n l32i a5,a1,44\n ee.vld.128.ip \\qa,a1,0\n addi a1,a1,64\n addi a1,a1,64\n .endm\n"
+  ".macro ee.vadds.s32 qa,qx,qy\n tg_sat32 add,\\qa,\\qx,\\qy\n .endm\n"
+  ".macro ee.vsubs.s32 qa,qx,qy\n tg_sat32 sub,\\qa,\\qx,\\qy\n .endm\n"
+  ".macro tg_sat_ld op,qu,as,qa,qx,qy\n \\op \\qa,\\qx,\\qy\n ee.vld.128.ip \\qu,\\as,16\n .endm\n"
+  ".macro ee.vadds.s8.ld.incp qu,as,qa,qx,qy\n tg_sat_ld ee.vadds.s8,\\qu,\\as,\\qa,\\qx,\\qy\n .endm\n"
+  ".macro ee.vadds.s16.ld.incp qu,as,qa,qx,qy\n tg_sat_ld ee.vadds.s16,\\qu,\\as,\\qa,\\qx,\\qy\n .endm\n"
+  ".macro ee.vsubs.s8.ld.incp qu,as,qa,qx,qy\n tg_sat_ld ee.vsubs.s8,\\qu,\\as,\\qa,\\qx,\\qy\n .endm\n"
+  ".macro ee.vsubs.s16.ld.incp qu,as,qa,qx,qy\n tg_sat_ld ee.vsubs.s16,\\qu,\\as,\\qa,\\qx,\\qy\n .endm\n"
+  ".macro ee.vadds.s32.ld.incp qu,as,qa,qx,qy\n tg_sat_ld ee.vadds.s32,\\qu,\\as,\\qa,\\qx,\\qy\n .endm\n"
+  ".macro ee.vsubs.s32.ld.incp qu,as,qa,qx,qy\n tg_sat_ld ee.vsubs.s32,\\qu,\\as,\\qa,\\qx,\\qy\n .endm");
 """
 
 @functools.cache

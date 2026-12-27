@@ -1,10 +1,9 @@
 from dataclasses import replace, dataclass, field
 from collections import deque
-from typing import Container
 import itertools, functools, time, inspect
 from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, USE_TC, SCACHE, BASEDIR
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
-from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored, fromimport
+from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
 from tinygrad.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
 from tinygrad.helpers import MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE
 from tinygrad.uop.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, rewrite_group, KernelInfo, ProgramInfo, GroupOp, AxisType
@@ -279,9 +278,6 @@ pm_implicit_barriers = PatternMatcher([
   (UPat((Ops.END, Ops.BACKEDGE), name="end"), add_war_barrier),
 ])
 
-def prepare_model(ren:Renderer, linear:UOp, inputs:Container[UOp]) -> UOp:
-  return fromimport(*ren.model_preparer)(ren, linear, inputs) if ren.model_preparer is not None else linear
-
 def simplify_axes(sink:UOp) -> UOp:
   """what is done with the axes and the indices of a kernel before it is optimized"""
   # collapse loads reduce (indexing by a tensor)
@@ -318,7 +314,6 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, sym+pm_move_where_on_load+pm_flatten_range+pm_reduce_unparented, name="postopt symbolic")
 
   # expand
-  if ren.pre_expand_matcher.patterns: sink = graph_rewrite(sink, ren.pre_expand_matcher, name="pre expand")
   sink = graph_rewrite(sink, expander, ctx=build_range_map(sink), name="expander")
 
   slots = itertools.count(max([u.arg.slot+1 for u in sink.toposort() if u.op in {Ops.ALLOC, Ops.BUFFER}], default=0))

@@ -57,6 +57,19 @@ static inline void pie_vld(int qd, const void *p) {
   memcpy(_pie.q[qd], ap, 16);
   _pie.cycles += 1; _pie.pie_insns += 1;
 }
+static inline void pie_vld_lu(int qd, const void *p) {
+  // the upper half is not what a program may use, so it gets a value that is seen
+  memset(_pie.q[qd], 0x5a, 16); memcpy(_pie.q[qd], p, 8);
+  _pie.cycles += 4; _pie.pie_insns += 4;
+}
+static inline void pie_clear_h(int qd) {
+  memset((char*)_pie.q[qd] + 8, 0, 8);
+  _pie.cycles += 2; _pie.pie_insns += 2;
+}
+static inline void pie_vld_l(int qd, const void *p) {
+  memcpy(_pie.q[qd], (const void*)(((uintptr_t)p) & ~(uintptr_t)7), 8);
+  _pie.cycles += 1; _pie.pie_insns += 1;
+}
 static inline void pie_vld_u(int qd, const void *p) {
   memcpy(_pie.q[qd], p, 16);
   _pie.cycles += 3; _pie.pie_insns += 3; _pie.vld_u_insns += 1;
@@ -75,6 +88,38 @@ static inline void pie_vst(int qs, void *p) {
   void *ap = (void*)(((uintptr_t)p) & ~(uintptr_t)15);
   memcpy(ap, _pie.q[qs], 16);
   _pie.cycles += 1; _pie.pie_insns += 1; _pie.vst_bytes += 16;
+}
+static inline void pie_vst_l(int qs, void *p) {
+  memcpy((void*)(((uintptr_t)p) & ~(uintptr_t)7), _pie.q[qs], 8);
+  _pie.cycles += 1; _pie.pie_insns += 1; _pie.vst_bytes += 8;
+}
+// both change both of their operands
+static inline void pie_vzip_8(int qa, int qb) {
+  uint8_t t[32];
+  for (int i = 0; i < 16; i++) { t[2*i] = _pie.q[qa][i]; t[2*i+1] = _pie.q[qb][i]; }
+  memcpy(_pie.q[qa], t, 16); memcpy(_pie.q[qb], t + 16, 16);
+  _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 16;
+}
+static inline void pie_vunzip_8(int qa, int qb) {
+  uint8_t t[32], u[32];
+  memcpy(t, _pie.q[qa], 16); memcpy(t + 16, _pie.q[qb], 16);
+  for (int i = 0; i < 16; i++) { u[i] = t[2*i]; u[16+i] = t[2*i+1]; }
+  memcpy(_pie.q[qa], u, 16); memcpy(_pie.q[qb], u + 16, 16);
+  _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 16;
+}
+static inline void pie_vunzip_16(int qa, int qb) {
+  uint16_t t[16], u[16];
+  memcpy(t, _pie.q[qa], 16); memcpy(t + 8, _pie.q[qb], 16);
+  for (int i = 0; i < 8; i++) { u[i] = t[2*i]; u[8+i] = t[2*i+1]; }
+  memcpy(_pie.q[qa], u, 16); memcpy(_pie.q[qb], u + 8, 16);
+  _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 8;
+}
+// one word of a table, the index is a lane of 16 bits
+static inline void pie_ldxq_32(int qd, int qs, const void *p, int to, int from) {
+  uint16_t i;
+  memcpy(&i, _pie.q[qs] + 2*from, 2);
+  memcpy(_pie.q[qd] + 4*to, (const uint8_t*)((uintptr_t)p & ~(uintptr_t)3) + 4*(size_t)i, 4);
+  _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 1;
 }
 static inline void pie_vzero(int qd) {
   memset(_pie.q[qd], 0, 16);
@@ -167,25 +212,30 @@ static inline void pie_vsr_32(int qd, int qa) {
 static inline void pie_zero_accx(void) { _pie.accx = 0; _pie.cycles += 1; _pie.pie_insns += 1; }
 static inline int32_t pie_rur_accx_0(void) { _pie.cycles += 1; return (int32_t)_pie.accx; }
 
+// products of a half vector: what is above it are zeros in both factors, they do not count as work
+static inline int pie_macs(int qa, int qb, int n) {
+  const uint64_t *a = (const uint64_t*)_pie.q[qa], *b = (const uint64_t*)_pie.q[qb];
+  return a[1] == 0 && b[1] == 0 ? n/2 : n;
+}
 static inline void pie_vmulas_s8_accx(int qa, int qb) {
   int8_t a[16], b[16]; memcpy(a, _pie.q[qa], 16); memcpy(b, _pie.q[qb], 16);
   for (int i = 0; i < 16; i++) _pie.accx += (int64_t)a[i] * (int64_t)b[i];
-  _pie.cycles += 1; _pie.macs += 16; _pie.pie_insns += 1;
+  _pie.cycles += 1; _pie.macs += pie_macs(qa, qb, 16); _pie.pie_insns += 1;
 }
 static inline void pie_vmulas_u8_accx(int qa, int qb) {
   uint8_t a[16], b[16]; memcpy(a, _pie.q[qa], 16); memcpy(b, _pie.q[qb], 16);
   for (int i = 0; i < 16; i++) _pie.accx += (int64_t)a[i] * (int64_t)b[i];
-  _pie.cycles += 1; _pie.macs += 16; _pie.pie_insns += 1;
+  _pie.cycles += 1; _pie.macs += pie_macs(qa, qb, 16); _pie.pie_insns += 1;
 }
 static inline void pie_vmulas_s16_accx(int qa, int qb) {
   int16_t a[8], b[8]; memcpy(a, _pie.q[qa], 16); memcpy(b, _pie.q[qb], 16);
   for (int i = 0; i < 8; i++) _pie.accx += (int64_t)a[i] * (int64_t)b[i];
-  _pie.cycles += 1; _pie.macs += 8; _pie.pie_insns += 1;
+  _pie.cycles += 1; _pie.macs += pie_macs(qa, qb, 8); _pie.pie_insns += 1;
 }
 static inline void pie_vmulas_u16_accx(int qa, int qb) {
   uint16_t a[8], b[8]; memcpy(a, _pie.q[qa], 16); memcpy(b, _pie.q[qb], 16);
   for (int i = 0; i < 8; i++) _pie.accx += (int64_t)a[i] * (int64_t)b[i];
-  _pie.cycles += 1; _pie.macs += 8; _pie.pie_insns += 1;
+  _pie.cycles += 1; _pie.macs += pie_macs(qa, qb, 8); _pie.pie_insns += 1;
 }
 
 static inline void pie_zero_qacc(void) {
@@ -197,7 +247,7 @@ static inline void pie_vmulas_s8_qacc(int qa, int qb) {
   int8_t a[16], b[16]; memcpy(a, _pie.q[qa], 16); memcpy(b, _pie.q[qb], 16);
   for (int i = 0; i < 16; i++) _pie.qacc_s8[i] = sat_s20((int64_t)_pie.qacc_s8[i] + (int64_t)a[i] * (int64_t)b[i]);
   _pie.qacc_is_s16 = 0;
-  _pie.cycles += 1; _pie.macs += 16; _pie.pie_insns += 1;
+  _pie.cycles += 1; _pie.macs += pie_macs(qa, qb, 16); _pie.pie_insns += 1;
 }
 static inline void pie_vsmulas_s8_qacc(int qv, int qs, int sel) {
   int8_t v[16], s[16]; memcpy(v, _pie.q[qv], 16); memcpy(s, _pie.q[qs], 16);
@@ -217,7 +267,18 @@ static inline void pie_vmulas_s16_qacc(int qa, int qb) {
   int16_t a[8], b[8]; memcpy(a, _pie.q[qa], 16); memcpy(b, _pie.q[qb], 16);
   for (int i = 0; i < 8; i++) _pie.qacc_s16[i] = sat_s40(_pie.qacc_s16[i] + (int64_t)a[i] * (int64_t)b[i]);
   _pie.qacc_is_s16 = 1;
-  _pie.cycles += 1; _pie.macs += 8; _pie.pie_insns += 1;
+  _pie.cycles += 1; _pie.macs += pie_macs(qa, qb, 8); _pie.pie_insns += 1;
+}
+// QACC has the shifted numbers afterwards
+static inline void pie_srcmb_s8(int qd, int sh) {
+  int8_t d[16];
+  for (int i = 0; i < 16; i++) d[i] = (int8_t)sat_s8((int32_t)(_pie.qacc_s8[i] >>= sh));
+  memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 16;
+}
+static inline void pie_srcmb_s16(int qd, int sh) {
+  int16_t d[8];
+  for (int i = 0; i < 8; i++) d[i] = (int16_t)sat_s16(sat_s32(_pie.qacc_s16[i] >>= sh));
+  memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 8;
 }
 static inline void pie_st_qacc(unsigned int *qbuf) {
   memset(qbuf, 0, 64);
@@ -255,7 +316,7 @@ def translate_asm_to_c(src: str) -> str:
   # Export kernel symbol (remove static __attribute__((noinline)))
   src = src.replace("static __attribute__((noinline)) void ", "void ")
 
-  # 1. Replace __pie_qread_s8_i32 / s16 qacc store asm
+  # 1. Replace the qacc store asm of _qread_helper
   src = re.sub(
     r'__asm__ volatile\("ee\.st\.qacc_l\.l\.128\.ip %0, 16\\nee\.st\.qacc_l\.h\.32\.ip %0, 16\\nee\.st\.qacc_h\.l\.128\.ip %0, 16\\nee\.st\.qacc_h\.h\.32\.ip %0, 0" : "\+r"\(_p\) : : "memory"\);',
     'pie_st_qacc(_p);', src
@@ -266,6 +327,13 @@ def translate_asm_to_c(src: str) -> str:
     r'__asm__ volatile\("addi %\[e\], %\[p\], 15\\nee\.ld\.128\.usar\.ip q(\d+), %\[p\], 0\\nee\.vld\.128\.ip q\d+, %\[e\], 0\\nee\.src\.q q\1, q\1, q\d+" : \[e\]"=&r"\(_e\) : \[p\]"r"\(_p\), "m"\(\*\(const char\(\*\)\[16\]\)_p\)\);',
     r'pie_vld_u(\1, _p);', src
   )
+
+  # 2b. the unaligned half of a vector, and what clears the other half
+  src = re.sub(
+    r'__asm__ volatile\("addi %\[e\], %\[p\], 7\\nee\.ld\.128\.usar\.ip q(\d+), %\[p\], 0\\nee\.vld\.128\.ip q\d+, %\[e\], 0\\nee\.src\.q q\1, q\1, q\d+" : \[e\]"=&r"\(_e\) : \[p\]"r"\(_p\), "m"\(\*\(const char\(\*\)\[16\]\)_p\)\);',
+    r'pie_vld_lu(\1, _p);', src
+  )
+  src = re.sub(r'__asm__ volatile\("ee\.movi\.32\.q q(\d+), %0, 2\\nee\.movi\.32\.q q\1, %0, 3" :  : "r"\(0\)\);', r'pie_clear_h(\1);', src)
 
   # 3. Replace rur.accx_0
   src = re.sub(
@@ -308,12 +376,15 @@ def translate_asm_to_c(src: str) -> str:
   # 6. Replace fused ALU + ld.incp: ee.<op>.<st>.ld.incp qL, %[p], qd, qa, qb
   def _repl_alu_ld(m):
     ssai, op, st, ql, qd, qa, qb = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6), m.group(7)
-    pre = "pie_ssai(0); " if ssai else ""
+    pre = f"pie_ssai({ssai}); " if ssai else ""
     return f'{{ {pre}pie_{op}_{st}({qd}, {qa}, {qb}); pie_vld({ql}, _p); _pie.cycles -= 1; _pie.pie_insns -= 1; _pie.fused_insns += 1; }}'
   src = re.sub(
-    r'__asm__ volatile\("(ssai 0\\n)?ee\.(vadds|vsubs|vmul|vmin|vmax)\.(s8|u8|s16|u16|s32)\.ld\.incp q(\d+), %\[p\], q(\d+), q(\d+), q(\d+)" : \[p\]"\+r"\(_p\) : "m"\(\*\(const char\(\*\)\[16\]\)_p\)\);',
+    r'__asm__ volatile\("(?:ssai (\d+)\\n)?ee\.(vadds|vsubs|vmul|vmin|vmax)\.(s8|u8|s16|u16|s32)\.ld\.incp q(\d+), %\[p\], q(\d+), q(\d+), q(\d+)" : \[p\]"\+r"\(_p\) : "m"\(\*\(const char\(\*\)\[16\]\)_p\)\);',
     _repl_alu_ld, src
   )
+
+  # the low half, the rest of the register stays
+  src = re.sub(r'__asm__ volatile\("ee\.vld\.l\.64\.ip q(\d+), %0, 0" :  : "r"\((.+?)\), "m"\(\*\(const char\(\*\)\[8\]\)\(\2\)\)\);', r'pie_vld_l(\1, \2);', src)
 
   # 7. Replace ee.vld.128.ip qd, %0, 0 (handles both (ptr) and _p forms)
   src = re.sub(
@@ -333,6 +404,17 @@ def translate_asm_to_c(src: str) -> str:
     r'pie_vst(\1, \2);', src
   )
 
+  src = re.sub(r'__asm__ volatile\("ee\.vst\.l\.64\.ip q(\d+), %0, 0" :  : "r"\((.+?)\) : "memory"\);', r'pie_vst_l(\1, \2);', src)
+
+  # one that changes both of its operands, with the copies before and after it
+  def _repl_zip(m):
+    return "{ " + " ".join(re.sub(r"ee\.(\w+?)(?:\.(8|16))? (.*)", lambda x: f"pie_{x[1]}{'_'+x[2] if x[2] else ''}({x[3].replace('q', '')});", line)
+                           for line in m[1].split("\\n")) + " }"
+  src = re.sub(r'__asm__ volatile\("((?:ee\.orq [^"\\]*\\n)*ee\.vu?n?zip\.(?:8|16) [^"\\]*(?:\\nee\.orq [^"\\]*)?)" :  : \);', _repl_zip, src)
+  src = re.sub(r'__asm__ volatile\("(ee\.ldxq\.32 [^"]*)" :  : "r"\((.*?)\)\);(?= *$)', lambda m: "{ const void *_p = (const void*)(%s); %s }" % (m[2], " ".join(
+    re.sub(r"ee\.ldxq\.32 q(\d), q(\d), %0, (\d), (\d)", r"pie_ldxq_32(\1, \2, _p, \3, \4);", x) for x in m[1].split("\\n"))), src, flags=re.M)
+  src = re.sub(r'__asm__ volatile\("ee\.srcmb\.(s8|s16)\.qacc q(\d+), %0, 0" :  : "r"\((\d+)\)\);', r'pie_srcmb_\1(\2, \3);', src)
+
   # 10. Replace simple register-only PIE ops
   src = re.sub(r'__asm__ volatile\("ee\.zero\.q q(\d+)" :  : \);', r'pie_vzero(\1);', src)
   src = re.sub(r'__asm__ volatile\("ee\.zero\.accx" :  : \);', r'pie_zero_accx();', src)
@@ -340,7 +422,7 @@ def translate_asm_to_c(src: str) -> str:
   src = re.sub(r'__asm__ volatile\("ee\.(andq|orq|xorq) q(\d+), q(\d+), q(\d+)" :  : \);', r'pie_\1(\2, \3, \4);', src)
   src = re.sub(r'__asm__ volatile\("ee\.(vadds|vsubs|vmin|vmax)\.(s8|s16|s32) q(\d+), q(\d+), q(\d+)" :  : \);', r'pie_\1_\2(\3, \4, \5);', src)
   src = re.sub(r'__asm__ volatile\("ee\.vcmp\.(lt|eq)\.(s8|s16|s32) q(\d+), q(\d+), q(\d+)" :  : \);', r'pie_vcmp_\1_\2(\3, \4, \5);', src)
-  src = re.sub(r'__asm__ volatile\("ssai 0\\nee\.vmul\.(s8|u8|s16|u16) q(\d+), q(\d+), q(\d+)" :  : \);', r'{ pie_ssai(0); pie_vmul_\1(\2, \3, \4); }', src)
+  src = re.sub(r'__asm__ volatile\("ssai (\d+)\\nee\.vmul\.(s8|u8|s16|u16) q(\d+), q(\d+), q(\d+)" :  : \);', r'{ pie_ssai(\1); pie_vmul_\2(\3, \4, \5); }', src)
   src = re.sub(r'__asm__ volatile\("ssai (\d+)\\nee\.(vsl|vsr)\.32 q(\d+), q(\d+)" :  : \);', r'{ pie_ssai(\1); pie_\2_32(\3, \4); }', src)
   src = re.sub(r'__asm__ volatile\("ee\.vmulas\.(s8|u8|s16|u16)\.accx q(\d+), q(\d+)" :  : \);', r'pie_vmulas_\1_accx(\2, \3);', src)
   src = re.sub(r'__asm__ volatile\("ee\.vmulas\.(s8|s16)\.qacc q(\d+), q(\d+)" :  : \);', r'pie_vmulas_\1_qacc(\2, \3);', src)

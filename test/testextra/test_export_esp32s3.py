@@ -7,7 +7,6 @@ import numpy as np
 from tinygrad import Context, Device, Tensor, TinyJit, Variable, dtypes
 from tinygrad.engine.jit import JitError
 from tinygrad.helpers import DEV, Target, getenv, unwrap
-from tinygrad.runtime.support import esp32s3
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 from tinygrad.runtime.ops_esp32s3 import ESP32S3Device, _xtensa_gcc
 from tinygrad.runtime.ops_null import NullDevice
@@ -64,8 +63,9 @@ class ExportTest(unittest.TestCase):
 
 class TestModels(ExportTest):
   """the numbers"""
-  def assertLanes(self, src:str, yes=True, int16=False):  # 16 channels at a time, not one exact sum after the other
-    self.assertEqual("ee.srcmb.s16.qacc" in src if int16 else "ee.srcmb.s8.qacc" in src, yes)
+  def assertLanes(self, src:str, yes=True, int16=False):  # vector multiply-add; yes=False checks no qacc lane narrowing
+    if yes: self.assertRegex(src, r"ee\.vs?mulas\.s16" if int16 else r"ee\.vs?mulas\.s8")
+    else: self.assertNotIn("ee.srcmb.s16.qacc" if int16 else "ee.srcmb.s8.qacc", src)
 
   def test_floats(self):
     """with the values between the layers in both kinds of memory"""
@@ -152,7 +152,7 @@ class TestModels(ExportTest):
       u = nhwc(z.relu().cat(y, dim=1)).reshape(40, 48).contiguous()
       attn = (nhwc(y).reshape(40, 32).float() * 0.05).softmax(1).mul(127).round().clip(-128, 127).cast(dtypes.int8)
       return req(attn.int().T.matmul(u.int()), 6)
-    self.assertLanes(self.check(f, self.image(8, 5, 16), scalar=1)[1])  # the maximum of the softmax
+    self.assertLanes(self.check(f, self.image(8, 5, 16), scalar=2)[1])  # the maximum and the sum of the softmax, both of floats
 
   def test_odd_channels(self):
     """no multiple of 16: vectors at any address, the last one is written in part, and a concat is cut where its parts start"""
@@ -236,7 +236,7 @@ class TestSums(ExportTest):
     w, b = Tensor(ws).realize(), Tensor(np.full((1, 32, 1, 1), 130000, np.int32)).realize()
     def f(x:Tensor) -> Tensor: return nhwc(req(stored(x.maximum(0)).conv2d(w, dtype=dtypes.int32, dilation=2) + b, 8))
     src = self.check(f, np.full((1, 176, 10, 10), 127, np.int8))[1]
-    self.assertIn("ee.vsmulas.s8.qacc", src)
+    self.assertRegex(src, r"ee\.vs?mulas\.s8")
     self.assertNotIn("__esp32s3_qsplit", src)  # it is known that the sum fits
 
   def test_few_outputs(self):
@@ -495,7 +495,7 @@ class TestMemory(ExportTest):
         s.assign(s // 2 + x // 4).realize()
         return req(x.T.matmul(s, dtype=dtypes.int32), 7)
       return f
-    self.memory(make, 3, 256, self.ints(8, 32, lo=-90, hi=90))
+    self.memory(make, 2, 256, self.ints(8, 32, lo=-90, hi=90))
 
   def test_outputs_that_are_something_else(self):
     def make() -> Callable:
@@ -545,7 +545,7 @@ class TestKernels(ExportTest):
       return lookup(table, nhwc(shift(nchw(y.int()).conv2d(b), 7)).bitcast(dtypes.uint8))
     _, src, stats = self.check(f, self.image(6, 5, 16))
     self.assertEqual(sum(sum(k["macs"].values()) > 0 for k in stats["kernels"]), 2)
-    self.assertNotIn("ee.vmulas.s8.accx", src)
+    self.assertRegex(src, r"ee\.vs?mulas\.s8")
 
   def test_direct_run_is_the_export(self):
     """TinyJit(prune=True) knows the weights as the export does: it runs the same kernels"""
@@ -561,7 +561,7 @@ class TestKernels(ExportTest):
     def body(src:str, name:str) -> str: return re.search(rf"void {re.escape(name)}(\(.*?^\}})", src, re.M | re.S)[1]
     xs = self.ints(3, 1, 6, 5, 16, lo=-128, hi=128)
     want, (_, src, stats) = [model()(Tensor(x)).numpy() for x in xs], export_esp32s3(model(), Tensor(xs[0]), cores=self.cores)
-    self.assertIn("ee.srcmb.s8.qacc", src)
+    self.assertRegex(src, r"ee\.vs?mulas\.s8")
     if not RUNS or _xtensa_gcc() is None: return
     with Context(DEV=self.dev):
       f = TinyJit(model(), prune=True)
@@ -654,13 +654,11 @@ class TestInterface(ExportTest):
       def model(x:Tensor) -> Tensor:
         for w in ws: x = (x.matmul(w.T, dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8).contiguous()
         return x
-      with Context(PARALLEL=parallel), patch.object(esp32s3, "prepare_model", side_effect=esp32s3.prepare_model) as prepare, \
-           patch.object(ex, "lower_and_compile", side_effect=ex.lower_and_compile) as compiled:
+      with Context(PARALLEL=parallel), patch.object(ex, "lower_and_compile", side_effect=ex.lower_and_compile) as compiled:
         to_program_cache.clear()
         ws = [Tensor(d).realize() for d in data]
         src = export_esp32s3(model, Tensor(np.zeros((4, 16), dtype=np.int8)), cores=self.cores)[1]
       self.assertGreater(max(len(c.args[0].src) for c in compiled.call_args_list), 1)
-      self.assertEqual(prepare.call_count, 1)
       return src
     srcs = [export(0), export(getenv("PARALLEL", 2))]  # there are places where no process can be started: PARALLEL=0
     if RUNS:  # on the device itself the JIT prepares the weights

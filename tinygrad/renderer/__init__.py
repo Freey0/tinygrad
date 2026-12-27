@@ -109,6 +109,7 @@ class Renderer:
   inline_prefix: str|None = None
   # TODO: make this generic with a list of supported types
   supports_float4: bool = True
+  vector_bytes: int = 0  # factors of a sum of products are stored so that this many bytes can be loaded at once, 0 leaves them as they are
   has_local: bool = True
   has_shared: bool = True
   # NOTE: these two should be in (x,y,z) order to match the max_sizes argument in get_grouped_dims
@@ -117,10 +118,8 @@ class Renderer:
   global_prod_max: tuple[int, ...]|None = None
   shared_max: int = 32768
   tensor_cores: list[TensorCore] = []
-  pre_expand_matcher: PatternMatcher = PatternMatcher([])
   extra_matcher: PatternMatcher = PatternMatcher([])
   opt_heuristic: tuple[str, str]|None = None
-  model_preparer: tuple[str, str]|None = None
   packed_args: bool = False
   code_for_op: dict[Ops, Callable] = {}
 

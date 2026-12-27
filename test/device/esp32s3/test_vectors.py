@@ -1,5 +1,5 @@
 """The vector code of the renderer: which instructions a kernel gets, and that its values are those of the CPU backend"""
-import unittest
+import re, unittest
 from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, dtypes
@@ -103,10 +103,21 @@ class TestVectorCode(unittest.TestCase):
     self.assertLess(steps(10), 3*steps(5))
 
   @unittest.skipIf(_xtensa_gcc() is None, "needs the compiler for the chip")
+  def test_two_results_of_one_instruction(self):
+    # an unaligned load has the value and a temporary as results. There are more values than registers here, and the value is used last
+    with Context(DEV="NULL:ESP32S3:xtensa-lx7-pie,1c", SCACHE=0):
+      w, x = Tensor.empty(2, 5, 24, dtype=dtypes.int8).permute(2, 0, 1), Tensor.empty(1, 2, 6, 24, dtype=dtypes.int8).permute(0, 3, 1, 2)
+      out = x.int().conv2d(w.unsqueeze(1).int(), groups=24).permute(0, 2, 3, 1).contiguous()
+      kernels = [u.src[0] for u in out.schedule_linear().toposort() if u.op is Ops.CALL and u.src[0].op is Ops.SINK]
+      programs = [to_program(k, Device[Device.DEFAULT].renderer) for k in kernels]
+    pairs = re.findall(r"ee\.src\.q q(\d), q(\d), q(\d)", "".join(u.arg for p in programs for u in p.src if u.op is Ops.SOURCE))
+    self.assertTrue(pairs)
+    self.assertEqual([p for p in pairs if p[1] == p[2]], [])
+
   def test_partial_stores_call_nothing(self):
     """gcc does not know which vector registers are in use, so a function that it calls, like memcpy, could overwrite them"""
     src, = _render((Tensor.empty(3, 37, dtype=dtypes.int8)[:, 8:].int() * 2).clip(-128, 127).cast(dtypes.int8))
-    self.assertIn("ee.vst.l.64.ip", src)
+    self.assertRegex(src, r"ee\.vst\.(l\.64|128)\.ip")
     # a kernel for an export is static, without these flags nothing of it is in the program
     self.assertNotIn(b"memcpy", ESP32S3Compiler().link(src, "-fkeep-static-functions -Wl,--no-gc-sections"))
 
@@ -142,10 +153,11 @@ u8i16_shl u8i16_sub u8i16_sum u8i16_table u8i16_where u8i16_xor where_unfit_add 
 
 @unittest.skipUnless(Device.DEFAULT == "ESP32S3", "needs DEV=MOCK+ESP32S3 (QEMU) or a board")
 class TestVectorValues(unittest.TestCase):
-  def same(self, name, f, *xs):
-    """the values of the CPU backend, and vector code"""
+  def same(self, name, f, *xs, want=None):
+    """the values of the CPU backend, or these, and vector code"""
     with self.subTest(name):
-      with Context(DEV="CPU"): want = f(*[Tensor(x, device="CPU").realize() for x in xs]).numpy()
+      if want is None:
+        with Context(DEV="CPU"): want = f(*[Tensor(x, device="CPU").realize() for x in xs]).numpy()
       ts = [Tensor(x).realize() for x in xs]
       codes = [to_program(c.body, Device[Device.DEFAULT].renderer).src[2].arg for c in f(*ts).schedule_linear().src]
       np.testing.assert_array_equal(f(*ts).numpy(), want)
@@ -160,6 +172,10 @@ class TestVectorValues(unittest.TestCase):
     case("sub_i8_wrap", lambda a, b: a - b, I(64), I(64, seed=1))
     case("mul_i8_wrap", lambda a, b: a * b, I(64), I(64, seed=1))
     case("mul_i16_wrap", lambda a, b: a * b, I16(64), I16(64, seed=1))
+    big = [I(64, lo=-2**31, hi=2**31, dt=np.int32, seed=k) for k in range(2)]
+    big[0][:4], big[1][:4] = (2**31-1, -2**31, -2**31, 2**31-1), (1, -1, -2**31, 2**31-1)
+    case("add_i32_wrap", lambda a, b: a + b, *big)
+    case("add_i32_wrap_shr", lambda a, b: ((a + b + 32) >> 25).clip(-60, 60).cast(i8), *big)
     case("shl_i8_wrap", lambda a: a.lshift(1), I(64))
     case("shl_i16_wrap", lambda a: a.lshift(3), I16(64))
     case("add_const_wrap", lambda a: a + 100, I(64))
@@ -322,8 +338,11 @@ class TestVectorValues(unittest.TestCase):
     case("sum16_add_wrap", lambda x, w: rq(x.matmul(w, dtype=i16)), x, w)
     case("sum16_long_wrap", lambda x, w: rq(x.matmul(w, dtype=i16).int()), I(4, 512), I(512, 16))
     case("sum16_pool_wrap", lambda x: rq(x.sum(0, dtype=i16).int(), 9), I(512, 16, lo=100))
-    case("sum16_i16_wrap", lambda x, w: rq(x.clip(-100, 100).matmul(w, dtype=i16).int(), 3, i16), I16(4, 16), I16(16, 16, seed=1))
-    case("sum8_wrap", lambda x: rq(x.sum(0, dtype=i8).int(), 1), I(5, 16))
+    # C calculates with int, what is not stored in between is not cut to the small type. So the CPU backend has other values than NumPy
+    x16, w16 = I16(4, 16), I16(16, 16, seed=1)
+    sums = np.einsum("ij,jk->ik", np.clip(x16, -100, 100).astype(np.int64), w16).astype(np.int16).astype(np.int32)
+    case("sum16_i16_wrap", lambda x, w: rq(x.clip(-100, 100).matmul(w, dtype=i16).int(), 3, i16), x16, w16, want=(sums+4 >> 3).astype(np.int16))
+    case("sum8_wrap", lambda x: rq(x.sum(0, dtype=i8).int(), 1), x8:=I(5, 16), want=x8.sum(0, dtype=np.int8).astype(np.int32)+1 >> 1)
     case("sum16_fits", lambda x, w: rq((x & 3).matmul(w, dtype=i16).int(), 5), I(4, 64), I(64, 16, seed=1))
     case("sum16_pool_fits", lambda x: rq(x.sum(0, dtype=i16).int(), 6), I(64, 16, lo=100))
 

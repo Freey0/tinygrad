@@ -26,30 +26,16 @@ _ORIG_RENDER_PIE = esp32s3._render_pie
 
 def _patched_rp_no_vldg(ctx, x):
   """Top-level (non-closure) replacement for _render_pie that ignores VLD_G/VLD_GU padding conditions."""
-  if esp32s3._is_pie(x):
-    op = esp32s3._native(x)
-    if op is esp32s3.PIEOps.VLD_G:
-      ops = esp32s3._pie_operands(x)
-      qd = esp32s3._qname(x)
-      code = "{ const void *_p = {0}; " + esp32s3._asm([f"ee.vld.128.ip {qd}, %0, 0"], '"r"(_p), "m"(*(const char(*)[16])_p)', memory=False) + " }"
-      stmt = UOp.native((code.replace("{", "{{").replace("}", "}}").replace("{{0}}", "{0}"),), dtype=esp32s3.VOID, fmt=True).call(ops[1])
-      return esp32s3.vdef(x), [stmt]
-    if op is esp32s3.PIEOps.VLD_GU:
-      ops = esp32s3._pie_operands(x)
-      r_list = esp32s3.regs(x)
-      qd, qt = f"q{r_list[0].arg.slot}", f"q{r_list[1].arg.slot}"
-      code = "{ const void *_p = {0}; void *_e; " + esp32s3._asm(
-        [f"addi %[e], %[p], 15", f"ee.ld.128.usar.ip {qd}, %[p], 0", f"ee.vld.128.ip {qt}, %[e], 0", f"ee.src.q {qd}, {qd}, {qt}"],
-        '[p]"r"(_p), "m"(*(const char(*)[16])_p)', '[e]"=&r"(_e)', memory=False) + " }"
-      stmt = UOp.native((code.replace("{", "{{").replace("}", "}}").replace("{{0}}", "{0}"),), dtype=esp32s3.VOID, fmt=True).call(ops[1])
-      return esp32s3.vdef(x), [stmt]
+  ops = {esp32s3.PIEOps.VLD_G: esp32s3.PIEOps.VLD, esp32s3.PIEOps.VLD_GU: esp32s3.PIEOps.VLD_U}
+  if (op:=esp32s3._native(x)) in ops:  # the operands are the condition, the bytes without it and the pointer
+    x = esp32s3._pie_operands(x)[-1].ins(ops[op], esp32s3.NOTHING, dtype=x.dtype, regs=esp32s3.regs(x))
   return _ORIG_RENDER_PIE(ctx, x)
 
 
 @contextlib.contextmanager
 def mut_align16_always_true():
   orig = esp32s3._is_aligned16
-  esp32s3._is_aligned16 = lambda buf, off, itemsize: True
+  esp32s3._is_aligned16 = lambda off, itemsize, nbytes=16: True
   try:
     yield
   finally:
@@ -58,28 +44,13 @@ def mut_align16_always_true():
 
 @contextlib.contextmanager
 def mut_qacc_limit_40():
-  orig_main = esp32s3._lower_accx_and_qacc
-  orig_unr = esp32s3._lower_unrolled_qacc
-  src_main = inspect.getsource(orig_main).replace(
-    "qacc_limit = 31 if dt0 == I8 else 511",
-    "qacc_limit = 40 if dt0 == I8 else 511",
-  )
-  src_unr = inspect.getsource(orig_unr).replace(
-    "if depth > (31 if dt == I8 else 511): continue",
-    "if depth > (40 if dt == I8 else 511): continue",
-  )
-  assert "40 if dt0 == I8" in src_main and "40 if dt == I8" in src_unr
-  ns = esp32s3.__dict__
-  tmp = {}
-  exec(src_main, ns, tmp)
-  exec(src_unr, ns, tmp)
-  esp32s3._lower_accx_and_qacc = tmp["_lower_accx_and_qacc"]
-  esp32s3._lower_unrolled_qacc = tmp["_lower_unrolled_qacc"]
+  # 40 products of int8 values in a lane, 31 fit
+  orig = esp32s3._qacc_bound
+  esp32s3._qacc_bound = lambda dt: 40 << 14 if dt == dtypes.int8 else orig(dt)
   try:
     yield
   finally:
-    esp32s3._lower_accx_and_qacc = orig_main
-    esp32s3._lower_unrolled_qacc = orig_unr
+    esp32s3._qacc_bound = orig
 
 
 @contextlib.contextmanager
@@ -94,24 +65,19 @@ def mut_reg_alloc_12():
 
 @contextlib.contextmanager
 def mut_qacc_old_layout():
-  orig_helper = esp32s3._QREAD_S8_HELPER
-  esp32s3._QREAD_S8_HELPER = """static inline void __pie_qread_s8_i32(int *out) {
-  unsigned int _q[16] __attribute__((aligned(16)));
-  unsigned int *_p = _q;
-  __asm__ volatile("ee.st.qacc_l.l.128.ip %0, 16\\nee.st.qacc_l.h.32.ip %0, 4\\nee.st.qacc_h.l.128.ip %0, 16\\nee.st.qacc_h.h.32.ip %0, 0" : "+r"(_p) : : "memory");
-  for (int _h = 0; _h < 2; _h++) {
-    const unsigned int *_w = _q + _h * 5;
-    for (int _k = 0; _k < 8; _k++) {
-      int _b = _k * 20, _wi = _b >> 5, _bi = _b & 31;
-      unsigned int _v = (_w[_wi] >> _bi) | (_bi > 12 ? (_w[_wi + 1] << (32 - _bi)) : 0);
-      out[_h * 8 + _k] = ((int)(_v << 12)) >> 12;
-    }
-  }
-}"""
+  # the high half is stored right after the low one, at an address that is not aligned
+  orig = esp32s3._qread_helper
+  def old(bits):
+    ret = orig(bits)
+    for a, b in (("qacc_l.h.32.ip %0, 16", "qacc_l.h.32.ip %0, 4"), ("_h * 8;", "_h * 5;")):
+      assert a in ret, f"{a} is not in the helper, the mutation would do nothing"
+      ret = ret.replace(a, b)
+    return ret
+  esp32s3._qread_helper = old
   try:
     yield
   finally:
-    esp32s3._QREAD_S8_HELPER = orig_helper
+    esp32s3._qread_helper = orig
 
 
 @contextlib.contextmanager
@@ -155,12 +121,11 @@ def mut_ignore_vld_g_padding():
 
 @contextlib.contextmanager
 def mut_model_preparer_backdoor():
-  orig = esp32s3.ESP32S3Renderer.model_preparer
   esp32s3.ESP32S3Renderer.model_preparer = ("fake.module", "repack_weights")
   try:
     yield
   finally:
-    esp32s3.ESP32S3Renderer.model_preparer = orig
+    del esp32s3.ESP32S3Renderer.model_preparer
 
 
 @contextlib.contextmanager
@@ -184,7 +149,7 @@ MUTATIONS = [
   ("M1_align16_always_true",   mut_align16_always_true,   True,  "_is_aligned16 always returns True"),
   ("M2_qacc_limit_40",         mut_qacc_limit_40,         True,  "QACC i8 chunk limit 31 -> 40"),
   ("M3_reg_alloc_12",          mut_reg_alloc_12,          True,  "Q register pool range(8) -> range(12)"),
-  ("M4_qacc_old_layout",       mut_qacc_old_layout,       True,  "_QREAD_S8_HELPER reverted to unaligned _h*5"),
+  ("M4_qacc_old_layout",       mut_qacc_old_layout,       True,  "_qread_helper reverted to unaligned _h*5"),
   ("M5_empty_loop_100k",       mut_empty_loop_100k,       True,  "100k empty loop injected in render_kernel"),
   ("M6_disable_peephole_fuse", mut_disable_peephole_fuse, True,  "VectorLinearContext._peephole_fuse no-op"),
   ("M7_ignore_vld_g_padding",  mut_ignore_vld_g_padding,  True,  "VLD_G/VLD_GU ignore padding condition"),

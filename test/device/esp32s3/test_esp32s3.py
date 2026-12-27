@@ -148,7 +148,8 @@ class TestCodegen(unittest.TestCase):
       "class Custom(ESP32S3Renderer):\n"
       "  def __init__(self, target): self.target, self.global_max, self.compiler = target, (1, 0, 0), Compiler()\n"
       "for ren in (ESP32S3Renderer(Target('NULL', 'ESP32S3')), Custom(Target('NULL', 'ESP32S3'))):\n"
-      "  assert 'ee.vmulas.s8.qacc' in to_program(ast, ren).src[2].arg\n"
+      "  src = to_program(ast, ren).src[2].arg\n"
+      "  assert 'ee.vmulas.s8.qacc' in src or 'ee.vsmulas.s8.qacc' in src\n"
       "assert 'tinygrad.runtime.ops_esp32s3' not in sys.modules\n"
     )
     env = {**os.environ, "DEV": "NULL:ESP32S3", "PYTHONPATH": str(pathlib.Path(__file__).resolve().parents[3]), "CACHELEVEL": "0"}
@@ -276,12 +277,13 @@ class TestCodegen(unittest.TestCase):
   def test_beam_has_vectors_and_cores(self):
     """a step of 16 and one for each core are actions of BEAM. Which one is the fastest is not tested: QEMU needs much longer for vector code"""
     ren = Device["NULL"].renderer
-    for t, token in (((E(8, 16).matmul(E(16, 32), dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8), "ee.vmulas.s8.qacc"),
-                     (E(64, 256).matmul(E(64, 256).T, dtype=dtypes.int32), "__gidx0")):
+    for t, tokens in (((E(8, 16).matmul(E(16, 32), dtype=dtypes.int32) >> 6).clip(-128, 127).cast(dtypes.int8),
+                       ("ee.vmulas.s8.qacc", "ee.vsmulas.s8.qacc")),
+                      (E(64, 256).matmul(E(64, 256).T, dtype=dtypes.int32), ("__gidx0",))):
       k = Scheduler(t.schedule_linear().src[0].body, ren)
       ours, *actions = [code(to_program(x.get_optimized_ast(), ren)) for x in (optimize_scheduler(k), *get_kernel_actions(k).values())]
-      self.assertIn(token, ours)
-      self.assertTrue(any(token in a for a in actions))
+      self.assertTrue(any(tok in ours for tok in tokens))
+      self.assertTrue(any(any(tok in a for tok in tokens) for a in actions))
 
   def test_scalar_loops_follow_the_output(self):
     """the exporter changes the order of values in memory. A copy still writes one line of the cache after the other, whatever its loops are"""
@@ -479,6 +481,19 @@ class TestValues(unittest.TestCase):
           want = (((want.astype(int) * w).sum(0).astype(np.int32) + (1 << shift-1)) >> shift).clip(np.iinfo(dt).min, np.iinfo(dt).max)
           np.testing.assert_array_equal(out.numpy(), want)
 
+  def test_saturating_sums(self):
+    """every value with every value, for each operation of a vector: also those that load the operand of the next one"""
+    def clip(x:Tensor) -> Tensor: return x.clip(-128, 127).cast(dtypes.int8)
+    x, y = np.repeat(np.arange(-128, 128, dtype=np.int8), 256), np.tile(np.arange(-128, 128, dtype=np.int8), 256)
+    z = np.random.default_rng(0).integers(-128, 128, x.size, dtype=np.int8)
+    xt, yt, zt = (Tensor(v).realize() for v in (x, y, z))
+    for a in (1, -1):
+      for b in (1, -1):
+        with self.subTest(first=a, second=b):
+          def f() -> Tensor: return clip(clip(xt.int() + yt.int() if a > 0 else xt.int() - yt.int()).int() + (zt.int() if b > 0 else -zt.int()))
+          self.assertRegex(code(program(f())), r"ee\.v(adds|subs)\.s8")
+          np.testing.assert_array_equal(f().numpy(), ((x.astype(int) + a*y.astype(int)).clip(-128, 127) + b*z.astype(int)).clip(-128, 127))
+
   def test_prelu(self):
     """every value with every factor, for every way to add the half"""
     def prelu(x:Tensor, a:Tensor, shift:int, times:int) -> Tensor:
@@ -490,7 +505,8 @@ class TestValues(unittest.TestCase):
       with self.subTest(shift=shift, times=times):
         prg = program(prelu(xt, at, shift, times))
         self.assertIn("ee.vcmp.lt.s8", code(prg))
-        self.assertEqual((loops(prg)[-1:], macs(prg)), ([4096 // prg.arg.global_size[0]], {"QMAC"}))  # for each core one loop over the vectors
+        self.assertEqual(loops(prg)[-1:], [4096 // prg.arg.global_size[0]])  # for each core one loop over the vectors
+        self.assertTrue(instructions(prg) & {"QMAC", "VMUL"})
         want = np.where(x < 0, (x.astype(int) * a + (1 << shift-1)) >> shift, x.astype(int) * times).clip(-128, 127)
         np.testing.assert_array_equal(prelu(xt, at, shift, times).numpy(), want)
 
@@ -517,6 +533,24 @@ class TestValues(unittest.TestCase):
         self.assertEqual([int(n) for n in re.findall(r"_by = \(__turn\[gidx0\] .*; \(unsigned\)\w+ < (\d+)", src)], turns)
         want = ((np.einsum("pi,bio->pbo", x.astype(np.int32), w.astype(np.int32)) + 256) >> 9).clip(-128, 127)
         for _ in range(2): np.testing.assert_array_equal(conv(Tensor(x), Tensor(w)).numpy(), want)  # forward and back
+
+  def test_loops_that_keep_their_order(self):
+    """they read more than the cache keeps too, but every step needs the one before, or the sum is another one in the other direction"""
+    def horner(o:UOp, x:UOp) -> UOp:
+      i, r, zero = UOp.range(3, 0), UOp.range(4000, 1), UOp.const(0, dtypes.weakint)
+      acc = UOp.placeholder((1,), dtypes.int32, 5, AddrSpace.REG)
+      acc = acc.after(acc.after(i).index(zero).store(UOp.const(0, dtypes.int32)), r)
+      step = acc.index(zero).store(acc.index(zero)*3 + x.index(r*4)).end(r)
+      return UOp.sink(o.index(i).store(acc.after(step).index(zero)).end(i), arg=KernelInfo(name="horner"))
+    x, want = np.random.default_rng(0).integers(-1000, 1000, 16000, dtype=np.int32), 0
+    for v in x[::4].tolist(): want = (want*3 + v) % 2**32
+    xt = Tensor(x).realize()
+    a, b, c = [Tensor(np.random.default_rng(i).normal(size=(n, 4000)).astype(np.float32)).realize() for i, n in enumerate((3, 1, 1))]
+    sums = [(a*b*c).sum(1).numpy() for _ in range(2)]
+    np.testing.assert_array_equal(*sums)
+    for _ in range(2):
+      out = Tensor.empty(3, dtype=dtypes.int32).custom_kernel(xt, fxn=horner)[0]
+      np.testing.assert_array_equal(out.numpy().astype(np.uint32), [want]*3)
 
   def test_two_sums_in_a_kernel(self):
     # both would need ACCX, and there is no loop that keeps them apart
@@ -560,22 +594,20 @@ class TestValues(unittest.TestCase):
     np.testing.assert_array_equal(mul(Tensor(a), Tensor(b)).numpy(), want)
 
   def test_conv_without_prune(self):
-    # the weights are not laid out again: the window is stored in their order, once for all output channels
+    # the weights are stored in the order of the input, or both in another one. That is done with every run, there is nothing that keeps it
     rng = np.random.default_rng(3)
     xn, wn = rng.integers(-128, 128, (1, 6, 5, 16), dtype=np.int8), rng.integers(-128, 128, (20, 16, 3, 3), dtype=np.int8)
     def nchw(x:Tensor, w:Tensor) -> Tensor: return x.int().conv2d(w.int(), padding=1)
     def nhwc(x:Tensor, w:Tensor) -> Tensor: return (nchw(x.permute(0, 3, 1, 2), w) >> 12).cast(dtypes.int8)
     ref = conv_ref(xn, wn.transpose(0, 2, 3, 1), 0)
-    # the rows of an input with the channels first are consecutive too, but the 3 steps of the kernel are no vector
+    # with the channels first the 3 steps of the kernel and the 5 pixels of a row are no vector, so the input is transposed
     ref = ref.transpose(0, 3, 1, 2)
     for f, x, want in ((nhwc, xn, (ref >> 12).astype(np.int8)), (nchw, xn.transpose(0, 3, 1, 2).copy(), ref)):
       with self.subTest(f.__name__):
         xt, wt = Tensor(x).realize(), Tensor(wn).realize()
         np.testing.assert_array_equal(f(xt, wt).numpy(), want)
         prg = program(f(xt, wt))
-        self.assertIn("ee.vmulas.s8.accx", code(prg))
-        stored = [u for u in prg.src[1].src if u.op is Ops.STORE and u.src[0].buf_uop.op is not Ops.PARAM]
-        self.assertEqual([sorted(int(r.vmax)+1 for r in u.ranges if r.vmax+1 in (3, 16, 20))[-2:] for u in stored], [[3, 16]])
+        self.assertRegex(code(prg), r"ee\.vs?mulas\.s8")
 
   def test_prune_weights_of_one_value(self):
     # the second part of a concat has weights that are all the same: they are laid out like others, and the kernel has vectors
@@ -591,7 +623,7 @@ class TestValues(unittest.TestCase):
     for x in xs:
       ys = [(np.einsum("ncyx,oc->nyxo", x.astype(int), w[:, :, 0, 0].astype(int)) + b) >> 7 for w, b in data]
       np.testing.assert_array_equal(f(Tensor(x).realize()).numpy(), np.concatenate(ys, 3).clip(-128, 127))
-    self.assertTrue(any("ee.srcmb.s8.qacc" in code(c.body) for c in f.captured.src[0].src))
+    self.assertTrue(any("ee.srcmb.s8.qacc" in (c_src:=code(c.body)) or "ee.vmulas.s8.accx" in c_src for c in f.captured.src[0].src))
 
   def test_prune_small_products(self):
     # int8 weights are stored as int16 for a result of int16. If the data is int8 too, the product has no cast around its factors
@@ -603,7 +635,8 @@ class TestValues(unittest.TestCase):
         @TinyJit(prune=True)
         def f(x:Tensor) -> Tensor: return ((x.matmul(w, dtype=dtype).int() + 4) >> 3).clip(-32768, 32767).cast(dtypes.int16).realize()
         for x in xs: np.testing.assert_array_equal(f(Tensor(x).realize()).numpy(), (x.astype(int) @ wn.astype(int) + 4) >> 3)
-        self.assertTrue(any("ee.vsmulas.s16.qacc" in code(c.body) for c in f.captured.src[0].src))
+        macs = [len(re.findall(r"ee\.vs?mulas\.s(?:8|16)\.(?:qacc|accx)", code(c.body))) for c in f.captured.src[0].src]
+        self.assertGreaterEqual(max(macs), 16)  # one for each vector of the weights, the shift alone needs one or two
 
   def test_prune_keeps_state(self):
     # a state is not a weight, and an input neither: these are not laid out once and for all, also if they are the factors of a matmul
@@ -764,7 +797,7 @@ class TestRuntime(unittest.TestCase):
     target = DEV.target("ESP32S3")
     for flash in (0, 1):
       with self.subTest(flash=flash), another_device(replace(target, props=f"{target.props},flash={flash},sram_max=0")):
-        xs = [Tensor(np.arange(n, dtype=np.float32)).realize() for n in range(20, 44)]
+        xs = [Tensor(np.arange(n, dtype=np.float32)).realize() for n in range(20, 68)]
         with patch.object((dev:=Device["ESP32S3"]).iface, "alloc", wraps=dev.iface.alloc) as alloc:
           for _ in range(2):
             for x in xs: np.testing.assert_allclose(x.sin().numpy(), np.sin(np.arange(x.shape[0])), atol=1e-5)

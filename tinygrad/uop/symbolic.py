@@ -386,7 +386,10 @@ def uop_given_valid(valid:UOp, uop:UOp, try_simplex=True) -> UOp:
       candidate = [(Xi, UOp.variable(f"fake{i}", 1, Xi.vmax, Xi.dtype)) for Xi in expr.split_uop(Ops.ADD)]
       if any(X not in uop.backward_slice_with_self for X,_ in candidate): continue
       newuops = [uop.substitute({X:newX}, extra_pm=pm_keep_range).simplify().substitute({newX:X}).simplify() for X,newX in candidate]
-      if all_same(newuops): uop = newuops[0]
+      # an Xi that is 0 or 1 is the constant 1 then, the others have to be the same for this value of it
+      wide = [u for (X,_),u in zip(candidate, newuops) if X.vmax > 1] or newuops
+      if all_same(wide) and all(u is wide[0] or X.vmax == 1 and wide[0].substitute({X:X.const_like(1)}).simplify() is u
+                                for (X,_),u in zip(candidate, newuops)): uop = wide[0]
       elif uop.op is Ops.STACK and len(uop.src) == 2:
         if all_same([uops.src[0] for uops in newuops]): uop = uop.replace(src=(newuops[0].src[0], uop.src[1]))
         if all_same([uops.src[1] for uops in newuops]): uop = uop.replace(src=(uop.src[0], newuops[0].src[1]))

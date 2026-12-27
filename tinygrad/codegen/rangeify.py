@@ -5,8 +5,9 @@ from tinygrad.uop.ops import AxisType, rewrite_group, SENTINEL, StageOpts
 from tinygrad.uop.symbolic import symbolic, invalid_pat
 from tinygrad.uop.spec import type_verify, spec_kernel_graph
 from tinygrad.codegen.simplify import pm_reduce_simplify
-from tinygrad.dtype import can_lossless_cast
-from tinygrad.helpers import dedup, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
+from tinygrad.device import Device
+from tinygrad.dtype import DType, can_lossless_cast
+from tinygrad.helpers import dedup, prod, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
 from tinygrad.codegen.prepare import pm_views
 from tinygrad.codegen.indexing import apply_movement_op
 
@@ -107,6 +108,72 @@ def split_graph(src:UOp, device=None) -> UOp:
   st = src.substitute(dict(zip(src_ranges, rngs)), extra_pm=pm_gate_ranges).stage(*rngs, arg=StageOpts(src.device or device))
   return st.index(*src_ranges)
 
+def strides(idx:UOp) -> dict[UOp, int]:
+  """what one step of each range adds to the index, away from the edges: padding and concats have other values there"""
+  idx = idx.get_idx()
+  mid = {r: r.const_like(int(r.vmax+1)//4) for r in idx.ranges}
+  steps = {r: (idx.substitute({**mid, r:c+1})-idx.substitute(mid)).simplify() for r,c in mid.items()}
+  return {r: int(s.arg) for r,s in steps.items() if s.op is Ops.CONST}
+
+def _loads(x:UOp) -> list[UOp]:
+  """the loads a factor is calculated from, those of the index for a table"""
+  if x.op is Ops.REDUCE: return []
+  inner = dedup(ld for s in (x.src[1:] if x.op is Ops.INDEX else x.src) for ld in _loads(s))
+  return inner or ([x] if x.op is Ops.INDEX and kernel_boundary(x.src[0]) else [])
+
+def _stored_type(x:UOp) -> DType:
+  """the type of a factor before casts that keep every value, one that is padded with a constant too"""
+  if x.op is Ops.CAST and can_lossless_cast(x.src[0].dtype, x.dtype): return _stored_type(x.src[0])
+  return _stored_type(x.src[1]) if x.op is Ops.WHERE and Ops.CONST in (x.src[2].op, *(s.op for s in x.src[2].src)) else x.dtype
+
+def _reordered(ld:UOp, u:UOp, dt:DType) -> UOp:
+  """what is loaded, from a copy with this range in the last place, for an index that is a sum of ranges"""
+  order = sorted(have:=strides(ld.src[1]), key=lambda r: (r is u, -have[r]))
+  rngs = new_ranges(tuple(r.src[0] for r in order))
+  return ld.cast(dt).substitute(dict(zip(order, rngs))).stage(*rngs, arg=StageOpts(ld.device)).index(*order)
+
+def _transposed(ld:UOp, u:UOp, step:int) -> UOp:
+  """the same for any index: this range is the first axis of the buffer, everything else is the second one"""
+  i, c = new_ranges((step, u.src[0]))
+  rest = (ld.src[1].get_idx() - u*step).simplify()
+  return ld.src[0].index(c*step + i).stage(i, c, arg=StageOpts(ld.device)).index(rest.valid(ld.src[1].get_valid()), u)
+
+def layout_factors(red:UOp, x:UOp) -> UOp|None:
+  """
+  A sum of products reads one factor again and again, for all the values of the ranges it does not have. That one is stored in the order in which
+  the other one is contiguous, and in its type if that is larger, then both can be loaded as vectors. If that one is not contiguous either, it is
+  transposed. Only the strides are looked at, and these are kernels of their own: a JIT with prune runs those of the weights once.
+  """
+  subs: dict[UOp, UOp] = {}
+  for mul in x.toposort(gate=lambda u: u.op not in {Ops.REDUCE, Ops.INDEX}):
+    if mul.op is not Ops.MUL or not isinstance(mul.device, str) or not (width:=Device.vector_bytes(mul.device)): continue
+    sizes = {r: r.vmax+1 for r in mul.ranges}
+    for other, one in itertools.permutations(mul.src):
+      if len(lds:=_loads(one)) != 1 or (ld:=lds[0]) in subs or prod(n for r,n in sizes.items() if r not in ld.ranges) < 4: continue
+      if any(len(x.src) != 2 for x in [ld, *_loads(other)]): continue
+      wider = (dt:=_stored_type(other)).itemsize*2 <= width//4 and one.op is Ops.CAST and one.src[0] is ld and can_lossless_cast(ld.dtype, dt)
+      if not wider: dt = ld.dtype
+      have, lanes = strides(ld.src[1]), width//dt.itemsize
+      want = [r for x in _loads(other) for r,s in strides(x.src[1]).items() if s == 1 and sizes[r]*2 >= lanes]
+      if set(have) != set(ld.ranges) or (u:=next(iter(want), None)) is None: continue
+      # it is contiguous already, or on an axis the other factor is broadcast on, that is as good
+      if have.get(u, 1) == 1 or any(s == 1 and r not in other.ranges and sizes[r] % lanes == 0 for r,s in have.items()): continue
+      subs[one if wider else ld] = _reordered(ld, u, dt).cast(one.dtype if wider else dt)
+      break
+    else:
+      factors = [_loads(f) for f in mul.src]
+      if any(len(f) != 1 or len(f[0].src) != 2 or f[0] in subs for f in factors): continue
+      (a, sa), (b, sb) = ((f[0], strides(f[0].src[1])) for f in factors)
+      if any(s == 1 and sizes[r]*2 >= width//ld.dtype.itemsize for ld,st in ((a, sa), (b, sb)) for r,s in st.items()): continue
+      for (ld, have), (other, step) in itertools.permutations(((a, sa), (b, sb))):
+        both = [r for r in have if step.get(r, 0) > 1 and sizes[r]*2 >= width//ld.dtype.itemsize and step[r]*sizes[r] == other.src[0].max_numel()]
+        if not both or set(have) != set(ld.ranges) or prod(sizes.values()) < 4*(prod(sizes[r] for r in have) + other.src[0].max_numel()): continue
+        subs |= {ld: _reordered(ld, both[0], ld.dtype), other: _transposed(other, both[0], step[both[0]])}
+        break
+  return red.replace(src=(x.substitute(subs), *red.src[1:])) if subs else None
+
+pm_layout = PatternMatcher([(UPat(Ops.REDUCE, src=(UPat.var("x"),), allow_any_len=True, name="red"), layout_factors)])
+
 def buffer_limit(d:str|tuple[str, ...]|None) -> int: return MAX_KERNEL_BUFFERS.value or {'WEBGPU':8}.get(str(to_tuple(d)[0]).split(":")[0], 0)
 
 def count_srcs(ctx, op, src):
@@ -206,7 +273,10 @@ def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_simplify_graph+pm_views+symbolic+pm_reduce_simplify, name="simplify graph")
 
   tsink = graph_rewrite(tsink, pm_count_buffers, ctx={}, walk=True, name="count buffers")
-  tsink = graph_rewrite(tsink, pm_stage_to_store+pm_views+pm_push_ranges, ctx=next(UOp.unique_num), bottom_up=True, name="stage to store")
+  first_slot, pm_store = next(UOp.unique_num), pm_stage_to_store+pm_views+pm_push_ranges
+  tsink = graph_rewrite(tsink, pm_store, ctx=first_slot, bottom_up=True, name="stage to store")
+  if (laid_out:=graph_rewrite(tsink, pm_layout, name="layout")) is not tsink:
+    tsink = graph_rewrite(laid_out, pm_store, ctx=first_slot, bottom_up=True, name="layout to store")
   tsink = graph_rewrite(tsink, pm_split_kernels, bottom_up=True, name="split kernels")
 
   if VIZ: graph_rewrite(tsink, PatternMatcher([]), name="View Kernel Graph")

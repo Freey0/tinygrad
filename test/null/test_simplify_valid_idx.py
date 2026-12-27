@@ -72,6 +72,12 @@ class TestValidIdxSimplification(unittest.TestCase):
     base = ((a*8+b+c*128+d*64+1000)%1024)*4
     self.assertTrue(all(uop_given_valid(valid, base+k).src[0] is uop_given_valid(valid, base+0).src[0] for k in range(1, 4)))
 
+  def test_simplex_variable_with_two_values(self):
+    # in the candidate d > 0 it is the constant 1, in the other one it is still a variable
+    a, d = Variable("a", 0, 15), Variable("d", 0, 1)
+    idx = uop_given_valid((a+d) >= 1, (a+d*16+47)%48)
+    self.assertEqual(idx.render(), "(a+d*16+-1)")
+
   def test_bitwise_and_is_not_a_valid(self):
     ridx0 = Range(0, 16)
     self.assertEqual(simplify_valid_idx(UOp.sink((ridx0 & UOp.const(12, dtypes.int)) & ridx0)).src[0].render(), "((i32)(r0)&12&(i32)(r0))")

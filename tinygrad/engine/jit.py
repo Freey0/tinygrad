@@ -1,13 +1,12 @@
 from typing import TypeVar, Generic, Callable, Any, overload
 from dataclasses import replace
 import functools
-from tinygrad.device import Device
 from tinygrad.tensor import Tensor, all_tensors
 from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE, to_tuple, unwrap
 from tinygrad.uop.ops import UOp, Ops
 from tinygrad.engine.realize import capturing, link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
-from tinygrad.codegen import create_linear, prepare_model
+from tinygrad.codegen import create_linear
 from tinygrad.codegen.memory import memory_plan_rewrite, _collect_bufs
 from tinygrad.nn.state import get_parameters, get_state_dict, safe_save, safe_load_metadata
 from tinygrad.uop.movement import mop_cleanup
@@ -16,7 +15,7 @@ from tinygrad.uop.uir import render_uir, parse_uir
 def prune_exports(exports:list[tuple[UOp, dict[UOp, UOp]]], needed:set[UOp], var_vals:dict[str, int]) -> list[tuple[UOp, dict[UOp, UOp]]]:
   linears = [l.substitute({e: x.unbound() if x.is_variable else x for e,x in externs.items()}, walk=True) for l,externs in exports]
   linear = link_linear(UOp(Ops.LINEAR, src=tuple(flatten(l.src for l in linears))))
-  inputs, kept, onetime = frozenset(needed), [], []
+  kept, onetime = [], []
   # what is written and had a value before is state, it is different in each call too
   stores = [(si, p) for si in linear.src for u in si.body.toposort() if u.op is Ops.STORE and (p:=u.src[0].buf_uop).op is Ops.PARAM]
   needed |= {b for si,p in stores for b in _collect_bufs(si.src[1+p.arg.slot]) if b.buffer.is_allocated()}
@@ -28,11 +27,8 @@ def prune_exports(exports:list[tuple[UOp, dict[UOp, UOp]]], needed:set[UOp], var
     else: onetime.append(si)
   if DEBUG >= 1: print(f"pruned from {len(linear.src)} -> {len(kept)} kernels")
   run_linear(link_linear(compile_linear(linear.replace(src=tuple(onetime)))), var_vals)
-  # only the kernels have a renderer: the source of a copy can be a device without one, like NPY
-  linear, devs = linear.replace(src=tuple(kept)), {si.device for si in kept if si.body.op is Ops.SINK}
-  if len(devs) == 1 and isinstance(dev:=devs.pop(), str): linear = prepare_model(Device.renderer_for(dev), linear, inputs)
-  externs = {u.as_extern(i): u for i,u in enumerate(linear.toposort()) if u.op is Ops.BUFFER or u.is_variable}
-  return [(linear.substitute({u: e for e,u in externs.items()}, walk=True), externs)]
+  externs = {u.as_extern(i): u for i,u in enumerate(linear.replace(src=tuple(kept)).toposort()) if u.op is Ops.BUFFER or u.is_variable}
+  return [(linear.replace(src=tuple(kept)).substitute({u: e for e,u in externs.items()}, walk=True), externs)]
 
 class JitError(Exception): pass
 

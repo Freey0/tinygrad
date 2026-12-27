@@ -1,243 +1,146 @@
+import itertools
 from tinygrad.uop.ops import Ops, UOp, AxisType
-from tinygrad.codegen.opt import Opt, OptOps
-from tinygrad.dtype import dtypes
+from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
+from tinygrad.codegen.rangeify import strides
+from tinygrad.dtype import DType
 from tinygrad.helpers import prod
+from tinygrad.renderer.esp32s3 import DCACHE_BYTES, I32, LANES_BYTES, SIMD_INTS, SMALL_INTS
 
-LANES_BYTES = 16
-SMALL_INTS = {dtypes.int8, dtypes.uint8, dtypes.int16, dtypes.uint16}
-SIMD_DTYPES = SMALL_INTS | {dtypes.int32}
-
-def _axis_stride(idx:UOp, r:UOp) -> int|None:
-  """Return constant stride of index expression `idx` with respect to range `r`, or None if non-linear/absent."""
-  if idx is r: return 1
-  if r not in idx.toposort(): return None
-  v0 = idx.substitute({r: UOp.const(0, r.dtype)}).simplify()
-  v1 = idx.substitute({r: UOp.const(1, r.dtype)}).simplify()
-  diff = (v1 - v0).simplify()
-  if diff.op is Ops.CONST and isinstance(diff.arg, int): return diff.arg
-  return None
-
-def _find_contiguous_io(ast:UOp, rngs:list[UOp]):
-  """In postrange AST, reads are Ops.INDEX (not store dst) and writes are Ops.STORE(INDEX, val)."""
-  loads: dict[UOp, list[tuple[int, object]]] = {r: [] for r in rngs}
-  stores: dict[UOp, list[tuple[int, object]]] = {r: [] for r in rngs}
-  store_dsts = set()
-  for u in ast.toposort():
-    if u.op is Ops.STORE and u.src[0].op is Ops.INDEX:
-      store_dsts.add(u.src[0])
-      idx = u.src[0].src[1]
-      dt = u.src[1].dtype
-      if dt in SIMD_DTYPES:
-        for r in rngs:
-          if _axis_stride(idx, r) == 1:
-            stores[r].append((dt.itemsize, dt))
-  for u in ast.toposort():
-    if u.op is Ops.INDEX and u not in store_dsts and u.src[0].op is Ops.PARAM:
-      dt = u.dtype
-      if dt in SIMD_DTYPES:
-        raw_idx = u.src[1]
-        idx, valid = raw_idx.get_idx(), raw_idx.get_valid()
-        valid_deps = set(valid.toposort()) if valid.op is not Ops.CONST else ()
-        for r in rngs:
-          if r not in valid_deps and _axis_stride(idx, r) == 1:
-            loads[r].append((dt.itemsize, dt))
+def _contiguous(k) -> tuple[dict[UOp, list[DType]], dict[UOp, list[DType]]]:
+  """for each loop the types of what is loaded and stored next to each other in its steps"""
+  loads: dict[UOp, list[DType]] = {r: [] for r in k.rngs}
+  stores: dict[UOp, list[DType]] = {r: [] for r in k.rngs}
+  nodes = k.ast.toposort()
+  dst = {u.src[0] for u in nodes if u.op is Ops.STORE}
+  for u in nodes:
+    if u.op is not Ops.INDEX or u.src[0].op is not Ops.PARAM or u.dtype not in SIMD_INTS: continue
+    for r,s in strides(u.src[1]).items():
+      if s == 1 and (u in dst or r not in u.src[1].get_valid().ranges): (stores if u in dst else loads)[r].append(u.dtype)
   return loads, stores
 
+def _lanes(dts:list[DType]) -> int: return LANES_BYTES // max(dt.itemsize for dt in dts)
+def _size(r:UOp) -> int: return r.vmax+1 if isinstance(r.vmax, int) else 0
+
+def _factors(d:int, most:int) -> tuple[int, ...]:
+  """an axis is unrolled in one or two steps, each has a limit"""
+  return (d,) if d <= most else next(((f, d//f) for f in range(most, 1, -1) if d % f == 0 and d//f <= most), ())
+
+def _steps(sz:int, least:int, most:int) -> list[int]:
+  return [d for d in range(least, min(sz, 64)+1) if sz % d == 0 and _factors(d, most)]
+
+def _step(sz:int, lanes:int, most:int) -> int|None:
+  """how many values of a loop are done at once: vectors, half a vector and single ones, with the fewest instructions for each value"""
+  half = lanes//2
+  return min(_steps(sz, half, most), key=lambda d: (3 + 3*(d//lanes + d%lanes//half) + 6*(d%half))/d, default=None)
+
+def _apply(k, *opts:Opt) -> bool:
+  try:
+    for opt in opts: k.apply_opt(opt)
+  except KernelOptError: return False
+  return True
+
+def _unroll(k, r:UOp, d:int, most:int=32) -> bool:
+  return _apply(k, *(Opt(OptOps.SPLIT, k.rngs.index(r), (f, AxisType.UPCAST)) for f in _factors(d, most)))
+
+def _share(k):
+  """The cores share a loop, if all stores are in it and there is enough to do. The best one leaves whole vectors for each core"""
+  if (cores:=(k.ren.global_max or (1,))[0]) == 1 or prod(s for s in k.full_shape if isinstance(s, int)) < 8192: return
+  loads, stores = _contiguous(k)
+  def score(i:int) -> tuple:
+    r, sz = k.rngs[i], k.full_shape[i]
+    whole = not (dts:=stores[r]+loads[r]) or sz//cores % (LANES_BYTES//min(dt.itemsize for dt in dts)) == 0
+    # one core has nothing to do in the last step of an odd loop, that should be less than 1/16 of the time
+    return whole, -sz % cores * 16 <= sz, sz//cores, sz % cores == 0, not stores[r]
+  axes = [i for i in k.axes_of(AxisType.WEAK, reduce=False) if isinstance(sz:=k.full_shape[i], int) and sz >= cores and sz not in (1, 3)
+          and all(k.rngs[i] in end.src[1:] for end in k.ast.src)]
+  if axes: _apply(k, Opt(OptOps.SPLIT, max(axes, key=score), (cores, AxisType.GLOBAL, True)))
+
 def _order_loops(k):
+  """the output is written in the order of the memory"""
   stores = [u for u in k.ast.toposort() if u.op is Ops.STORE and u.src[0].op is Ops.INDEX]
-  if len(stores) != 1: return
-  idx = stores[0].src[0].src[1]
-  non_red = [i for i in k.axes_of(AxisType.WEAK, reduce=False)]
-  if len(non_red) < 2: return
-  strides = {i: (_axis_stride(idx, k.rngs[i]) or 0) for i in non_red}
-  order = sorted(non_red, key=lambda i: -strides[i])
-  if order != non_red and len(non_red) == 2:
-    try: k.apply_opt(Opt(OptOps.SWAP, non_red[0], non_red[1]))
-    except Exception: pass
+  axes = k.axes_of(AxisType.WEAK, reduce=False)
+  if len(stores) != 1 or len(axes) != 2: return
+  step = strides(stores[0].src[0].src[1])
+  if step.get(k.rngs[axes[0]], 0) < step.get(k.rngs[axes[1]], 0): _apply(k, Opt(OptOps.SWAP, axes[0], axes[1]))
+
+def _tile_dcache(k):
+  """What the outermost loop reads again in every step should still be in the data cache: only a part of it is used at a time, for a block of steps"""
+  loops, core = [k.rngs[i] for i in k.axes_of(AxisType.WEAK, reduce=False)], next((r for r in k.rngs if r.axis_type is AxisType.GLOBAL), None)
+  bufs = [(x.src[0].base.max_numel()*x.dtype.itemsize, x.src[1].ranges) for x in k.bufs]
+  # how much the loops inside of the outermost one go through that it does not, and the one with the most
+  first = [(next((i for i,r in enumerate(loops) if r in ranges), 0), size) for size,ranges in bufs]
+  most, at = max(((sum(size for j,size in first if j == i), i) for i in range(1, len(loops))), default=(0, 0))
+  if most <= DCACHE_BYTES or not all(sizes:=[_size(r) for r in loops]): return k
+  divisors, is_small = [[d for d in range(1, n+1) if n % d == 0] for n in sizes], most <= 40960
+  passed = [(size, ranges) for size,ranges in bufs if loops[0] in ranges and (is_small or loops[at] not in ranges)]
+  is_large = sum(size for size,ranges in passed if loops[at] not in ranges) > 131072
+  # one core uses this much in a block. If all of it stays in the cache anyway, that has all steps
+  blocks = [b for b in itertools.product(*divisors[:at]) if is_large and (most if is_small else 65536) >=
+            sum(size*prod(n/_size(r) for n,r in zip((1, *b), (core, *loops)) if r in ranges) for size,ranges in passed)]
+  block = max(blocks, key=lambda b: (prod(b), b[-1]), default=sizes[:at])
+  part, ret = max(d for d in divisors[at] if d == 1 or most*d <= DCACHE_BYTES*sizes[at]), k.copy()
+  tiles = (*zip(loops, block), *zip(loops[at+1:], sizes[at+1:]), (loops[at], part))
+  return ret if all(_apply(ret, Opt(OptOps.SPLIT, ret.rngs.index(r), (n, AxisType.LOOP))) for r,n in tiles if n > 1) else k
 
 def optimize_esp32s3(k):
-  """
-  General shape- and stride-driven schedule optimizer for ESP32-S3 PIE SIMD.
-  No op-specific templates, no weight peeking, no model-specific hooks.
-  """
-  k = k.copy()
-  cores = k.ren.global_max[0] if k.ren.global_max else 1
-  if cores > 1 and prod(s for s in k.full_shape if isinstance(s, int)) >= 8192:
-    pre_loads, pre_stores = _find_contiguous_io(k.ast, k.rngs)
-    def _preserves_simd(i:int) -> bool:
-      r = k.rngs[i]
-      dts = [dt for _, dt in pre_stores.get(r, [])] + [dt for _, dt in pre_loads.get(r, [])]
-      if not dts: return True
-      vl = LANES_BYTES // min(dt.itemsize for dt in dts)
-      return (k.full_shape[i] // cores) % vl == 0
-    non_red = [i for i in k.axes_of(AxisType.WEAK, reduce=False)
-               if isinstance(k.full_shape[i], int) and k.full_shape[i] >= cores and k.full_shape[i] not in (1, 3)
-               and all(k.rngs[i] in end.src[1:] for end in k.ast.src)]
-    if non_red:
-      best_g = max(non_red, key=lambda i: (_preserves_simd(i), not pre_stores.get(k.rngs[i]), k.full_shape[i] % cores == 0, k.full_shape[i]))
-      try: k.apply_opt(Opt(OptOps.SPLIT, best_g, (cores, AxisType.GLOBAL, True)))
-      except Exception: pass
+  """The loops of which several steps are done at once, for the vectors. Only strides and sizes are looked at"""
+  _share(k:=k.copy())
+  # what a sum of a small type does not lose at once is lost when it is stored, the accumulators calculate it as int32
+  small_sums = [u for u in k.reduceops if u.arg[0] is Ops.ADD and u.dtype in SMALL_INTS]
+  wide = {u: x.replace(src=tuple(f.cast(I32) for f in x.src)) if (x:=u.src[0]).op is Ops.MUL else x.cast(I32) for u in small_sums}
+  k.ast = k.ast.substitute({u: u.replace(src=(x, *u.src[1:])).cast(u.dtype) for u,x in wide.items()})
+  # a sum of sums: only the loops of the inner ones, which have the products
+  def sums() -> list[UOp]: return [u for u in k.reduceops if not u.src[0].op_in_backward_slice_with_self(Ops.REDUCE)]
+  reduce = [r for r in k.rngs if any(r in u.src[1:] for u in sums())]
+  if not reduce: _order_loops(k)
+  loads, stores = _contiguous(k)
+  others = [r for r in reversed(k.rngs) if r not in k.reduce_ranges]
 
-  rngs = k.rngs
-  if not rngs: return k
-  contig_loads, contig_stores = _find_contiguous_io(k.ast, rngs)
+  # an axis of the output: all steps are whole vectors, or half ones for sums
+  out: tuple[UOp, int, list[DType]]|None = None
+  for r in others:
+    if out is not None or not (dts:=stores[r] or (loads[r] if reduce else [])): continue
+    small = [dt for dt in loads[r] if dt in SMALL_INTS]
+    n = _lanes(small if reduce and small else dts)
+    if _size(r) % n and small and reduce: n = _step(_size(r), n, 16) or n
+    if _size(r) >= n and _size(r) % n == 0: out = (r, n, small)
+  if not reduce:
+    if out is not None: _unroll(k, out[0], out[1], 16)
+    # or the last vector is not a whole one
+    elif (r:=next((r for r in others if (dts:=stores[r] or loads[r]) and _size(r) > _lanes(dts) and _size(r) % _lanes(dts)), None)) is not None:
+      _apply(k, Opt(OptOps.PADTO, axis:=k.rngs.index(r), n:=_lanes(stores[r] or loads[r])), Opt(OptOps.SPLIT, axis, (n, AxisType.UPCAST)))
+    return _tile_dcache(k)
 
-  def axis_of(r:UOp) -> int|None:
-    for i, kr in enumerate(k.rngs):
-      if kr is r: return i
-    return None
+  # an axis of a sum: both factors are contiguous, or one is and the other one is gathered when there is nothing better
+  dot: tuple[UOp, int]|None = None
+  def moving(x:UOp) -> set[UOp]:
+    return {r for u in x.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM for r,s in strides(u.src[1]).items() if s == 1}
+  both = {r for u in k.ast.toposort() if u.op is Ops.MUL and u.dtype in SIMD_INTS for r in moving(u.src[0]) & moving(u.src[1])}
+  for r, least in [(r, n) for n in ((2,) if out is not None and out[2] else (2, 1)) for r in reduce]:
+    small = [dt for dt in loads[r] if dt in SMALL_INTS]
+    if dot is not None or not small or (least == 2 and r not in both): continue
+    n = _lanes(small)
+    if (d:=n if _size(r) >= n and _size(r) % n == 0 else _step(_size(r), n, 32)) is not None: dot = (r, d)
 
-  reduce_rngs = [r for r in rngs if r in k.reduce_ranges]
-  non_reduce_rngs = [r for r in rngs if r not in k.reduce_ranges]
-
-  best_dot = None
-  for r in reduce_rngs:
-    small_loads = [dt for _, dt in contig_loads[r] if dt in SMALL_INTS]
-    if len(small_loads) >= 2:
-      itemsize = max(dt.itemsize for dt in small_loads)
-      vec_len = LANES_BYTES // itemsize
-      sz = r.vmax + 1 if isinstance(r.vmax, int) else 0
-      if sz >= vec_len and sz % vec_len == 0:
-        best_dot = (r, vec_len, sz)
-        break
-
-  best_vec_out = None
-  for r in reversed(non_reduce_rngs):
-    stores = contig_stores[r]
-    loads = contig_loads[r]
-    dts = [dt for _, dt in stores] or ([dt for _, dt in loads] if reduce_rngs else [])
-    if not dts: continue
-    small_dts = [dt for _, dt in loads if dt in SMALL_INTS]
-    itemsize = max(dt.itemsize for dt in small_dts) if (reduce_rngs and small_dts) else max(dt.itemsize for dt in dts)
-    vec_len = LANES_BYTES // itemsize
-    sz = r.vmax + 1 if isinstance(r.vmax, int) else 0
-    if sz >= vec_len and sz % vec_len == 0:
-      best_vec_out = (r, vec_len, sz, bool(small_dts))
-      break
-
-  if reduce_rngs:
-    total_reduce = 1
-    for r in reduce_rngs:
-      total_reduce *= (r.vmax + 1) if isinstance(r.vmax, int) else 1000
-
-    qacc_safe = False
-    if best_vec_out is not None and best_vec_out[3]:
-      vec_len = best_vec_out[1]
-      qacc_limit = 31 if vec_len == 16 else 511
-      if total_reduce <= qacc_limit:
-        qacc_safe = True
-
-    if qacc_safe and best_vec_out is not None and best_dot is None:
-      r, vec_len, sz, _ = best_vec_out
-      ax = axis_of(r)
-      if ax is not None:
-        try: k.apply_opt(Opt(OptOps.SPLIT, ax, (vec_len, AxisType.UPCAST)))
-        except Exception: pass
-      # Unroll small spatial/filter reduce axes (<=5) or split a vec_len-divisible contiguous-load reduce axis for VSMULAS
-      for rr in list(k.rngs):
-        if rr in k.reduce_ranges:
-          ax = axis_of(rr)
-          rsz = rr.vmax + 1 if isinstance(rr.vmax, int) else 0
-          if ax is not None and 1 < rsz <= 5:
-            try: k.apply_opt(Opt(OptOps.SPLIT, ax, (rsz, AxisType.UPCAST)))
-            except Exception: pass
-          elif ax is not None and rsz >= vec_len and rsz % vec_len == 0 and any(dt in SMALL_INTS for _, dt in contig_loads.get(rr, [])):
-            try: k.apply_opt(Opt(OptOps.SPLIT, ax, (vec_len, AxisType.UPCAST)))
-            except Exception: pass
-            break
-      return k
-
-    if best_dot is not None:
-      r, vec_len, sz = best_dot
-      ax = axis_of(r)
-      used_amt = 1
-      if ax is not None:
-        amt = vec_len * 2 if (sz >= vec_len * 2 and sz % (vec_len * 2) == 0 and vec_len * 2 <= 32) else vec_len
-        try:
-          k.apply_opt(Opt(OptOps.SPLIT, ax, (amt, AxisType.UPCAST)))
-          used_amt = amt
-        except Exception:
-          try:
-            k.apply_opt(Opt(OptOps.SPLIT, ax, (vec_len, AxisType.UPCAST)))
-            used_amt = vec_len
-          except Exception: pass
-      # Also unroll a small remaining reduce axis (e.g. kw=3 in 1x3/3x3 Conv2D or K=48=3*16) for weight hoisting + AMAC_LD fusion
-      for rr in list(k.rngs):
-        if rr in k.reduce_ranges and isinstance(rr.vmax, int):
-          rsz = rr.vmax + 1
-          if 1 < rsz <= 3 and used_amt * rsz <= vec_len * 3:
-            ax = axis_of(rr)
-            if ax is not None:
-              try: k.apply_opt(Opt(OptOps.SPLIT, ax, (rsz, AxisType.UPCAST)))
-              except Exception: pass
-              break
-      return k
-
-    if best_vec_out is not None:
-      r, vec_len, sz, has_small = best_vec_out
-      ax = axis_of(r)
-      if ax is not None:
-        try: k.apply_opt(Opt(OptOps.SPLIT, ax, (vec_len, AxisType.UPCAST)))
-        except Exception: pass
-      # For large-K reductions with small-int inputs (e.g. Attention Q@K, untransposed MatMul),
-      # split K by vec_len (16 for i8, 8 for i16) to trigger Chunked QACC + VSMULAS!
-      if has_small:
-        qacc_limit = 31 if vec_len == 16 else 511
-        split_done = False
-        for rr in list(k.rngs):
-          if rr in k.reduce_ranges:
-            ax = axis_of(rr)
-            rsz = rr.vmax + 1 if isinstance(rr.vmax, int) else 0
-            if ax is not None and rsz >= vec_len and rsz % vec_len == 0:
-              try:
-                k.apply_opt(Opt(OptOps.SPLIT, ax, (vec_len, AxisType.UPCAST)))
-                split_done = True
-              except Exception: pass
-              break
-        if not split_done:
-          # General Chunked QACC divisor selection: find largest divisor d in [4, min(16, qacc_limit)]
-          # of any reduce axis (e.g. kw=7 in 7x7 DWConv, d=11 in K=33 MatMul) to trigger Chunked QACC.
-          best_choice = None
-          max_d = min(16, qacc_limit)
-          for rr in list(k.rngs):
-            if rr in k.reduce_ranges and isinstance(rr.vmax, int):
-              rsz = rr.vmax + 1
-              for d in range(min(rsz, max_d), 3, -1):
-                if rsz % d == 0:
-                  if best_choice is None or d > best_choice[0]:
-                    best_choice = (d, rr)
-                  break
-          if best_choice is not None:
-            d, rr = best_choice
-            ax = axis_of(rr)
-            if ax is not None:
-              try: k.apply_opt(Opt(OptOps.SPLIT, ax, (d, AxisType.UPCAST)))
-              except Exception: pass
-      return k
-  else:
-    if best_vec_out is not None:
-      r, vec_len, sz, _ = best_vec_out
-      ax = axis_of(r)
-      if ax is not None:
-        try: k.apply_opt(Opt(OptOps.SPLIT, ax, (vec_len, AxisType.UPCAST)))
-        except Exception: pass
-    else:
-      _order_loops(k)
-      # Non-multiple-of-vec_len contiguous axis: PADTO + SPLIT for predicated vector main+tail
-      for r in reversed(non_reduce_rngs):
-        stores = contig_stores[r]
-        loads = contig_loads[r]
-        dts = [dt for _, dt in stores] or [dt for _, dt in loads]
-        if not dts: continue
-        itemsize = max(dt.itemsize for dt in dts)
-        vec_len = LANES_BYTES // itemsize
-        sz = r.vmax + 1 if isinstance(r.vmax, int) else 0
-        if sz > vec_len and sz % vec_len != 0:
-          ax = axis_of(r)
-          if ax is not None:
-            try:
-              k.apply_opt(Opt(OptOps.PADTO, ax, vec_len))
-              k.apply_opt(Opt(OptOps.SPLIT, ax, (vec_len, AxisType.UPCAST)))
-            except Exception: pass
+  if dot is not None:
+    r, n = dot
+    if not (_size(r) % (n*2) == 0 and n*2 <= 32 and _unroll(k, r, done:=n*2)): _unroll(k, r, done:=n)
+    # a short loop that is left too: the other factor is loaded once
+    short = [r for r in k.rngs if r in k.reduce_ranges and 1 < _size(r) <= 3 and done*_size(r) <= n*3]
+    if short: _unroll(k, short[0], _size(short[0]))
+  elif out is not None:
+    r, n, small = out
+    _unroll(k, r, n, 16)
+    if small and prod(_size(x) or 1000 for x in reduce) <= (31 if any(dt.itemsize == 1 for dt in loads[r]) else 511):
+      # the whole sum fits in the lanes
+      for x in reduce:
+        if 1 < _size(x) <= 5: _unroll(k, x, _size(x))
+        elif _size(x) >= n and _size(x) % n == 0 and any(dt in SMALL_INTS for dt in loads[x]):
+          _unroll(k, x, n)
           break
-  return k
+    elif small:
+      # the loop of each sum of which the most products are done at once
+      for i in range(len(sums())):
+        steps = [(n if _size(x) % (n:=_lanes(small)) == 0 else max(_steps(_size(x), 4, 32), default=0), x) for x in sums()[i].src[1:] if _size(x)]
+        if steps and (best:=max(steps, key=lambda x: x[0]))[0]: _unroll(k, best[1], best[0])
+  return _tile_dcache(k)

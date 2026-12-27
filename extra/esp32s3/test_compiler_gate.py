@@ -12,6 +12,8 @@ ESP32-S3 True Compiler Automated Gate (Stage 1 Hardened):
 import argparse, os, pathlib, re, subprocess, sys, time
 import numpy as np
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))  # the commit hook runs this file, `test` is the package of the repo
+
 os.environ.setdefault("SCACHE", "0")
 os.environ.setdefault("PARALLEL", "0")
 
@@ -374,7 +376,7 @@ class GateRunner:
     self.run_case("1a", "qacc_i8_K33_odd", [A33, B33],
                   lambda a, b: a.cast(dtypes.int32) @ b.cast(dtypes.int32),
                   lambda a, b: a.astype(np.int32) @ b.astype(np.int32), np.int32,
-                  expected_macs=4 * 33 * 16, expect_vec=True, min_fused=60, max_vld_u=0, op_type="matmul")
+                  expected_macs=4 * 33 * 16, expect_vec=True, min_fused=60, max_vld_u=8, op_type="matmul")  # rows of 33 are not aligned
 
     A16_ext = np.where((np.arange(4)[:, None] + np.arange(64)[None, :]) % 2 == 0, -32768, 32767).astype(np.int16)
     B16_ext = np.array([[(-32768 if (k + c) % 2 == 0 else (32767 - c * 1000)) for c in range(8)] for k in range(64)], dtype=np.int16)

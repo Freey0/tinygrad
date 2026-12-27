@@ -60,7 +60,8 @@ class LinearScanRegallocContext:
       if self.defs[i]:
         for j,v in enumerate(self.defs[i]):
           if v not in live:
-            cons = choices[v]
+            # what the instruction has already defined is not free, even when it is used last
+            cons = tuple(r for r in choices[v] if all(r is not live[d] for d in list(self.defs[i])[:j]))
             # two address instructions (src is reused by def) can only coalesce reused src.
             # reused src goes first to get priority in case of a tiebreak
             if ren.is_two_address(u) and j == 0:

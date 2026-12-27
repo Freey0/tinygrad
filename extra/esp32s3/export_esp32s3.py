@@ -5,7 +5,7 @@ from collections import Counter
 from dataclasses import replace
 from typing import Any, Callable, Iterable, Iterator
 from tinygrad import Context, Device, Tensor, dtypes
-from tinygrad.codegen import create_linear, prepare_model, simplify_axes, to_program
+from tinygrad.codegen import create_linear, simplify_axes, to_program
 from tinygrad.codegen.compile import compile_linear, lower_and_compile
 from tinygrad.codegen.memory import _collect_bufs
 from tinygrad.device import Buffer, renderer_name, select_renderer
@@ -229,9 +229,6 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
   out_bufs = [o.uop.base.buffer for o in outs]
   # what a call writes and the next one reads
   state = {id(x.buffer.base): x.buffer for x in held if x in written and x.buffer not in out_bufs}
-  # if the model is on an ESP32-S3 the JIT has done this already
-  if Device.renderer_for(Device.DEFAULT).model_preparer != ren.model_preparer:
-    with cpu_profile("esp32s3 prepare"): linked = prepare_model(ren, linked, ())
   # from here on nothing runs on the host, the device of a kernel says who compiles it
   linked = linked.replace(src=tuple(c.replace(src=(_move(c.body, Device.DEFAULT, "NULL"), *c.src[1:])) for c in linked.src))
   num_kernels = len(linked.src)

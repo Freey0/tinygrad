@@ -67,6 +67,9 @@ class TestRules(unittest.TestCase):
     # what is in front of the first function are the constants of all of them, and some look like the start of a function with a large frame
     constants = "\n00000000 <__tiny_entry-0xbfc>:\n       0:\t.byte\t00\n       1:\tentry\ta1, 28800\n       4:\tee.vmulas.s8.qacc\tq0, q1\n"
     self.assertEqual(parse_objdump(constants + OBJDUMP), parse_objdump(OBJDUMP))
+    # constants in the middle of a function can look like a vector multiply-add, in a form that the renderer does not write
+    wrong = "46:\tee.vmulas.s16.accx.ld.ip.qup\tq6, a15, 144, q0, q4, q0, q1"
+    self.assertEqual(parse_objdump(OBJDUMP.replace("46:\tee.vld.128.ip\tq0, a2, 16", wrong))["r_8_3$constprop$0"]["uses_pie"], False)
 
   def test_traffic(self):
     signature = (("input0", None, dtypes.int8, (4096,)), ("output0", None, dtypes.int8, (4096,)))

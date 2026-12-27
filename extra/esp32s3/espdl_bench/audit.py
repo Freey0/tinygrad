@@ -28,7 +28,8 @@ def parse_objdump(out:str) -> dict[str, dict[str, Any]]:
     elif funcs and re.match(r"\s*[0-9a-f]+:\s", line):
       # only the first instruction: the bytes that fill up the end can look like another one. A large frame is in hex
       if not f["frame_bytes"] and (m:=re.search(r"\sentry\s+a1, (\w+)", line)) is not None: f["frame_bytes"] = int(m[1], 0)
-      f["uses_pie"] |= re.search(r"\see\.vs?mulas\.", line) is not None  # vector by vector, vector by one value
+      # vector by vector, vector by one value. Constants between the functions can look like the forms that no kernel uses
+      f["uses_pie"] |= re.search(r"\see\.vs?mulas\.[su]\d+\.(accx|qacc)(\.ld\.(ip|incp))?\s", line) is not None
       f["uses_alloca"] |= re.search(r"\smovsp\s", line) is not None
       if (m:=re.search(r"\scall\d+\s+[0-9a-f]+ <([^>+]+)>", line)) is not None: f["callees"].add(m[1])
   done: set[str] = set()
