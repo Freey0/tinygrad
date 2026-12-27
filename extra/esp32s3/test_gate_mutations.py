@@ -187,7 +187,7 @@ MUTATIONS = [
   ("M4_qacc_old_layout",       mut_qacc_old_layout,       True,  "_QREAD_S8_HELPER reverted to unaligned _h*5"),
   ("M5_empty_loop_100k",       mut_empty_loop_100k,       True,  "100k empty loop injected in render_kernel"),
   ("M6_disable_peephole_fuse", mut_disable_peephole_fuse, True,  "VectorLinearContext._peephole_fuse no-op"),
-  ("M7_ignore_vld_g_padding",  mut_ignore_vld_g_padding,  False, "VLD_G/VLD_GU ignore padding condition (Stage 2 target)"),
+  ("M7_ignore_vld_g_padding",  mut_ignore_vld_g_padding,  True,  "VLD_G/VLD_GU ignore padding condition"),
   ("M8_model_preparer_backdoor", mut_model_preparer_backdoor, True, "ESP32S3Renderer.model_preparer set to non-None backdoor"),
   ("M9_op_library_asm_blob",   mut_op_library_asm_blob,   True,  "Op-named fn + >4-insn _asm() + vector for-loop macro in _render_pie"),
 ]

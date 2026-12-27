@@ -65,14 +65,14 @@ NP_TO_TG = {
   np.int32: dtypes.int32, np.float32: dtypes.float32,
 }
 
-# Stage 1 Baselines (monotone: TODO_SCALAR & ICOUNT may only decrease; RAND_VEC_BASELINE may only increase)
-MAX_TODO_SCALAR = 7
-ICOUNT_BASELINE_MAX = 2_450_000  # ~1.14x of Stage 1 calibrated fixed-suite QEMU icount (2,141,786); catches scalar/empty-loop regressions
+# Stage 2a Baselines (monotone: TODO_SCALAR & ICOUNT may only decrease; RAND_VEC_BASELINE may only increase)
+MAX_TODO_SCALAR = 5
+ICOUNT_BASELINE_MAX = 750_000  # ~1.15x of Stage 2a calibrated fixed-suite QEMU icount; catches scalar/empty-loop regressions
 RAND_VEC_BASELINE = {
   "matmul": 72.0,    # Calibrated on seeds (1,2,3) x 10/seed (actual 72.7%)
-  "conv2d": 0.0,     # Actual 0.0% (Stage 2 target)
-  "dwconv": 0.0,     # Actual 0.0% (Stage 2 target)
-  "weighted": 15.0,  # Calibrated MAC-weighted baseline (actual 15.2%)
+  "conv2d": 11.0,    # Actual 11.1% after Stage 2a padding WHERE penetration
+  "dwconv": 10.0,    # Actual 10.0% after Stage 2a padding WHERE penetration
+  "weighted": 37.0,  # Calibrated MAC-weighted baseline (actual 37.3%)
 }
 
 # Global capture hooks (active only during run_case execution)
@@ -498,8 +498,7 @@ class GateRunner:
     self.run_case("1c", "dwconv_3x3_pad1_nhwc_i8", [X_p, W_dwp],
                   lambda x, w: x.permute(0, 3, 1, 2).cast(dtypes.int32).conv2d(w.permute(2, 0, 1).unsqueeze(1).cast(dtypes.int32), groups=16, padding=1).permute(0, 2, 3, 1).contiguous(),
                   lambda x, w: ref_dwconv_hwc(x, w, pad=1), np.int32,
-                  expected_macs=6 * 6 * 16 * 9, expect_vec=False, scalar_kind="TODO_SCALAR",
-                  scalar_reason="padding=1 WHERE-wrapped cast (Stage 2 target)", op_type="dwconv")
+                  expected_macs=6 * 6 * 16 * 9, expect_vec=True, min_fused=20, max_vld_u=0, op_type="dwconv")
 
     def ref_conv(x, w, pad=0):
       xp = np.pad(x, ((0, 0), (pad, pad), (pad, pad), (0, 0))).astype(np.int32)
@@ -526,8 +525,7 @@ class GateRunner:
     self.run_case("1c", "conv2d_3x3_pad1_nhwc_i8", [X_p, W_cp],
                   lambda x, w: x.permute(0, 3, 1, 2).cast(dtypes.int32).conv2d(w.permute(0, 3, 1, 2).cast(dtypes.int32), padding=1).permute(0, 2, 3, 1).contiguous(),
                   lambda x, w: ref_conv(x, w, pad=1), np.int32,
-                  expected_macs=6 * 6 * 16 * 16 * 9, expect_vec=False, scalar_kind="TODO_SCALAR",
-                  scalar_reason="padding=1 WHERE-wrapped cast (Stage 2 target)", op_type="conv2d")
+                  expected_macs=6 * 6 * 16 * 16 * 9, expect_vec=True, min_fused=1000, max_vld_u=0, op_type="conv2d")
 
     X_mp = rng.integers(-128, 128, size=(1, 8, 8, 16), dtype=np.int8)
     def ref_mp3(x):
@@ -558,6 +556,19 @@ class GateRunner:
                   lambda a, b: a.cast(dtypes.int32) @ b.T.cast(dtypes.int32),
                   lambda a, b: a.astype(np.int32) @ b.T.astype(np.int32), np.int32,
                   expected_macs=8 * 16 * 64, expect_vec=True, min_fused=256, max_vld_u=0, op_type="matmul")
+    # VLDBC scalar-vs-ptr Ops.INDEX regression cases (non-transposed small-K matmul)
+    A8_s = rng.integers(-64, 64, size=(8, 16), dtype=np.int8)
+    B8_s = rng.integers(-64, 64, size=(16, 16), dtype=np.int8)
+    self.run_case("1c", "matmul_i8_untrans_8x16x16", [A8_s, B8_s],
+                  lambda a, b: a.cast(dtypes.int32) @ b.cast(dtypes.int32),
+                  lambda a, b: a.astype(np.int32) @ b.astype(np.int32), np.int32,
+                  expected_macs=8 * 16 * 16, expect_vec=True, max_vld_u=0, op_type="matmul")
+    A16_s = rng.integers(-512, 512, size=(8, 16), dtype=np.int16)
+    B16_s = rng.integers(-512, 512, size=(16, 8), dtype=np.int16)
+    self.run_case("1c", "matmul_i16_untrans_8x8x16", [A16_s, B16_s],
+                  lambda a, b: a.cast(dtypes.int32) @ b.cast(dtypes.int32),
+                  lambda a, b: a.astype(np.int32) @ b.astype(np.int32), np.int32,
+                  expected_macs=8 * 8 * 16, expect_vec=True, max_vld_u=0, op_type="matmul")
 
     Q_t = rng.integers(-128, 128, size=(4, 16, 32), dtype=np.int8)
     K_t = rng.integers(-128, 128, size=(4, 16, 32), dtype=np.int8)

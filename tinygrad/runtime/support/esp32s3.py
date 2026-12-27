@@ -34,9 +34,11 @@ def _find_contiguous_io(ast:UOp, rngs:list[UOp]):
     if u.op is Ops.INDEX and u not in store_dsts and u.src[0].op is Ops.PARAM:
       dt = u.dtype
       if dt in SIMD_DTYPES:
-        idx = u.src[1]
+        raw_idx = u.src[1]
+        idx, valid = raw_idx.get_idx(), raw_idx.get_valid()
+        valid_deps = set(valid.toposort()) if valid.op is not Ops.CONST else ()
         for r in rngs:
-          if _axis_stride(idx, r) == 1:
+          if r not in valid_deps and _axis_stride(idx, r) == 1:
             loads[r].append((dt.itemsize, dt))
   return loads, stores
 

@@ -119,17 +119,26 @@ class VecContext:
     if all(c is not None for c in cvals):
       return self._load_const_vec(dt, tuple(int(c) for c in cvals))
 
+    def _is_zero_alt(u:UOp) -> bool:
+      if _const_val(u) == 0: return True
+      return u.op is Ops.STACK and all(_const_val(s) == 0 for s in u.src)
+    def _combine_valid(v1:UOp, v2:UOp|None) -> UOp:
+      if v2 is None or (v2.op is Ops.CONST and v2.arg is True): return v1
+      if v1.op is Ops.CONST and v1.arg is True: return v2
+      return v1 if v1 is v2 else (v1 & v2)
+
     # Contiguous coalesced vector load: (SHRINK(buf, off, N).load().index(0), ..., .index(N-1))
     if all(u.op is Ops.INDEX and u.src[0].op is Ops.LOAD and _const_val(u.src[1]) == i for i, u in enumerate(lanes)):
       ld = lanes[0].src[0]
       if all(u.src[0] is ld for u in lanes) and ld.src[0].op is Ops.SHRINK:
-        if len(ld.src) > 1 and _const_val(ld.src[1]) != 0: return None
+        if len(ld.src) > 1 and not _is_zero_alt(ld.src[1]): return None
         sh = ld.src[0]
         if sh.src[0].op is Ops.INDEX:
           buf, off = sh.src[0].src[0], sh.src[0].src[1]
         else:
           buf, off = sh.src[0], sh.src[1]
-        valid, idx = off.get_valid(), off.get_idx()
+        valid = _combine_valid(off.get_valid(), ld.src[2] if len(ld.src) > 2 else None)
+        idx = off.get_idx()
         ptr = _ptr_of(buf, idx)
         aligned = _is_aligned16(buf, idx, dt.itemsize)
         if valid.op is Ops.CONST and valid.arg is True:
@@ -138,11 +147,13 @@ class VecContext:
 
     # Contiguous scalar loads from the same buffer
     if all(u.op is Ops.LOAD and u.src[0].op is Ops.INDEX for u in lanes):
-      if any(len(u.src) > 1 and _const_val(u.src[1]) != 0 for u in lanes): return None
+      if any(len(u.src) > 1 and not _is_zero_alt(u.src[1]) for u in lanes): return None
       buf = lanes[0].src[0].src[0]
       off0 = lanes[0].src[0].src[1]
-      valid0, idx0 = off0.get_valid(), off0.get_idx()
-      if all(u.src[0].src[0] is buf and u.src[0].src[1].get_valid() is valid0 and
+      valid0 = _combine_valid(off0.get_valid(), lanes[0].src[2] if len(lanes[0].src) > 2 else None)
+      idx0 = off0.get_idx()
+      if all(u.src[0].src[0] is buf and
+             _combine_valid(u.src[0].src[1].get_valid(), u.src[2] if len(u.src) > 2 else None) is valid0 and
              (u.src[0].src[1].get_idx() - idx0).simplify().op is Ops.CONST and
              (u.src[0].src[1].get_idx() - idx0).simplify().arg == i for i, u in enumerate(lanes)):
         ptr = _ptr_of(buf, idx0)
@@ -910,7 +921,7 @@ def _render_pie(ctx:VectorLinearContext, x:UOp):
     qd = _qname(x)
     bits = x.dtype.itemsize * 8
     src = ops[0]
-    if src.op is Ops.INDEX:
+    if src.op is Ops.INDEX and src.src[0].addrspace != AddrSpace.ALU:
       p = ptr_arg(src)
       return finish(_asm([f"ee.vldbc.{bits}.ip {qd}, %0, 0"], f'"r"({p}), "m"(*(const char(*)[{bits//8}])({p}))', memory=False))
     c_type = {I8: "signed char", U8: "unsigned char", I16: "short", U16: "unsigned short"}[x.dtype]
