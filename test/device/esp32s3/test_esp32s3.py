@@ -530,6 +530,22 @@ class TestValues(unittest.TestCase):
     outs = outs[0].custom_kernel(outs[1], *[Tensor(x).realize() for x in (a, b, c, d)], fxn=two)[:2]
     self.assertEqual([int(x.numpy()[0]) for x in outs], [int(a.astype(int) @ b), int(c.astype(int) @ d)])
 
+  def test_two_sums_that_fit(self):
+    """a kernel with two stores has no vector code. What fits_lanes says is not in its C either, also if nothing optimizes the kernel"""
+    def two(o1:UOp, o2:UOp, x:UOp, *ws:UOp) -> UOp:
+      stores = list[UOp]()
+      for o, w in zip((o1, o2), ws):
+        j, r = UOp.range(16, 2*len(stores)), UOp.range(32, 2*len(stores)+1)
+        acc = (x.index(r).cast(dtypes.int32) * w.index(r*16 + j).cast(dtypes.int32)).reduce(r, arg=(Ops.ADD, 0))
+        stores.append(o.index(j).store((esp32s3.fits_lanes(acc) >> 3).cast(dtypes.int8)).end(j))
+      return UOp.sink(*stores, arg=KernelInfo(name="two"))
+    x, *ws = [np.random.default_rng(i).integers(-5, 5, s, dtype=np.int8) for i, s in enumerate((32, (32, 16), (32, 16)))]
+    for noopt in (0, 1):
+      with self.subTest(noopt=noopt), Context(NOOPT=noopt):
+        outs = [Tensor.empty(16, dtype=dtypes.int8) for _ in range(2)]
+        outs = outs[0].custom_kernel(outs[1], *[Tensor(v.flatten()).realize() for v in (x, *ws)], fxn=two)[:2]
+        for out, w in zip(outs, ws): np.testing.assert_array_equal(out.numpy(), (x.astype(int) @ w) >> 3)
+
   def test_cores_share_an_odd_loop(self):
     # one core does 23 rows and the other one 22: no step has a condition, that would be slow
     a, b = [np.random.default_rng(i).integers(-2000, 2000, (n, 256), dtype=np.int16) for i, n in enumerate((45, 16))]

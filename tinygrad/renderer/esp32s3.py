@@ -748,11 +748,13 @@ def _estimates(uops):
                    sum(_size(*u.ranges) * u.dtype.itemsize for u in loads), sum(map(_bytes, dedup(u.src[0] for u in loads))))
 def _bytes(buf): return buf.max_numel() * buf.dtype.itemsize
 def _lower_sink(sink):
+  if sink.arg.estimates is not None: return None
+  ret, uops = sink, sink.toposort()
   # there is one QACC and one ACCX: with more than one store their sums could be mixed
-  uops = sink.toposort()
-  if sink.arg.estimates is not None or sum(u.op is Ops.STORE for u in uops) != 1: return None
-  counters = itertools.count(max((u.arg[1] for u in uops if u.op is Ops.RANGE), default=-1) + 1), itertools.count(_next_slot(uops))
-  ret = graph_rewrite(graph_rewrite(sink, pm_store, counters, bottom_up=True, name="vector code"), pm_forget_fits, name="forget what fits")
+  if sum(u.op is Ops.STORE for u in uops) == 1:
+    counters = itertools.count(max((u.arg[1] for u in uops if u.op is Ops.RANGE), default=-1) + 1), itertools.count(_next_slot(uops))
+    ret = graph_rewrite(ret, pm_store, counters, bottom_up=True, name="vector code")
+  ret = graph_rewrite(ret, pm_forget_fits, name="forget what fits")
   return None if ret is sink else ret.replace(arg=replace(sink.arg, estimates=_estimates(uops)))
 
 # ***** 7. the renderer *****
