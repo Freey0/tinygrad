@@ -4,7 +4,7 @@ from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.rangeify import strides
 from tinygrad.dtype import DType
 from tinygrad.helpers import prod
-from tinygrad.renderer.esp32s3 import DCACHE_BYTES, I32, LANES_BYTES, SIMD_INTS, SMALL_INTS
+from tinygrad.renderer.esp32s3 import DCACHE_BYTES, LANES_BYTES, SIMD_INTS, SMALL_INTS
 
 def _contiguous(k) -> tuple[dict[UOp, list[DType]], dict[UOp, list[DType]]]:
   """for each loop the types of what is loaded and stored next to each other in its steps"""
@@ -85,10 +85,6 @@ def _tile_dcache(k):
 def optimize_esp32s3(k):
   """The loops of which several steps are done at once, for the vectors. Only strides and sizes are looked at"""
   _share(k:=k.copy())
-  # what a sum of a small type does not lose at once is lost when it is stored, the accumulators calculate it as int32
-  small_sums = [u for u in k.reduceops if u.arg[0] is Ops.ADD and u.dtype in SMALL_INTS]
-  wide = {u: x.replace(src=tuple(f.cast(I32) for f in x.src)) if (x:=u.src[0]).op is Ops.MUL else x.cast(I32) for u in small_sums}
-  k.ast = k.ast.substitute({u: u.replace(src=(x, *u.src[1:])).cast(u.dtype) for u,x in wide.items()})
   # a sum of sums: only the loops of the inner ones, which have the products
   def sums() -> list[UOp]: return [u for u in k.reduceops if not u.src[0].op_in_backward_slice_with_self(Ops.REDUCE)]
   reduce = [r for r in k.rngs if any(r in u.src[1:] for u in sums())]

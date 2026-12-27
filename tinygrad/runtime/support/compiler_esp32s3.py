@@ -26,7 +26,7 @@ class ESP32S3Compiler(Compiler):
         f"{n} 0 : {{ {inputs} }}" for n, inputs in _SECTIONS.items()) +
         " /DISCARD/ : { *(.comment) *(.xtensa.info) *(.xt.*) } }\n")
       # without the limit of growth for the whole file, or in a large model the inner loops call the helpers
-      cmd = (f"{cc} -x c -O2 --param=inline-unit-growth=1000 -ffreestanding -nostdlib -mlongcalls -T{td}/k.ld "
+      cmd = (f"{cc} -x c -O2 -fno-tree-loop-distribute-patterns --param=inline-unit-growth=1000 -ffreestanding -nostdlib -mlongcalls -T{td}/k.ld "
              f"-Wl,--gc-sections,--emit-relocs,--no-check-sections {flags} - -x none -lgcc -lc -o {td}/k.elf")
       try: system(cmd, input=src.encode())
       except RuntimeError as e:

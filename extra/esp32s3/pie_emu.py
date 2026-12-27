@@ -416,7 +416,13 @@ def translate_asm_to_c(src: str) -> str:
     return "{ " + " ".join(re.sub(r"ee\.(\w+?)(?:\.(8|16))? (.*)", lambda x: f"pie_{x[1]}{'_'+x[2] if x[2] else ''}({x[3].replace('q', '')});", line)
                            for line in m[1].split("\\n")) + " }"
   src = re.sub(r'__asm__ volatile\("((?:ee\.orq [^"\\]*\\n)*ee\.vu?n?zip\.(?:8|16) [^"\\]*(?:\\nee\.orq [^"\\]*)?)" :  : \);', _repl_zip, src)
-  src = re.sub(r'__asm__ volatile\("(ee\.ldxq\.32 [^"]*)" :  : "r"\((.*?)\)\);(?= *$)', lambda m: "{ const void *_p = (const void*)(%s); %s }" % (m[2], " ".join(
+  src = re.sub(
+    r'__asm__ volatile\("loopgtz %3, 1f\\nl8ui %2, %0, 0\\naddi %0, %0, 1\\ns8i %2, %1, 0\\naddi %1, %1, 1\\n1:"'
+    r' : "\+r"\(s\), "\+r"\(d\), "=&r"\(_v\) : "r"\(n\) : "memory"\);',
+    '{ unsigned char *_d = (unsigned char*)d; const unsigned char *_s = (const unsigned char*)s; for (int _i = 0; _i < n; _i++) _d[_i] = _s[_i]; (void)_v; }',
+    src
+  )
+  src = re.sub(r'__asm__ volatile\("(ee\.ldxq\.32 [^"]*)" :  : "r"\((.*?)\)(?: : "memory")?\);(?= *$)', lambda m: "{ const void *_p = (const void*)(%s); %s }" % (m[2], " ".join(
     re.sub(r"ee\.ldxq\.32 q(\d), q(\d), %0, (\d), (\d)", r"pie_ldxq_32(\1, \2, _p, \3, \4);", x) for x in m[1].split("\\n"))), src, flags=re.M)
   src = re.sub(r'__asm__ volatile\("ee\.srcmb\.(s8|s16)\.qacc q(\d+), %0, 0" :  : "r"\((\d+)\)\);', r'pie_srcmb_\1(\2, \3);', src)
 
@@ -458,6 +464,9 @@ def compile_and_run_kernel_v2(c_src: str, fn_name: str, args: list, global_size_
         call_vals.append(int(a))
       else:
         raise TypeError(f"unsupported kernel arg type: {type(a)}")
+    if "const int __turn" in c_src:
+      argtypes.append(ctypes.c_int)
+      call_vals.append(0)
     m_gidx = re.search(r"int gidx0 = __gidx0; /\* (\d+) \*/", c_src)
     if "const int __gidx0" in c_src:
       g_sz = global_size_x if global_size_x is not None else (int(m_gidx.group(1)) if m_gidx else 2)

@@ -43,10 +43,8 @@ WITH_LOAD = {**dict.fromkeys((PIEOps.VADDS, PIEOps.VSUBS, PIEOps.VMUL, PIEOps.VM
 # the result has as many lanes as the operands
 SAME_LANES = {op for op,asm in ASM.items() if "{x}, {0}" in asm}
 
-def _native(u:UOp):
-  return u.body.arg.code if u.op is Ops.CALL and u.body.op is Ops.NATIVE else None
-def _is_pie(u:UOp) -> bool:
-  return isinstance(_native(u), PIEOps)
+def _native(u:UOp): return u.body.arg.code if u.op is Ops.CALL and u.body.op is Ops.NATIVE else None
+def _is_pie(u:UOp) -> bool: return isinstance(_native(u), PIEOps)
 def _const_val(u:UOp):
   while u.op is Ops.CAST and u.src[0].op is Ops.CONST: u = u.src[0]
   return u.arg if u.op is Ops.CONST else None
@@ -69,8 +67,7 @@ def _pie_ins(op:PIEOps, *operands:UOp, dtype:DType=VOID, after:tuple[UOp, ...]=(
   else: shape = (LANES_BYTES//dtype.itemsize,)
   return UOp.native(op, dtype=dtype, shape=shape).call(*(operands or (NOTHING,)), *((NOTHING,) if operands else ()), *after)
 
-def _pie_operands(x:UOp) -> list[UOp]:
-  return list(itertools.takewhile(lambda u: u.without_after is not NOTHING, x.src[1:]))
+def _pie_operands(x:UOp) -> list[UOp]: return list(itertools.takewhile(lambda u: u.without_after is not NOTHING, x.src[1:]))
 
 # ***** 1. General SLP Vectorizer *****
 
@@ -189,11 +186,8 @@ class VecContext:
     self.last = tuple(u for u in nodes if _native(u) is PIEOps.QREAD_I32)  # what QACC has to be read with before it is used again
     # a condition that chooses many values is the same for all lanes
     self.fixed = {c for c,k in collections.Counter(u.src[0] for u in nodes if u.op is Ops.WHERE).items() if k >= 8}
-    self.places: dict[UOp, tuple[int, int|None]] = {}
-    self.numbers: dict[Any, int] = {}
-    self.cache: dict[tuple[UOp, ...], UOp|None] = {}
-    self.lanes: tuple[UOp, ...] = ()  # what is selected now
-    self.reads: dict[UOp, UOp] = {}  # what QACC is read with instead
+    self.places, self.numbers, self.cache = dict[UOp, tuple[int, int|None]](), dict[Any, int](), dict[tuple[UOp, ...], UOp|None]()
+    self.lanes, self.reads = tuple[UOp, ...](), dict[UOp, UOp]()  # what is selected now, and what QACC is read with instead
 
   def place(self, u:UOp) -> tuple[int, int|None]:
     """
@@ -222,6 +216,8 @@ class VecContext:
     """the lanes of QACC with a constant added and shifted: there is an instruction that reads them like this"""
     rds = set[UOp]()
     for i,ld in enumerate(map(_widened, x.src)):
+      if ld.op is Ops.CAST and dtypes.is_int(ld.src[0].dtype) and ld.dtype.min <= (at:=_limits(ld.src[0]))[0] and at[1] <= ld.dtype.max:
+        ld = _widened(ld.src[0])
       if ld.op is not Ops.LOAD or (p:=ld.src[0]).op is not Ops.INDEX or _const_val(p.src[1]) != i or p.src[0].op is not Ops.AFTER: return None
       rds.add(p.src[0].src[1])
     if len(rds) != 1 or _native(rd:=rds.pop()) is not PIEOps.QREAD_I32 or rd in self.whole: return None
@@ -448,12 +444,8 @@ def _selected(x:UOp) -> bool:
 def _flatten_add(u:UOp, inner:set[UOp]|None=None) -> list[UOp]:
   out, stack = [], [u]
   while stack:
-    cur = stack.pop()
-    if cur.op is Ops.ADD and (cur is u or inner is None or cur in inner):
-      stack.append(cur.src[1])
-      stack.append(cur.src[0])
-    else:
-      out.append(cur)
+    if (cur:=stack.pop()).op is Ops.ADD and (cur is u or inner is None or cur in inner): stack.extend((cur.src[1], cur.src[0]))
+    else: out.append(cur)
   return out
 
 def _widened(u:UOp) -> UOp:
@@ -504,7 +496,7 @@ def _acc_lane(u:UOp) -> tuple[UOp, int]|None:
       if (c:=_const_val(u.src[1])) is None: return None
       lane += int(c)
     u = u.src[0]
-  return (u, lane) if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG and u.dtype in SUMS else None
+  return (u, lane) if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG and u.dtype in SIMD_INTS | SUMS else None
 
 def _runs(at:Iterable[int], *sizes:int) -> Iterator[list[int]]:
   """places that are next to each other, the largest groups first"""
@@ -603,9 +595,9 @@ def _in_order(work:list[Work]) -> list[Work]:
 def _read_accumulator(work:Work, slots:itertools.count, after:tuple[UOp, ...], times:int=1) -> tuple[UOp, list[UOp]]:
   zero, _, done, dt, bound = work
   out = next(iter(done)).dtype
-  if zero is PIEOps.AZERO: return (rd:=_pie_ins(PIEOps.AREAD, dtype=out, after=after)), [rd]
+  if zero is PIEOps.AZERO: return (rd:=_pie_ins(PIEOps.AREAD, dtype=I64 if out == I64 else I32, after=after)), [rd.cast(out)]
   # a lane has 20 or 40 bits
-  buf = UOp.placeholder((LANES_BYTES//dt.itemsize,), at:=out if dt == I16 else I32, next(slots), AddrSpace.LOCAL)
+  buf = UOp.placeholder((LANES_BYTES//dt.itemsize,), at:=I64 if dt == I16 and out == I64 else I32, next(slots), AddrSpace.LOCAL)
   rd = _pie_ins(PIEOps.QREAD_I32, buf.index(UOp.const(0, I32)), UOp.const(20 if dt == I8 else 40 if at == I32 else 64, I32),
                 UOp.const(min(int(bound*times), I64.max), I64), dtype=VOID, after=after)
   return rd, [buf.after(rd).index(UOp.const(lane, I32)).load().cast(out) for lane in range(len(done))]
@@ -630,14 +622,11 @@ pm_read_after_loop = PatternMatcher([(UPat(Ops.LOAD, name="u"), _read_after_loop
 
 def _keep_in_loop(sink:UOp, nodes:list[UOp], scope:tuple[UOp, ...], terms:dict[UOp, list[UOp]], work:Work, slots:itertools.count) -> UOp|None:
   """a loop that adds to sums what one accumulator calculates, and nothing else: it is cleared before the loop and read after it"""
-  stores: dict[tuple[UOp, int]|None, list[UOp]] = {}
-  loads: dict[tuple[UOp, int]|None, list[UOp]] = {}
+  stores, loads = dict[tuple[UOp, int]|None, list[UOp]](), dict[tuple[UOp, int]|None, list[UOp]]()
   for x in nodes:
     if x.op is Ops.STORE: stores.setdefault(_acc_lane(x.src[0]), []).append(x)
     if x.op is Ops.LOAD: loads.setdefault(_acc_lane(x.src[0]), []).append(x)
-  updates: dict[UOp, tuple[int, UOp]] = {}
-  inits: dict[tuple[UOp, int], tuple[int, UOp]] = {}
-  after: list[UOp] = []
+  updates, inits, after = dict[UOp, tuple[int, UOp]](), dict[tuple[UOp, int], tuple[int, UOp]](), list[UOp]()
   for lane,(u,done) in enumerate(work[2].items()):
     rest = [t for t in terms[u] if t not in done]
     if len(rest) != 1 or rest[0].op is not Ops.LOAD or (key:=_acc_lane(rest[0].src[0])) is None: return None
@@ -667,14 +656,14 @@ def _lower_sums(sink:UOp, vctx:VecContext, slots:itertools.count) -> UOp:
   users: dict[UOp, list[UOp]] = {}
   for u in nodes:
     for x in u.src:
-      if x.op is Ops.ADD and x.dtype in SUMS: users.setdefault(x, []).append(u)
+      if x.op is Ops.ADD and x.dtype in SIMD_INTS | SUMS: users.setdefault(x, []).append(u)
   inner = {u for u,us in users.items() if len(us) == 1 and us[0].op is Ops.ADD}
-  terms: dict[UOp, list[UOp]] = {}
-  sums: dict[UOp, Products] = {}
+  terms, sums = dict[UOp, list[UOp]](), dict[UOp, Products]()
   for u in nodes:
-    if u.op is Ops.ADD and u.dtype in SUMS and u not in inner:
+    if u.op is Ops.ADD and u.dtype in SIMD_INTS | SUMS and u not in inner:
       terms[u] = _flatten_add(u, inner)
-      if products:={t:m for t in terms[u] if (m:=_extract_widening_mul(t)) is not None}: sums[u] = products
+      if products:={t:m for t in terms[u] if not (t.op is Ops.LOAD and _acc_lane(t.src[0]) is not None)
+                    and (m:=_extract_widening_mul(t)) is not None}: sums[u] = products
   if not sums: return sink
   # only the sums in the loop that calculates the most products get the accumulators, one after the other
   scopes = collections.Counter[frozenset[UOp]]()
@@ -746,12 +735,12 @@ pm_pre_isel = PatternMatcher([(UPat(Ops.SINK, name="sink"), _lower_pie_sink)])
 
 # ***** 4. Register Allocation & Post-Regalloc Peephole Fusion *****
 
-def _back_and_forth(uops:list[UOp]) -> list[tuple]:
+def _back_and_forth(uops:list[UOp]) -> dict[tuple, bool]:
   """the loops that read more than the data cache holds: every second time they go backwards, because what they read last is still there"""
-  if any(u.op is Ops.PARAM and u.addrspace is AddrSpace.ALU or u.op is Ops.BACKEDGE for u in uops): return []
+  if any(u.op is Ops.PARAM and u.addrspace is AddrSpace.ALU or u.op is Ops.BACKEDGE for u in uops): return {}
   # not if a step needs what the one before has stored. The accumulators have the same sum in any order, their limit is one for the absolute values
   in_order = {r for u in uops if u.op is Ops.AFTER and any(x.op is Ops.STORE for x in u.src) for r in u.src[1:]}
-  nest, ret, uses = list[UOp](), list[UOp](), dict[UOp, set[UOp]]()
+  nest, ret, uses = list[UOp](), list[tuple[UOp, bool]](), dict[UOp, set[UOp]]()
   for u in uops:
     if u.op is Ops.INDEX and (buf:=u.src[0].buf_uop).op is Ops.PARAM:
       in_index = UOp.sink(u.src[1]).toposort(lambda x: x.op not in {Ops.RANGE, Ops.LOAD})
@@ -763,16 +752,14 @@ def _back_and_forth(uops:list[UOp]) -> list[tuple]:
     sizes = [buf.max_numel()*buf.dtype.itemsize // prod(r.vmax+1 for r in nest if r in rs) for buf,rs in uses.items() if rs & {u, *nest}]
     if u.vmax < 4096 and u not in in_order and all(r.src[0].vmin == r.src[0].vmax for r in (u, *nest)) and sum(sizes) > DCACHE_BYTES and \
        any(u in rs and rs.isdisjoint(nest[-1:]) for rs in uses.values()):
-      ret = [r for r in ret if r not in nest[:1]] + [u]
+      ret = [(r, inner) for r, inner in ret if r not in nest[:1]] + [(u, bool(nest))]
     nest.append(u)
-  return [r.arg for r in ret]
+  return {r.arg: inner for r, inner in ret}
 
 class VectorLinearContext(LinearContext):
   def __init__(self, ren, uops):
     super().__init__(ren, uops)
-    self.first_slot = max((u.arg.slot for u in uops if u.op in {Ops.BUFFER, Ops.PARAM}), default=-1) + 1
-    self.slots: list[UOp] = []
-    self.turns, self.core = _back_and_forth(uops), next((u for u in uops if u.op is Ops.SPECIAL), UOp.const(0))
+    self.first_slot, self.slots = max((u.arg.slot for u in uops if u.op in {Ops.BUFFER, Ops.PARAM}), default=-1) + 1, list[UOp]()
 
   def assign_spill_slot(self, r):
     slot = UOp._buffer(LANES_BYTES, I8, self.first_slot + len(self.slots), AddrSpace.LOCAL).index(UOp.const(0, I32))
@@ -810,7 +797,6 @@ pm_pre_regalloc = PatternMatcher([
   (UPat(Ops.CALL, name="x"), _virtual_register),
   # the end of a loop has its place in the list, it does not need the last instruction, that can become another one
   (UPat(Ops.END, name="x"), lambda x: ((ret:=x.replace(src=(NOTHING, *x.src[1:]))), [ret])),
-  (UPat(Ops.RANGE, name="x"), lambda ctx,x: ((ret:=x.replace(src=(x.src[0], ctx.core))), [ret]) if x.arg in ctx.turns else None),
   (UPat(Ops.BUFFER, name="x"), lambda x: ((ret:=x.replace(arg=replace(x.arg, addrspace=AddrSpace.LOCAL))), [ret])
    if x.addrspace is AddrSpace.REG else None),
 ])
@@ -871,9 +857,9 @@ def _render_pie(ctx:VectorLinearContext, x:UOp):
     else: code = _asm([f"ee.vld.128.ip {qd}, %0, 0"], f'"r"({p}), "m"(*(const char(*)[16])({p}))', memory=False)
     if len(ops) == 1: return finish(code)
     if free:=int(_const_val(ops[1])):
-      zero = "unsigned char _t[16] __attribute__((aligned(16))) = {0}; const unsigned char *_i = (const void*)(%s); " \
-             "for (int _k=0; _k<%d; _k++) _t[_k] = _i[_k]; %s" % (
-        p, free, _asm([f"ee.vld.128.ip {qd}, %0, 0"], '"r"(_t), "m"(*(const char(*)[16])_t)', memory=False))
+      zero = "unsigned char _t[16] __attribute__((aligned(16))); %s %s __pie_copy(_t, (const void*)(%s), %d); %s" % (
+        zero, _asm([f"ee.vst.128.ip {qd}, %0, 0"], '"r"(_t)'), p, free,
+        _asm([f"ee.vld.128.ip {qd}, %0, 0"], '"r"(_t), "m"(*(const char(*)[16])_t)', memory=False))
     return finish("if (%s) { %s } else { %s }" % (c_arg(ops[0]), code, zero))
 
   if op is PIEOps.VLDBC:
@@ -886,7 +872,7 @@ def _render_pie(ctx:VectorLinearContext, x:UOp):
 
   if op is PIEOps.VLDX:
     p, at, k = c_arg(ops[0]), _qname(ops[1]), int(_const_val(ops[2]))
-    return finish(_asm([f"ee.ldxq.32 {_qname(x)}, {at}, %0, {i}, {k+i}" for i in range(4)], f'"r"({p})', memory=False))
+    return finish(_asm([f"ee.ldxq.32 {_qname(x)}, {at}, %0, {i}, {k+i}" for i in range(4)], f'"r"({p})'))
 
   if op in {PIEOps.VZIP8, PIEOps.VUNZIP8, PIEOps.VUNZIP16}:
     (a, b), (qd, qt) = (_qname(u) for u in ops[:2]), (f"q{r.arg.slot}" for r in regs(x))
@@ -899,11 +885,12 @@ def _render_pie(ctx:VectorLinearContext, x:UOp):
 
   if op in {PIEOps.VST, PIEOps.VST_U, PIEOps.VST_L, PIEOps.VST_LU}:
     p, qv = c_arg(ops[-2]), _qname(ops[-1])
-    part = "{ unsigned char _t[16] __attribute__((aligned(16))); unsigned char *_o = (unsigned char*)(%s); %s " \
-           "for (int _k=0; _k<%%d; _k++) _o[_k] = _t[_k]; }" % (p, _asm([f"ee.vst.128.ip {qv}, %0, 0"], '"r"(_t)').replace("%", "%%"))
+    part = "{ unsigned char _t[16] __attribute__((aligned(16))); %s __pie_copy((void*)(%s), _t, %%d); }" % (
+      _asm([f"ee.vst.128.ip {qv}, %0, 0"], '"r"(_t)').replace("%", "%%"), p)
     code = part % (16 if op is PIEOps.VST_U else 8) if op in {PIEOps.VST_U, PIEOps.VST_LU} else \
            _asm([f"ee.vst.{'128' if op is PIEOps.VST else 'l.64'}.ip {qv}, %0, 0"], f'"r"({p})')
-    return finish(code if len(ops) == 2 else "if (%s) { %s } else { %s }" % (c_arg(ops[0]), code, part % int(_const_val(ops[1]))))
+    if len(ops) == 2: return finish(code)
+    return finish("if (%s) { %s }" % (c_arg(ops[0]), code) + (f" else {part % n}" if (n:=int(_const_val(ops[1]))) else ""))
 
   if op is PIEOps.AREAD and x.dtype == I64: return finish('({ unsigned int _v; int _h; __asm__ volatile("rur.accx_0 %0" : "=r"(_v)); '
     '__asm__ volatile("rur.accx_1 %0" : "=r"(_h)); (long long)(signed char)_h << 32 | _v; })', is_expr=True)
@@ -914,6 +901,11 @@ def _render_pie(ctx:VectorLinearContext, x:UOp):
   raise RuntimeError(f"unhandled PIEOp: {op}")
 
 pm_post_regalloc = PatternMatcher([(UPat(Ops.CALL, name="x"), _render_pie)])
+
+# hardware byte-copy loop: no memcpy/memset that could clobber live q0..q7
+_COPY_HELPER = ("#ifndef PIE_COPY\n#define PIE_COPY\nstatic inline __attribute__((always_inline)) void __pie_copy(void *d, const void *s, int n) {\n"
+  "  int _v; " + _asm(["loopgtz %3, 1f", "l8ui %2, %0, 0", "addi %0, %0, 1", "s8i %2, %1, 0", "addi %1, %1, 1", "1:"],
+                      '"r"(n)', '"+r"(s), "+r"(d), "=&r"(_v)') + "\n}\n#endif")
 
 def _qread_helper(bits:int) -> str:
   """reads the lanes of QACC, numbers of 20 or 40 bits, as int or for 64 as long long. The exported model has all its kernels in one file"""
@@ -965,8 +957,9 @@ class ESP32S3Renderer(ClangRenderer, ISARenderer):
     f"({{ float _x = {x}; __builtin_fabsf(_x) < 8388608.0f ? __builtin_copysignf((float)(int)_x, _x) : _x; }})"}
   type_map = {**ClangRenderer.type_map, dtypes.int64: "long long", dtypes.uint64: "unsigned long long"}  # a long has 32 bits
   string_rewrite = PatternMatcher([
-    # a loop that goes back and forth has the number of the core as a source
-    (UPat(Ops.RANGE, src=(UPat(), UPat.var("c")), name="x"), lambda ctx,x,c: f"for (int {(i:=ctx[x])}_by = (__turn[{c.arg}] ^= 1) ? 1 : -1, "
+    # a loop that goes back and forth uses a local toggle when nested, or caller-owned __turn when outermost
+    (UPat(Ops.RANGE, name="x"), lambda ctx,x: None if (inner:=ctx._turns.get(x.arg)) is None else
+     f"for (int {(i:=ctx[x])}_by = {f'({i}_turn ^= 1)' if inner else '__turn'} ? 1 : -1, "
      f"{i} = {i}_by > 0 ? 0 : {x.vmax}; (unsigned){i} < {x.vmax+1}; {i} += {i}_by) {{"),
     (UPat.cvar("c").cast(dtypes.int64), lambda ctx,c: f"({c.val+1}ll-1)" if c.val == dtypes.int64.min else f"{c.val}ll"),
     (UPat.cvar("c").cast(dtypes.uint64), lambda ctx,c: f"{c.val % 2**64}ull"),
@@ -1007,16 +1000,22 @@ class ESP32S3Renderer(ClangRenderer, ISARenderer):
     if size < 1024: return super().render_buffer(x)[:-1] + " __attribute__((aligned(16)));"
     return f"{self._render_dtype(x.dtype)} *{self[x]} = __builtin_alloca_with_align({size}, 128);"
 
+  def _render(self, uops):
+    self._turns = _back_and_forth(uops)
+    try: name, kernel, bufs = super()._render(uops)
+    finally: del self._turns
+    return name, [f"  int {m.group(1)}_turn = 0;" for k in kernel if (m:=re.search(r"\((\w+)_turn \^= 1\)", k))] + kernel, bufs
+
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None):
-    if any(u.op is Ops.SPECIAL for u in uops):
-      bufs = [*bufs, ("__gidx0", (UOp.param(len(bufs), I32, addrspace=AddrSpace.ALU), False))]
-    helpers = {"__turn[": "static int __turn[2];", **{f"__pie_qread_{b}(": _qread_helper(b) for b in (20, 40, 64)}}
+    if any(" __turn " in k for k in kernel): bufs = [*bufs, ("__turn", (UOp.param(len(bufs), I32, addrspace=AddrSpace.ALU), False))]
+    if any(u.op is Ops.SPECIAL for u in uops): bufs = [*bufs, ("__gidx0", (UOp.param(len(bufs), I32, addrspace=AddrSpace.ALU), False))]
+    helpers = {"__pie_copy(": _COPY_HELPER, **{f"__pie_qread_{b}(": _qread_helper(b) for b in (20, 40, 64)}}
     extra_prefix = [*(prefix or []), *(code for name,code in helpers.items() if any(name in k for k in kernel))]
     return super().render_kernel(function_name, kernel, bufs,
                                  [u for u in uops if u.op is not Ops.NATIVE or type(u.arg.code) is str], extra_prefix or None)
 
   def _render_entry(self, kernel, bufs):
     if self.target.device == "NULL": return ""
-    args = ["gidx0" if name == "__gidx0" else f"*(const {self.render_dtype(u.dtype)}*)&a[{i}]" if u.addrspace is AddrSpace.ALU else f"(void*)a[{i}]"
-            for i, (name, (u, _)) in enumerate(bufs)]
+    args = ["gidx0" if name in {"__gidx0", "__turn"} else f"*(const {self.render_dtype(u.dtype)}*)&a[{i}]" if u.addrspace is AddrSpace.ALU
+            else f"(void*)a[{i}]" for i, (name, (u, _)) in enumerate(bufs)]
     return f'__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) {{ {kernel}({", ".join(args)}); }}'

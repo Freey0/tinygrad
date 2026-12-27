@@ -291,7 +291,7 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
   for step, ((kfn, kargs, _, _), k) in enumerate(zip(statements, iter_kernel_calls(linked))):
     rec = kernels.setdefault((kfn, turn.get(step, -1 - step), *(arg(a) for a in kargs if a in bufs)), {
       "name": kfn, "calls": 0, "macs": {"int8": 0, "int16": 0, "float": 0}, "bufs": {}, "turn": turn.get(step),
-      "swings": "__turn[" in functions[kfn],
+      "swings": "const int __turn" in functions[kfn],
       "copied": [(a, placed[a][1], bufs[a][0]) for a, at in copies.items() if at == step]})
     rec["calls"] += 1
     names = {p.arg.slot: a for a, p in zip(kargs, to_program(k.body, ren).kernel_params) if a in bufs}
@@ -318,16 +318,19 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
   check = f"  if (({' | '.join(f'(uintptr_t){n}' for n in simd)}) & 15u) __builtin_trap();\n" if simd else ""
   io = "".join(f"#define {pfx}_{k.upper()}_BYTES {io_info[k][0]}u\n#define {pfx}_{k.upper()}_NUMEL {io_info[k][0] // io_info[k][1].itemsize}u\n"
                for k in ins + outs_n)
+  swings = {kfn for kfn, src in functions.items() if "const int __turn" in src}
   wrappers: dict[str, str] = {}  # of the kernels for two cores
   def call(fn:str, args:list[str]) -> str:
+    if fn in swings: args = [*args, "__turn ^= 1"]
     ret = f"{fn}({', '.join(args)});" if fn not in wrappers else \
           f"_tg_run2(_tg_w_{fn}, (const uintptr_t[]){{{', '.join(f'(uintptr_t)({a})' for a in args)}}});"
     return f"{{ uint32_t t = _tg_cycles(); {ret} kernel_cycles[@] += _tg_cycles() - t; }}" if profile_kernels else ret
   calls: list[str] = []
   for kfn, kargs, gs, _ in statements:
     if gs[0] > 1:
-      uargs = ", ".join(f"(void*)a[{i}]" if a in bufs else f"({ctype(syms[a]) if a in syms else 'int'})a[{i}]" for i, a in enumerate(kargs))
-      wrappers[kfn] = f"static void _tg_w_{kfn}(const uintptr_t *a, int g) {{ {kfn}({uargs}, g); }}"
+      uargs = ", ".join([*(f"(void*)a[{i}]" if a in bufs else f"({ctype(syms[a]) if a in syms else 'int'})a[{i}]" for i, a in enumerate(kargs)),
+                         *([f"(int)a[{len(kargs)}]"] if kfn in swings else []), "g"])
+      wrappers[kfn] = f"static void _tg_w_{kfn}(const uintptr_t *a, int g) {{ {kfn}({uargs}); }}"
     calls.append(f"  {call(kfn, [arg(a) for a in kargs])}\n")
   def copy(step:int) -> str: return "".join(f"  _tg_copy({arg(a)}, {a}_flash, {bufs[a][0]});\n" for a, at in copies.items() if at == step)
   calls = [copy(i) + c for i, c in enumerate(calls)]
@@ -337,6 +340,7 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
   if values:
     first = "".join(f"    __builtin_mem{f'cpy({arg(k)}, {k}_flash' if k in flash else f'set({arg(k)}, 0'}, {len(v)});\n" for k, v in values.items())
     calls.insert(0, f"  static int started;\n  if (!started) {{\n    started = 1;\n{first}  }}\n")
+  if swings: calls.insert(0, "  int __turn = 0;\n")
   for n in ins:
     if n not in bufs and all(n not in c for c in calls): calls.insert(0, f"  (void){n};\n")
   body = "".join(calls)
@@ -400,7 +404,7 @@ def export_esp32s3_component(model:Any, *inputs:Tensor|UOp, out_dir:str|pathlib.
   (c:=out / f"{model_name}.c").write_text(source)
   (cm:=out / "CMakeLists.txt").write_text(f'idf_component_register(SRCS "{model_name}.c" INCLUDE_DIRS ".")\n'
                                           # without the limit for the whole file, or in a large model the inner loops call the helpers
-                                          'target_compile_options(${COMPONENT_LIB} PRIVATE -O2 --param=inline-unit-growth=1000 -Wno-unused-variable)\n')
+                                          'target_compile_options(${COMPONENT_LIB} PRIVATE -O2 -fno-tree-loop-distribute-patterns --param=inline-unit-growth=1000 -Wno-unused-variable)\n')
   return {"header": h, "source": c, "cmake": cm, **stats}
 
 if __name__ == "__main__":

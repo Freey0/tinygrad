@@ -1367,14 +1367,6 @@ class TestSchedule(unittest.TestCase):
     self.assertEqual(linear.src[1].src[1].dtype, dtypes.float)
     self.assertEqual(linear.src[2].src[1].dtype, dtypes.float)
 
-  def test_widened_value_is_stored_narrow(self):
-    # what a cast that keeps every value reads is stored, not its result. a cast that loses some is stored itself
-    x = Tensor.empty(8, 16, dtype=dtypes.int32).sum(1).clamp(-128, 127)
-    for small, wide, stored in ((dtypes.int8, dtypes.int32, dtypes.int8), (dtypes.uint8, dtypes.int8, dtypes.int8)):
-      y = x.cast(small).cast(wide)
-      linear, _ = check_schedule((y.reshape(8, 1) * Tensor.empty(8, 32, dtype=dtypes.int32)).sum(1), 2)
-      self.assertEqual(linear.src[0].src[1].dtype, stored)
-
   def test_softmax_backward(self):
     Tensor.manual_seed(0)
     x = Tensor.randn(4, 12, 64, 64).realize()

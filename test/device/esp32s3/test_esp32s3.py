@@ -291,6 +291,48 @@ class TestCodegen(unittest.TestCase):
     i, j = [u for u in ast.toposort() if u.op is Ops.RANGE]
     for body in (ast, ast.substitute({i: i.replace(arg=j.arg), j: j.replace(arg=i.arg)})): self.assertEqual(optimized(body).full_shape[0], 64)
 
+  def test_widened_value_is_stored_narrow(self):
+    """lossless cast staging applies to vector_bytes backends without changing official NULL/CPU staging"""
+    with Context(SCACHE=0):
+      x = Tensor.empty(8, 16, dtype=dtypes.int32).sum(1).clamp(-128, 127)
+      for small, wide, stored in ((dtypes.int8, dtypes.int32, dtypes.int8), (dtypes.uint8, dtypes.int8, dtypes.int8)):
+        y = x.cast(small).cast(wide)
+        linear = (y.reshape(8, 1) * Tensor.empty(8, 32, dtype=dtypes.int32)).sum(1).schedule_linear()
+        self.assertEqual(linear.src[0].src[1].dtype, stored)
+      with Context(DEV="NULL"):
+        y = Tensor.empty(8, 16, dtype=dtypes.int32).sum(1).clamp(-128, 127).cast(dtypes.int8).cast(dtypes.int32)
+        self.assertEqual((y.reshape(8, 1) * Tensor.empty(8, 32, dtype=dtypes.int32)).sum(1).schedule_linear().src[0].src[1].dtype, dtypes.int32)
+
+  def test_optimizer_replay_and_single_src_range(self):
+    """optimize_esp32s3 replays cleanly via applied_opts without mutating dtypes; swinging loops keep single-src RANGE and no global __turn"""
+    for t in (E(4, 64).matmul(E(64, 16), dtype=dtypes.int16), E(5, 16).sum(0, dtype=dtypes.int8)):
+      body = t.schedule_linear().src[-1].body
+      k = optimized(body)
+      k2 = Scheduler(body, Device.renderer_for(Device.DEFAULT))
+      for opt in k.applied_opts: k2.apply_opt(opt)
+      self.assertEqual(k.ast, k2.ast)
+    for pixels in (100, 4, 800):
+      y = (E(pixels, 256).reshape(-1, 1, 256, 1).int() * E(9, 256, 16).reshape(1, 9, 256, 16)).sum(2)
+      prg = program(((y + 256) >> 9).clip(-128, 127).cast(dtypes.int8))
+      self.assertTrue(all(len(u.src) == 1 for u in prg.src[1].src if u.op is Ops.RANGE))
+      self.assertNotIn("static int __turn", code(prg))
+
+  def test_vldx_memory_clobber_and_loopgtz_tail(self):
+    """VLDX has a memory barrier; VLD_G and VST tails copy via hardware loopgtz with no memcpy/memset"""
+    lut_src = code(program(lookup(E(256), E(4, 16).bitcast(dtypes.uint8))))
+    self.assertRegex(lut_src, r'__asm__ volatile\("ee\.ldxq\.32[^"]*" :  : "r"\([^;]+\) : "memory"\);')
+    tail_src = code(program((E(3, 37)[:, 8:].int() * 2).clip(-128, 127).cast(dtypes.int8)))
+    self.assertIn("__pie_copy(", tail_src)
+    self.assertIn("loopgtz", tail_src)
+    self.assertNotRegex(tail_src, r"for \(int _k=0;")
+    vldg_src = code(program((E(3, 20).int() + E(3, 20).int()).clip(-128, 127).cast(dtypes.int8)))
+    self.assertNotRegex(vldg_src, r"for \(int _k=0;")
+    if _xtensa_gcc() is not None:
+      for src in (tail_src, vldg_src):
+        elf = ESP32S3Compiler().link(src, "-fkeep-static-functions -Wl,--no-gc-sections")
+        self.assertNotIn(b"memcpy", elf)
+        self.assertNotIn(b"memset", elf)
+
 @needs_device
 class TestValues(unittest.TestCase):
   """what the vector code calculates. test/runtime/test_ops.py has the operations, here are the cases that this code tells apart"""
@@ -530,7 +572,8 @@ class TestValues(unittest.TestCase):
       x, w = rng.integers(-128, 128, (pixels, 256), dtype=np.int8), rng.integers(-128, 128, (9, 256, 16), dtype=np.int8)
       with self.subTest(pixels=pixels):
         with Context(DEV="NULL:ESP32S3"): src = code(program(conv(E(*x.shape), E(*w.shape))))
-        self.assertEqual([int(n) for n in re.findall(r"_by = \(__turn\[gidx0\] .*; \(unsigned\)\w+ < (\d+)", src)], turns)
+        self.assertNotIn("static int __turn", src)
+        self.assertEqual([int(n) for n in re.findall(r"_by = (?:\(\w+_turn \^= 1\)|__turn) \? 1 : -1, .*; \(unsigned\)\w+ < (\d+)", src)], turns)
         want = ((np.einsum("pi,bio->pbo", x.astype(np.int32), w.astype(np.int32)) + 256) >> 9).clip(-128, 127)
         for _ in range(2): np.testing.assert_array_equal(conv(Tensor(x), Tensor(w)).numpy(), want)  # forward and back
 

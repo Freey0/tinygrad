@@ -5,35 +5,24 @@ exported as C. Both ways have the same compiler and the same kernels.
 
 ## How a kernel becomes C
 
-There are five decisions, each in one place:
+There are four decisions, each in one place:
 
 | decision | where | made from |
 |---|---|---|
-| 1. which values are stored, and as which type | tinygrad's scheduler, `.contiguous()` in the model | the graph |
-| 2. which axis has the vectors | `lane_axes`, `split_lane` in `tinygrad/runtime/support/esp32s3.py` | the order of the output and of both factors in memory |
-| 3. the layout of the weights, and how many products fit in a sum | `lay_out`, `state_bounds` in `tinygrad/runtime/support/esp32s3.py` | the axis of 2, the values of the weights |
-| 4. the order of the loops, tiles, two cores | `optimize_esp32s3` in `tinygrad/runtime/support/esp32s3.py` | the axis of 2, the size of the cache |
-| 5. the instructions | the rules `pm_store` and `pm_vector` in the renderer | all of the above |
+| 1. which values are stored, and as which type | tinygrad's scheduler (`rangeify.py`), `.contiguous()` in the model | the graph (widening casts stage their narrow source when `vector_bytes > 0`) |
+| 2. the layout of factors in a sum of products | `layout_factors` (`pm_layout`) in `tinygrad/codegen/rangeify.py` | the strides and sizes of both factors (`Renderer.vector_bytes`) |
+| 3. which axes unroll into vectors, tiles, loop order, two cores | `optimize_esp32s3` in `tinygrad/runtime/support/esp32s3.py` | contiguous load/store strides, reduction sizes, data cache size (`DCACHE_BYTES`) |
+| 4. sum accumulation, vector instruction selection, regalloc & fusion | `pm_pre_isel`, `pm_lanes` + `pm_isel`, `VectorLinearContext` + `pm_post_regalloc` in `tinygrad/renderer/esp32s3.py` | the unrolled UOp graph, value ranges (`_limits`), `q0..q7` register allocation |
 
-3 needs to know which data never changes. This is known for an export and for `TinyJit(f, prune=True)` (section 3). All else works without it.
+2 creates separate layout-reorder kernels that only depend on weights: for an export and for `TinyJit(f, prune=True)` (section 3) they are pruned and run once. All else works without it.
 
-- `pm_store` lowers a store for 16 `int8` values at a time, or 8 with `int16`: `_vector` and its rules `pm_vector` select an instruction for every
-  operation. An instruction (`PIEOps`) is a UOp whose value is a vector register. tinygrad's register allocator gives it a real one, as for x86
-  (`ISARenderer`), and the function with the name of the instruction, like `_vlut` for `VLUT`, writes it as inline assembly. Where there is no
-  instruction for something, the store stays as it is, and is scalar code.
-- The instructions saturate, tinygrad's operations wrap around. So a vector stands for the values of an expression cut to the range of its type, and a rule
-  that needs the exact ones asks `ctx.fits()` first.
-- A sum of products that is shifted and stored as `int8` or `int16` is in QACC (`_emit_sum`). It has a sum for each of the 16 values, but of only 20
-  bits, or 8 of 40 bits, and each step saturates. If the range of the values, or the weights (`_fitting_cuts` in decision 3), do not say that a sum fits,
-  `_split_off` stores its high bits in pieces, and `QJOIN` adds these up. What decision 3 says is only true for the order in which the weights are in
-  memory.
-- An exact `int32` sum of products (`_exact_sum`) can be in ACCX, that has one sum of 40 bits: one instruction multiplies two rows that are consecutive
-  in memory, and the loops around it are tinygrad's.
-- There is one QACC and one ACCX, so a kernel with more than one store has no vector code.
-- A condition that is the same for the whole vector, like the padding of an image, is a branch (`VectorContext.when`): a loop with one step or none. It
-  is never left out: outside of it, the index can be outside of the buffer.
-- What only an export needs is in `extra/esp32s3`: `export_esp32s3.py` places the buffers in SRAM and PSRAM and writes the C, `row_schedule.py` lets kernels
-  that follow each other take turns to do one row each.
+- `pm_pre_isel` runs two passes over the kernel `SINK`:
+  - `_lower_sums` finds sums containing small-integer products (`_extract_widening_mul`) and lowers contiguous dot products into `ACCX` (`AZERO`/`AMAC`/`AREAD`) and lane-parallel sums into `QACC` (`QZERO`/`QMAC`/`QSMAC`/`QREAD_I32`), splitting sums that exceed the 20-bit (`int8`) or 40-bit (`int16`) accumulator bound (`_parts`), or keeping a single accumulator alive across its reduction loop (`_keep_in_loop`).
+  - `_lower_stores` groups contiguous 8- or 16-byte vector stores (`VST`/`VST_U`/`VST_L`/`VST_LU`) and calls `VecContext.vec`, which lifts matching lane operations into shaped vector UOps (`pm_lanes`) and selects `PIEOps` via declarative rules (`pm_isel`): saturating add/sub, min/max, bitwise ops, masks/`WHERE`, fixed-point shift/clamp (`VMUL` or `QREAD`), table lookups (`VLDX` + `VUNZIP16`), widening/narrowing halves (`VZIP8`/`VUNZIP8`/`VUNZIP16`), and aligned/unaligned/guarded loads (`VLD*`). Where no rule applies, the store remains scalar C.
+- Hardware vector arithmetic saturates while tinygrad wraps around: `_sum` only emits `VADDS`/`VSUBS` when `_limits` proves no overflow (or emulates wrapping `int32` add via sign-bit flips), and `VecContext.narrow` fuses `QREAD_I32` into `ee.srcmb.{s8,s16}.qacc` (`QREAD`) only when value bounds fit without wrapping.
+- `VectorLinearContext` allocates `q0..q7` using tinygrad's `ISARenderer` linear-scan register allocator (spilling to 16-byte aligned local buffers), `_peephole_fuse` folds eligible instructions with a following `VLD` into `VLD_WITH` (`.ld.incp`/`.ld.ip`), and `pm_post_regalloc` (`_render_pie`) emits atomic inline Xtensa PIE assembly (using a hardware `loopgtz` helper `__pie_copy` for partial/unaligned tails and compiling with `-fno-tree-loop-distribute-patterns` so GCC never emits `memcpy`/`memset` across live `q0..q7`).
+- Loops whose working set exceeds `DCACHE_BYTES` (`_back_and_forth`) alternate traversal direction to reuse cached tails, using function-local toggles for nested loops and a caller-passed `__turn` flag for outermost loops (no global static state).
+- What only an export needs is in `extra/esp32s3`: `export_esp32s3.py` places the buffers in SRAM and PSRAM and writes the C, `row_schedule.py` lets kernels that follow each other take turns to do one row each, and `test_compiler_gate.py` / `special_cases.py` enforce correctness and anti-special-case invariants in QEMU.
 
 ## 1. Kernel Inspection & QEMU Execution (No Hardware Needed)
 
@@ -54,7 +43,7 @@ VIZ=-1 PYTHONPATH=. python3 extra/esp32s3/export_esp32s3.py --int8 && python3 -m
 ### Two renderers
 
 `DEV` selects the renderer, as for the other devices. One more is a class in `ESP32S3Device.renderers` and in a module that `NullDevice.renderers`
-searches. A renderer can also set `opt_heuristic` and `model_preparer` as `(module, name)` tuples (or `None` to opt out), which subclasses of
+searches. A renderer can also set `opt_heuristic` as a `(module, name)` tuple (or `None` to opt out) and `vector_bytes`, which subclasses of
 `ESP32S3Renderer` inherit automatically. The name is that of the class without `Renderer`, and for the ESP32-S3 also without `ESP32S3`. For a class
 `ESP32S3MinRenderer`:
 

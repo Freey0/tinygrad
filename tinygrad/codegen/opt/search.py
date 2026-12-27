@@ -83,8 +83,8 @@ def _try_compile(x:tuple[int,Scheduler]) -> tuple[int, tuple[UOp, float]|None]:
 def get_kernel_actions(s:Scheduler, include_0=True, max_up:int|None=None) -> dict[int, Scheduler]:
   acted, max_up, max_lcl = {0:s} if include_0 else {}, getenv("BEAM_UPCAST_MAX", 256) if max_up is None else max_up, getenv("BEAM_LOCAL_MAX", 1024)
   # without locals there are vectors and cores: an axis has a step for each
-  steps = [] if s.ren.has_local else [Opt(op=OptOps.SPLIT, axis=axis, arg=(amt, AxisType.UPCAST)) for amt in [8, 16] for axis in range(10)] + \
-                                     [Opt(op=OptOps.SPLIT, axis=axis, arg=(2, AxisType.GLOBAL, True)) for axis in range(4)]
+  steps = [Opt(OptOps.SPLIT, a, (n, AxisType.UPCAST)) for n in (8, 16) for a in range(10)] + \
+          [Opt(OptOps.SPLIT, a, (2, AxisType.GLOBAL, True)) for a in range(4)] if s.ren.vector_bytes and not s.ren.has_local else []
   for i,a in enumerate(actions + steps):
     if a.axis is not None and a.op is not OptOps.TC:
       if (a.axis >= s.shape_len) or (a.op is OptOps.SPLIT and isinstance(arg:=a.arg, tuple) and s.full_shape[a.axis] == arg[0]
@@ -171,7 +171,7 @@ def beam_search(s:Scheduler, amt:int, allow_test_size=True):
         print(f"\r{time.perf_counter() - st:7.2f}s:", colored(time_to_str(beam[0][1], w=12), "green" if exiting else None),
               f"from {len(candidates):3d} -> {len(opts):3d} actions\033[K", beam[0][0].colored_shape())
     # without locals every action can make a kernel slower: what was found is compared with the kernel without any
-    if not s.ren.has_local and (no_opt:=_try_compile((0, s))[1]) is not None:
+    if not s.ren.has_local and s.ren.vector_bytes and (no_opt:=_try_compile((0, s))[1]) is not None:
       tms = _time_program(no_opt[0], var_vals, args, beam[0][1]*3, allow_test_size, clear_l2=hasattr(dev, 'invalidate_caches'))
       if min(tms) < beam[0][1]: beam = [(s, min(tms))]
   except KeyboardInterrupt as e:

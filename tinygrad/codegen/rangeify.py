@@ -83,8 +83,8 @@ def count_uses(tsink:UOp) -> dict[UOp, UOp]:
   stages: dict[UOp, UOp] = {}
   for x in reversed(tsink.toposort()):
     # the source of a cast that keeps every value is staged instead of the cast, it is smaller
-    if (use:=uses[x]) is SENTINEL and x.op in GroupOp.Elementwise|{Ops.REDUCE,Ops.SHRINK,Ops.INDEX} and not x.is_virtual and \
-       not (x.op is Ops.CAST and can_lossless_cast(x.src[0].dtype, x.dtype)):
+    if (use:=uses[x]) is SENTINEL and x.op in GroupOp.Elementwise|{Ops.REDUCE,Ops.SHRINK,Ops.INDEX} and not x.is_virtual and not \
+       (x.op is Ops.CAST and can_lossless_cast(x.src[0].dtype, x.dtype) and isinstance(d:=x.device or tsink.device, str) and Device.vector_bytes(d)):
       stages.setdefault(x, x.stage(arg=StageOpts(device=x.device or tsink.device, removable=True)))
     # A kernel, a movement op, or a REDUCE are all distinct uses. If a uop receives >1 distinct use, it gets staged.
     if x in stages or kernel_boundary(x) or x.op is Ops.CALL or x.op in GroupOp.Movement|{Ops.REDUCE} and use is not SENTINEL: use = x
