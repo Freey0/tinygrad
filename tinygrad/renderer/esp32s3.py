@@ -107,8 +107,10 @@ def _idx_matches_under_cond(idx_i:UOp, extra_i:int, idx0:UOp, extra0:int, lane:i
 # ***** 1. General SLP Vectorizer *****
 
 class VecContext:
-  def __init__(self, slots:itertools.count):
+  def __init__(self, slots:itertools.count, allow_qacc:bool=False):
     self.slots = slots
+    self.allow_qacc = allow_qacc
+    self.last_qread: dict[frozenset, UOp] = {}
     self.cache: dict[tuple[UOp, ...], UOp|None] = {}
     self.const_bufs: dict[tuple[DType, tuple[int, ...]], UOp] = {}
 
@@ -205,10 +207,13 @@ class VecContext:
         return _pie_ins(PIEOps.VLDBC, u, dtype=dt)
       return None
 
-    # Saturating add/sub pattern: clip(a.cast(i32) +/- b.cast(i32), dt.min, dt.max).cast(dt)
+    # Saturating add/sub and fixed-point mul/shift patterns: clip(..., dt.min, dt.max).cast(dt)
     if dt in {I8, I16} and all(u.op is Ops.CAST and u.dtype == dt for u in lanes):
       sat = self._match_saturating_addsub(lanes, dt)
       if sat is not None: return sat
+      if self.allow_qacc:
+        qms = self._match_qmac_shift(lanes, dt)
+        if qms is not None: return qms
 
     op0 = lanes[0].op
     if not all(u.op is op0 for u in lanes): return None
@@ -328,6 +333,70 @@ class VecContext:
     if va is None or vb is None: return None
     return _pie_ins(PIEOps.VSUBS if is_sub else PIEOps.VADDS, va, vb, dtype=dt)
 
+  def _match_qmac_shift(self, lanes:tuple[UOp, ...], dt:DType) -> UOp|None:
+    lo, hi, max_sh = dt.min, dt.max, (15 if dt == I8 else 31)
+    a_lanes, b_lanes, sh0, bias0 = [], [], None, None
+    for u in lanes:
+      x = u.src[0]
+      inner = _unwrap_clamp(x, lo, hi)
+      if inner is None:
+        if x.vmin >= lo and x.vmax <= hi: inner = x
+        else: return None
+      if inner.op is Ops.SHR and _const_val(inner.src[1]) is not None:
+        sh, body = int(_const_val(inner.src[1])), inner.src[0]
+      else:
+        sh, body = 0, inner
+      if not (0 <= sh <= max_sh): return None
+      if sh0 is None: sh0 = sh
+      elif sh != sh0: return None
+      if body.op is Ops.ADD and _const_val(body.src[1]) is not None: bias, prod = int(_const_val(body.src[1])), body.src[0]
+      elif body.op is Ops.ADD and _const_val(body.src[0]) is not None: bias, prod = int(_const_val(body.src[0])), body.src[1]
+      else: bias, prod = 0, body
+      if bias0 is None: bias0 = bias
+      elif bias != bias0: return None
+      if prod.op is Ops.MUL:
+        p0, p1 = prod.src
+        c0, c1 = _const_val(p0), _const_val(p1)
+        if p0.op is Ops.CAST and p0.src[0].dtype == dt and p1.op is Ops.CAST and p1.src[0].dtype == dt:
+          a, b = p0.src[0], p1.src[0]
+        elif p0.op is Ops.CAST and p0.src[0].dtype == dt and c1 is not None and lo <= int(c1) <= hi:
+          a, b = p0.src[0], UOp.const(int(c1), dt)
+        elif p1.op is Ops.CAST and p1.src[0].dtype == dt and c0 is not None and lo <= int(c0) <= hi:
+          a, b = p1.src[0], UOp.const(int(c0), dt)
+        else: return None
+      elif prod.op is Ops.SHL and prod.src[0].op is Ops.CAST and prod.src[0].src[0].dtype == dt and _const_val(prod.src[1]) is not None:
+        k = int(_const_val(prod.src[1]))
+        if not (0 <= k < (7 if dt == I8 else 15)): return None
+        a, b = prod.src[0].src[0], UOp.const(1 << k, dt)
+      elif prod.op is Ops.CAST and prod.src[0].dtype == dt and (sh > 0 or bias != 0):
+        a, b = prod.src[0], UOp.const(1, dt)
+      else: return None
+      a_lanes.append(a)
+      b_lanes.append(b)
+    bias_pair = None
+    if bias0:
+      if lo <= bias0 <= hi: bias_pair = (1, bias0)
+      else:
+        for c1 in (2, 4, 8, 16, 32, 64, 128 if dt == I16 else -128):
+          if lo <= c1 <= hi and bias0 % c1 == 0 and lo <= bias0 // c1 <= hi:
+            bias_pair = (c1, bias0 // c1)
+            break
+      if bias_pair is None: return None
+    va, vb = self.vec(tuple(a_lanes)), self.vec(tuple(b_lanes))
+    if va is None or vb is None: return None
+    rkey = frozenset(lanes[0].ranges.keys())
+    prev = self.last_qread.get(rkey)
+    after = tuple(lanes[0].ranges.keys()) + ((prev,) if prev is not None else ())
+    qzero = _pie_ins(PIEOps.QZERO, dtype=VOID, after=after)
+    chain = _pie_ins(PIEOps.QMAC, va, vb, dtype=VOID, after=(qzero,))
+    if bias_pair is not None:
+      vc1 = self._load_const_vec(dt, (bias_pair[0],) * len(lanes))
+      vc2 = self._load_const_vec(dt, (bias_pair[1],) * len(lanes))
+      chain = _pie_ins(PIEOps.QMAC, vc1, vc2, dtype=VOID, after=(chain,))
+    qrd = _pie_ins(PIEOps.QREAD, UOp.const(sh0, I32), dtype=dt, after=(chain,))
+    self.last_qread[rkey] = qrd
+    return qrd
+
 def _unwrap_clamp(u:UOp, lo:int, hi:int) -> UOp|None:
   got_lo, got_hi = False, False
   cur = u
@@ -345,6 +414,8 @@ def _unwrap_clamp(u:UOp, lo:int, hi:int) -> UOp|None:
       if c.src[0] is f and _const_val(c.src[1]) == lo and _const_val(t) == lo:
         got_lo, cur = True, f; continue
     break
+  if not got_lo and cur.vmin >= lo: got_lo = True
+  if not got_hi and cur.vmax <= hi: got_hi = True
   return cur if (got_lo and got_hi) else None
 
 # ***** 2. General Dot-Product (ACCX) & Vector Accumulator (QACC) Lowering *****
@@ -883,6 +954,7 @@ def _lower_predicated_vec_stores(sink:UOp, vctx:VecContext) -> UOp:
 def _lower_pie_sink(ctx:itertools.count, sink:UOp) -> UOp|None:
   vctx = VecContext(ctx)
   nsink = _lower_accx_and_qacc(sink, vctx, ctx)
+  vctx.allow_qacc = not any(_native(u) is PIEOps.QZERO for u in nsink.toposort())
   nsink = graph_rewrite(nsink, pm_vec_stores, ctx=vctx, name="slp vec stores")
   nsink = _lower_predicated_vec_stores(nsink, vctx)
   nsink = graph_rewrite(nsink, pm_clean_noops, name="clean noops")
