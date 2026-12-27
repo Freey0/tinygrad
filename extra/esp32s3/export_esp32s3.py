@@ -5,7 +5,7 @@ from collections import Counter
 from dataclasses import replace
 from typing import Any, Callable, Iterable, Iterator
 from tinygrad import Context, Device, Tensor, dtypes
-from tinygrad.codegen import create_linear, prepare_model, to_program
+from tinygrad.codegen import create_linear, prepare_model, simplify_axes, to_program
 from tinygrad.codegen.compile import compile_linear, lower_and_compile
 from tinygrad.codegen.memory import _collect_bufs
 from tinygrad.device import Buffer, renderer_name, select_renderer
@@ -300,13 +300,14 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
     names = {p.arg.slot: a for a, p in zip(kargs, to_program(k.body, ren).kernel_params) if a in bufs}
     # a program does not read everything that its kernel does: what is multiplied with weights that are all 0 is not needed
     narrow |= {names[u.arg.slot] for u in k.body.toposort() if u.op is Ops.PARAM and u.arg.slot in names and u.dtype in dtypes.int8s+dtypes.int16s}
-    for slot, begin, need, stores in _accesses(k.body):
+    sbody = simplify_axes(k.body)
+    for slot, begin, need, stores in _accesses(sbody):
       if slot not in names: continue
       tier, array, off = place(a:=names[slot])
       _, _, start, had, was = rec["bufs"].get(a, (tier, array, off + begin, 0, False))
       start = min(start, off + begin)
       rec["bufs"][a] = (tier, array, start, min(had + need, off + bufs[a][0] - start), was or stores)
-    for fits, count in _products(k.body): rec["macs"][fits] += count
+    for fits, count in _products(sbody): rec["macs"][fits] += count
   if profile_kernels:
     outs_n.append("kernel_cycles")
     io_info["kernel_cycles"] = (4*len(kernels), dtypes.uint32)

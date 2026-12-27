@@ -1,6 +1,7 @@
 from tinygrad.uop.ops import Ops, UOp, AxisType
 from tinygrad.codegen.opt import Opt, OptOps
 from tinygrad.dtype import dtypes
+from tinygrad.helpers import prod
 
 LANES_BYTES = 16
 SMALL_INTS = {dtypes.int8, dtypes.uint8, dtypes.int16, dtypes.uint16}
@@ -42,13 +43,26 @@ def _find_contiguous_io(ast:UOp, rngs:list[UOp]):
             loads[r].append((dt.itemsize, dt))
   return loads, stores
 
+def _order_loops(k):
+  stores = [u for u in k.ast.toposort() if u.op is Ops.STORE and u.src[0].op is Ops.INDEX]
+  if len(stores) != 1: return
+  idx = stores[0].src[0].src[1]
+  non_red = [i for i in k.axes_of(AxisType.WEAK, reduce=False)]
+  if len(non_red) < 2: return
+  strides = {i: (_axis_stride(idx, k.rngs[i]) or 0) for i in non_red}
+  order = sorted(non_red, key=lambda i: -strides[i])
+  if order != non_red and len(non_red) == 2:
+    try: k.apply_opt(Opt(OptOps.SWAP, non_red[0], non_red[1]))
+    except Exception: pass
+
 def optimize_esp32s3(k):
   """
   General shape- and stride-driven schedule optimizer for ESP32-S3 PIE SIMD.
   No op-specific templates, no weight peeking, no model-specific hooks.
   """
+  k = k.copy()
   cores = k.ren.global_max[0] if k.ren.global_max else 1
-  if cores > 1:
+  if cores > 1 and prod(s for s in k.full_shape if isinstance(s, int)) >= 8192:
     pre_loads, pre_stores = _find_contiguous_io(k.ast, k.rngs)
     def _preserves_simd(i:int) -> bool:
       r = k.rngs[i]
@@ -56,9 +70,11 @@ def optimize_esp32s3(k):
       if not dts: return True
       vl = LANES_BYTES // min(dt.itemsize for dt in dts)
       return (k.full_shape[i] // cores) % vl == 0
-    non_red = [i for i in k.axes_of(AxisType.WEAK, reduce=False) if isinstance(k.full_shape[i], int) and k.full_shape[i] >= cores and k.full_shape[i] % cores == 0]
+    non_red = [i for i in k.axes_of(AxisType.WEAK, reduce=False)
+               if isinstance(k.full_shape[i], int) and k.full_shape[i] >= cores and k.full_shape[i] not in (1, 3)
+               and all(k.rngs[i] in end.src[1:] for end in k.ast.src)]
     if non_red:
-      best_g = max(non_red, key=lambda i: (_preserves_simd(i), k.full_shape[i]))
+      best_g = max(non_red, key=lambda i: (_preserves_simd(i), not pre_stores.get(k.rngs[i]), k.full_shape[i] % cores == 0, k.full_shape[i]))
       try: k.apply_opt(Opt(OptOps.SPLIT, best_g, (cores, AxisType.GLOBAL, True)))
       except Exception: pass
 
@@ -89,7 +105,7 @@ def optimize_esp32s3(k):
   for r in reversed(non_reduce_rngs):
     stores = contig_stores[r]
     loads = contig_loads[r]
-    dts = [dt for _, dt in stores] or [dt for _, dt in loads]
+    dts = [dt for _, dt in stores] or ([dt for _, dt in loads] if reduce_rngs else [])
     if not dts: continue
     small_dts = [dt for _, dt in loads if dt in SMALL_INTS]
     itemsize = max(dt.itemsize for dt in small_dts) if (reduce_rngs and small_dts) else max(dt.itemsize for dt in dts)
@@ -206,6 +222,7 @@ def optimize_esp32s3(k):
         try: k.apply_opt(Opt(OptOps.SPLIT, ax, (vec_len, AxisType.UPCAST)))
         except Exception: pass
     else:
+      _order_loops(k)
       # Non-multiple-of-vec_len contiguous axis: PADTO + SPLIT for predicated vector main+tail
       for r in reversed(non_reduce_rngs):
         stores = contig_stores[r]

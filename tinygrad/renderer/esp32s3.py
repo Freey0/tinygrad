@@ -4,7 +4,7 @@ import itertools, re
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.helpers import Target, dedup
 from tinygrad.renderer import Renderer
-from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer
+from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, pm_narrow_uint
 from tinygrad.renderer.x86 import ISARenderer, LinearContext, vdef, vreg, regs
 from tinygrad.uop import FastEnum, Ops
 from tinygrad.uop.ops import AxisType
@@ -235,6 +235,26 @@ class VecContext:
         vb = self.vec(tuple(u.src[1] for u in lanes))
         if va is not None and vb is not None: return _pie_ins(PIEOps.VSUBS, va, vb, dtype=dt)
 
+    if op0 is Ops.XOR and dt in {I8, I16, I32}:
+      def _bitnot(u:UOp) -> UOp|None:
+        if u.op is Ops.XOR and _const_val(u.src[1]) == -1: return u.src[0]
+        if u.op is Ops.XOR and _const_val(u.src[0]) == -1: return u.src[1]
+        return None
+      def _max_args(u:UOp) -> tuple[UOp, UOp]|None:
+        if u.op is Ops.MAX: return u.src[0], u.src[1]
+        if u.op is Ops.WHERE and u.src[0].op is Ops.CMPLT:
+          c, t, f = u.src
+          if (c.src[0] is f and c.src[1] is t) or (c.src[1] is t and c.src[0] is f): return t, f
+        return None
+      inners = [_bitnot(u) for u in lanes]
+      margs = [_max_args(x) if x is not None else None for x in inners]
+      if all(m is not None for m in margs):
+        a_nots = [_bitnot(m[0]) for m in margs if m is not None]
+        b_nots = [_bitnot(m[1]) for m in margs if m is not None]
+        if all(x is not None for x in a_nots) and all(x is not None for x in b_nots):
+          va, vb = self.vec(tuple(x for x in a_nots if x is not None)), self.vec(tuple(x for x in b_nots if x is not None))
+          if va is not None and vb is not None: return _pie_ins(PIEOps.VMIN, va, vb, dtype=dt)
+
     if op0 in {Ops.AND, Ops.OR, Ops.XOR}:
       va = self.vec(tuple(u.src[0] for u in lanes))
       vb = self.vec(tuple(u.src[1] for u in lanes))
@@ -277,6 +297,9 @@ class VecContext:
     return None
 
   def _vec_mask(self, conds:tuple[UOp, ...], target_dt:DType) -> UOp|None:
+    if target_dt in SMALL_INTS and all(c is conds[0] for c in conds):
+      ones = target_dt.max if target_dt in {U8, U16} else -1
+      return _pie_ins(PIEOps.VLDBC, conds[0].where(UOp.const(ones, target_dt), UOp.const(0, target_dt)), dtype=target_dt)
     op0 = conds[0].op
     if not all(c.op is op0 for c in conds): return None
     if op0 in {Ops.CMPLT, Ops.CMPEQ}:
@@ -338,7 +361,11 @@ def _flatten_add(u:UOp) -> list[UOp]:
   return out
 
 def _extract_widening_mul(u:UOp) -> tuple[UOp, UOp, DType]|None:
-  if u.op is not Ops.MUL or u.dtype != I32: return None
+  if u.dtype != I32: return None
+  if u.op is Ops.CAST and u.src[0].op is Ops.MUL and u.src[0].dtype in SMALL_INTS:
+    a, b = u.src[0].src
+    if a.dtype == b.dtype and a.dtype in SMALL_INTS: return a, b, a.dtype
+  if u.op is not Ops.MUL: return None
   a, b = u.src
   if a.op is Ops.CAST and b.op is Ops.CAST:
     da, db = a.src[0].dtype, b.src[0].dtype
@@ -1221,6 +1248,21 @@ _QREAD_S16_HELPER = """static inline void __pie_qread_s16_i32(int *out) {
   }
 }"""
 
+_X = UOp.variable("x", F32.min, F32.max, F32)
+_ROUNDED = {"floor": _X.floor().simplify(), "round": _X.round().simplify()}
+_HIGH, _LOW = UPat.cvar("high"), ((_val:=UPat.var("value", F32)) < (_low:=UPat.cvar("low"))).where(_low, _val)
+def _clamped_int(value, low, high, out):
+  (value, add), dtype = value.pop_const(), out.dtype
+  if not all(float(x).is_integer() for x in (low.val, high.val, add)) or not dtype.min <= low.val <= high.val <= dtype.max: return None
+  for x, (name, rounded) in itertools.product([u.src[0] for u in value.toposort() if u.op is Ops.TRUNC], _ROUNDED.items()):
+    if rounded.substitute({_X: x}) is not value: continue
+    lo, hi = int(low.val - add), int(high.val - add)
+    clamp = {(-128, 127): '__asm__("clamps %0, %0, 7" : "+r"(_r));', (-32768, 32767): '__asm__("clamps %0, %0, 15" : "+r"(_r));'}.get(
+      (lo, hi), f"if (_r < {lo}) _r = {lo}; if (_r > {hi}) _r = {hi};")
+    ret = UOp.native(('({{ int _r; __asm__("%s.s %%0, %%1, 0" : "=r"(_r) : "f"({0})); %s _r; }})' % (name, clamp),), dtype=I32, fmt=True).call(x)
+    return (ret + int(add) if add else ret).cast(dtype)
+  return None
+
 class ESP32S3Renderer(ClangRenderer, ISARenderer):
   has_shared = packed_args = supports_float4 = False
   code_for_workitem = {"g": "__gidx{}".format}
@@ -1239,6 +1281,7 @@ class ESP32S3Renderer(ClangRenderer, ISARenderer):
   pre_regalloc_matcher = pm_pre_regalloc
   post_regalloc_matcher = pm_post_regalloc
   linear_ctx_type = VectorLinearContext
+  extra_matcher = pm_narrow_uint + PatternMatcher([((_HIGH < _LOW).where(_HIGH, _LOW).cast(tuple(SMALL_INTS), name="out"), _clamped_int)])
 
   def __init__(self, target=Target("NULL", "ESP32S3", "xtensa-lx7-pie,1c")):  # pylint: disable=super-init-not-called
     from tinygrad.runtime.support.compiler_esp32s3 import ESP32S3Compiler
