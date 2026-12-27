@@ -85,7 +85,6 @@ _INT_AS_FLOAT = UPat.var("x", dtypes.sints).cast(F32)
 _SCALED = _INT_AS_FLOAT * UPat.cvar("scale") + UPat.cvar("half")
 _TRUNC = UPat(Ops.TRUNC, None, (_SCALED,), name="t")
 pm_canonical = PatternMatcher([
-  ((A ^ -1) ^ -1, lambda a: a),
   ((A < _TRUNC).where(UPat.var("t") + UPat.cvar("down"), UPat.var("t")), lambda a,t,x,scale,half,down:
    _rounded_shift(x, scale) if a is t.src[0] and half.arg == 0.5 and down.arg == -1 else None),
   (UPat(Ops.WHERE, dtypes.sints, (A < B, A, B)), lambda a,b: (a ^ -1).maximum(b ^ -1) ^ -1),
@@ -353,10 +352,9 @@ def _vector_load(ctx, load, dtype):
 def _vector(ctx, u, dtype=None):
   """the values of u for all lanes in a register, None if there are no instructions for that"""
   u = _unclamped(u, dtype:=dtype or ctx.dtype)
-  if _is_pie(u): return u if u.dtype == dtype else None
   if (c:=_const_value(u)) is not None: return ctx.const(max(dtype.min, min(c, dtype.max)), dtype)
   if u.op is Ops.INDEX: return _vector_load(ctx, u, dtype)
-  if dtype != ctx.dtype: return None
+  if dtype != ctx.dtype or ctx.lane not in u.ranges: return None
   before = ctx.last_sum, {**ctx.values}
   if (ret:=pm_vector.rewrite(u, ctx)) is not None and _is_pie(ret) and ret.dtype == dtype: return ret
   ctx.last_sum, ctx.values = before  # what is not used does not have to be done before the next sum
@@ -616,7 +614,7 @@ def _emit_sum(ctx, u, exact=None):
 def _emit_max(ctx, u):
   """the maximum of a window: in registers where all of it is inside of the image, else in memory, step by step. A step can have any condition"""
   x, axes, lane = u.src[0], u.src[1:], ctx.lane
-  if ctx.dtype not in SIGNED or not _is_reduce(u, Ops.MAX) or lane not in u.ranges: return None
+  if ctx.dtype not in SIGNED or not _is_reduce(u, Ops.MAX): return None
   conds = dedup(w.src[0] for w in x.toposort() if w.op is Ops.WHERE and lane not in w.src[0].ranges)
   all_inside = _simplify(TRUE.uand(*[c.substitute(at) for c in conds for at in _grid(axes)])) if _size(*axes) <= 25 else FALSE
   def in_registers(ctx):
@@ -643,16 +641,15 @@ def _emit_max(ctx, u):
 
 # ***** 5. which instruction calculates a vector *****
 
-def _has_lanes(ctx, *xs): return any(ctx.lane in x.ranges or _is_pie(x) for x in xs)
 def _binary(ctx, u, op, a, b):
   """the maximum and the minimum are the same if their operands are saturated first. The others are not, and a sum must not wrap around"""
-  if not _has_lanes(ctx, a, b) or (op in (PIEOps.VMIN, PIEOps.VMAX, PIEOps.VADDS, PIEOps.VSUBS) and ctx.dtype not in SIGNED): return None
+  if op in (PIEOps.VMIN, PIEOps.VMAX, PIEOps.VADDS, PIEOps.VSUBS) and ctx.dtype not in SIGNED: return None
   if op not in (PIEOps.VMIN, PIEOps.VMAX) and not (ctx.fits(a) and ctx.fits(b)): return None
   if (op in (PIEOps.VADDS, PIEOps.VSUBS) and not _fits(u, u.dtype)) or (x:=_vector(ctx, a)) is None or (y:=_vector(ctx, b)) is None: return None
   return ctx.ins(op, x, y, dtype=ctx.dtype)
 def _select(ctx, cond, a, b):
   dtype = I8 if ctx.dtype == U8 else ctx.dtype
-  if not _has_lanes(ctx, *cond.src, a, b) or not all(_fits(x, dtype) for x in cond.src): return None
+  if not all(_fits(x, dtype) for x in cond.src): return None
   if None in (vectors:=[*[_vector(ctx, x, dtype) for x in cond.src], _vector(ctx, a), _vector(ctx, b)]): return None
   mask, (a, b) = ctx.ins(PIEOps.VCMP_EQ if cond.op is Ops.CMPEQ else PIEOps.VCMP_LT, *vectors[:2], dtype=dtype), vectors[2:]
   return ctx.ins(PIEOps.XORQ, b, ctx.ins(PIEOps.ANDQ, ctx.ins(PIEOps.XORQ, a, b, dtype=ctx.dtype), mask, dtype=ctx.dtype), dtype=ctx.dtype)
@@ -663,8 +660,7 @@ pm_vector = PatternMatcher([
   (UPat(Ops.ADD, INTS, [A, B * C], name="u"), lambda ctx,u,a,b,c: _binary(ctx, u, PIEOps.VSUBS, a, b) if _const_value(c) == -1 else None),
   (UPat(Ops.XOR, INTS, name="u"), lambda ctx,u: _binary(ctx, u, PIEOps.VMIN, *ab) if (ab:=_minimum(u)) is not None else None),
   (UPat(tuple(_BINARY), INTS, (A, B), name="u"), lambda ctx,u,a,b: _binary(ctx, u, _BINARY[u.op], a, b)),
-  (UPat((Ops.SHR, Ops.ADD, Ops.MUL, Ops.SHL), INTS, name="u"), lambda ctx,u:
-   _emit_sum(ctx, u) if ctx.lane in u.ranges or any(map(_is_pie, u.toposort())) else None),
+  (UPat((Ops.SHR, Ops.ADD, Ops.MUL, Ops.SHL), INTS, name="u"), _emit_sum),
 ])
 
 # ***** 6. stores: with vectors, with sums from vector code, or an exact int32 sum of products in ACCX *****
