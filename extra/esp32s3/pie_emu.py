@@ -24,6 +24,8 @@ typedef struct {
   uint64_t pie_insns;
   uint64_t fused_insns;
   uint64_t vld_u_insns;
+  uint64_t vec_elems;
+  uint64_t vst_bytes;
 } PIEState;
 
 static PIEState _pie;
@@ -36,6 +38,9 @@ void pie_get_stats(uint64_t *cycles, uint64_t *macs, uint64_t *pie_insns, uint64
 }
 void pie_get_stats_ext(uint64_t *cycles, uint64_t *macs, uint64_t *pie_insns, uint64_t *fused_insns, uint64_t *vld_u_insns) {
   *cycles = _pie.cycles; *macs = _pie.macs; *pie_insns = _pie.pie_insns; *fused_insns = _pie.fused_insns; *vld_u_insns = _pie.vld_u_insns;
+}
+void pie_get_stats_v2(uint64_t *cycles, uint64_t *macs, uint64_t *pie_insns, uint64_t *fused_insns, uint64_t *vld_u_insns, uint64_t *vec_elems, uint64_t *vst_bytes) {
+  *cycles = _pie.cycles; *macs = _pie.macs; *pie_insns = _pie.pie_insns; *fused_insns = _pie.fused_insns; *vld_u_insns = _pie.vld_u_insns; *vec_elems = _pie.vec_elems; *vst_bytes = _pie.vst_bytes;
 }
 
 static inline int32_t sat_s8(int32_t v) { return v < -128 ? -128 : (v > 127 ? 127 : v); }
@@ -69,7 +74,7 @@ static inline void pie_vldbc_16(int qd, const void *p) {
 static inline void pie_vst(int qs, void *p) {
   void *ap = (void*)(((uintptr_t)p) & ~(uintptr_t)15);
   memcpy(ap, _pie.q[qs], 16);
-  _pie.cycles += 1; _pie.pie_insns += 1;
+  _pie.cycles += 1; _pie.pie_insns += 1; _pie.vst_bytes += 16;
 }
 static inline void pie_vzero(int qd) {
   memset(_pie.q[qd], 0, 16);
@@ -81,46 +86,46 @@ static inline void pie_ssai(int sh) {
 }
 static inline void pie_andq(int qd, int qa, int qb) {
   for (int i = 0; i < 16; i++) _pie.q[qd][i] = _pie.q[qa][i] & _pie.q[qb][i];
-  _pie.cycles += 1; _pie.pie_insns += 1;
+  _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 16;
 }
 static inline void pie_orq(int qd, int qa, int qb) {
   for (int i = 0; i < 16; i++) _pie.q[qd][i] = _pie.q[qa][i] | _pie.q[qb][i];
-  _pie.cycles += 1; _pie.pie_insns += 1;
+  _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 16;
 }
 static inline void pie_xorq(int qd, int qa, int qb) {
   for (int i = 0; i < 16; i++) _pie.q[qd][i] = _pie.q[qa][i] ^ _pie.q[qb][i];
-  _pie.cycles += 1; _pie.pie_insns += 1;
+  _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 16;
 }
 
 #define DEF_VBIN_S8(name, expr) \
 static inline void pie_##name##_s8(int qd, int qa, int qb) { \
   int8_t a[16], b[16], d[16]; memcpy(a, _pie.q[qa], 16); memcpy(b, _pie.q[qb], 16); \
   for (int i = 0; i < 16; i++) { int32_t x = a[i], y = b[i]; d[i] = (int8_t)(expr); } \
-  memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1; \
+  memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 16; \
 }
 #define DEF_VBIN_U8(name, expr) \
 static inline void pie_##name##_u8(int qd, int qa, int qb) { \
   uint8_t a[16], b[16], d[16]; memcpy(a, _pie.q[qa], 16); memcpy(b, _pie.q[qb], 16); \
   for (int i = 0; i < 16; i++) { uint32_t x = a[i], y = b[i]; d[i] = (uint8_t)(expr); } \
-  memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1; \
+  memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 16; \
 }
 #define DEF_VBIN_S16(name, expr) \
 static inline void pie_##name##_s16(int qd, int qa, int qb) { \
   int16_t a[8], b[8], d[8]; memcpy(a, _pie.q[qa], 16); memcpy(b, _pie.q[qb], 16); \
   for (int i = 0; i < 8; i++) { int32_t x = a[i], y = b[i]; d[i] = (int16_t)(expr); } \
-  memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1; \
+  memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 8; \
 }
 #define DEF_VBIN_U16(name, expr) \
 static inline void pie_##name##_u16(int qd, int qa, int qb) { \
   uint16_t a[8], b[8], d[8]; memcpy(a, _pie.q[qa], 16); memcpy(b, _pie.q[qb], 16); \
   for (int i = 0; i < 8; i++) { uint32_t x = a[i], y = b[i]; d[i] = (uint16_t)(expr); } \
-  memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1; \
+  memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 8; \
 }
 #define DEF_VBIN_S32(name, expr) \
 static inline void pie_##name##_s32(int qd, int qa, int qb) { \
   int32_t a[4], b[4], d[4]; memcpy(a, _pie.q[qa], 16); memcpy(b, _pie.q[qb], 16); \
   for (int i = 0; i < 4; i++) { int64_t x = a[i], y = b[i]; d[i] = (int32_t)(expr); } \
-  memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1; \
+  memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 4; \
 }
 
 DEF_VBIN_S8(vadds, sat_s8(x + y))
@@ -151,12 +156,12 @@ DEF_VBIN_S32(vcmp_eq, (x == y ? -1 : 0))
 static inline void pie_vsl_32(int qd, int qa) {
   int32_t a[4], d[4]; memcpy(a, _pie.q[qa], 16);
   for (int i = 0; i < 4; i++) d[i] = (int32_t)((uint32_t)a[i] << _pie.sar);
-  memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1;
+  memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 4;
 }
 static inline void pie_vsr_32(int qd, int qa) {
   int32_t a[4], d[4]; memcpy(a, _pie.q[qa], 16);
   for (int i = 0; i < 4; i++) d[i] = a[i] >> _pie.sar;
-  memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1;
+  memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 4;
 }
 
 static inline void pie_zero_accx(void) { _pie.accx = 0; _pie.cycles += 1; _pie.pie_insns += 1; }
@@ -310,9 +315,9 @@ def translate_asm_to_c(src: str) -> str:
     _repl_alu_ld, src
   )
 
-  # 7. Replace ee.vld.128.ip qd, %0, 0
+  # 7. Replace ee.vld.128.ip qd, %0, 0 (handles both (ptr) and _p forms)
   src = re.sub(
-    r'__asm__ volatile\("ee\.vld\.128\.ip q(\d+), %0, 0" :  : "r"\((.+?)\), "m"\(\*\(const char\(\*\)\[16\]\)\(\2\)\)\);',
+    r'__asm__ volatile\("ee\.vld\.128\.ip q(\d+), %0, 0" :  : "r"\((.+?)\), "m"\(\*\(const char\(\*\)\[16\]\)\(?\2\)?\)\);',
     r'pie_vld(\1, \2);', src
   )
 
@@ -343,8 +348,8 @@ def translate_asm_to_c(src: str) -> str:
   assert "__asm__" not in src, f"Untranslated __asm__ remained:\n{[l for l in src.splitlines() if '__asm__' in l]}"
   return PIE_RUNTIME_H + "\n" + src
 
-def compile_and_run_kernel(c_src: str, fn_name: str, out_arr: np.ndarray, *in_arrs: np.ndarray):
-  """Compile translated PIE kernel with Apple clang and execute on real NumPy arrays."""
+def compile_and_run_kernel_v2(c_src: str, fn_name: str, args: list, global_size_x: int | None = None) -> dict:
+  """Compile translated PIE kernel with Apple clang and execute with exact kernel args (buffers + int scalars)."""
   host_c = translate_asm_to_c(c_src)
   with tempfile.TemporaryDirectory() as td:
     c_path = os.path.join(td, "k.c")
@@ -356,20 +361,36 @@ def compile_and_run_kernel(c_src: str, fn_name: str, out_arr: np.ndarray, *in_ar
     lib = ctypes.CDLL(so_path)
     lib.pie_reset_stats()
     fn = getattr(lib, fn_name)
-    all_arrs = [out_arr, *in_arrs]
-    ptrs = [a.ctypes.data_as(ctypes.c_void_p) for a in all_arrs]
+    argtypes, call_vals = [], []
+    for a in args:
+      if isinstance(a, np.ndarray):
+        argtypes.append(ctypes.c_void_p)
+        call_vals.append(a.ctypes.data_as(ctypes.c_void_p))
+      elif isinstance(a, (int, np.integer)):
+        argtypes.append(ctypes.c_int)
+        call_vals.append(int(a))
+      else:
+        raise TypeError(f"unsupported kernel arg type: {type(a)}")
     m_gidx = re.search(r"int gidx0 = __gidx0; /\* (\d+) \*/", c_src)
     if "const int __gidx0" in c_src:
-      g_sz = int(m_gidx.group(1)) if m_gidx else 2
-      fn.argtypes = [ctypes.c_void_p] * len(ptrs) + [ctypes.c_int]
+      g_sz = global_size_x if global_size_x is not None else (int(m_gidx.group(1)) if m_gidx else 2)
+      fn.argtypes = argtypes + [ctypes.c_int]
       for g in range(g_sz):
-        fn(*ptrs, g)
+        fn(*call_vals, g)
     else:
-      fn.argtypes = [ctypes.c_void_p] * len(ptrs)
-      fn(*ptrs)
-    cyc, macs, insns, fused, vld_u = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint64()
-    lib.pie_get_stats_ext(ctypes.byref(cyc), ctypes.byref(macs), ctypes.byref(insns), ctypes.byref(fused), ctypes.byref(vld_u))
-    return int(cyc.value), int(macs.value), int(insns.value), int(fused.value), int(vld_u.value)
+      fn.argtypes = argtypes
+      fn(*call_vals)
+    cyc, macs, insns, fused, vld_u, vec_elems, vst_bytes = (ctypes.c_uint64() for _ in range(7))
+    lib.pie_get_stats_v2(ctypes.byref(cyc), ctypes.byref(macs), ctypes.byref(insns), ctypes.byref(fused),
+                         ctypes.byref(vld_u), ctypes.byref(vec_elems), ctypes.byref(vst_bytes))
+    return dict(cycles=int(cyc.value), macs=int(macs.value), pie_insns=int(insns.value),
+                fused=int(fused.value), vld_u=int(vld_u.value),
+                vec_elems=int(vec_elems.value), vst_bytes=int(vst_bytes.value))
+
+def compile_and_run_kernel(c_src: str, fn_name: str, out_arr: np.ndarray, *in_arrs: np.ndarray):
+  """Compile translated PIE kernel with Apple clang and execute on real NumPy arrays."""
+  st = compile_and_run_kernel_v2(c_src, fn_name, [out_arr, *in_arrs])
+  return st["cycles"], st["macs"], st["pie_insns"], st["fused"], st["vld_u"]
 
 if __name__ == "__main__":
   from tinygrad import Tensor, dtypes
