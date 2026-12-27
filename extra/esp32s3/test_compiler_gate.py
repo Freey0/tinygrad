@@ -66,8 +66,8 @@ NP_TO_TG = {
 }
 
 # Stage 2a Baselines (monotone: TODO_SCALAR & ICOUNT may only decrease; RAND_VEC_BASELINE may only increase)
-MAX_TODO_SCALAR = 5
-ICOUNT_BASELINE_MAX = 750_000  # ~1.15x of Stage 2a calibrated fixed-suite QEMU icount; catches scalar/empty-loop regressions
+MAX_TODO_SCALAR = 3
+ICOUNT_BASELINE_MAX = 510_000  # ~1.15x of Stage 2a calibrated fixed-suite QEMU icount; catches scalar/empty-loop regressions
 RAND_VEC_BASELINE = {
   "matmul": 72.0,    # Calibrated on seeds (1,2,3) x 10/seed (actual 72.7%)
   "conv2d": 11.0,    # Actual 11.1% after Stage 2a padding WHERE penetration
@@ -374,8 +374,7 @@ class GateRunner:
     self.run_case("1a", "qacc_i8_K33_odd", [A33, B33],
                   lambda a, b: a.cast(dtypes.int32) @ b.cast(dtypes.int32),
                   lambda a, b: a.astype(np.int32) @ b.astype(np.int32), np.int32,
-                  expected_macs=4 * 33 * 16, expect_vec=False, scalar_kind="TODO_SCALAR",
-                  scalar_reason="K=33 channel-vectorized chunking not yet implemented", op_type="matmul")
+                  expected_macs=4 * 33 * 16, expect_vec=True, min_fused=60, max_vld_u=0, op_type="matmul")
 
     A16_ext = np.where((np.arange(4)[:, None] + np.arange(64)[None, :]) % 2 == 0, -32768, 32767).astype(np.int16)
     B16_ext = np.array([[(-32768 if (k + c) % 2 == 0 else (32767 - c * 1000)) for c in range(8)] for k in range(64)], dtype=np.int16)
@@ -482,7 +481,7 @@ class GateRunner:
       (1, 3, True, 16, "", ""),
       (3, 5, True, 100, "", ""),
       (5, 5, True, 200, "", ""),
-      (7, 7, False, 0, "TODO_SCALAR", "49 taps QACC split-chunking not yet implemented"),
+      (7, 7, True, 300, "", ""),
     ]:
       X_dw = rng.integers(-128, 128, size=(1, kh + 3, kw + 3, 16), dtype=np.int8)
       W_dw = rng.integers(-128, 128, size=(kh, kw, 16), dtype=np.int8)

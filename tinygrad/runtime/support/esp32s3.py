@@ -166,14 +166,37 @@ def optimize_esp32s3(k):
       # For large-K reductions with small-int inputs (e.g. Attention Q@K, untransposed MatMul),
       # split K by vec_len (16 for i8, 8 for i16) to trigger Chunked QACC + VSMULAS!
       if has_small:
+        qacc_limit = 31 if vec_len == 16 else 511
+        split_done = False
         for rr in list(k.rngs):
           if rr in k.reduce_ranges:
             ax = axis_of(rr)
             rsz = rr.vmax + 1 if isinstance(rr.vmax, int) else 0
             if ax is not None and rsz >= vec_len and rsz % vec_len == 0:
-              try: k.apply_opt(Opt(OptOps.SPLIT, ax, (vec_len, AxisType.UPCAST)))
+              try:
+                k.apply_opt(Opt(OptOps.SPLIT, ax, (vec_len, AxisType.UPCAST)))
+                split_done = True
               except Exception: pass
               break
+        if not split_done:
+          # General Chunked QACC divisor selection: find largest divisor d in [4, min(16, qacc_limit)]
+          # of any reduce axis (e.g. kw=7 in 7x7 DWConv, d=11 in K=33 MatMul) to trigger Chunked QACC.
+          best_choice = None
+          max_d = min(16, qacc_limit)
+          for rr in list(k.rngs):
+            if rr in k.reduce_ranges and isinstance(rr.vmax, int):
+              rsz = rr.vmax + 1
+              for d in range(min(rsz, max_d), 3, -1):
+                if rsz % d == 0:
+                  if best_choice is None or d > best_choice[0]:
+                    best_choice = (d, rr)
+                  break
+          if best_choice is not None:
+            d, rr = best_choice
+            ax = axis_of(rr)
+            if ax is not None:
+              try: k.apply_opt(Opt(OptOps.SPLIT, ax, (d, AxisType.UPCAST)))
+              except Exception: pass
       return k
   else:
     if best_vec_out is not None:
