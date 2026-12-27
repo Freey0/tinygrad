@@ -117,8 +117,8 @@ SCALAR = """
 add_const_wrap add_i16_wrap add_i8_100 add_i8_wrap and_unfit bool_where_vec cast_i32_i8 cast_i32_i8_add cat3 clip_wide cmp_unfit conv3x3_64
 conv5x5_96 conv_co24 conv_co40 conv_co5 conv_co8 dw_conv24 float_cast i16_mul_wrap i16_pos i16_to_i8_trunc lut_cat_three lut_mix16_odd
 lut_pad_in lut_u8_as_i16 lut_u8_as_i16_mul max_unfit_add mul_factor_unfit mul_i16_wrap mul_i8_wrap neg_i8 or_unfit pad_store prelu_unclipped
-round_shr_f2 shl_i16_wrap shl_i8_wrap shl_unfit shr_nocast softmax store_cat_short sub_i8_wrap sum_many u8_add u8_i8_cmp u8_lt u8_max
-where_unfit_add xor_unfit
+round_shr_f2 shl_i16_wrap shl_i8_wrap shl_unfit shr_nocast softmax store_cat_short sub_i8_wrap sum16_add_wrap sum16_i16_wrap sum16_long_wrap
+sum16_pool_wrap sum16_wrap sum8_wrap sum_many u8_add u8_i8_cmp u8_lt u8_max where_unfit_add xor_unfit
 """.split()
 
 @unittest.skipUnless(Device.DEFAULT == "ESP32S3", "needs DEV=MOCK+ESP32S3 (QEMU) or a board")
@@ -275,6 +275,18 @@ class TestVectorValues(unittest.TestCase):
     case("i16_mm_small", lambda a, b: (a.int() @ b.int() >> 12).clip(-32768, 32767).cast(i16), I16(4, 16, lim=3000), I16(16, 16, lim=3000, seed=1))
     case("i16_mul_wrap", lambda a, b, c: (a.int() * b.int() * c.int() >> 12).clip(-32768, 32767).cast(i16), I16(64, lim=3000),
          I16(64, lim=3000, seed=1), I16(64, lim=3000, seed=2))
+
+  def test_small_types_of_a_sum(self):
+    """a sum of int16 or int8 wraps around, also if it is cast to int32 before the shift. If it can not, it has vector code"""
+    case, x, w = self.same, I(4, 64, lo=90), I(64, 16, lo=90)
+    case("sum16_wrap", lambda x, w: rq(x.matmul(w, dtype=i16).int()), x, w)
+    case("sum16_add_wrap", lambda x, w: rq(x.matmul(w, dtype=i16)), x, w)
+    case("sum16_long_wrap", lambda x, w: rq(x.matmul(w, dtype=i16).int()), I(4, 512), I(512, 16))
+    case("sum16_pool_wrap", lambda x: rq(x.sum(0, dtype=i16).int(), 9), I(512, 16, lo=100))
+    case("sum16_i16_wrap", lambda x, w: rq(x.clip(-100, 100).matmul(w, dtype=i16).int(), 3, i16), I16(4, 16), I16(16, 16, seed=1))
+    case("sum8_wrap", lambda x: rq(x.sum(0, dtype=i8).int(), 1), I(5, 16))
+    case("sum16_fits", lambda x, w: rq((x & 3).matmul(w, dtype=i16).int(), 5), I(4, 64), I(64, 16, seed=1))
+    case("sum16_pool_fits", lambda x: rq(x.sum(0, dtype=i16).int(), 6), I(64, 16, lo=100))
 
   def test_long_sums(self):
     """sums that need the pieces of QSPLIT, with every shift"""

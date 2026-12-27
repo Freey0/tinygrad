@@ -580,19 +580,20 @@ def _emit_sum(ctx, u, exact=None):
     return ret
   sums, rest, add, cuts = _sum_terms(acc)
   lane_max = (1 << ctx.lane_bits-1) - 1
-  most = lane_max if exact is not None else min(lane_max, int(acc.dtype.max))  # the sum has a type too, and wraps around there
   if not sums: return None if exact is not None or (acc:=_sum_of_products(ctx, acc, rest, add)) is None else finish(acc)
   if len(sums) != 1 or not _is_reduce(sums[0]) or len(rest) > 1: return None
   if (load:=rest[0] if rest else None) is not None and (load.op is not Ops.INDEX or load.dtype != I32 or not ctx.is_safe(load) or
                                                         _axis_step(_index(load), ctx.lane) not in (0, 1)): return None
   addend = abs(add) + (0 if load is None else _largest(load))
+  # the REDUCE has a type too, and what is added to it afterwards: a sum wraps around there
+  most = lane_max if exact is not None else min(lane_max, int(sums[0].dtype.max), int(acc.dtype.max))
   if addend > most and cuts is None: return None  # else who says that the sum fits knows the addend too
   if (parts:=_sum_parts(ctx, body:=_strip_casts(sums[0].src[0]), [*sums[0].src[1:]])) is None: return None
   (a, w, axes), one = parts, max(1, _largest(body) if body.op is not Ops.MUL else prod(_largest(_strip_casts(x)) for x in body.src))
   # a lane that has reached its limit stays there. If the rest cannot bring it back into the range of the result, that is the same
   if cuts is None and _size(*axes)*one + addend <= (most if exact is not None or most < lane_max else
                                                     max(most, 2*lane_max - (int(ctx.dtype.max) << shift))): cuts = ()
-  if cuts != () and (exact is not None or ctx.dtype != I8 or not 4 <= shift <= 18): return None
+  if cuts != () and (exact is not None or most < lane_max or ctx.dtype != I8 or not 4 <= shift <= 18): return None
   for calculated in (False, True):  # a is in memory, or it is stored there first
     # if the lanes of a differ, it can have a condition with a load on each side: then a branch around the whole sum is faster
     if calculated and (w is not None and ctx.lane in a.ranges or (a:=_stored(ctx, a, axes)) is None): return None
