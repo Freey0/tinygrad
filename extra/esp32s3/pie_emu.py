@@ -84,6 +84,11 @@ static inline void pie_vldbc_16(int qd, const void *p) {
   for (int i = 0; i < 8; i++) memcpy(_pie.q[qd] + i*2, &v, 2);
   _pie.cycles += 1; _pie.pie_insns += 1;
 }
+
+static inline void pie_vldbc_32(int qd, const void *p) {
+  for (int i = 0; i < 4; i++) memcpy(_pie.q[qd] + i*4, p, 4);
+  _pie.cycles += 1; _pie.pie_insns += 1;
+}
 static inline void pie_vst(int qs, void *p) {
   void *ap = (void*)(((uintptr_t)p) & ~(uintptr_t)15);
   memcpy(ap, _pie.q[qs], 16);
@@ -392,9 +397,9 @@ def translate_asm_to_c(src: str) -> str:
     r'pie_vld(\1, \2);', src
   )
 
-  # 8. Replace ee.vldbc.{8,16}.ip qd, %0, 0
+  # 8. Replace ee.vldbc.{8,16,32}.ip qd, %0, 0
   src = re.sub(
-    r'__asm__ volatile\("ee\.vldbc\.(8|16)\.ip q(\d+), %0, 0" :  : "r"\((.+?)\), "m"\(.+?\)\);',
+    r'__asm__ volatile\("ee\.vldbc\.(8|16|32)\.ip q(\d+), %0, 0" :  : "r"\((.+?)\), "m"\(.+?\)\);',
     r'pie_vldbc_\1(\2, \3);', src
   )
 

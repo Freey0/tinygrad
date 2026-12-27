@@ -1,7 +1,7 @@
 # True ESP32-S3 PIE SIMD compiler backend for tinygrad.
 from dataclasses import replace
 import collections, functools, itertools, math, re
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, Sequence
 from tinygrad.dtype import AddrSpace, DType, can_lossless_cast, dtypes
 from tinygrad.helpers import Target, dedup, prod
 from tinygrad.renderer import Renderer
@@ -40,6 +40,9 @@ ASM = {
 WITH_LOAD = {**dict.fromkeys((PIEOps.VADDS, PIEOps.VSUBS, PIEOps.VMUL, PIEOps.VMIN, PIEOps.VMAX, PIEOps.QSMAC), True),
              PIEOps.AMAC: False, PIEOps.QMAC: False}
 
+# the result has as many lanes as the operands
+SAME_LANES = {op for op,asm in ASM.items() if "{x}, {0}" in asm}
+
 def _native(u:UOp):
   return u.body.arg.code if u.op is Ops.CALL and u.body.op is Ops.NATIVE else None
 def _is_pie(u:UOp) -> bool:
@@ -57,10 +60,14 @@ def _is_aligned16(off:UOp, itemsize:int, nbytes:int=16) -> bool:
     return factor(u.src[0]) if u.op is Ops.CAST else 1
   return factor(off.get_idx().simplify()) % (nbytes//itemsize) == 0
 
-def _pie_ins(op:PIEOps, *operands:UOp, dtype:DType=VOID, after:tuple[UOp, ...]=()) -> UOp:
-  first = operands[0] if operands else NOTHING
-  rest = (*operands[1:], NOTHING, *after) if operands else (*after,)
-  return first.ins(op, *rest, dtype=dtype)
+def _pie_ins(op:PIEOps, *operands:UOp, dtype:DType=VOID, after:tuple[UOp, ...]=(), lanes:int|None=None) -> UOp:
+  """lanes: how many of the register are used, 1 if they are all the same"""
+  if op in {PIEOps.AREAD, PIEOps.QREAD_I32} or dtype not in SIMD_INTS: shape: tuple[int, ...] = ()
+  elif lanes is not None: shape = (lanes,)
+  elif op in {PIEOps.VLDBC, PIEOps.VZERO}: shape = (1,)
+  elif op in SAME_LANES: shape = (max(x.max_numel() for x in operands if x.shape),)
+  else: shape = (LANES_BYTES//dtype.itemsize,)
+  return UOp.native(op, dtype=dtype, shape=shape).call(*(operands or (NOTHING,)), *((NOTHING,) if operands else ()), *after)
 
 def _pie_operands(x:UOp) -> list[UOp]:
   return list(itertools.takewhile(lambda u: u.without_after is not NOTHING, x.src[1:]))
@@ -110,7 +117,7 @@ def _in_a_row(at:list[Place]) -> tuple[UOp, int]|None:
   return None
 
 def _inverted(u:UOp) -> UOp|None:
-  if (c:=_const_val(u)) is not None: return u.const_like(~c) if isinstance(c, int) and u.dtype in dtypes.sints else None
+  if (c:=_const_val(u)) is not None: return UOp.const(~c, u.dtype) if isinstance(c, int) and u.dtype in dtypes.sints else None
   return u.src[0] if u.op is Ops.XOR and _const_val(u.src[1]) == -1 else None
 
 def _min_max(u:UOp) -> tuple[PIEOps, tuple[UOp, ...]]|None:
@@ -124,6 +131,7 @@ def _min_max(u:UOp) -> tuple[PIEOps, tuple[UOp, ...]]|None:
 def _limits(u:UOp) -> tuple[int, int]:
   """the smallest and the largest value"""
   if u.op is Ops.CAST and dtypes.is_int(u.src[0].dtype) and u.dtype.min <= (x:=_limits(u.src[0]))[0] and x[1] <= u.dtype.max: return x
+  if u.op is Ops.STACK and u.dtype in SIMD_INTS: return min((ls:=[_limits(x) for x in u.src]))[0], max(x[1] for x in ls)
   if u.op is Ops.LOAD and (p:=u.src[0]).op is Ops.INDEX and p.src[0].op is Ops.AFTER and _native(rd:=p.src[0].src[1]) is PIEOps.QREAD_I32:
     return -(bound:=int(_const_val(_pie_operands(rd)[2]))), bound  # a lane of QACC
   if (m:=_min_max(u)) is None: return int(u.vmin), int(u.vmax)
@@ -144,30 +152,14 @@ def _in_type(x:UOp, lo:int, hi:int, dt:DType) -> UOp:
   """a number limited and stored in a small type, without what is not needed for it"""
   if (c:=_const_val(x)) is not None: return UOp.const(max(lo, min(hi, int(c))), dt)
   if lo <= (at:=_limits(x))[0] and at[1] <= hi: return w.cast(dt) if can_lossless_cast((w:=_widened(x)).dtype, dt) else x.cast(dt)
-  return x.maximum(x.const_like(lo)).minimum(x.const_like(hi)).cast(dt)
+  y = x.alu(Ops.MAX, UOp.const(lo, x.dtype))
+  return y.alu(Ops.CMPLT, top:=UOp.const(hi, x.dtype)).alu(Ops.WHERE, y, top).cast(dt)
 
-def _instruction(u:UOp) -> tuple[PIEOps, tuple[UOp, ...], tuple[int, int]]|None:
-  """the instruction for a value that is calculated from two others of its type, and the limits of the value"""
-  full = (int(u.dtype.min), int(u.dtype.max))
-  if u.op in {Ops.XOR, Ops.MAX, Ops.WHERE} and u.dtype in SIMD_INTS and (m:=_min_max(u)) is not None: return *m, full
-  if u.op in (bits:={Ops.AND: PIEOps.ANDQ, Ops.OR: PIEOps.ORQ, Ops.XOR: PIEOps.XORQ}): return bits[u.op], u.src, full
-  if u.op is Ops.MUL and u.dtype in SMALL_INTS: return PIEOps.VMUL, u.src, full
-  if u.dtype not in {I8, I16, I32} or u.op not in {Ops.ADD, Ops.SUB, Ops.CAST}: return None
-  # sums are limited to the type: either they never leave it, or that is what is wanted
-  if u.op is Ops.CAST:
-    if (c:=_clamped(u)) is None or c[0].op not in {Ops.ADD, Ops.SUB}: return None
-    srcs = tuple(_in_type(x, *full, u.dtype) for x in c[0].src if full[0] <= (at:=_limits(_small(x)))[0] and at[1] <= full[1])
-    return (PIEOps.VADDS if c[0].op is Ops.ADD else PIEOps.VSUBS, srcs, c[1:]) if len(srcs) == 2 else None
-  a, b = (_limits(x) for x in u.src)
-  lo, hi = (a[0]+b[0], a[1]+b[1]) if u.op is Ops.ADD else (a[0]-b[1], a[1]-b[0])
-  return (PIEOps.VADDS if u.op is Ops.ADD else PIEOps.VSUBS, u.src, full) if u.dtype.min <= lo and hi <= u.dtype.max else None
-
-def _shifted(u:UOp) -> tuple[UOp, int, int, int]|None:
-  """a number that is shifted, limited and stored in a small type: the number, the shift and the limits"""
-  if (c:=_clamped(u)) is None or _instruction(u) is not None: return None
-  y, n = (c[0].src[0], int(_const_val(c[0].src[1]))) if c[0].op is Ops.SHR and _const_val(c[0].src[1]) is not None else (c[0], 0)
-  # a lane that is at its limit is at the limit of the small type too after this many
-  return (y, n, *c[1:]) if 0 <= n <= (12 if u.dtype == I8 else 24) else None
+def _limited_sum(u:UOp) -> UOp|None:
+  """a sum that is limited to its type or to less is one instruction"""
+  if (dt:=u.dtype) not in {I8, I16} or not u.shape or (c:=_clamped(u)) is None or c[0].op not in {Ops.ADD, Ops.SUB}: return None
+  srcs = [_in_type(x, int(dt.min), int(dt.max), dt) for x in c[0].src if dt.min <= (at:=_limits(_small(x)))[0] and at[1] <= dt.max]
+  return _limit(_ins(PIEOps.VADDS if c[0].op is Ops.ADD else PIEOps.VSUBS, *srcs), *c[1:]) if len(srcs) == 2 else None
 
 def _const_products(c:int, dt:DType) -> list[tuple[int, int]]|None:
   """a constant as a sum of few products of a small type"""
@@ -179,10 +171,16 @@ def _const_products(c:int, dt:DType) -> list[tuple[int, int]]|None:
   return ret if c == 0 else None
 
 def _shr(x:UOp, by:int) -> UOp:
-  return _pie_ins(PIEOps.VMUL, x, _pie_ins(PIEOps.VLDBC, UOp.const(1, x.dtype), dtype=x.dtype), UOp.const(by, I32), dtype=x.dtype) if by else x
+  return _pie_ins(PIEOps.VMUL, x, _reg(UOp.const(1, x.dtype)), UOp.const(by, I32), dtype=x.dtype) if by else x
 
-def _select(mask:UOp, t:UOp, f:UOp, dt:DType) -> UOp:
-  return _pie_ins(PIEOps.XORQ, _pie_ins(PIEOps.ANDQ, _pie_ins(PIEOps.XORQ, t, f, dtype=dt), mask, dtype=dt), f, dtype=dt)
+def _limit(v:UOp, lo:int, hi:int) -> UOp:
+  if lo != v.dtype.min: v = _ins(PIEOps.VMAX, v, UOp.const(lo, v.dtype))
+  return _ins(PIEOps.VMIN, v, UOp.const(hi, v.dtype)) if hi != v.dtype.max else v
+
+def _read_shifted(macs:Sequence[tuple], dt:DType, n:int, after:tuple[UOp, ...]) -> UOp:
+  """QACC with products added, a constant is a number here"""
+  for m in macs: after = (_pie_ins(PIEOps.QMAC, *(_reg(UOp.const(x, dt) if isinstance(x, int) else x) for x in m), dtype=VOID, after=after),)
+  return _pie_ins(PIEOps.QREAD, UOp.const(n, I32), dtype=dt, after=after)
 
 class VecContext:
   def __init__(self, sink:UOp, whole:frozenset[UOp]=frozenset()):
@@ -194,6 +192,7 @@ class VecContext:
     self.places: dict[UOp, tuple[int, int|None]] = {}
     self.numbers: dict[Any, int] = {}
     self.cache: dict[tuple[UOp, ...], UOp|None] = {}
+    self.lanes: tuple[UOp, ...] = ()  # what is selected now
     self.reads: dict[UOp, UOp] = {}  # what QACC is read with instead
 
   def place(self, u:UOp) -> tuple[int, int|None]:
@@ -219,202 +218,230 @@ class VecContext:
 
   def gather(self, lanes:tuple[UOp, ...]) -> UOp: return _pie_ins(PIEOps.VGATHER, *lanes, dtype=lanes[0].dtype)
 
-  def narrow(self, lanes:tuple[UOp, ...]) -> UOp|None:
-    """the lanes of QACC with a constant added, shifted and limited: there is an instruction that reads them like this"""
-    found = [x for u in lanes if (x:=_shifted(u)) is not None]
-    if len(found) != len(lanes) or any(x[1:] != found[0][1:] for x in found): return None
-    dt, (_, n, lo, hi), adds, rds = lanes[0].dtype, found[0], set[int](), set[UOp]()
-    for i,(y, *_) in enumerate(found):
-      terms = _flatten_add(y)
-      adds.add(sum(int(c) for t in terms if (c:=_const_val(t)) is not None))
-      if len(rest:=[_widened(t) for t in terms if _const_val(t) is None]) != 1 or rest[0].op is not Ops.LOAD: return None
-      if (p:=rest[0].src[0]).op is not Ops.INDEX or _const_val(p.src[1]) != i or p.src[0].op is not Ops.AFTER: return None
+  def narrow(self, x:UOp, dt:DType, n:int, bound:int, macs:list[tuple[int, int]]) -> UOp|None:
+    """the lanes of QACC with a constant added and shifted: there is an instruction that reads them like this"""
+    rds = set[UOp]()
+    for i,ld in enumerate(map(_widened, x.src)):
+      if ld.op is not Ops.LOAD or (p:=ld.src[0]).op is not Ops.INDEX or _const_val(p.src[1]) != i or p.src[0].op is not Ops.AFTER: return None
       rds.add(p.src[0].src[1])
-    if len(rds) != 1 or len(adds) != 1 or _native(rd:=rds.pop()) is not PIEOps.QREAD_I32 or rd in self.whole: return None
-    (bits, bound), c = [int(_const_val(x)) for x in _pie_operands(rd)[1:]], adds.pop()
-    if bits not in ((20,) if dt == I8 else (40, 64)) or bound+abs(c) > found[0][0].dtype.max or (macs:=_const_products(c, dt)) is None: return None
-    after = rd.src[len(_pie_operands(rd))+2:]
-    for ab in macs: after = (_pie_ins(PIEOps.QMAC, *(_pie_ins(PIEOps.VLDBC, UOp.const(k, dt), dtype=dt) for k in ab), dtype=VOID, after=after),)
+    if len(rds) != 1 or _native(rd:=rds.pop()) is not PIEOps.QREAD_I32 or rd in self.whole: return None
+    bits, most = [int(_const_val(x)) for x in _pie_operands(rd)[1:]]
+    if bits not in ((20,) if dt == I8 else (40, 64)) or most > bound: return None
     # reading it like this changes it, so once is all
-    if self.reads.setdefault(rd, v:=_pie_ins(PIEOps.QREAD, UOp.const(n, I32), dtype=dt, after=after)) is not v: return None
-    return self.limited(v, lo, hi)
+    v = _read_shifted(macs, dt, n, rd.src[len(_pie_operands(rd))+2:])
+    return v if self.reads.setdefault(rd, v) is v else None
 
-  def limited(self, v:UOp, lo:int, hi:int) -> UOp:
-    for op, c, limit in ((PIEOps.VMAX, lo, v.dtype.min), (PIEOps.VMIN, hi, v.dtype.max)):
-      if c != limit: v = _pie_ins(op, v, _pie_ins(PIEOps.VLDBC, UOp.const(c, v.dtype), dtype=v.dtype), dtype=v.dtype)
-    return v
-
-  def fixed_point(self, lanes:tuple[UOp, ...]) -> UOp|None:
-    """few products and a constant in every lane, shifted and limited"""
-    found, dt = [x for u in lanes if (x:=_shifted(u)) is not None], lanes[0].dtype
-    if len(found) != len(lanes) or any(x[1:] != found[0][1:] for x in found): return None
-    _, n, lo, hi = found[0]
-    if n == 0 and all(x[0].op is Ops.WHERE for x in found):
-      return self.vec(tuple(x[0].src[0].where(*(_in_type(y, lo, hi, dt) for y in x[0].src[1:])) for x in found))
-    terms = [_flatten_add(x[0]) for x in found]
-    consts = {sum(int(c) for t in ts if (c:=_const_val(t)) is not None) for ts in terms}
-    products = [[m for t in ts if _const_val(t) is None and (m:=_extract_widening_mul(t)) is not None] for ts in terms]
-    count = len(products[0])
-    if len(consts) != 1 or not 0 < count <= 4 or any(len(ps) != count or sum(_const_val(t) is None for t in ts) != count or
-      not all(can_lossless_cast(m[2], dt) for m in ps) for ps,ts in zip(products, terms)): return None
-    bound = max(sum(_bound(*m[:2]) for m in ps) for ps in products) + abs(c:=consts.pop())
-    if bound > min(_qacc_bound(dt), found[0][0].dtype.max): return None
-    if count == 1 and n == c == 0 and all(_const_val(ps[0][1]) == 1 for ps in products): return None
-    pairs = [[self.vec(tuple(ps[i][:2][k].cast(dt) for ps in products)) for k in (0, 1)] for i in range(count)]
-    args = [(a, b) for a,b in pairs if a is not None and b is not None]
-    if len(args) != count: return None
+  def fixed_point(self, u:UOp) -> UOp|None:
+    """few products and a constant, or the lanes of QACC and a constant, shifted and limited"""
+    if not u.shape or (found:=_clamped(u)) is None: return None
+    (y, lo, hi), dt = found, u.dtype
+    y, n = (y.src[0], int(by)) if y.op is Ops.SHR and (by:=_const_val(y.src[1])) is not None else (y, 0)
+    # a lane that is at its limit is at the limit of the small type too after this many
+    if not 0 <= n <= (12 if dt == I8 else 24): return None
+    if n == 0 and y.op is Ops.WHERE: return y.src[0].alu(Ops.WHERE, *(_in_type(x, lo, hi, dt) for x in y.src[1:]))
+    terms = [t for t in _flatten_add(y) if _const_val(t) is None]
+    c = sum(int(x) for t in _flatten_add(y) if (x:=_const_val(t)) is not None)
+    macs = _const_products(c, dt)
+    if len(terms) == 1 and terms[0].op is Ops.STACK and macs is not None and (v:=self.narrow(terms[0], dt, n, y.dtype.max-abs(c), macs)) is not None:
+      return _limit(v, lo, hi)
+    products = [m[:2] for t in terms if (m:=_extract_widening_mul(t)) is not None and can_lossless_cast(m[2], dt)]
+    if not 0 < len(products) == len(terms) <= 4 or len(products) == 1 and n == c == 0 and _const_val(products[0][1]) == 1: return None
+    if (bound:=sum(_bound(*m) for m in products) + abs(c)) > min(_qacc_bound(dt), y.dtype.max): return None
+    # what QACC is needed for in there comes first
+    args = [tuple(self.select(x.cast(dt) if (k:=_const_val(x)) is None else UOp.const(int(k), dt)) for x in m) for m in products]
+    if not all(_selected(x) for m in args for x in m): return None
     # one product: (x + c*2^k) >> n is ((x >> k) + c) >> n-k
     k = n if c == 0 else min(n, (c & -c).bit_length()-1)
-    if count == 1 and (bound - abs(c) >> k) + 1 + abs(c >> k) <= dt.max:
-      v = _pie_ins(PIEOps.VMUL, *args[0], UOp.const(k, I32), dtype=dt)
-      if c: v = _shr(_pie_ins(PIEOps.VADDS, v, _pie_ins(PIEOps.VLDBC, UOp.const(c >> k, dt), dtype=dt), dtype=dt), n-k)
-      return self.limited(v, lo, hi)
+    if len(args) == 1 and (bound - abs(c) >> k) + 1 + abs(c >> k) <= dt.max:
+      v = _pie_ins(PIEOps.VMUL, *map(_reg, args[0]), UOp.const(k, I32), dtype=dt)
+      return _limit(_shr(_ins(PIEOps.VADDS, v, UOp.const(c >> k, dt)), n-k) if c else v, lo, hi)
     # QACC is used by one after the other
-    if (macs:=_const_products(c, dt)) is None: return None
-    scope = tuple(lanes[0].ranges)
-    if any(tuple(x.ranges) != scope or not x.backward_slice.keys().isdisjoint(lanes) for x in self.last): return None
-    after: tuple[UOp, ...] = (_pie_ins(PIEOps.QZERO, dtype=VOID, after=scope+self.last),)
-    for ab in [*args, *(tuple(_pie_ins(PIEOps.VLDBC, UOp.const(k, dt), dtype=dt) for k in m) for m in macs)]:
-      after = (_pie_ins(PIEOps.QMAC, *ab, dtype=VOID, after=after),)
-    self.last = (v:=_pie_ins(PIEOps.QREAD, UOp.const(n, I32), dtype=dt, after=after),)
-    return self.limited(v, lo, hi)
-
-  def mask(self, conds:tuple[UOp, ...], size:int) -> UOp|None:
-    """all bits of a lane with this many bytes are set where its condition is true"""
-    c, dt = conds[0], {1: I8, 2: I16, 4: I32}[size]
-    if size < 4 and len(some:=dedup(x for x in conds if _const_val(x) is not True)) == 1:
-      one = _pie_ins(PIEOps.VLDBC, some[0].where(UOp.const(-1, dt), UOp.const(0, dt)), dtype=dt)
-      always = self.vec(tuple(UOp.const(0 if x is some[0] else -1, dt) for x in conds)) if some[0] is not c or conds[-1] is not c else None
-      return one if always is None else _pie_ins(PIEOps.ORQ, one, always, dtype=dt)
-    if any(x.op is not c.op or len(x.src) != 2 or x.src[0].dtype != c.src[0].dtype for x in conds): return None
-    if c.op in {Ops.AND, Ops.OR}:
-      ma, mb = (self.mask(tuple(x.src[k] for x in conds), size) for k in (0, 1))
-      return None if ma is None or mb is None else _pie_ins(PIEOps.ANDQ if c.op is Ops.AND else PIEOps.ORQ, ma, mb, dtype=dt)
-    if c.op is Ops.CMPNE:
-      same = tuple(x.src[0] if _const_val(x.src[1]) is True else x.src[0].alu(Ops.CMPEQ, x.src[1]) for x in conds)
-      return None if (m:=self.mask(same, size)) is None else _pie_ins(PIEOps.XORQ, m, _pie_ins(PIEOps.VCMP_EQ, m, m, dtype=dt), dtype=dt)
-    if c.op not in {Ops.CMPLT, Ops.CMPEQ} or (ct:=c.src[0].dtype) not in SIMD_INTS: return None
-    if ct.itemsize*2 == size == 2: return None if (m:=self.mask(conds, 1)) is None else _pie_ins(PIEOps.VZIP8, m, m, dtype=dt)
-    x, y = (self.signed(tuple(u.src[k] for u in conds)) for k in (0, 1))
-    if ct.itemsize != size or x is None or y is None: return None
-    return _pie_ins(PIEOps.VCMP_LT if c.op is Ops.CMPLT else PIEOps.VCMP_EQ, x, y, dtype=dt)
+    scope = self.lanes[0].ranges
+    if any(x.ranges.keys() != scope.keys() or not x.backward_slice.keys().isdisjoint(self.lanes) for x in self.last) or macs is None: return None
+    self.last = (v:=_read_shifted([*args, *macs], dt, n, (_pie_ins(PIEOps.QZERO, dtype=VOID, after=(*scope, *self.last)),)),)
+    return _limit(v, lo, hi)
 
   def lookup(self, lanes:tuple[UOp, ...]) -> UOp|None:
     """values of a table: 4 bytes are loaded for each index of 16 bits, then its lower bits choose from them"""
     (n, dt), ps = (len(lanes), lanes[0].dtype), [u.src[0] for u in lanes if u.op is Ops.LOAD and (len(u.src) == 1 or _is_zero(u.src[1]))]
-    if dt.itemsize > 2 or len(ps) != n or any(p.op is not Ops.INDEX or p.src[0] is not ps[0].src[0] for p in ps): return None
-    if (table:=ps[0].src[0]).op is not Ops.PARAM: return None
-    conds = tuple(_all_true(p.src[1].get_valid(), *u.src[2:]) for u,p in zip(lanes, ps))
+    if len(ps) != n or any(p.op is not Ops.INDEX or (table:=p.src[0]) is not ps[0].src[0] or table.op is not Ops.PARAM for p in ps): return None
+    conds = [_all_true(p.src[1].get_valid(), *u.src[2:]) for u,p in zip(lanes, ps)]
     limits = [_limits(p.src[1].get_idx()) for p in ps]
     always, parts, step = all(_const_val(c) is True for c in conds), list[UOp](), 4//dt.itemsize
     # what a lane without a value loads has to be in the table too
     if min(x[0] for x in limits) < 0 or (last:=max(x[1] for x in limits)) > I16.max or not (always or last < table.max_numel()): return None
     whole = self.vec(tuple(_in_type(p.src[1].get_idx(), 0, U8.max, U8) for p in ps)) if n == 16 and last <= U8.max else None
     for i in range(0, n, 8):
-      if (at:=_pie_ins(PIEOps.VZIP8, whole, _pie_ins(PIEOps.VZERO, dtype=U8), *[UOp.const(1, I32)]*(i//8), dtype=I16) if whole is not None else
-          self.vec(tuple(_in_type(p.src[1].get_idx(), 0, I16.max, I16) for p in ps[i:i+8]))) is None: return None
-      def bit(x:int) -> UOp:
-        return _pie_ins(PIEOps.VCMP_EQ, _pie_ins(PIEOps.ANDQ, at, b:=_pie_ins(PIEOps.VLDBC, UOp.const(x, I16), dtype=I16), dtype=I16), b, dtype=I16)
+      at = _merged([_in_type(p.src[1].get_idx(), 0, I16.max, I16) for p in ps[i:i+8]]) if whole is None else \
+        _pie_ins(PIEOps.VZIP8, whole, _pie_ins(PIEOps.VZERO, dtype=U8), *[UOp.const(1, I32)]*(i//8), dtype=I16)
+      def bit(x:int) -> UOp: return at.alu(Ops.AND, UOp.const(x, I16)).alu(Ops.CMPEQ, UOp.const(x, I16))
       word = _shr(at, step.bit_length()-1)
       los, his = (_pie_ins(PIEOps.VLDX, table.index(UOp.const(0, I32)), word, UOp.const(k, I32), dtype=I32) for k in (0, 4))
       # the index is an operand here too, so that no load overwrites it
-      low = _pie_ins(PIEOps.VUNZIP16, los, his, word, dtype=I16)
-      high = _pie_ins(PIEOps.VUNZIP16, *(_pie_ins(PIEOps.VSR32, x, UOp.const(16, I32), dtype=I32) for x in (los, his)), dtype=I16)
-      half = _select(bit(step//2), high, low, I16)
-      parts.append(half if step == 2 else _select(bit(1), _shr(half, 8), half, I16))
-    v = parts[0] if step == 2 else _pie_ins(PIEOps.VUNZIP8, parts[0], parts[-1], dtype=dt)
-    if always: return v
-    return None if (m:=self.mask(conds, dt.itemsize)) is None else _pie_ins(PIEOps.ANDQ, v, m, dtype=dt)
+      low = _pie_ins(PIEOps.VUNZIP16, los, his, word, dtype=I16, lanes=min(n, 8))
+      high = _pie_ins(PIEOps.VUNZIP16, *(_pie_ins(PIEOps.VSR32, x, UOp.const(16, I32), dtype=I32) for x in (los, his)), dtype=I16, lanes=min(n, 8))
+      half = bit(step//2).alu(Ops.WHERE, high, low)
+      parts.append(half if step == 2 else bit(1).alu(Ops.WHERE, _shr(half, 8), half))
+    v = parts[0] if step == 2 else _pie_ins(PIEOps.VUNZIP8, parts[0], parts[-1], dtype=dt, lanes=n)
+    return v if always else _merged(conds).alu(Ops.WHERE, v, UOp.const(0, dt))
 
-  def signed(self, lanes:tuple[UOp, ...]) -> UOp|None:
-    """the lanes, unsigned ones in the same order as signed ones"""
-    if (v:=self.vec(lanes)) is None or (dt:=lanes[0].dtype) not in dtypes.uints: return v
-    if (st:={U8: I8, U16: I16}.get(dt)) is None: return None
-    return _pie_ins(PIEOps.XORQ, v, _pie_ins(PIEOps.VLDBC, UOp.const(st.min, st), dtype=st), dtype=st)
+  def halves(self, u:UOp) -> UOp|None:
+    """a number with half the bits, from two vectors"""
+    dt, st, x, n = u.dtype, u.src[0].dtype, u.src[0], LANES_BYTES//2//u.dtype.itemsize
+    if u.shape != (n*2,) or not dtypes.is_int(st) or st.itemsize <= dt.itemsize or not (dt.itemsize == 1 or st == I32): return None
+    # what is a vector in there, as far as nothing is selected yet
+    inner = u.toposort(gate=lambda x: bool(x._shape) and not _is_pie(x) and x.op is not Ops.STACK)
+    if any(map(_is_pie, leaves:=dedup(x for y in inner for x in y.src if x not in inner))): return None
+    if st.itemsize > dt.itemsize*2:
+      if (c:=_clamped(u)) is None: return None
+      x = _in_type(c[0], *c[1:], I16)
+    vs = [self.select(x.substitute({s:_merged(s.src[k:k+n]) for s in leaves if s.op is Ops.STACK})) for k in (0, n)]
+    return _pie_ins(PIEOps.VUNZIP8 if dt.itemsize == 1 else PIEOps.VUNZIP16, *vs, dtype=dt) if all(map(_selected, vs)) else None
+
+  def two_kinds(self, s:UOp) -> UOp|None:
+    """two halves that have nothing in common"""
+    if len(s.src) != 16 or s.dtype not in {I8, U8} or all(_const_val(x) is not None for x in s.src): return None
+    vs = [v for x in (s.src[:8], s.src[8:]) if (v:=self.vec(x)) is not None]
+    return _pie_ins(PIEOps.VUNZIP8, *(_pie_ins(PIEOps.VZIP8, v, v, dtype=I16) for v in vs), dtype=s.dtype) if len(vs) == 2 else None
+
+  def select(self, x:UOp) -> UOp: return _reg(graph_rewrite(x, pm_isel, ctx=self, name="instructions", bottom_up=True))
 
   def vec(self, lanes:tuple[UOp, ...]) -> UOp|None:
-    if lanes in self.cache: return self.cache[lanes]
-    res = self._vec_impl(lanes)
-    self.cache[lanes] = res
-    return res
+    """the register for these lanes"""
+    if (dt:=lanes[0].dtype) not in SIMD_INTS or len(lanes)*dt.itemsize not in {LANES_BYTES, LANES_BYTES//2}: return None
+    if lanes not in self.cache:
+      before, self.lanes = (self.lanes, self.last), lanes
+      ret = self.select(_merged(lanes))
+      # nothing that was selected in vain uses QACC
+      if not _selected(ret): self.last = before[1]
+      self.lanes, self.cache[lanes] = before[0], ret if _selected(ret) else None
+    return self.cache[lanes]
 
-  def _vec_impl(self, lanes:tuple[UOp, ...]) -> UOp|None:
-    n, first, dt = len(lanes), lanes[0], lanes[0].dtype
-    if dt not in SIMD_INTS or n * dt.itemsize not in {LANES_BYTES, LANES_BYTES//2} or any(u.dtype != dt for u in lanes): return None
+# ***** a vector is written like one of its lanes, then every instruction has a rule *****
 
-    cvals = [_const_val(u) for u in lanes]
-    if all(c is not None for c in cvals):
-      if not any(cvals): return _pie_ins(PIEOps.VZERO, dtype=dt)
-      return _pie_ins(PIEOps.VLDBC, UOp.const(int(cvals[0]), dt), dtype=dt) if len(set(cvals)) == 1 and dt in SMALL_INTS else \
-             _pie_ins(PIEOps.VCONST, *(UOp.const(int(c), dt) for c in cvals), *[UOp.const(0, dt)]*(LANES_BYTES//dt.itemsize - n), dtype=dt)
+def _row(s:UOp) -> UOp|None:
+  """values that are next to each other in memory, or half a vector of them and zeros"""
+  if (n:=len(s.src)) < 4 or (dt:=s.src[0].dtype) not in SIMD_INTS or n*dt.itemsize not in {LANES_BYTES, LANES_BYTES//2}: return None
+  for count in dedup((n, LANES_BYTES//2//dt.itemsize)):
+    at = [a for u in s.src[:count] if (a:=_address(u)) is not None]
+    if any(_const_val(u) != 0 for u in s.src[count:]) or len(at) != count or (row:=_in_a_row(at)) is None: continue
+    aligned, always = _is_aligned16(at[0][2], dt.itemsize, count*dt.itemsize), _const_val(row[0]) is True
+    half, full = (PIEOps.VLD_LU, PIEOps.VLD_L), (PIEOps.VLD_U, PIEOps.VLD) if always else (PIEOps.VLD_GU, PIEOps.VLD_G)
+    cond = () if always else (row[0], UOp.const(row[1]*dt.itemsize, I32))
+    return _pie_ins((full if count*dt.itemsize == LANES_BYTES else half)[aligned], *cond, at[0][0][0].index(at[0][2]), dtype=dt, lanes=n)
+  return None
 
-    # Any values that are next to each other in memory, or half a vector of them and zeros
-    for count in dedup((n, LANES_BYTES//2//dt.itemsize)):
-      at = [a for u in lanes[:count] if (a:=_address(u)) is not None]
-      if any(c != 0 for c in cvals[count:]) or len(at) != count or (row:=_in_a_row(at)) is None: continue
-      aligned, always = _is_aligned16(at[0][2], dt.itemsize, count*dt.itemsize), _const_val(row[0]) is True
-      if count*dt.itemsize < LANES_BYTES: op = (PIEOps.VLD_LU, PIEOps.VLD_L)
-      else: op = (PIEOps.VLD_U, PIEOps.VLD) if always else (PIEOps.VLD_GU, PIEOps.VLD_G)
-      cond = () if always else (row[0], UOp.const(row[1]*dt.itemsize, I32))
-      return _pie_ins(op[aligned], *cond, at[0][0][0].index(at[0][2]), dtype=dt)
+def _consts(vals:Sequence[int], dt:DType) -> UOp:
+  return _pie_ins(PIEOps.VCONST, *(UOp.const(c, dt) for c in (*vals, *[0]*(LANES_BYTES//dt.itemsize - len(vals)))), dtype=dt, lanes=len(vals))
 
-    # the same value in all lanes, from memory if it is loaded
-    if all(u is first for u in lanes):
-      if dt not in SMALL_INTS: return None
-      direct = first.op is Ops.LOAD and len(first.src) == 1 and first.src[0].op is Ops.INDEX and _const_val(first.src[0].src[1].get_valid()) is True
-      return _pie_ins(PIEOps.VLDBC, first.src[0] if direct else first, dtype=dt)
+def _all_known(s:UOp) -> UOp|None:
+  if len(s.src) < 4 or (dt:=(x:=s.src[0]).dtype) not in SIMD_INTS or len(s.src)*dt.itemsize > LANES_BYTES: return None
+  vals = [int(c) for u in s.src if (c:=_const_val(u)) is not None]
+  if len(vals) == len(s.src): return _consts(vals, dt) if len(set(vals)) > 1 else None
+  # the same value in all lanes, from memory if it is loaded
+  if any(u is not x for u in s.src) or dt == I32: return None
+  direct = x.op is Ops.LOAD and len(x.src) == 1 and x.src[0].op is Ops.INDEX and _const_val(x.src[0].src[1].get_valid()) is True
+  return _pie_ins(PIEOps.VLDBC, x.src[0] if direct else x, dtype=dt)
 
-    if (v:=self.narrow(lanes)) is not None: return v
-    ins = [i for u in lanes if (i:=_instruction(u)) is not None]
-    if len(ins) == n and all(i[0] is ins[0][0] and i[2] == ins[0][2] for i in ins):
-      get = self.signed if (code:=ins[0][0]) in {PIEOps.VMIN, PIEOps.VMAX} else self.vec
-      va, vb = (get(tuple(i[1][k] for i in ins)) for k in (0, 1))
-      if va is not None and vb is not None:
-        v = _pie_ins(code, va, vb, *([UOp.const(0, I32)] if code is PIEOps.VMUL else []), dtype=va.dtype if get == self.signed else dt)
-        if v.dtype != dt: return _pie_ins(PIEOps.XORQ, v, _pie_ins(PIEOps.VLDBC, UOp.const(v.dtype.min, v.dtype), dtype=v.dtype), dtype=dt)
-        return self.limited(v, *ins[0][2])
-    if (v:=self.fixed_point(lanes)) is not None: return v
+def _operand(lanes:Sequence[UOp]) -> UOp:
+  """a number or a bool that is the same in all lanes stays as it is"""
+  same = all(u is lanes[0] for u in lanes) and (_const_val(lanes[0]) is not None or lanes[0].dtype == dtypes.bool)
+  return lanes[0] if same else UOp.stack(*lanes)
 
-    if (v:=self.lookup(lanes)) is not None or (v:=self.of_one_kind(lanes)) is not None or n*dt.itemsize < LANES_BYTES: return v
-    # two halves that have nothing in common
-    halves = [_pie_ins(PIEOps.VZIP8, v, v, dtype=I16) for x in (lanes[:n//2], lanes[n//2:]) if (v:=self.vec(x)) is not None]
-    return _pie_ins(PIEOps.VUNZIP8, *halves, dtype=dt) if len(halves) == 2 else None
+def _same_operation(s:UOp) -> UOp|None:
+  if len(s.src) < 4 or (x:=s.src[0]).op not in GroupOp.ALU|{Ops.CAST, Ops.BITCAST} or all(u is x for u in s.src): return None
+  if len({(u.op, u.dtype, u.arg, *[y.dtype for y in u.src]) for u in s.src}) > 1 or any(_const_val(u) is not None for u in s.src): return None
+  return x.replace(src=tuple(_operand(xs) for xs in zip(*[u.src for u in s.src])))
 
-  def of_one_kind(self, lanes:tuple[UOp, ...]) -> UOp|None:
-    """the same operation in every lane, with operands that are vectors"""
-    n, first, dt = len(lanes), lanes[0], lanes[0].dtype
-    if any(u.op is not first.op for u in lanes): return None
-    if first.op is Ops.WHERE:
-      t, f = (self.vec(tuple(u.src[k] for u in lanes)) for k in (1, 2))
-      if t is None or f is None or (mask:=self.mask(tuple(u.src[0] for u in lanes), dt.itemsize)) is None: return None
-      return _select(mask, t, f, dt)
+# lanes that do the same are one operation of vectors
+pm_lanes = PatternMatcher([(UPat(Ops.STACK, name="s"), _same_operation)])
 
-    if first.op in {Ops.CAST, Ops.BITCAST} and dtypes.is_int(st:=first.src[0].dtype) and all(u.src[0].dtype == st for u in lanes):
-      srcs = tuple(u.src[0] for u in lanes)
-      if st.itemsize == dt.itemsize: return self.vec(srcs)
-      if (st.itemsize, dt.itemsize) == (1, 2):
-        if (v:=self.vec(srcs)) is None: return None
-        zero = _pie_ins(PIEOps.VZERO, dtype=st)
-        return _pie_ins(PIEOps.VZIP8, v, zero if st == U8 else _pie_ins(PIEOps.VCMP_LT, v, zero, dtype=st), dtype=dt)
-      if n*dt.itemsize == LANES_BYTES and (dt.itemsize == 1 or st == I32):
-        if st.itemsize > dt.itemsize*2: srcs = tuple(_in_type(c[0], *c[1:], I16) for u in lanes if (c:=_clamped(u)) is not None)
-        if len(srcs) != n: return None
-        lo, hi = self.vec(srcs[:n//2]), self.vec(srcs[n//2:])
-        return None if lo is None or hi is None else _pie_ins(PIEOps.VUNZIP8 if dt.itemsize == 1 else PIEOps.VUNZIP16, lo, hi, dtype=dt)
+def _merged(lanes:Sequence[UOp]) -> UOp: return graph_rewrite(_operand(lanes), pm_lanes, name="lanes", bottom_up=True)
 
-    if first.op is Ops.ADD and dt == I32:
-      # the sum may leave the type. It never does if one gets the opposite sign of the other one, changing the sign again is as good as the overflow
-      ts = [sorted(_flatten_add(u), key=lambda t: max(-(x:=_limits(t))[0], x[1])) for u in lanes]
-      va, vb = self.vec(tuple(functools.reduce(lambda x,y: x+y, t[:-1]) for t in ts)), self.vec(tuple(t[-1] for t in ts))
-      if va is None or vb is None: return None
-      top = _pie_ins(PIEOps.VCONST, *[UOp.const(I32.min, I32)]*n, dtype=I32)
-      same = _pie_ins(PIEOps.XORQ, _pie_ins(PIEOps.ANDQ, _pie_ins(PIEOps.XORQ, va, vb, dtype=I32), top, dtype=I32), top, dtype=I32)
-      return _pie_ins(PIEOps.XORQ, _pie_ins(PIEOps.VADDS, _pie_ins(PIEOps.XORQ, va, same, dtype=I32), vb, dtype=I32), same, dtype=I32)
+def _reg(x:UOp) -> UOp:
+  if not (c:=_const_val(x)): return x if c is None else _pie_ins(PIEOps.VZERO, dtype=x.dtype)
+  return _pie_ins(PIEOps.VLDBC, UOp.const(int(c), x.dtype), dtype=x.dtype)
 
-    if first.op in {Ops.SHL, Ops.SHR} and dt == I32 and (by:=_const_val(first.src[1])) is not None and 0 <= by < 32 and \
-       all(_const_val(u.src[1]) == by for u in lanes) and (va:=self.vec(tuple(u.src[0] for u in lanes))) is not None:
-      return _pie_ins(PIEOps.VSL32 if first.op is Ops.SHL else PIEOps.VSR32, va, UOp.const(int(by), I32), dtype=dt)
-    return None
+def _ins(op:PIEOps, *xs:UOp, dtype:DType|None=None) -> UOp:
+  """constants are loaded into a register, all other operands are selected after this"""
+  return _pie_ins(op, *map(_reg, xs), *((UOp.const(0, I32),) if op is PIEOps.VMUL else ()), dtype=dtype or xs[0].dtype)
+
+def _sum(u:UOp) -> UOp|None:
+  """the instructions saturate. A sum that may leave its type has none, only for int32 there are enough bits to do without"""
+  (a, b), (c, d) = (_limits(x) for x in u.src)
+  if u.dtype.min <= (a+c if u.op is Ops.ADD else a-d) and (b+d if u.op is Ops.ADD else b-c) <= u.dtype.max:
+    return _ins(PIEOps.VADDS if u.op is Ops.ADD else PIEOps.VSUBS, *u.src)
+  if u.op is Ops.SUB or u.dtype != I32: return None
+  # it never does if one gets the opposite sign of the other one, changing the sign again is as good as the overflow
+  *some, last = sorted(_flatten_add(u), key=lambda t: max(-(x:=_limits(t))[0], x[1]))
+  x, y, top = _reg(functools.reduce(lambda x,y: x.alu(Ops.ADD, y), some)), _reg(last), _consts([I32.min]*4, I32)
+  same = _ins(PIEOps.XORQ, _ins(PIEOps.ANDQ, _ins(PIEOps.XORQ, x, y), top), top)
+  return _ins(PIEOps.XORQ, _ins(PIEOps.VADDS, _ins(PIEOps.XORQ, x, same), y), same)
+
+def _flip(x:UOp) -> UOp:
+  """unsigned lanes in the same order as signed ones, or signed ones back"""
+  dt = {U8: I8, U16: I16, I8: U8, I16: U16}[x.dtype]
+  if (c:=_const_val(x)) is not None: return UOp.const(int(c)+dt.min, dt)
+  return _ins(PIEOps.XORQ, x, UOp.const(min(dt.min, x.dtype.min), dt), dtype=dt)
+
+def _mask(m:UOp, x:UOp) -> UOp:
+  """what a bool is in a register: all bits of a lane, which is as wide as what it chooses"""
+  dt = {1: I8, 2: I16, 4: I32}[x.dtype.itemsize]
+  if m.op is not Ops.STACK: return m.cast(dt) if m.shape else _pie_ins(PIEOps.VLDBC, m.where(UOp.const(-1, dt), UOp.const(0, dt)), dtype=dt)
+  vals, some = [_const_val(c) for c in m.src], dedup(c for c in m.src if _const_val(c) is None)
+  if len(some) > 1 or some and False in vals: return m.cast(dt)
+  known = _consts([-1 if c else 0 for c in vals], dt)
+  return _ins(PIEOps.ORQ, _mask(some[0], x), known) if some else known
+
+_VEC, _INTS, BITS = tuple(SIMD_INTS), (I8, I16, I32), {Ops.AND:PIEOps.ANDQ, Ops.OR:PIEOps.ORQ, Ops.XOR:PIEOps.XORQ}
+_A, _B, _C, _M = UPat.var("a"), UPat.var("b"), UPat.cvar("c").cast(), UPat.var("m", dtypes.bool)
+
+# what has no shape is a number or an address, not a vector
+pm_isel = PatternMatcher([
+  # smallest and largest. The smallest is also written as the inverted largest of inverted values
+  (UPat((Ops.WHERE, Ops.MAX, Ops.XOR), _VEC, name="u"), lambda u: None if not u.shape or (m:=_min_max(u)) is None else
+   _ins(m[0], *m[1]) if u.dtype in _INTS else _flip(_ins(m[0], *map(_flip, m[1])))),
+  # the lanes
+  (UPat(Ops.STACK, name="s"), _all_known),
+  (UPat(Ops.STACK, name="s"), _row),
+  (UPat(Ops.STACK, tuple(SMALL_INTS), name="s"), lambda ctx,s: ctx.lookup(s.src) if len(s.src) >= 4 else None),
+  (UPat(Ops.STACK, name="s"), lambda ctx,s: ctx.two_kinds(s)),
+  # numbers
+  (UPat(Ops.CAST, (I8, I16), name="u"), _limited_sum),
+  (UPat(Ops.CAST, (I8, I16), name="u"), lambda ctx,u: ctx.fixed_point(u)),
+  (UPat.var("a", _VEC).cast(name="m").cast(_VEC, name="u"), lambda u,m,a:
+   a.cast(u.dtype) if u.shape and can_lossless_cast(a.dtype, m.dtype) else None),
+  (UPat(Ops.CAST, _VEC, name="u"), lambda ctx,u: ctx.halves(u) if u.shape else None),
+  (UPat((Ops.ADD, Ops.SUB), _INTS, name="u"), lambda u: _sum(u) if u.shape else None),
+  (UPat(Ops.MUL, tuple(SMALL_INTS), src=(_A, _B), name="u"), lambda u,a,b: _ins(PIEOps.VMUL, a, b) if u.shape else None),
+  (UPat((Ops.SHL, Ops.SHR), I32, src=(_A, _C), name="u"), lambda u,a,c: None if not u.shape or not 0 <= c.arg < 32 else
+   _pie_ins(PIEOps.VSL32 if u.op is Ops.SHL else PIEOps.VSR32, a, UOp.const(c.arg, I32), dtype=I32)),
+  # bits
+  (UPat(tuple(BITS), _VEC, src=(_A, _B), name="u"), lambda u,a,b: _ins(BITS[u.op], a, b) if u.shape else None),
+  # a bool chooses with a mask
+  (UPat(Ops.WHERE, _VEC, src=(_M, _A, UPat(Ops.CONST, arg=0).cast()), name="u"), lambda u,m,a:
+   None if not u.shape else _mask(m, a) if _const_val(a) == -1 else _ins(PIEOps.ANDQ, a, _mask(m, a))),
+  (UPat(Ops.WHERE, _VEC, src=(_M, _A, _B), name="u"), lambda u,m,a,b:
+   _ins(PIEOps.XORQ, _ins(PIEOps.ANDQ, _ins(PIEOps.XORQ, a, b), _mask(m, a)), b) if u.shape else None),
+  (UPat((Ops.AND, Ops.OR), src=(_A, _B), name="m").cast(_INTS, name="u"), lambda u,m,a,b:
+   _ins(BITS[m.op], _mask(a, u), _mask(b, u)) if u.shape and a.dtype == dtypes.bool else None),
+  (UPat(Ops.CMPNE, src=(_A, _B)).cast(_INTS, name="u"), lambda u,a,b: None if not u.shape else
+   _ins(PIEOps.XORQ, m:=(a if _const_val(b) is True else a.alu(Ops.CMPEQ, b)).cast(u.dtype), _ins(PIEOps.VCMP_EQ, m, m))),
+  (UPat((Ops.CMPLT, Ops.CMPEQ), src=(UPat.var("a", (I8, U8)), _B), name="m").cast(I16, name="u"), lambda u,m,a,b:
+   _pie_ins(PIEOps.VZIP8, x:=_mask(m, a), x, dtype=I16) if u.shape else None),
+  (UPat((Ops.CMPLT, Ops.CMPEQ), src=(_A, _B), name="m").cast(_INTS, name="u"), lambda u,m,a,b:
+   _ins(PIEOps.VCMP_LT if m.op is Ops.CMPLT else PIEOps.VCMP_EQ, *((a, b) if a.dtype in _INTS else (_flip(a), _flip(b))), dtype=u.dtype)
+   if u.shape and a.dtype.itemsize == u.dtype.itemsize else None),
+  # another type: the same bits, or with twice the bits
+  (UPat((Ops.CAST, Ops.BITCAST), _VEC, src=(UPat.var("a", _VEC),), name="u"), lambda u,a:
+   _ins(PIEOps.ORQ, a, a, dtype=u.dtype) if u.shape and a.dtype.itemsize == u.dtype.itemsize else None),
+  (UPat(Ops.CAST, (I16, U16), src=(UPat.var("a", (I8, U8)),), name="u"), lambda u,a: None if not u.shape else
+   _pie_ins(PIEOps.VZIP8, a, _ins(PIEOps.VCMP_LT, a, UOp.const(0, I8)) if a.dtype == I8 else _pie_ins(PIEOps.VZERO, dtype=U8), dtype=u.dtype)),
+])
+
+def _selected(x:UOp) -> bool:
+  """if all of a vector is instructions. What they have besides vectors are addresses and numbers"""
+  return all(map(_is_pie, x.toposort(gate=lambda u: bool(u._shape) and u.op is not Ops.NATIVE)))
 
 # ***** 2. General Dot-Product (ACCX) & Vector Accumulator (QACC) Lowering *****
 
@@ -439,8 +466,8 @@ def _small(u:UOp) -> UOp:
   if (u:=_widened(u)).dtype not in SUMS or u.op is Ops.CONST: return u
   if u.op is Ops.WHERE:
     a, b = (_small(x) for x in u.src[1:])
-    if _const_val(b) == 0 and a.dtype in SMALL_INTS: return u.src[0].where(a, a.const_like(0))
-    if _const_val(a) == 0 and b.dtype in SMALL_INTS: return u.src[0].where(b.const_like(0), b)
+    if _const_val(b) == 0 and a.dtype in SMALL_INTS: return u.src[0].alu(Ops.WHERE, a, UOp.const(0, a.dtype))
+    if _const_val(a) == 0 and b.dtype in SMALL_INTS: return u.src[0].alu(Ops.WHERE, UOp.const(0, b.dtype), b)
   if not _has_load(u): return u
   lo, hi = _limits(u)
   return next((u.cast(t) for t in (I8, I16) if t.min <= lo and hi <= t.max), u)
@@ -451,8 +478,8 @@ def _extract_widening_mul(u:UOp) -> tuple[UOp, UOp, DType]|None:
   if m.op is Ops.WHERE and _const_val(m.src[2]) == 0 and _widened(m.src[1]).op is Ops.MUL: gate, m = m.src[0], _widened(m.src[1])
   shl = _const_val(m.src[1]) if m.op is Ops.SHL else None
   if (m.op is Ops.MUL or shl is not None and shl < 15) and m.dtype in {I8, I16, I32, I64}:
-    a, b = m.src if shl is None else (m.src[0], m.const_like(1 << int(shl)))
-    a, b = _small(a if gate is None else gate.where(a, a.const_like(0))), _small(b)
+    a, b = m.src if shl is None else (m.src[0], UOp.const(1 << int(shl), m.dtype))
+    a, b = _small(a if gate is None else gate.alu(Ops.WHERE, a, UOp.const(0, a.dtype))), _small(b)
   else: a, b = _small(m), UOp.const(1, I32)
   consts = [c for x in (a, b) if (c:=_const_val(x)) is not None]
   kinds = {x.dtype for x in (a, b) if _const_val(x) is None}
