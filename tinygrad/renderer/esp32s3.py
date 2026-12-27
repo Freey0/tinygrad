@@ -854,8 +854,9 @@ def _estimates(uops):  # what is in the instructions can not be counted afterwar
   return Estimates(sum(_prod((_s0(u) if u.op is REDUCE else u).ranges) for u in uops if u.op in GroupOp.ALU | {REDUCE} and u not in idxs),
                    sum(_prod(u.ranges) * u.dtype.itemsize for u in mem), sum(map(_nbytes, dedup(map(_s0, mem)))))
 def _lower_sink(sink):
-  if sink.arg.estimates is not None: return
+  # there is one QACC and one ACCX: with more than one store their sums could be mixed
   uops = _ts(sink)
+  if sink.arg.estimates is not None or sum(u.op is Ops.STORE for u in uops) != 1: return
   ret = graph_rewrite(sink, pm_store, (count(max((u.arg[1] for u in uops if u.op is RANGE), default=-1) + 1), count(_next_slot(uops))),
                       bottom_up=True, name="esp32s3_pie")
   if (ret:=graph_rewrite(ret, pm_forget_fits, name="esp32s3_fits")) is not sink: return ret.replace(arg=replace(sink.arg, estimates=_estimates(uops)))

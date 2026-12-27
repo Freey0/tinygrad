@@ -484,6 +484,18 @@ class TestValues(unittest.TestCase):
         want = ((np.einsum("pi,bio->pbo", x.astype(np.int32), w.astype(np.int32)) + 256) >> 9).clip(-128, 127)
         for _ in range(2): np.testing.assert_array_equal(conv(Tensor(x), Tensor(w)).numpy(), want)  # forward and back
 
+  def test_two_sums_in_a_kernel(self):
+    # both would need ACCX, and there is no loop that keeps them apart
+    def two(o1:UOp, o2:UOp, *ps:UOp) -> UOp:
+      def dot(x:UOp, y:UOp, i:int) -> UOp:
+        return (x.index(r:=UOp.range(64, i)).cast(dtypes.int32) * y.index(r).cast(dtypes.int32)).reduce(r, arg=(Ops.ADD, 0))
+      stores = [o.index(UOp.const(0, dtypes.weakint)).store(dot(*ps[2*i:2*i+2], i)) for i, o in enumerate((o1, o2))]
+      return UOp.sink(*stores, arg=KernelInfo(name="two"))
+    a, b, c, d = np.random.default_rng(3).integers(-100, 100, (4, 64), dtype=np.int8)
+    outs = [Tensor.empty(1, dtype=dtypes.int32) for _ in range(2)]
+    outs = outs[0].custom_kernel(outs[1], *[Tensor(x).realize() for x in (a, b, c, d)], fxn=two)[:2]
+    self.assertEqual([int(x.numpy()[0]) for x in outs], [int(a.astype(int) @ b), int(c.astype(int) @ d)])
+
   def test_cores_share_an_odd_loop(self):
     # one core does 23 rows and the other one 22: no step has a condition, that would be slow
     a, b = [np.random.default_rng(i).integers(-2000, 2000, (n, 256), dtype=np.int16) for i, n in enumerate((45, 16))]
