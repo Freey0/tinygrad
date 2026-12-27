@@ -530,7 +530,7 @@ def _sum_terms(acc):
     if (more:=_cuts(t)) is not None: cuts = more if cuts is None else cuts
     terms += [t] if more is None else split(t.src[1])
   sums, rest = partition(terms, lambda t: t.op is Ops.REDUCE)
-  consts, rest = partition([t.src[0] if t.op is Ops.CAST and t.dtype == I64 else t for t in rest], lambda t: _const_value(t) is not None)
+  consts, rest = partition(rest, lambda t: _const_value(t) is not None)
   return sums, rest, sum(map(_const_value, consts)), cuts
 def _sum_of_products(ctx, acc, terms, add):
   """acc is a*b + c*d + .. + add: each product is one step. None if it can be too large for its type or for a lane"""

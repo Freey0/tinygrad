@@ -115,11 +115,11 @@ def qconv(x, w, pad=0, shift=7, val=0, clip=True):  # w: kh kw ci co
 # the cases of TestVectorValues that no kernel has vector code for. It is no error if one of them gets some
 SCALAR = """
 add_const_wrap add_i16_wrap add_i8_100 add_i8_wrap and_unfit bool_where_vec cast_i32_i8 cast_i32_i8_add cat3 clip_wide cmp_unfit conv3x3_64
-conv5x5_96 conv_co24 conv_co40 conv_co5 conv_co8 dw_conv24 float_cast i16_mul_wrap i16_pos i16_to_i8_trunc lut_cat_three lut_mix16_odd
-lut_pad_in lut_u8_as_i16 lut_u8_as_i16_mul max_unfit_add mul_factor_unfit mul_i16_wrap mul_i8_wrap neg_i8 or_unfit pad_store prelu_unclipped
-round_shr_f2 shl_i16_wrap shl_i8_wrap shl_unfit shr_nocast softmax store_cat_short sub_i8_wrap sum16_add_wrap sum16_i16_wrap sum16_long_wrap
-sum16_pool_wrap sum16_wrap sum8_wrap sum_many u8_add u8_i8_cmp u8_lt u8_max u8i16_add u8i16_add_shr u8i16_mul u8i16_neg u8i16_or u8i16_shl
-u8i16_sub u8i16_sum u8i16_table u8i16_where u8i16_xor where_unfit_add xor_unfit
+conv5x5_96 conv_co24 conv_co40 conv_co5 conv_co8 dw_conv24 float_cast float_to_i64 i16_mul_wrap i16_pos i16_to_i8_trunc lut_cat_three
+lut_mix16_odd lut_pad_in lut_u8_as_i16 lut_u8_as_i16_mul max_unfit_add mul_factor_unfit mul_i16_wrap mul_i8_wrap neg_i8 or_unfit pad_store
+prelu_unclipped round_shr_f2 shl_i16_wrap shl_i8_wrap shl_unfit shr_nocast softmax store_cat_short sub_i8_wrap sum16_add_wrap sum16_i16_wrap
+sum16_long_wrap sum16_pool_wrap sum16_wrap sum8_wrap sum_many u8_add u8_i8_cmp u8_lt u8_max u8i16_add u8i16_add_shr u8i16_mul u8i16_neg u8i16_or
+u8i16_shl u8i16_sub u8i16_sum u8i16_table u8i16_where u8i16_xor where_unfit_add xor_unfit
 """.split()
 
 @unittest.skipUnless(Device.DEFAULT == "ESP32S3", "needs DEV=MOCK+ESP32S3 (QEMU) or a board")
@@ -151,6 +151,7 @@ class TestVectorValues(unittest.TestCase):
     case("shr_nocast", lambda a, b: (a.int() * b.int() >> 3).cast(i8), I(64), I(64, seed=1))
     case("conv_noclip", lambda x, w: qconv(x, w, shift=3, clip=False), I(1, 4, 4, 16), I(1, 1, 16, 16, seed=1))
     case("float_cast", lambda a: a.int().float().cast(i32), I(64))
+    case("float_to_i64", lambda a: a.cast(i64).rshift(2).clip(-128, 127).cast(i8), I16(64, lim=300).astype(np.float32))
     case("u8_add", lambda a, b: a + b, I(64, lo=0, hi=256, dt=np.uint8), I(64, lo=0, hi=256, dt=np.uint8, seed=2))
     case("u8_max", lambda a, b: a.maximum(b), I(64, lo=0, hi=256, dt=np.uint8), I(64, lo=0, hi=256, dt=np.uint8, seed=2))
     case("u8_lt", lambda a, b, c, d: (a < b).where(c, d), I(64, lo=0, hi=256, dt=np.uint8), I(64, lo=0, hi=256, dt=np.uint8, seed=2), I(64, seed=3),
