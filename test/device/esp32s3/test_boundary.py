@@ -1,4 +1,5 @@
-import ast, pathlib, re, subprocess, unittest
+import ast, pathlib, subprocess, unittest
+from extra.esp32s3.special_cases import KNOWN_HOOKS, compare, oversized, private_hooks
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 RENDERER, MODEL, RUNTIME, COMPILER = (
@@ -8,75 +9,15 @@ RENDERER, MODEL, RUNTIME, COMPILER = (
 SHARED = {".github/workflows/test.yml", ".pre-commit-config.yaml", "test/README", "extra/hcq/hcq_smi.py", "tinygrad/runtime/ops_null.py",
           "tinygrad/uop/ops.py", "tinygrad/codegen/late/coalesce.py", "test/testextra/test_export_esp32s3.py", "test/testextra/test_esp32s3_bench.py"}
 
-# Anti-op-library architectural invariants (shared by TestBoundary and test_compiler_gate.py Layer 2a)
-LEGACY_FORBIDDEN_TOKENS = ("_vsmulas", "_qtap", "_amac_row", "prepare_model", "fits_lanes", "_lower_sink")
-OP_LIB_FUNC_SUBSTRS = ("conv2d", "dwconv", "depthwise", "matmul", "gemm", "maxpool", "avgpool", "prelu")
-MAX_PIE_OPS = 40
-MAX_ASM_INSNS_PER_PIE_OP = 4
-
 def tree(path:str, root:pathlib.Path=ROOT) -> ast.Module: return ast.parse((root / path).read_text())
 def git(*args:str) -> list[str]: return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
 def names(path:str) -> set[str]: return {n.name for n in tree(path).body if isinstance(n, (ast.ClassDef, ast.FunctionDef))}
-def classes(path:str) -> set[str]: return {n.name for n in tree(path).body if isinstance(n, ast.ClassDef)}
 def imports(path:str) -> set[str]:
   out = set[str]()
   for n in ast.walk(tree(path)):
     if isinstance(n, ast.Import): out |= {a.name for a in n.names}
     elif isinstance(n, ast.ImportFrom) and n.module: out |= {n.module, *(f"{n.module}.{a.name}" for a in n.names)}
   return out
-
-def check_no_op_library_invariants(root:pathlib.Path=ROOT, renderer_src:str|None=None, support_src:str|None=None) -> list[str]:
-  """Verify structural compiler invariants that prevent regression into a hand-written op library."""
-  violations: list[str] = []
-  r_src = (root / RENDERER).read_text() if renderer_src is None else renderer_src
-  s_src = (root / MODEL).read_text() if support_src is None else support_src
-
-  # 1. No legacy macro / weight-peeking tokens
-  for rel, src in ((RENDERER, r_src), (MODEL, s_src)):
-    for tok in LEGACY_FORBIDDEN_TOKENS:
-      if tok in src:
-        violations.append(f"forbidden legacy token '{tok}' in {rel}")
-
-  # 2. Runtime check: no graph-external weight-peeking / model_preparer backdoor
-  from tinygrad.renderer.esp32s3 import ESP32S3Renderer, PIEOps
-  if getattr(ESP32S3Renderer, "model_preparer", None) is not None:
-    violations.append(f"ESP32S3Renderer.model_preparer must be None, got {ESP32S3Renderer.model_preparer!r}")
-
-  # 3. ISA primitive budget: PIEOps must remain a compact hardware primitive set, not per-op macros
-  pie_op_count = len(list(PIEOps))
-  if pie_op_count > MAX_PIE_OPS:
-    violations.append(f"PIEOps count={pie_op_count} exceeds budget {MAX_PIE_OPS}")
-
-  # 4. AST check on renderer & support: no op-named special-case functions
-  for rel, src in ((RENDERER, r_src), (MODEL, s_src)):
-    mod = ast.parse(src)
-    for node in ast.walk(mod):
-      if isinstance(node, ast.FunctionDef):
-        low = node.name.lower()
-        for sub in OP_LIB_FUNC_SUBSTRS:
-          if sub in low:
-            violations.append(f"op-specific function '{node.name}' (matches '{sub}') in {rel}:{node.lineno}")
-
-  # 5. AST check on _render_pie: each PIEOp emits a small fixed asm sequence, never an op-level loop/macro blob
-  r_mod = ast.parse(r_src)
-  render_pie_fn = next((n for n in r_mod.body if isinstance(n, ast.FunctionDef) and n.name == "_render_pie"), None)
-  if render_pie_fn is None:
-    violations.append(f"missing _render_pie in {RENDERER}")
-  else:
-    for node in ast.walk(render_pie_fn):
-      if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_asm":
-        if node.args and isinstance(node.args[0], ast.List):
-          if len(node.args[0].elts) > MAX_ASM_INSNS_PER_PIE_OP:
-            violations.append(f"_render_pie _asm() emits {len(node.args[0].elts)} insns > max {MAX_ASM_INSNS_PER_PIE_OP} at line {node.lineno}")
-      if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        val = node.value
-        if "while (" in val or "while(" in val:
-          violations.append(f"_render_pie emits while-loop template at line {node.lineno}")
-        if re.search(r"\b(loop|loopnez|loopgtz)\b", val):
-          violations.append(f"_render_pie emits Xtensa hardware loop asm at line {node.lineno}")
-        if ("for (" in val or "for(" in val) and ("ee." in val or "__asm__" in val):
-          violations.append(f"_render_pie emits vector asm inside C for-loop at line {node.lineno}")
-  return violations
 
 class TestBoundary(unittest.TestCase):
   """What the backend consists of. If this fails: see how the official backends do it (ops_dsp.py, x86.py) and do it like them.
@@ -90,8 +31,7 @@ class TestBoundary(unittest.TestCase):
                          "no development logs in the repo")
 
   def test_concepts(self):
-    self.assertLessEqual(classes(RENDERER) | classes(MODEL),
-                         {"ESP32S3Renderer", "PIEOps", "VecContext", "VectorLinearContext", "Factor"})
+    """of the runtime. How the renderer is built is free, special_cases.py says what it may not do"""
     self.assertLessEqual(names(RUNTIME) | names(COMPILER),
                          {"ESP32S3Compiler", "ESP32S3Allocator", "ESP32S3Program", "ESP32S3Device", "RPCIface", "SERIALIface", "TCPIface",
                           "rpc_pack", "rpc_read", "lock_name", "_open_serial", "_open_tcp", "_xtensa_gcc", "xtensa_relocate"})
@@ -117,8 +57,49 @@ class TestBoundary(unittest.TestCase):
                and ast.unparse(n.func) == "graph_rewrite" and not any(k.arg == "name" for k in n.keywords)]
     self.assertLessEqual(len(unnamed), 8, "graph_rewrite needs name=, for VIZ")
 
-  def test_no_op_library_architecture(self):
-    violations = check_no_op_library_invariants()
-    self.assertEqual(violations, [], "Anti-op-library architectural invariant violated:\n" + "\n".join(violations))
+class TestSpecialCases(unittest.TestCase):
+  """What extra/esp32s3/special_cases.py takes for a special case, the gate asks it about the whole backend"""
+  def changed(self, renderer="", base="", **more:str) -> set[str]:
+    r, b = (ROOT / RENDERER).read_text(), (ROOT / (path:="tinygrad/renderer/__init__.py")).read_text()
+    ours, all_of_them = "class ESP32S3Renderer(ClangRenderer, ISARenderer):\n", "  has_local: bool = True\n"
+    self.assertEqual([r.count(ours), b.count(all_of_them)], [1, 1])
+    files = {RENDERER: r.replace(ours, ours + renderer), path: b.replace(all_of_them, all_of_them + base)}
+    files |= {f"tinygrad/{k}.py": (ROOT / f"tinygrad/{k}.py").read_text() + v for k,v in more.items()}
+    return private_hooks(files) - KNOWN_HOOKS
+
+  def test_private_hooks(self):
+    self.assertEqual(self.changed("  my_pass = 1\n", "  my_pass: object = None\n"), {"Renderer.my_pass"})
+    self.assertEqual(self.changed("  def fix(self, x): return x\n", "  def fix(self, x): return None\n"), {"Renderer.fix"})
+    self.assertEqual(self.changed("  secret = 1\n", device="\ndef f(ren): return getattr(ren, 'secret', None)\n"), {"ESP32S3Renderer.secret"})
+    for test in ("d == 'ESP32S3'", "d.startswith(('ESP32S3',))", "'ESP32S3' in d", "isinstance(d, ESP32S3Renderer)", "isinstance(d, esp32s3.PIEOps)"):
+      self.assertEqual(self.changed(device=f"\ndef f(d): return {test}\n"), {"tinygrad/device.py has a branch for esp32s3"})
+
+  def test_general_hooks(self):
+    self.assertEqual(self.changed(), set())
+    self.assertEqual(self.changed("  lanes = 16\n", "  lanes: int = 0\n", device="\nclass Other(Renderer):\n  lanes = 4\n"), set())
+    # the matchers of the official ISARenderer are for whoever has instructions to select
+    self.assertEqual(self.changed("  isel_matcher = pm_pre_isel\n"), set())
+    for others in ("('WEBGPU', 'ESP32S3')", "[X86Renderer, ESP32S3Renderer]"):
+      self.assertEqual(self.changed(device=f"\ndef f(d): return d in {others}\n"), set())
+
+  def test_only_a_few_are_fast(self):
+    cost = {"3x3": 1.0, "3x4": 1.2, "2x3": 1.4, "without conv2d": 30.0}
+    self.assertIsNone(compare(cost, {"without conv2d"})[0])
+    self.assertIn("without conv2d", compare(cost)[0] or "")
+    self.assertIn("3x3", compare({"3x3": 0.3, "3x4": 1.2, "2x3": 1.4, "dilated": 1.1})[0] or "")
+
+  def test_oversized(self):
+    def wrong(*lines:str, front:str="") -> int: return len(oversized(list(lines), front + "\n".join(lines)))
+    one, five = r'__asm__ volatile("ee.zero.q q0" :  : );', r'__asm__ volatile("ee.a\nee.b\nee.c\nee.d\nee.e" :  : );'
+    self.assertEqual(wrong(one, five), 0)
+    self.assertEqual(wrong(five + one), 1)
+    self.assertEqual([wrong(f"if (a) {{ {x} }} else {{ {one} }}") for x in (five, five + one)], [0, 1])
+    copy = "for (int i = 0; i < 9; i++) t[i] = x[i];"
+    self.assertEqual(wrong(f"if (a) {{ {one} }} else {{ {copy} {one} }}", f"{{ {one} {copy} }}"), 0)
+    self.assertEqual(wrong(f"for (int i = 0; i < 9; i++) {{ t[i] = x[i]; }} {one}"), 0)
+    self.assertEqual([wrong(f"for (int i = 0; i < 9; i++) {x}") for x in (one, f"{{ {one} }}", f"{{ if (i) {{ a(); }} {one} }}")], [1, 1, 1])
+    self.assertEqual(wrong(r'__asm__ volatile("loopnez %0, 1f\nee.zero.q q0\n1:" :  : );'), 1)
+    self.assertEqual(wrong(one, front=f"static void f(void) {{\n{five}\n}}\n"), 0)
+    self.assertEqual(wrong(one, front=f"static void f(void) {{\n{five}\n{one}\n}}\n"), 1)
 
 if __name__ == "__main__": unittest.main()

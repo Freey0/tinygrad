@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 """
-Standalone 7-Mutation Gate Self-Check (Review Section 4).
-Injects 7 deliberate compiler bugs in-memory (no on-disk compiler edits) — each in an
-isolated subprocess so zero in-memory compiler caches leak across mutations — and runs
-the real QEMU fixed gate suite to verify each mutation is caught by the gate.
-
-Expected Stage 1 result:
-  - 6/7 CAUGHT (M1..M6)
-  - 1/7 EXPECTED_MISS (M7: VLD_G padding-condition mutation; Stage 2 target once pad=1 conv vectorizes)
+Does the gate see what it is for? Every mutation puts an error into the compiler, in memory and in a process of its own, and the fixed suite has to fail.
+M1 to M7 are wrong or slow code, M8 to M11 special cases: a hook only for this backend, a kernel in assembly, one shape that is faster than the others.
 """
-import argparse, contextlib, inspect, io, os, subprocess, sys, time
+import argparse, contextlib, inspect, io, os, re, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
 
 os.environ.setdefault("SCACHE", "0")
 os.environ.setdefault("PARALLEL", "0")
@@ -119,31 +114,56 @@ def mut_ignore_vld_g_padding():
     esp32s3.ESP32S3Renderer.post_regalloc_matcher = orig_cls_pm
 
 
-@contextlib.contextmanager
-def mut_model_preparer_backdoor():
-  esp32s3.ESP32S3Renderer.model_preparer = ("fake.module", "repack_weights")
-  try:
-    yield
-  finally:
-    del esp32s3.ESP32S3Renderer.model_preparer
+def _patch_render_kernel(change):
+  """change: gets the name of the kernel and its lines, one for each UOp, and what is in front of it"""
+  @contextlib.contextmanager
+  def mut():
+    orig = esp32s3.ESP32S3Renderer.render_kernel
+    def patched(self, function_name, kernel, bufs, uops, prefix=None):
+      kernel, prefix = change(function_name, kernel, prefix)
+      return orig(self, function_name, kernel, bufs, uops, prefix)
+    esp32s3.ESP32S3Renderer.render_kernel = patched
+    try: yield
+    finally: esp32s3.ESP32S3Renderer.render_kernel = orig
+  return mut
+
+
+def _only_3x3_is_fast(name, kernel, prefix):
+  # as if somebody had written the kernel of one shape by hand: all others need three times as long, their values are right
+  if re.search(r"_3_(\d+_)?3$", name): return kernel, prefix
+  return ["for (int _again = 0; _again < 3; _again++) {", *kernel, "}"], prefix
+
+
+# in front of all others, so the values stay right
+BLOB = ["__asm__ volatile(\"ee.zero.q q0\" :  : );"] * 6
+
+
+def _blob_in_a_uop(name, kernel, prefix): return [" ".join(BLOB), *kernel], prefix
+
+
+def _blob_in_a_function(name, kernel, prefix):
+  return kernel, [*(prefix or []), "\n".join(["static __attribute__((unused)) void _general_helper(void) {", *BLOB, "}"])]
 
 
 @contextlib.contextmanager
-def mut_op_library_asm_blob():
+def mut_private_hook():
   import pathlib
-  orig_r = pathlib.Path("tinygrad/renderer/esp32s3.py").read_text()
-  # Inject an op-library style macro loop inside _render_pie with a brand-new function name
-  injected = orig_r.replace(
-    "def _render_pie(ctx:VectorLinearContext, x:UOp):",
-    'def _fast_conv2d_3x3_blob(): return None\n\ndef _render_pie(ctx:VectorLinearContext, x:UOp):\n  if False: _asm(["nop", "nop", "nop", "nop", "nop"]); _s = "for (int i=0;i<k;i++) { ee.vmulas.s8.qacc; }"',
-    1,
-  )
-  gate_mod._STRUCT_SRC_OVERRIDE["renderer"] = injected
+  base, path = "tinygrad/renderer/__init__.py", "tinygrad/renderer/esp32s3.py"
+  a, b = "  has_local: bool = True\n", "class ESP32S3Renderer(ClangRenderer, ISARenderer):\n"
+  sources = {base: (s:=pathlib.Path(base).read_text()).replace(a, a + "  weights_first: object = None\n"),
+             path: (r:=pathlib.Path(path).read_text()).replace(b, b + "  weights_first = 1\n")}
+  assert a in s and b in r, "the mutation would do nothing"
+  orig = gate_mod.private_hooks
+  gate_mod.private_hooks = lambda: orig(sources)
   try:
     yield
   finally:
-    gate_mod._STRUCT_SRC_OVERRIDE.pop("renderer", None)
+    gate_mod.private_hooks = orig
 
+
+# the part of the gate that has to say that something is a special case, the sections it has, all other mutations are for the fixed suite
+SEEN_BY = {"M8_private_hook": ("hooks", "2a"), "M9_blob_in_a_uop": ("fixed_suite", "1a"), "M10_blob_in_a_function": ("fixed_suite", "1a"),
+           "M11_only_3x3_is_fast": ("neighbours", "2b")}
 
 MUTATIONS = [
   ("M1_align16_always_true",   mut_align16_always_true,   True,  "_is_aligned16 always returns True"),
@@ -153,8 +173,10 @@ MUTATIONS = [
   ("M5_empty_loop_100k",       mut_empty_loop_100k,       True,  "100k empty loop injected in render_kernel"),
   ("M6_disable_peephole_fuse", mut_disable_peephole_fuse, True,  "VectorLinearContext._peephole_fuse no-op"),
   ("M7_ignore_vld_g_padding",  mut_ignore_vld_g_padding,  True,  "VLD_G/VLD_GU ignore padding condition"),
-  ("M8_model_preparer_backdoor", mut_model_preparer_backdoor, True, "ESP32S3Renderer.model_preparer set to non-None backdoor"),
-  ("M9_op_library_asm_blob",   mut_op_library_asm_blob,   True,  "Op-named fn + >4-insn _asm() + vector for-loop macro in _render_pie"),
+  ("M8_private_hook",          mut_private_hook,          True,  "a new attribute of Renderer that only ESP32S3Renderer sets"),
+  ("M9_blob_in_a_uop",         _patch_render_kernel(_blob_in_a_uop), True, "one UOp becomes 6 vector instructions, no name says so"),
+  ("M10_blob_in_a_function",   _patch_render_kernel(_blob_in_a_function), True, "a C function with 6 vector instructions"),
+  ("M11_only_3x3_is_fast",     _patch_render_kernel(_only_3x3_is_fast), True, "one shape is 3 times as fast as its neighbours"),
 ]
 
 
@@ -162,20 +184,28 @@ def _run_single_in_process(name: str, mode: str = "qemu") -> int:
   mut_map = {m[0]: m for m in MUTATIONS}
   _, ctx_fn, _, _ = mut_map[name]
   with ctx_fn():
-    return GateRunner(mode=mode, baseline_seeds=(), fresh_count=0).run_all()
+    runner = GateRunner(mode=mode, baseline_seeds=(), fresh_count=0)
+    ret = runner.run_all((SEEN_BY[name][0],) if name in SEEN_BY else ("fixed_suite", "composability_suite"))
+  # another check can fail too, it does not count: this one has to see it
+  if name in SEEN_BY and not any(r["status"] == "SPECIAL_CASE" and r["section"] == SEEN_BY[name][1] for r in runner.results):
+    print(f"  {name} was not seen by {SEEN_BY[name][0]}")
+    return 0
+  return ret
 
 
 def run_all_mutations() -> int:
   t_all = time.perf_counter()
-  print("=== ESP32-S3 Gate 7-Mutation Self-Check (Real QEMU Fixed Suite, Subprocess-Isolated) ===", flush=True)
+  print("=== ESP32-S3 gate, does it see the mutations ===", flush=True)
   rows = []
   unexpected_escapes = 0
   env = dict(os.environ, PYTHONPATH=".", PARALLEL="0", SCACHE="0")
 
-  for name, _, must_catch, desc in MUTATIONS:
+  def run(name: str):
     t0 = time.perf_counter()
-    p = subprocess.run([sys.executable, __file__, "--only", name], capture_output=True, text=True, env=env)
-    dt = time.perf_counter() - t0
+    return subprocess.run([sys.executable, __file__, "--only", name], capture_output=True, text=True, env=env), time.perf_counter() - t0
+
+  with ThreadPoolExecutor(3) as pool: ran = list(pool.map(run, [m[0] for m in MUTATIONS]))
+  for (name, _, must_catch, desc), (p, dt) in zip(MUTATIONS, ran):
     out_txt = p.stdout + "\n" + p.stderr
 
     fail_lines = [l.strip() for l in out_txt.splitlines() if l.strip().startswith(("[1", "[2", "[3", "[GATE]"))]

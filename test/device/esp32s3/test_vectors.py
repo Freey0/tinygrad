@@ -141,14 +141,12 @@ def qconv(x, w, pad=0, shift=7, val=0, clip=True):  # w: kh kw ci co
   y = cols.matmul(w.reshape(kh*kw*ci, co), dtype=i32).reshape(n, h+2*pad-kh+1, wd+2*pad-kw+1, co)
   return rq(y, shift) if clip else (y >> shift).cast(i8)
 
-# the cases of TestVectorValues that no kernel has vector code for. It is no error if one of them gets some
+# the cases of TestVectorValues that no kernel has vector code for. The list only gets shorter
 SCALAR = """
-add_const_wrap add_i16_wrap add_i8_100 add_i8_wrap and_unfit bool_where_vec cast_i32_i8 cast_i32_i8_add cat3 clip_wide cmp_unfit conv3x3_64
-conv5x5_96 conv_co24 conv_co40 conv_co5 conv_co8 dw_conv24 float_cast float_to_i64 i16_mul_wrap i16_pos i16_to_i8_trunc lut_cat_three
-lut_mix16_odd lut_pad_in lut_u8_as_i16 lut_u8_as_i16_mul max_unfit_add mul_factor_unfit mul_i16_wrap mul_i8_wrap neg_i8 or_unfit pad_store
-prelu_unclipped round_shr_f2 shl_i16_wrap shl_i8_wrap shl_unfit shr_nocast softmax store_cat_short sub_i8_wrap sum16_add_wrap sum16_i16_wrap
-sum16_long_wrap sum16_pool_wrap sum16_wrap sum8_wrap sum_many u8_add u8_i8_cmp u8_lt u8_max u8i16_add u8i16_add_shr u8i16_mul u8i16_neg u8i16_or
-u8i16_shl u8i16_sub u8i16_sum u8i16_table u8i16_where u8i16_xor where_unfit_add xor_unfit
+add_const_wrap add_i16_wrap add_i8_100 add_i8_wrap and_unfit cast_i32_i8 cast_i32_i8_add cat3 clip_wide cmp_unfit float_cast float_to_i64
+i16_mul_wrap i16_pos lut_cat_three lut_pad_in max_unfit_add neg_i8 or_unfit pad_store prelu_unclipped round_shr_f2 shl_i16_wrap shl_i8_wrap
+shr_nocast softmax store_cat_short sub_i8_wrap u8_add u8i16_add u8i16_add_shr u8i16_mul u8i16_neg u8i16_shl u8i16_sub u8i16_table u8i16_where
+xor_unfit
 """.split()
 
 @unittest.skipUnless(Device.DEFAULT == "ESP32S3", "needs DEV=MOCK+ESP32S3 (QEMU) or a board")
@@ -161,7 +159,7 @@ class TestVectorValues(unittest.TestCase):
       ts = [Tensor(x).realize() for x in xs]
       codes = [to_program(c.body, Device[Device.DEFAULT].renderer).src[2].arg for c in f(*ts).schedule_linear().src]
       np.testing.assert_array_equal(f(*ts).numpy(), want)
-      self.assertTrue(name in SCALAR or any("ee." in x for x in codes), "only scalar code")
+      self.assertEqual(any("ee." in x for x in codes), name not in SCALAR, "only scalar code, or it has vector code now and leaves SCALAR")
 
   def test_wrapping(self):
     """what does not fit in the type wraps around, the instructions saturate"""

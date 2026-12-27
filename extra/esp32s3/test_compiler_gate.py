@@ -8,8 +8,9 @@ ESP32-S3 True Compiler Automated Gate (Stage 1 Hardened):
                          HW_LIMIT vs TODO_SCALAR separation (with decreasing ceiling), and per-op random open-set baselines + fresh correctness seed.
   Layer D (--mode qemu): Deterministic QEMU -icount (shift=10,align=off,sleep=off) total instruction count budget (catches scalar/loop regressions)
                          plus fused-instruction floors (min_fused, catches peephole fusion regressions).
+  Layer 2 (special_cases.py): nothing is written by hand for one operation, and the shared code has no hook that is only for this backend.
 """
-import argparse, os, pathlib, re, subprocess, sys, time
+import argparse, contextlib, io, os, pathlib, re, subprocess, sys, time
 import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))  # the commit hook runs this file, `test` is the package of the repo
@@ -56,10 +57,7 @@ import tinygrad.engine.realize as _realize
 import tinygrad.runtime.ops_esp32s3 as _ops_esp32s3
 import test.mockgpu.esp32s3.qemu  # noqa: F401 - register MOCK interface for ESP32S3
 from extra.esp32s3.pie_emu import compile_and_run_kernel_v2
-from test.device.esp32s3.test_boundary import check_no_op_library_invariants
-
-# Optional source override hook used by mutation self-checks (never set in production)
-_STRUCT_SRC_OVERRIDE: dict[str, str] = {}
+from extra.esp32s3.special_cases import KNOWN_HOOKS, KNOWN_SLOW, architecture, compare, groups, oversized, private_hooks
 
 NP_TO_TG = {
   np.int8: dtypes.int8, np.uint8: dtypes.uint8,
@@ -82,11 +80,20 @@ _capture_active = False
 _captured_kernels: list[dict] = []
 _src_by_fn: dict[str, str] = {}
 _rendered_raw: list[str] = []
+_uop_lines: list[str] = []
+_oversized: list[str] = []
+
+_orig_render_kernel = ESP32S3Renderer.render_kernel
+def _cap_render_kernel(self, function_name, kernel, bufs, uops, prefix=None):
+  _uop_lines[:] = kernel
+  return _orig_render_kernel(self, function_name, kernel, bufs, uops, prefix)
+ESP32S3Renderer.render_kernel = _cap_render_kernel
 
 _orig_render = ESP32S3Renderer.render
 def _cap_render(self, uops):
   s = _orig_render(self, uops)
   _rendered_raw.append(s)
+  _oversized.extend(oversized(_uop_lines, s))
   fn, _ = _parse_sig(s)
   if fn: _src_by_fn[fn] = s
   return s
@@ -191,6 +198,9 @@ def _measure_kernel_emu(k: dict, force_run: bool = False) -> dict:
   return st
 
 
+PARTS = ("hooks", "neighbours", "fixed_suite", "composability_suite", "random_suites")
+
+
 class GateRunner:
   def __init__(self, mode: str = "qemu", baseline_seeds: tuple[int, ...] = (1, 2, 3),
                baseline_per_seed: int = 10, fresh_seed: int | None = None, fresh_count: int = 5):
@@ -231,6 +241,7 @@ class GateRunner:
         _realize.runtime_cache.clear()
         _realize.first_run_cache.clear()
         _rendered_raw.clear()
+        _oversized.clear()
         _captured_kernels.clear()
         if self.mode == "qemu":
           tg_inputs = [Tensor(a).realize() for a in in_contig]
@@ -313,6 +324,7 @@ class GateRunner:
         else:
           status = scalar_kind or "RAND_OK"
           detail = scalar_reason
+      if status in ("PASS", "RAND_OK") and _oversized: status, detail = "SPECIAL_CASE", _oversized[0]
     except Exception as e:
       status = "ERROR"
       err_m = re.findall(r"error: [^\n]{0,100}", str(e))
@@ -331,25 +343,27 @@ class GateRunner:
     print(f"  {status:11s} {name:<35s} | vec={vec_pct:5.1f}% | fused={fused:4d} | vld_u={vld_u:2d} | ic={ic_str}{extra}", flush=True)
     return (out, rec) if return_out else rec
 
-  # ----- Layer 2a: Structural Invariants (Anti-Op-Library AST + Runtime Guard) -----
-  def run_structural_invariants(self):
-    print("\n[Layer 2a] Structural Invariants (Anti-Op-Library AST & Runtime Guard)")
-    violations = check_no_op_library_invariants(
-      renderer_src=_STRUCT_SRC_OVERRIDE.get("renderer"),
-      support_src=_STRUCT_SRC_OVERRIDE.get("support"),
-    )
-    if violations:
-      for i, msg in enumerate(violations):
-        self.results.append(dict(section="2a", name=f"anti_op_lib_{i}", status="FAIL_STRUCT",
-                                 detail=msg, op_type="",
-                                 ee_insns=0, vec_macs=0, expected_macs=0, vec_pct=0.0, fused=0, vld_u=0, icount=0, ms=0.0,
-                                 expect_vec=False, scalar_kind="", scalar_reason="", n_kernels=0))
-        print(f"  FAIL_STRUCT {msg}")
-      return
-    self.results.append(dict(section="2a", name="structural_invariants", status="PASS", detail="", op_type="",
-                             ee_insns=0, vec_macs=0, expected_macs=0, vec_pct=100.0, fused=0, vld_u=0, icount=0, ms=0.0,
-                             expect_vec=False, scalar_kind="", scalar_reason="", n_kernels=0))
-    print("  PASS        anti-op-library AST/runtime invariants clean (no macros, no op-named fns, model_preparer=None)")
+  # ----- Layer 2: no special cases (special_cases.py). It is free how the compiler is built -----
+  def _structure(self, section: str, name: str, wrong: str | None, text: str):
+    status = "PASS" if wrong is None else "SPECIAL_CASE"
+    self.results.append(dict(section=section, name=name, status=status, detail=wrong or "", op_type="", ee_insns=0, vec_macs=0, expected_macs=0,
+                             vec_pct=0.0, fused=0, vld_u=0, icount=0, ms=0.0, expect_vec=False, scalar_kind="", scalar_reason="", n_kernels=0))
+    print(f"  {status:12s}{name:<35s} | {wrong + '. ' if wrong else ''}{text}", flush=True)
+
+  def run_hooks(self):
+    print("\n[Layer 2a] Hooks of the shared code are for all backends")
+    found = private_hooks()
+    for x in sorted(found - KNOWN_HOOKS): self._structure("2a", "private_hook", x, "Make it general, or do it as the other backends do")
+    for x in sorted(KNOWN_HOOKS - found): self._structure("2a", "known_hook_is_gone", x, "Good, take it out of KNOWN_HOOKS")
+    if found == KNOWN_HOOKS: self._structure("2a", "no_new_private_hooks", None, f"still there: {', '.join(sorted(found))}")
+
+  def run_neighbours(self):
+    print("\n[Layer 2b] The same work in another shape or formula costs about the same")
+    for group, cases in groups().items():
+      with contextlib.redirect_stdout(log := io.StringIO()):
+        recs = [self.run_case("2b", f"{group}: {c.name}", c.inputs, c.f, c.ref, np.int8, expect_vec=False, scalar_kind="RAND_OK") for c in cases]
+      if any(r["status"] != "RAND_OK" for r in recs): print(log.getvalue(), end="")
+      elif self.mode == "qemu": self._structure("2b", group, *compare({c.name: r["icount"]/c.ops for c, r in zip(cases, recs)}, KNOWN_SLOW.get(group, ())))
 
   # ----- Fixed Correctness + Vectorization + Alignment + Fusion Suite -----
   def run_fixed_suite(self):
@@ -837,13 +851,10 @@ class GateRunner:
       print(f"\n[Layer C2] Fresh-Seed Correctness Fuzzing (fresh_seed={self.fresh_seed}, n={self.fresh_count}; repro: --fresh-seed {self.fresh_seed})")
       self._run_random_batch("C_fresh", self.fresh_seed, self.fresh_count)
 
-  def run_all(self) -> int:
+  def run_all(self, parts: tuple[str, ...] = PARTS) -> int:
     t0 = time.perf_counter()
     print(f"=== ESP32-S3 Compiler Gate (mode={self.mode}, dev={self._dev_for(1)}, base_seeds={list(self.baseline_seeds)}, fresh_seed={self.fresh_seed}) ===")
-    self.run_structural_invariants()
-    self.run_fixed_suite()
-    self.run_composability_suite()
-    self.run_random_suites()
+    for part in parts: getattr(self, f"run_{part}")()
 
     # Check aggregate gates: TODO_SCALAR ceiling, Layer D QEMU icount budget, Layer C1 per-op monotone baselines
     gate_failures: list[tuple[str, str]] = []
@@ -871,10 +882,10 @@ class GateRunner:
     if base_recs and rand_weighted + 1e-6 < RAND_VEC_BASELINE["weighted"]:
       gate_failures.append(("RAND_BASE_WEIGHTED", f"{rand_weighted:.1f}% < baseline {RAND_VEC_BASELINE['weighted']:.1f}%"))
 
-    n_pass = sum(1 for r in self.results if r["status"] == "PASS")
+    n_pass = sum(1 for r in self.results if r["status"] == "PASS" and r["section"] not in ("2a", "2b"))
     n_hw = sum(1 for r in self.results if r["status"] == "HW_LIMIT")
     n_todo = len(todo_recs)
-    n_rand = sum(1 for r in self.results if r["status"] == "RAND_OK")
+    n_rand = sum(1 for r in self.results if r["status"] == "RAND_OK" and r["section"] != "2b")
     case_fails = [r for r in self.results if r["status"] not in ("PASS", "HW_LIMIT", "TODO_SCALAR", "RAND_OK")]
 
     req_mac = [r for r in fixed_recs if r["expect_vec"] and r["expected_macs"] > 0]
@@ -897,6 +908,9 @@ class GateRunner:
     if self.mode == "qemu":
       print(f"  Layer D QEMU icount    : {fixed_icount} / max {ICOUNT_BASELINE_MAX}")
     print(f"  Elapsed                : {time.perf_counter() - t0:.2f}s (fresh_seed={self.fresh_seed})")
+    if "hooks" in parts:
+      print("\n  How the compiler is built, nothing fails because of this:")
+      for k, v in architecture().items(): print(f"    {k}: {v}")
 
     if case_fails or gate_failures:
       print("\n  FAILURES:")
@@ -922,7 +936,8 @@ if __name__ == "__main__":
   ap.add_argument("--baseline-per-seed", type=int, default=10)
   ap.add_argument("--fresh-seed", type=int, default=None)
   ap.add_argument("--fresh-count", type=int, default=5)
+  ap.add_argument("--part", choices=PARTS, action="append", help="only this part, can be given more than once")
   args = ap.parse_args()
   b_seeds = tuple(int(x) for x in args.baseline_seeds.split(",") if x.strip()) if args.baseline_seeds else ()
   sys.exit(GateRunner(mode=args.mode, baseline_seeds=b_seeds, baseline_per_seed=args.baseline_per_seed,
-                      fresh_seed=args.fresh_seed, fresh_count=args.fresh_count).run_all())
+                      fresh_seed=args.fresh_seed, fresh_count=args.fresh_count).run_all(tuple(args.part or PARTS)))
