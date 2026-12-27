@@ -19,14 +19,14 @@ NOTHING = UOp(Ops.NOOP)
 Q = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG) for i in range(8))
 
 class PIEOps(FastEnum):
-  VLD, VLD_U, VLDBC, VST, VST_U, \
+  VLD, VLD_U, VLD_G, VLD_GU, VLDBC, VST, VST_U, \
   VZERO, VMOV, VADDS, VSUBS, VMUL, VMIN, VMAX, VCMP_LT, VCMP_EQ, ANDQ, ORQ, XORQ, VSL32, VSR32, \
   AZERO, AMAC, AMAC_LD, AREAD, \
   QZERO, QMAC, QMAC_LD, QSMAC, QSMAC_LD, QREAD, QREAD_I32, \
-  VALU_LD = range(31)
+  VALU_LD = range(33)
 
 Q_DEF_OPS = {
-  PIEOps.VLD, PIEOps.VLD_U, PIEOps.VLDBC, PIEOps.VZERO, PIEOps.VMOV,
+  PIEOps.VLD, PIEOps.VLD_U, PIEOps.VLD_G, PIEOps.VLD_GU, PIEOps.VLDBC, PIEOps.VZERO, PIEOps.VMOV,
   PIEOps.VADDS, PIEOps.VSUBS, PIEOps.VMUL, PIEOps.VMIN, PIEOps.VMAX,
   PIEOps.VCMP_LT, PIEOps.VCMP_EQ, PIEOps.ANDQ, PIEOps.ORQ, PIEOps.XORQ,
   PIEOps.VSL32, PIEOps.VSR32, PIEOps.QREAD,
@@ -51,7 +51,7 @@ def _ptr_of(buf:UOp, off:UOp) -> UOp:
 def _is_aligned16(buf:UOp, off:UOp, itemsize:int) -> bool:
   need = 16 // itemsize
   need_shift = {1: 4, 2: 3, 4: 2}.get(itemsize, 4)
-  off_s = off.simplify()
+  off_s = off.get_idx().simplify()
   def _div_n(u:UOp) -> bool:
     if u.divides(need) is not None: return True
     if u.op is Ops.SHL and _const_val(u.src[1]) is not None and _const_val(u.src[1]) >= need_shift: return True
@@ -123,31 +123,42 @@ class VecContext:
     if all(u.op is Ops.INDEX and u.src[0].op is Ops.LOAD and _const_val(u.src[1]) == i for i, u in enumerate(lanes)):
       ld = lanes[0].src[0]
       if all(u.src[0] is ld for u in lanes) and ld.src[0].op is Ops.SHRINK:
+        if len(ld.src) > 1 and _const_val(ld.src[1]) != 0: return None
         sh = ld.src[0]
         if sh.src[0].op is Ops.INDEX:
           buf, off = sh.src[0].src[0], sh.src[0].src[1]
         else:
           buf, off = sh.src[0], sh.src[1]
-        ptr = _ptr_of(buf, off)
-        op = PIEOps.VLD if _is_aligned16(buf, off, dt.itemsize) else PIEOps.VLD_U
-        return _pie_ins(op, ptr, dtype=dt)
+        valid, idx = off.get_valid(), off.get_idx()
+        ptr = _ptr_of(buf, idx)
+        aligned = _is_aligned16(buf, idx, dt.itemsize)
+        if valid.op is Ops.CONST and valid.arg is True:
+          return _pie_ins(PIEOps.VLD if aligned else PIEOps.VLD_U, ptr, dtype=dt)
+        return _pie_ins(PIEOps.VLD_G if aligned else PIEOps.VLD_GU, valid, ptr, dtype=dt)
 
     # Contiguous scalar loads from the same buffer
     if all(u.op is Ops.LOAD and u.src[0].op is Ops.INDEX for u in lanes):
+      if any(len(u.src) > 1 and _const_val(u.src[1]) != 0 for u in lanes): return None
       buf = lanes[0].src[0].src[0]
       off0 = lanes[0].src[0].src[1]
-      if all(u.src[0].src[0] is buf and (u.src[0].src[1] - off0).simplify().op is Ops.CONST and
-             (u.src[0].src[1] - off0).simplify().arg == i for i, u in enumerate(lanes)):
-        ptr = _ptr_of(buf, off0)
-        op = PIEOps.VLD if _is_aligned16(buf, off0, dt.itemsize) else PIEOps.VLD_U
-        return _pie_ins(op, ptr, dtype=dt)
+      valid0, idx0 = off0.get_valid(), off0.get_idx()
+      if all(u.src[0].src[0] is buf and u.src[0].src[1].get_valid() is valid0 and
+             (u.src[0].src[1].get_idx() - idx0).simplify().op is Ops.CONST and
+             (u.src[0].src[1].get_idx() - idx0).simplify().arg == i for i, u in enumerate(lanes)):
+        ptr = _ptr_of(buf, idx0)
+        aligned = _is_aligned16(buf, idx0, dt.itemsize)
+        if valid0.op is Ops.CONST and valid0.arg is True:
+          return _pie_ins(PIEOps.VLD if aligned else PIEOps.VLD_U, ptr, dtype=dt)
+        return _pie_ins(PIEOps.VLD_G if aligned else PIEOps.VLD_GU, valid0, ptr, dtype=dt)
 
     # Splat / Broadcast
     if all(u is lanes[0] for u in lanes):
       u = lanes[0]
       if dt in SMALL_INTS:
         if u.op is Ops.LOAD and u.src[0].op is Ops.INDEX:
-          return _pie_ins(PIEOps.VLDBC, u.src[0], dtype=dt)
+          v = u.src[0].src[1].get_valid()
+          if v.op is Ops.CONST and v.arg is True:
+            return _pie_ins(PIEOps.VLDBC, u.src[0], dtype=dt)
         return _pie_ins(PIEOps.VLDBC, u, dtype=dt)
       return None
 
@@ -700,13 +711,15 @@ def _vec_store_fn(ctx:VecContext, st:UOp) -> UOp|None:
     buf, off = dst.src[0].src[0], dst.src[0].src[1]
   else:
     buf, off = dst.src[0], dst.src[1]
+  valid, idx = off.get_valid(), off.get_idx()
+  if not (valid.op is Ops.CONST and valid.arg is True): return None
   lanes = val.src
   dt = lanes[0].dtype
   if dt not in SIMD_INTS or len(lanes) * dt.itemsize != LANES_BYTES: return None
   v = ctx.vec(lanes)
   if v is None: return None
-  ptr = _ptr_of(buf, off)
-  op = PIEOps.VST if _is_aligned16(buf, off, dt.itemsize) else PIEOps.VST_U
+  ptr = _ptr_of(buf, idx)
+  op = PIEOps.VST if _is_aligned16(buf, idx, dt.itemsize) else PIEOps.VST_U
   return _pie_ins(op, ptr, v, dtype=VOID)
 
 pm_vec_stores = PatternMatcher([(UPat(Ops.STORE, name="st"), _vec_store_fn)])
@@ -815,7 +828,7 @@ def _virtual_register(ctx:VectorLinearContext, x:UOp):
   if not _is_pie(x): return None
   op = _native(x)
   if op not in Q_DEF_OPS: return None
-  if op is PIEOps.VLD_U:
+  if op in {PIEOps.VLD_U, PIEOps.VLD_GU}:
     r_dst = vreg(next(ctx.vregs), x.dtype, Q)
     r_tmp = vreg(next(ctx.vregs), x.dtype, Q)
     ret = x.src[1].ins(op, *x.src[2:], dtype=x.dtype, regs=(r_dst, r_tmp))
@@ -871,6 +884,26 @@ def _render_pie(ctx:VectorLinearContext, x:UOp):
     code = "{ const void *_p = %s; void *_e; %s }" % (
       p, _asm([f"addi %[e], %[p], 15", f"ee.ld.128.usar.ip {qd}, %[p], 0", f"ee.vld.128.ip {qt}, %[e], 0", f"ee.src.q {qd}, {qd}, {qt}"],
               '[p]"r"(_p), "m"(*(const char(*)[16])_p)', '[e]"=&r"(_e)', memory=False))
+    return finish(code)
+
+  if op is PIEOps.VLD_G:
+    qd = _qname(x)
+    cond, p = c_arg(ops[0]), ptr_arg(ops[1])
+    code = "if (%s) { const void *_p = %s; %s } else { %s }" % (
+      cond, p,
+      _asm([f"ee.vld.128.ip {qd}, %0, 0"], '"r"(_p), "m"(*(const char(*)[16])_p)', memory=False),
+      _asm([f"ee.zero.q {qd}"], memory=False))
+    return finish(code)
+
+  if op is PIEOps.VLD_GU:
+    r_list = regs(x)
+    qd, qt = f"q{r_list[0].arg.slot}", f"q{r_list[1].arg.slot}"
+    cond, p = c_arg(ops[0]), ptr_arg(ops[1])
+    code = "if (%s) { const void *_p = %s; void *_e; %s } else { %s }" % (
+      cond, p,
+      _asm([f"addi %[e], %[p], 15", f"ee.ld.128.usar.ip {qd}, %[p], 0", f"ee.vld.128.ip {qt}, %[e], 0", f"ee.src.q {qd}, {qd}, {qt}"],
+           '[p]"r"(_p), "m"(*(const char(*)[16])_p)', '[e]"=&r"(_e)', memory=False),
+      _asm([f"ee.zero.q {qd}"], memory=False))
     return finish(code)
 
   if op is PIEOps.VLDBC:
@@ -1000,11 +1033,11 @@ def _render_pie(ctx:VectorLinearContext, x:UOp):
 pm_post_regalloc = PatternMatcher([(UPat(Ops.CALL, name="x"), _render_pie)])
 
 _QREAD_S8_HELPER = """static inline void __pie_qread_s8_i32(int *out) {
-  unsigned int _q[10] __attribute__((aligned(16)));
+  unsigned int _q[16] __attribute__((aligned(16)));
   unsigned int *_p = _q;
-  __asm__ volatile("ee.st.qacc_l.l.128.ip %0, 16\\nee.st.qacc_l.h.32.ip %0, 4\\nee.st.qacc_h.l.128.ip %0, 16\\nee.st.qacc_h.h.32.ip %0, 0" : "+r"(_p) : : "memory");
+  __asm__ volatile("ee.st.qacc_l.l.128.ip %0, 16\\nee.st.qacc_l.h.32.ip %0, 16\\nee.st.qacc_h.l.128.ip %0, 16\\nee.st.qacc_h.h.32.ip %0, 0" : "+r"(_p) : : "memory");
   for (int _h = 0; _h < 2; _h++) {
-    const unsigned int *_w = _q + _h * 5;
+    const unsigned int *_w = _q + _h * 8;
     for (int _k = 0; _k < 8; _k++) {
       int _b = _k * 20, _wi = _b >> 5, _bi = _b & 31;
       unsigned int _v = (_w[_wi] >> _bi) | (_bi > 12 ? (_w[_wi + 1] << (32 - _bi)) : 0);
@@ -1014,11 +1047,11 @@ _QREAD_S8_HELPER = """static inline void __pie_qread_s8_i32(int *out) {
 }"""
 
 _QREAD_S16_HELPER = """static inline void __pie_qread_s16_i32(int *out) {
-  unsigned int _q[10] __attribute__((aligned(16)));
+  unsigned int _q[16] __attribute__((aligned(16)));
   unsigned int *_p = _q;
-  __asm__ volatile("ee.st.qacc_l.l.128.ip %0, 16\\nee.st.qacc_l.h.32.ip %0, 4\\nee.st.qacc_h.l.128.ip %0, 16\\nee.st.qacc_h.h.32.ip %0, 0" : "+r"(_p) : : "memory");
+  __asm__ volatile("ee.st.qacc_l.l.128.ip %0, 16\\nee.st.qacc_l.h.32.ip %0, 16\\nee.st.qacc_h.l.128.ip %0, 16\\nee.st.qacc_h.h.32.ip %0, 0" : "+r"(_p) : : "memory");
   for (int _h = 0; _h < 2; _h++) {
-    const unsigned int *_w = _q + _h * 5;
+    const unsigned int *_w = _q + _h * 8;
     for (int _k = 0; _k < 4; _k++) {
       int _b = _k * 40, _wi = _b >> 5, _bi = _b & 31;
       unsigned int _v = _bi == 0 ? _w[_wi] : ((_w[_wi] >> _bi) | (_w[_wi + 1] << (32 - _bi)));
@@ -1056,6 +1089,12 @@ class ESP32S3Renderer(ClangRenderer, ISARenderer):
 
   def supported_dtypes(self):
     return Renderer.supported_dtypes(self) - {*dtypes.fp8s, dtypes.bfloat16, dtypes.half, dtypes.double, dtypes.long, dtypes.ulong}
+
+  def render_vector_prefix(self, dt:DType, count:int) -> str:
+    nbytes = dt.itemsize * count
+    alignment = 1 << (nbytes.bit_length() - 1) if not dtypes.is_bool(dt) else 1
+    vec = self._render_dtype(dt, count, AddrSpace.REG)
+    return f"typedef {self.render_dtype(dt)} {vec} __attribute__((aligned({alignment}),vector_size({nbytes})));"
 
   def spill(self, slot, x): return _pie_ins(PIEOps.VST, slot, x, dtype=VOID)
   def fill(self, slot, x, reg): return slot.ins(PIEOps.VLD, NOTHING, dtype=x.dtype, regs=(reg,))

@@ -141,7 +141,7 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
     if ctx.target.device == "DSP":
       lengths = [128,64,32,16,8,4]
       must_divide = False
-    elif ctx.target.renderer == "ESP32S3" and buf.dtype.itemsize in (1, 2, 4):
+    elif (ctx.target.device == "ESP32S3" or ctx.target.renderer == "ESP32S3") and buf.dtype.itemsize in (1, 2, 4):
       lengths = [16 // buf.dtype.itemsize] + ([8] if buf.dtype.itemsize == 1 else [])
       must_divide = op is Ops.STORE
     elif buf.dtype in (dtypes.float, dtypes.half, dtypes.int, dtypes.uint, *dtypes.fp8s) and ctx.supports_float4:

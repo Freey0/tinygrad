@@ -48,7 +48,8 @@ static inline int64_t sat_s40(int64_t v) {
 }
 
 static inline void pie_vld(int qd, const void *p) {
-  memcpy(_pie.q[qd], p, 16);
+  const void *ap = (const void*)(((uintptr_t)p) & ~(uintptr_t)15);
+  memcpy(_pie.q[qd], ap, 16);
   _pie.cycles += 1; _pie.pie_insns += 1;
 }
 static inline void pie_vld_u(int qd, const void *p) {
@@ -66,7 +67,8 @@ static inline void pie_vldbc_16(int qd, const void *p) {
   _pie.cycles += 1; _pie.pie_insns += 1;
 }
 static inline void pie_vst(int qs, void *p) {
-  memcpy(p, _pie.q[qs], 16);
+  void *ap = (void*)(((uintptr_t)p) & ~(uintptr_t)15);
+  memcpy(ap, _pie.q[qs], 16);
   _pie.cycles += 1; _pie.pie_insns += 1;
 }
 static inline void pie_vzero(int qd) {
@@ -213,10 +215,10 @@ static inline void pie_vmulas_s16_qacc(int qa, int qb) {
   _pie.cycles += 1; _pie.macs += 8; _pie.pie_insns += 1;
 }
 static inline void pie_st_qacc(unsigned int *qbuf) {
-  memset(qbuf, 0, 40);
+  memset(qbuf, 0, 64);
   if (!_pie.qacc_is_s16) {
     for (int h = 0; h < 2; h++) {
-      unsigned int *w = qbuf + h * 5;
+      unsigned int *w = qbuf + h * 8;
       for (int k = 0; k < 8; k++) {
         uint32_t v = ((uint32_t)_pie.qacc_s8[h*8 + k]) & 0xFFFFFu;
         int b = k * 20, wi = b >> 5, bi = b & 31;
@@ -226,7 +228,7 @@ static inline void pie_st_qacc(unsigned int *qbuf) {
     }
   } else {
     for (int h = 0; h < 2; h++) {
-      unsigned int *w = qbuf + h * 5;
+      unsigned int *w = qbuf + h * 8;
       for (int k = 0; k < 4; k++) {
         uint64_t v = ((uint64_t)_pie.qacc_s16[h*4 + k]) & 0xFFFFFFFFFFULL;
         int b = k * 40, wi = b >> 5, bi = b & 31;
@@ -250,7 +252,7 @@ def translate_asm_to_c(src: str) -> str:
 
   # 1. Replace __pie_qread_s8_i32 / s16 qacc store asm
   src = re.sub(
-    r'__asm__ volatile\("ee\.st\.qacc_l\.l\.128\.ip %0, 16\\nee\.st\.qacc_l\.h\.32\.ip %0, 4\\nee\.st\.qacc_h\.l\.128\.ip %0, 16\\nee\.st\.qacc_h\.h\.32\.ip %0, 0" : "\+r"\(_p\) : : "memory"\);',
+    r'__asm__ volatile\("ee\.st\.qacc_l\.l\.128\.ip %0, 16\\nee\.st\.qacc_l\.h\.32\.ip %0, 16\\nee\.st\.qacc_h\.l\.128\.ip %0, 16\\nee\.st\.qacc_h\.h\.32\.ip %0, 0" : "\+r"\(_p\) : : "memory"\);',
     'pie_st_qacc(_p);', src
   )
 
