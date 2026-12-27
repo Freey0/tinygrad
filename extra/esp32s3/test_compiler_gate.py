@@ -66,7 +66,7 @@ NP_TO_TG = {
 }
 
 # Stage 2a Baselines (monotone: TODO_SCALAR & ICOUNT may only decrease; RAND_VEC_BASELINE may only increase)
-MAX_TODO_SCALAR = 3
+MAX_TODO_SCALAR = 0
 ICOUNT_BASELINE_MAX = 510_000  # ~1.15x of Stage 2a calibrated fixed-suite QEMU icount; catches scalar/empty-loop regressions
 RAND_VEC_BASELINE = {
   "matmul": 72.0,    # Calibrated on seeds (1,2,3) x 10/seed (actual 72.7%)
@@ -418,7 +418,11 @@ class GateRunner:
     for n in (17, 23, 33):
       x = rng.integers(-128, 128, size=(n,), dtype=np.int8)
       self.run_case("1b", f"relu_i8_N{n}", [x], lambda a: a.maximum(0), lambda a: np.maximum(a, 0), np.int8,
-                    expect_vec=False, scalar_kind="TODO_SCALAR", scalar_reason=f"N={n} main+tail split not yet implemented")
+                    expect_vec=True, min_vec_pct=100.0, max_vld_u=0)
+    self.run_case("1b", "unaligned_relu_i8_off1_N23", [x_big],
+                  lambda x: x[1:24].maximum(0).contiguous(),
+                  lambda x: np.maximum(x[1:24], 0), np.int8,
+                  expect_vec=True, min_vec_pct=100.0)
     x48 = rng.integers(-128, 128, size=(48,), dtype=np.int8)
     self.run_case("1b", "relu_i8_N48", [x48], lambda a: a.maximum(0), lambda a: np.maximum(a, 0), np.int8,
                   expect_vec=True, min_vec_pct=100.0, max_vld_u=0)

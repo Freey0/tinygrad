@@ -19,14 +19,14 @@ NOTHING = UOp(Ops.NOOP)
 Q = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG) for i in range(8))
 
 class PIEOps(FastEnum):
-  VLD, VLD_U, VLD_G, VLD_GU, VLDBC, VST, VST_U, \
+  VLD, VLD_U, VLD_G, VLD_GU, VLD_P, VLD_PU, VLDBC, VST, VST_U, VST_P, VST_PU, \
   VZERO, VMOV, VADDS, VSUBS, VMUL, VMIN, VMAX, VCMP_LT, VCMP_EQ, ANDQ, ORQ, XORQ, VSL32, VSR32, \
   AZERO, AMAC, AMAC_LD, AREAD, \
   QZERO, QMAC, QMAC_LD, QSMAC, QSMAC_LD, QREAD, QREAD_I32, \
-  VALU_LD = range(33)
+  VALU_LD = range(37)
 
 Q_DEF_OPS = {
-  PIEOps.VLD, PIEOps.VLD_U, PIEOps.VLD_G, PIEOps.VLD_GU, PIEOps.VLDBC, PIEOps.VZERO, PIEOps.VMOV,
+  PIEOps.VLD, PIEOps.VLD_U, PIEOps.VLD_G, PIEOps.VLD_GU, PIEOps.VLD_P, PIEOps.VLD_PU, PIEOps.VLDBC, PIEOps.VZERO, PIEOps.VMOV,
   PIEOps.VADDS, PIEOps.VSUBS, PIEOps.VMUL, PIEOps.VMIN, PIEOps.VMAX,
   PIEOps.VCMP_LT, PIEOps.VCMP_EQ, PIEOps.ANDQ, PIEOps.ORQ, PIEOps.XORQ,
   PIEOps.VSL32, PIEOps.VSR32, PIEOps.QREAD,
@@ -75,6 +75,34 @@ def _pie_operands(x:UOp) -> list[UOp]:
     if u.without_after is NOTHING: break
     res.append(u)
   return res
+
+def _split_const_offset(u:UOp) -> tuple[UOp|None, int]:
+  c = _const_val(u)
+  if c is not None: return None, int(c)
+  if u.op is Ops.ADD:
+    c0, c1 = _const_val(u.src[0]), _const_val(u.src[1])
+    if c1 is not None:
+      b, off = _split_const_offset(u.src[0])
+      return b, off + int(c1)
+    if c0 is not None:
+      b, off = _split_const_offset(u.src[1])
+      return b, off + int(c0)
+  return u, 0
+
+def _offset_diff(idx_a:UOp, extra_a:int, idx_b:UOp, extra_b:int) -> int|None:
+  ba, ca = _split_const_offset(idx_a)
+  bb, cb = _split_const_offset(idx_b)
+  if ba is bb: return (ca + extra_a) - (cb + extra_b)
+  d = _const_val((idx_a - idx_b).simplify())
+  return (int(d) + extra_a - extra_b) if isinstance(d, int) else None
+
+def _idx_matches_under_cond(idx_i:UOp, extra_i:int, idx0:UOp, extra0:int, lane:int, cond:UOp) -> bool:
+  if _offset_diff(idx_i, extra_i, idx0, extra0) == lane: return True
+  if cond.op is Ops.CMPLT and _const_val(cond.src[1]) == 1 and cond.src[0].op is Ops.RANGE:
+    r = cond.src[0]
+    idx0_sub = idx0.substitute({r: UOp.const(0, r.dtype)}).simplify()
+    if _offset_diff(idx_i, extra_i, idx0_sub, extra0) == lane: return True
+  return False
 
 # ***** 1. General SLP Vectorizer *****
 
@@ -126,41 +154,45 @@ class VecContext:
       if v2 is None or (v2.op is Ops.CONST and v2.arg is True): return v1
       if v1.op is Ops.CONST and v1.arg is True: return v2
       return v1 if v1 is v2 else (v1 & v2)
-
-    # Contiguous coalesced vector load: (SHRINK(buf, off, N).load().index(0), ..., .index(N-1))
-    if all(u.op is Ops.INDEX and u.src[0].op is Ops.LOAD and _const_val(u.src[1]) == i for i, u in enumerate(lanes)):
-      ld = lanes[0].src[0]
-      if all(u.src[0] is ld for u in lanes) and ld.src[0].op is Ops.SHRINK:
+    def _extract_load_lane(u:UOp):
+      if u.op is Ops.LOAD and u.src[0].op is Ops.INDEX:
+        if len(u.src) > 1 and not _is_zero_alt(u.src[1]): return None
+        buf, off = u.src[0].src[0], u.src[0].src[1]
+        valid = _combine_valid(off.get_valid(), u.src[2] if len(u.src) > 2 else None)
+        return buf, off.get_idx(), 0, valid
+      if u.op is Ops.INDEX and u.src[0].op is Ops.LOAD and _const_val(u.src[1]) is not None:
+        ld, k = u.src[0], int(_const_val(u.src[1]))
+        if ld.src[0].op is not Ops.SHRINK: return None
         if len(ld.src) > 1 and not _is_zero_alt(ld.src[1]): return None
         sh = ld.src[0]
-        if sh.src[0].op is Ops.INDEX:
-          buf, off = sh.src[0].src[0], sh.src[0].src[1]
-        else:
-          buf, off = sh.src[0], sh.src[1]
+        buf, off = (sh.src[0].src[0], sh.src[0].src[1]) if sh.src[0].op is Ops.INDEX else (sh.src[0], sh.src[1])
         valid = _combine_valid(off.get_valid(), ld.src[2] if len(ld.src) > 2 else None)
-        idx = off.get_idx()
-        ptr = _ptr_of(buf, idx)
-        aligned = _is_aligned16(buf, idx, dt.itemsize)
-        if valid.op is Ops.CONST and valid.arg is True:
-          return _pie_ins(PIEOps.VLD if aligned else PIEOps.VLD_U, ptr, dtype=dt)
-        return _pie_ins(PIEOps.VLD_G if aligned else PIEOps.VLD_GU, valid, ptr, dtype=dt)
+        return buf, off.get_idx(), k, valid
+      return None
 
-    # Contiguous scalar loads from the same buffer
-    if all(u.op is Ops.LOAD and u.src[0].op is Ops.INDEX for u in lanes):
-      if any(len(u.src) > 1 and not _is_zero_alt(u.src[1]) for u in lanes): return None
-      buf = lanes[0].src[0].src[0]
-      off0 = lanes[0].src[0].src[1]
-      valid0 = _combine_valid(off0.get_valid(), lanes[0].src[2] if len(lanes[0].src) > 2 else None)
-      idx0 = off0.get_idx()
-      if all(u.src[0].src[0] is buf and
-             _combine_valid(u.src[0].src[1].get_valid(), u.src[2] if len(u.src) > 2 else None) is valid0 and
-             (u.src[0].src[1].get_idx() - idx0).simplify().op is Ops.CONST and
-             (u.src[0].src[1].get_idx() - idx0).simplify().arg == i for i, u in enumerate(lanes)):
-        ptr = _ptr_of(buf, idx0)
-        aligned = _is_aligned16(buf, idx0, dt.itemsize)
+    # Unified contiguous vector load (handles coalesced SHRINK, scalar INDEX, and mixed PADTO tail loads)
+    ld_lanes = [_extract_load_lane(u) for u in lanes]
+    if all(x is not None for x in ld_lanes):
+      buf0, idx0, extra0, valid0 = ld_lanes[0]
+      if all(b is buf0 for b, _, _, _ in ld_lanes):
+        base_idx0 = idx0 if extra0 == 0 else (idx0 + UOp.const(extra0, idx0.dtype)).simplify()
+        if all(v is valid0 and _offset_diff(idx, ext, idx0, extra0) == i for i, (_, idx, ext, v) in enumerate(ld_lanes)):
+          ptr = _ptr_of(buf0, base_idx0)
+          aligned = _is_aligned16(buf0, base_idx0, dt.itemsize)
+          if valid0.op is Ops.CONST and valid0.arg is True:
+            return _pie_ins(PIEOps.VLD if aligned else PIEOps.VLD_U, ptr, dtype=dt)
+          return _pie_ins(PIEOps.VLD_G if aligned else PIEOps.VLD_GU, valid0, ptr, dtype=dt)
+        # Predicated tail load from PADTO: lanes 0..rem-1 valid=True, lanes rem..n-1 valid=cond
         if valid0.op is Ops.CONST and valid0.arg is True:
-          return _pie_ins(PIEOps.VLD if aligned else PIEOps.VLD_U, ptr, dtype=dt)
-        return _pie_ins(PIEOps.VLD_G if aligned else PIEOps.VLD_GU, valid0, ptr, dtype=dt)
+          rem = 0
+          while rem < n and ld_lanes[rem][3].op is Ops.CONST and ld_lanes[rem][3].arg is True: rem += 1
+          if 0 < rem < n:
+            cond = ld_lanes[rem][3]
+            if all(_offset_diff(ld_lanes[i][1], ld_lanes[i][2], idx0, extra0) == i for i in range(rem)) and \
+               all(ld_lanes[i][3] is cond and _idx_matches_under_cond(ld_lanes[i][1], ld_lanes[i][2], idx0, extra0, i, cond) for i in range(rem, n)):
+              ptr = _ptr_of(buf0, base_idx0)
+              aligned = _is_aligned16(buf0, base_idx0, dt.itemsize)
+              return _pie_ins(PIEOps.VLD_P if aligned else PIEOps.VLD_PU, cond, ptr, UOp.const(rem * dt.itemsize, I32), dtype=dt)
 
     # Splat / Broadcast
     if all(u is lanes[0] for u in lanes):
@@ -715,6 +747,11 @@ def _rewrite_qread_fn(ctx, u:UOp) -> UOp|None:
 
 pm_lower_qread = PatternMatcher([(UPat(Ops.LOAD, name="u"), _rewrite_qread_fn)])
 
+def _combine_valid(v1:UOp, v2:UOp|None) -> UOp:
+  if v2 is None or (v2.op is Ops.CONST and v2.arg is True): return v1
+  if v1.op is Ops.CONST and v1.arg is True: return v2
+  return v1 if v1 is v2 else (v1 & v2)
+
 def _vec_store_fn(ctx:VecContext, st:UOp) -> UOp|None:
   dst, val = st.src[0], st.src[1]
   if dst.op is not Ops.SHRINK or val.op is not Ops.STACK: return None
@@ -722,7 +759,8 @@ def _vec_store_fn(ctx:VecContext, st:UOp) -> UOp|None:
     buf, off = dst.src[0].src[0], dst.src[0].src[1]
   else:
     buf, off = dst.src[0], dst.src[1]
-  valid, idx = off.get_valid(), off.get_idx()
+  valid = _combine_valid(off.get_valid(), st.src[2] if len(st.src) > 2 else None)
+  idx = off.get_idx()
   if not (valid.op is Ops.CONST and valid.arg is True): return None
   lanes = val.src
   dt = lanes[0].dtype
@@ -739,10 +777,87 @@ pm_clean_noops = PatternMatcher([
   (UPat(Ops.SINK, name="s"), lambda s: s.replace(src=tuple(x for x in s.src if x is not NOTHING)) if NOTHING in s.src else None),
 ])
 
+def _lower_predicated_vec_stores(sink:UOp, vctx:VecContext) -> UOp:
+  """Vectorize contiguous scalar/mixed-SHRINK stores (including PADTO predicated tails -> VST_P/VST_PU)."""
+  groups: dict[tuple, list[tuple[UOp, UOp, int, UOp, UOp, UOp]]] = {}
+  for st in sink.toposort():
+    if st.op is not Ops.STORE: continue
+    dst, val = st.src[0], st.src[1]
+    st_cond = st.src[2] if len(st.src) > 2 else None
+    rngs_key = frozenset(st.ranges.keys())
+    if dst.op is Ops.SHRINK and val.op is Ops.STACK:
+      buf, off = (dst.src[0].src[0], dst.src[0].src[1]) if dst.src[0].op is Ops.INDEX else (dst.src[0], dst.src[1])
+      if buf.op is not Ops.PARAM: continue
+      dt = val.src[0].dtype
+      if dt not in SIMD_INTS: continue
+      valid, base_idx = _combine_valid(off.get_valid(), st_cond), off.get_idx()
+      for k, v in enumerate(val.src):
+        groups.setdefault((buf, dt, rngs_key), []).append((buf, base_idx, k, valid, v, st))
+    elif dst.op is Ops.INDEX:
+      buf, off = dst.src[0], dst.src[1]
+      if buf.op is not Ops.PARAM: continue
+      dt = val.dtype
+      if dt not in SIMD_INTS: continue
+      valid = _combine_valid(off.get_valid(), st_cond)
+      groups.setdefault((buf, dt, rngs_key), []).append((buf, off.get_idx(), 0, valid, val, st))
+
+  subs: dict[UOp, UOp] = {}
+  for (buf, dt, _), entries in groups.items():
+    vec_len = LANES_BYTES // dt.itemsize
+    if len(entries) != vec_len: continue
+    # Identify lane 0 among valid=True entries (smallest constant offset relative to others)
+    true_entries = [e for e in entries if e[3].op is Ops.CONST and e[3].arg is True]
+    cond_entries = [e for e in entries if not (e[3].op is Ops.CONST and e[3].arg is True)]
+    if not true_entries: continue
+    idx0, extra0 = None, 0
+    for cand in true_entries:
+      diffs = [_offset_diff(e[1], e[2], cand[1], cand[2]) for e in true_entries]
+      if all(isinstance(d, int) and 0 <= d < len(true_entries) for d in diffs):
+        if len(set(diffs)) == len(true_entries):
+          idx0, extra0 = cand[1], cand[2]
+          break
+    if idx0 is None: continue
+    rem = len(true_entries)
+    ordered = [None] * vec_len
+    for e in true_entries:
+      d = _offset_diff(e[1], e[2], idx0, extra0)
+      ordered[int(d)] = e
+    if cond_entries:
+      cond = cond_entries[0][3]
+      if not all(e[3] is cond for e in cond_entries): continue
+      ok_tail = True
+      for e in cond_entries:
+        matched = False
+        for lane in range(rem, vec_len):
+          if ordered[lane] is None and _idx_matches_under_cond(e[1], e[2], idx0, extra0, lane, cond):
+            ordered[lane] = e
+            matched = True
+            break
+        if not matched: ok_tail = False; break
+      if not ok_tail: continue
+    if any(x is None for x in ordered): continue
+    val_lanes = tuple(x[4] for x in ordered)
+    v = vctx.vec(val_lanes)
+    if v is None: continue
+    base_idx0 = idx0 if extra0 == 0 else (idx0 + UOp.const(extra0, idx0.dtype)).simplify()
+    ptr = _ptr_of(buf, base_idx0)
+    aligned = _is_aligned16(buf, base_idx0, dt.itemsize)
+    if not cond_entries:
+      pie_st = _pie_ins(PIEOps.VST if aligned else PIEOps.VST_U, ptr, v, dtype=VOID)
+    else:
+      pie_st = _pie_ins(PIEOps.VST_P if aligned else PIEOps.VST_PU, cond, ptr, v, UOp.const(rem * dt.itemsize, I32), dtype=VOID)
+    seen_sts = []
+    for x in ordered:
+      if x[5] not in seen_sts: seen_sts.append(x[5])
+    subs[seen_sts[0]] = pie_st
+    for extra_st in seen_sts[1:]: subs[extra_st] = NOTHING
+  return sink.substitute(subs) if subs else sink
+
 def _lower_pie_sink(ctx:itertools.count, sink:UOp) -> UOp|None:
   vctx = VecContext(ctx)
   nsink = _lower_accx_and_qacc(sink, vctx, ctx)
   nsink = graph_rewrite(nsink, pm_vec_stores, ctx=vctx, name="slp vec stores")
+  nsink = _lower_predicated_vec_stores(nsink, vctx)
   nsink = graph_rewrite(nsink, pm_clean_noops, name="clean noops")
   return None if nsink is sink else nsink
 
@@ -839,7 +954,7 @@ def _virtual_register(ctx:VectorLinearContext, x:UOp):
   if not _is_pie(x): return None
   op = _native(x)
   if op not in Q_DEF_OPS: return None
-  if op in {PIEOps.VLD_U, PIEOps.VLD_GU}:
+  if op in {PIEOps.VLD_U, PIEOps.VLD_GU, PIEOps.VLD_PU}:
     r_dst = vreg(next(ctx.vregs), x.dtype, Q)
     r_tmp = vreg(next(ctx.vregs), x.dtype, Q)
     ret = x.src[1].ins(op, *x.src[2:], dtype=x.dtype, regs=(r_dst, r_tmp))
@@ -933,10 +1048,45 @@ def _render_pie(ctx:VectorLinearContext, x:UOp):
     p, qv = ptr_arg(ops[0]), _qname(ops[1])
     return finish(_asm([f"ee.vst.128.ip {qv}, %0, 0"], f'"r"({p})'))
 
+  if op is PIEOps.VLD_P:
+    qd = _qname(x)
+    cond, p, rem_b = c_arg(ops[0]), ptr_arg(ops[1]), int(_const_val(ops[2]))
+    code = "if (%s) { const void *_p = %s; %s } else { unsigned char _t[16] __attribute__((aligned(16))) = {0}; const unsigned char *_i = (const unsigned char*)(%s); for (int _k=0; _k<%d; _k++) _t[_k] = _i[_k]; %s }" % (
+      cond, p,
+      _asm([f"ee.vld.128.ip {qd}, %0, 0"], '"r"(_p), "m"(*(const char(*)[16])_p)', memory=False),
+      p, rem_b,
+      _asm([f"ee.vld.128.ip {qd}, %0, 0"], '"r"(_t), "m"(*(const char(*)[16])_t)', memory=False))
+    return finish(code)
+
+  if op is PIEOps.VLD_PU:
+    r_list = regs(x)
+    qd, qt = f"q{r_list[0].arg.slot}", f"q{r_list[1].arg.slot}"
+    cond, p, rem_b = c_arg(ops[0]), ptr_arg(ops[1]), int(_const_val(ops[2]))
+    code = "if (%s) { const void *_p = %s; void *_e; %s } else { unsigned char _t[16] __attribute__((aligned(16))) = {0}; const unsigned char *_i = (const unsigned char*)(%s); for (int _k=0; _k<%d; _k++) _t[_k] = _i[_k]; %s }" % (
+      cond, p,
+      _asm([f"addi %[e], %[p], 15", f"ee.ld.128.usar.ip {qd}, %[p], 0", f"ee.vld.128.ip {qt}, %[e], 0", f"ee.src.q {qd}, {qd}, {qt}"],
+           '[p]"r"(_p), "m"(*(const char(*)[16])_p)', '[e]"=&r"(_e)', memory=False),
+      p, rem_b,
+      _asm([f"ee.vld.128.ip {qd}, %0, 0"], '"r"(_t), "m"(*(const char(*)[16])_t)', memory=False))
+    return finish(code)
+
   if op is PIEOps.VST_U:
     p, qv = ptr_arg(ops[0]), _qname(ops[1])
     code = "{ unsigned char _t[16] __attribute__((aligned(16))); unsigned char *_o = (unsigned char*)(%s); %s for (int _k=0; _k<16; _k++) _o[_k] = _t[_k]; }" % (
       p, _asm([f"ee.vst.128.ip {qv}, %0, 0"], '"r"(_t)'))
+    return finish(code)
+
+  if op is PIEOps.VST_P:
+    cond, p, qv, rem_b = c_arg(ops[0]), ptr_arg(ops[1]), _qname(ops[2]), int(_const_val(ops[3]))
+    code = "if (%s) { %s } else { unsigned char _t[16] __attribute__((aligned(16))); unsigned char *_o = (unsigned char*)(%s); %s for (int _k=0; _k<%d; _k++) _o[_k] = _t[_k]; }" % (
+      cond, _asm([f"ee.vst.128.ip {qv}, %0, 0"], f'"r"({p})'),
+      p, _asm([f"ee.vst.128.ip {qv}, %0, 0"], '"r"(_t)'), rem_b)
+    return finish(code)
+
+  if op is PIEOps.VST_PU:
+    cond, p, qv, rem_b = c_arg(ops[0]), ptr_arg(ops[1]), _qname(ops[2]), int(_const_val(ops[3]))
+    code = "{ unsigned char _t[16] __attribute__((aligned(16))); unsigned char *_o = (unsigned char*)(%s); %s int _n = (%s) ? 16 : %d; for (int _k=0; _k<_n; _k++) _o[_k] = _t[_k]; }" % (
+      p, _asm([f"ee.vst.128.ip {qv}, %0, 0"], '"r"(_t)'), cond, rem_b)
     return finish(code)
 
   if op is PIEOps.VZERO:

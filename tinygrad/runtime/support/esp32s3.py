@@ -205,4 +205,22 @@ def optimize_esp32s3(k):
       if ax is not None:
         try: k.apply_opt(Opt(OptOps.SPLIT, ax, (vec_len, AxisType.UPCAST)))
         except Exception: pass
+    else:
+      # Non-multiple-of-vec_len contiguous axis: PADTO + SPLIT for predicated vector main+tail
+      for r in reversed(non_reduce_rngs):
+        stores = contig_stores[r]
+        loads = contig_loads[r]
+        dts = [dt for _, dt in stores] or [dt for _, dt in loads]
+        if not dts: continue
+        itemsize = max(dt.itemsize for dt in dts)
+        vec_len = LANES_BYTES // itemsize
+        sz = r.vmax + 1 if isinstance(r.vmax, int) else 0
+        if sz > vec_len and sz % vec_len != 0:
+          ax = axis_of(r)
+          if ax is not None:
+            try:
+              k.apply_opt(Opt(OptOps.PADTO, ax, vec_len))
+              k.apply_opt(Opt(OptOps.SPLIT, ax, (vec_len, AxisType.UPCAST)))
+            except Exception: pass
+          break
   return k
