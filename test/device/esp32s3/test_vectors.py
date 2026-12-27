@@ -118,7 +118,8 @@ add_const_wrap add_i16_wrap add_i8_100 add_i8_wrap and_unfit bool_where_vec cast
 conv5x5_96 conv_co24 conv_co40 conv_co5 conv_co8 dw_conv24 float_cast i16_mul_wrap i16_pos i16_to_i8_trunc lut_cat_three lut_mix16_odd
 lut_pad_in lut_u8_as_i16 lut_u8_as_i16_mul max_unfit_add mul_factor_unfit mul_i16_wrap mul_i8_wrap neg_i8 or_unfit pad_store prelu_unclipped
 round_shr_f2 shl_i16_wrap shl_i8_wrap shl_unfit shr_nocast softmax store_cat_short sub_i8_wrap sum16_add_wrap sum16_i16_wrap sum16_long_wrap
-sum16_pool_wrap sum16_wrap sum8_wrap sum_many u8_add u8_i8_cmp u8_lt u8_max where_unfit_add xor_unfit
+sum16_pool_wrap sum16_wrap sum8_wrap sum_many u8_add u8_i8_cmp u8_lt u8_max u8i16_add u8i16_add_shr u8i16_mul u8i16_neg u8i16_or u8i16_shl
+u8i16_sub u8i16_sum u8i16_table u8i16_where u8i16_xor where_unfit_add xor_unfit
 """.split()
 
 @unittest.skipUnless(Device.DEFAULT == "ESP32S3", "needs DEV=MOCK+ESP32S3 (QEMU) or a board")
@@ -155,6 +156,25 @@ class TestVectorValues(unittest.TestCase):
     case("u8_lt", lambda a, b, c, d: (a < b).where(c, d), I(64, lo=0, hi=256, dt=np.uint8), I(64, lo=0, hi=256, dt=np.uint8, seed=2), I(64, seed=3),
          I(64, seed=4))
     case("u8_i8_cmp", lambda a, c, d: (a < 100).where(c, d), I(64, lo=0, hi=256, dt=np.uint8), I(64, seed=3), I(64, seed=4))
+
+  def test_wrapping_uint8_in_int16(self):
+    """a lane of int16 has room for the exact value of an operation of uint8, but it wraps around too. The constant -1 is 255 there"""
+    a, b, c, d = I(64, lo=0, hi=256, dt=np.uint8, seed=1), I(64, lo=0, hi=256, dt=np.uint8, seed=2), I16(64, seed=3), I16(64, seed=4)
+    def case(name, f): self.same(name, lambda a, b, c, d: f(a, b).where(c, d), a, b, c, d)
+    case("u8i16_add", lambda a, b: a + b < 100)
+    case("u8i16_sub", lambda a, b: a - b < 100)
+    case("u8i16_mul", lambda a, b: a * b < 100)
+    case("u8i16_shl", lambda a, b: a.lshift(2) < b)
+    case("u8i16_neg", lambda a, b: -a < b)
+    case("u8i16_add_shr", lambda a, b: (a + b).rshift(1) < 60)
+    case("u8i16_or", lambda a, b: a | -2 < b)
+    case("u8i16_xor", lambda a, b: a ^ -2 < b)
+    case("u8i16_max", lambda a, b: a.maximum(b) < 100)
+    case("u8i16_not", lambda a, b: a.bitwise_not() < b)
+    self.same("u8i16_where", lambda a, b, c, d: ((c < 3).where(a, -1) < b).where(c, d), a, b, c, d)
+    self.same("u8i16_sum", lambda a, c: ((a & 1).sum(0, dtype=u8) - 5 < 20).where(c, 0), a.reshape(4, 16), c[:16])
+    self.same("u8i16_table", lambda t, a, b: lut(t, a + b).cast(i16), I(256), a, b)
+    self.same("u8_where_const", lambda a, c: (c < 3).where(a, -1), a, I(64, seed=5))
 
   def test_conditions(self):
     """one value of a bool buffer for a whole vector, or one for each lane"""

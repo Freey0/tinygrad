@@ -35,8 +35,10 @@ def _simplify(u, at=None, given=None):
 def _const_value(u):
   if u.op is Ops.CAST: return c if (c:=_const_value(u.src[0])) is not None and u.dtype.min <= c <= u.dtype.max else None
   return int(u.val) if u.op is Ops.CONST and isinstance(u.val, int) else None
-# the range of an operation is that without a wrap around: _fits(u, u.dtype) says if it can have one
 def _fits(u, dtype): return dtype.min <= u.vmin and u.vmax <= dtype.max
+def _is_exact(u):
+  """if an operation can not wrap around. The range of a signed one is that without a wrap around, but that of an unsigned one is cut to its type"""
+  return u.dtype in dtypes.sints and _fits(u, u.dtype)
 def _largest(u): return max(abs(int(u.vmin)), abs(int(u.vmax)))
 def _strip_casts(u):
   """without casts that change nothing"""
@@ -352,9 +354,11 @@ def _vector_load(ctx, load, dtype):
 def _vector(ctx, u, dtype=None):
   """the values of u for all lanes in a register, None if there are no instructions for that"""
   u = _unclamped(u, dtype:=dtype or ctx.dtype)
-  if (c:=_const_value(u)) is not None: return ctx.const(max(dtype.min, min(c, dtype.max)), dtype)
+  if (c:=_const_value(u)) is not None: return ctx.const(c & 0xff if dtype == U8 else max(dtype.min, min(c, dtype.max)), dtype)
   if u.op is Ops.INDEX: return _vector_load(ctx, u, dtype)
   if dtype != ctx.dtype or ctx.lane not in u.ranges: return None
+  # the constant -1 is 255 in an operation of uint8, but not in a lane of int16
+  if dtypes.is_unsigned(u.dtype) and dtype != u.dtype and any(x.vmin < 0 for x in u.src): return None
   before = ctx.last_sum, {**ctx.values}
   if (ret:=pm_vector.rewrite(u, ctx)) is not None and _is_pie(ret) and ret.dtype == dtype: return ret
   ctx.last_sum, ctx.values = before  # what is not used does not have to be done before the next sum
@@ -530,7 +534,7 @@ def _sum_terms(acc):
   return sums, rest, sum(map(_const_value, consts)), cuts
 def _sum_of_products(ctx, acc, terms, add):
   """acc is a*b + c*d + .. + add: each product is one step. None if it can be too large for its type or for a lane"""
-  if not _fits(acc, acc.dtype): return None
+  if not _is_exact(acc): return None
   largest, factors = abs(add), []
   for t in terms:
     a, b = t.src if t.op is Ops.MUL else (t, UOp.const(1, I32))
@@ -568,7 +572,7 @@ def _emit_sum(ctx, u, exact=None):
   """(a sum + addend) >> shift, saturated. Or the sums as they are, as int32 in the buffer exact. The chip saturates QACC at every step"""
   if exact is None and u in ctx.values: return ctx.values[u]
   acc, shift = (u.src[0], _const_value(u.src[1])) if u.op is Ops.SHR and exact is None else (u, 0)
-  if ctx.dtype not in SIGNED or shift not in range(ctx.lane_bits): return None
+  if ctx.dtype not in SIGNED or acc.dtype not in dtypes.sints or shift not in range(ctx.lane_bits): return None
   def finish(acc, pieces=None):
     if exact is not None:
       ret = _unpack(ctx, exact, _at((buf:=ctx.alloc(12, U32)).after(ctx.ins(PIEOps.QSTORE, _at(buf), after=[acc]))))
@@ -646,7 +650,7 @@ def _binary(ctx, u, op, a, b):
   """the maximum and the minimum are the same if their operands are saturated first. The others are not, and a sum must not wrap around"""
   if op in (PIEOps.VMIN, PIEOps.VMAX, PIEOps.VADDS, PIEOps.VSUBS) and ctx.dtype not in SIGNED: return None
   if op not in (PIEOps.VMIN, PIEOps.VMAX) and not (ctx.fits(a) and ctx.fits(b)): return None
-  if (op in (PIEOps.VADDS, PIEOps.VSUBS) and not _fits(u, u.dtype)) or (x:=_vector(ctx, a)) is None or (y:=_vector(ctx, b)) is None: return None
+  if (op in (PIEOps.VADDS, PIEOps.VSUBS) and not _is_exact(u)) or (x:=_vector(ctx, a)) is None or (y:=_vector(ctx, b)) is None: return None
   return ctx.ins(op, x, y, dtype=ctx.dtype)
 def _select(ctx, cond, a, b):
   dtype = I8 if ctx.dtype == U8 else ctx.dtype
