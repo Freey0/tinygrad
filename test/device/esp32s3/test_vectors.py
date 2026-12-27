@@ -102,6 +102,14 @@ class TestVectorCode(unittest.TestCase):
       return ins.call_count
     self.assertLess(steps(10), 3*steps(5))
 
+  @unittest.skipIf(_xtensa_gcc() is None, "needs the compiler for the chip")
+  def test_partial_stores_call_nothing(self):
+    """gcc does not know which vector registers are in use, so a function that it calls, like memcpy, could overwrite them"""
+    src, = _render((Tensor.empty(3, 37, dtype=dtypes.int8)[:, 8:].int() * 2).clip(-128, 127).cast(dtypes.int8))
+    self.assertIn("ee.vst.l.64.ip", src)
+    # a kernel for an export is static, without these flags nothing of it is in the program
+    self.assertNotIn(b"memcpy", ESP32S3Compiler().link(src, "-fkeep-static-functions -Wl,--no-gc-sections"))
+
 i8, i16, i32, i64, u8 = dtypes.int8, dtypes.int16, dtypes.int32, dtypes.int64, dtypes.uint8
 def I(*s, lo=-128, hi=128, dt=np.int8, seed=0): return np.random.default_rng(seed + sum(s)).integers(lo, hi, s, dtype=dt)
 def I16(*s, lim=32768, seed=0): return I(*s, lo=-lim, hi=lim, dt=np.int16, seed=seed)

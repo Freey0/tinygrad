@@ -149,8 +149,9 @@ def _vst(st, p, q, count):
   """count: how many lanes, 0 for a whole vector at an aligned address"""
   if count == 0: return _asm([f"ee.vst.128.ip {q}, %0, 0"], f'"r"({p})')
   low, high = [_asm([f"ee.vst.{half}.64.ip {q}, %0, {step}"], "", '"+r"(_o)') for half, step in (("l", 8), ("h", 0))]
-  return "{ void *_o = %s; int _n = (%s) * %d; if (!(((unsigned)_o | (unsigned)_n) & 7)) { if (_n) %s if (_n > 8) %s } else { \
-signed char _t[16] __attribute__((aligned(16))); %s __builtin_memcpy(_o, _t, _n); } }" % (p, count, int(st[1:]) // 8, low, high, _vst(st, "_t", q, 0))
+  # no memcpy: gcc does not know which vector registers are in use, and a memcpy can use them. The empty asm keeps gcc from making one of the loop
+  return '{ char *_o = (void*)(%s); int _n = (%s) * %d; if (!(((int)_o | _n) & 7)) { if (_n) %s if (_n > 8) %s } else { char _t[16] \
+__attribute__((aligned(16))); %s while (_n--) { _o[_n] = _t[_n]; __asm__(""); } } }' % (p, count, int(st[1:])//8, low, high, _vst(st, "_t", q, 0))
 
 def _qinit(st, words):  # not "r": that can be the stack pointer, and an interrupt would write over the stack while it is moved
   return _asm(["ee.ld.qacc_l.l.128.ip %0, 16", "ee.ld.qacc_h.l.128.ip %0, 16", "ee.ld.qacc_l.h.32.ip %0, 4", "ee.ld.qacc_h.h.32.ip %0, -36"],
