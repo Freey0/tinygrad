@@ -63,6 +63,11 @@ class TestRules(unittest.TestCase):
     # a function that calls itself counts once
     self.assertEqual(parse_objdump(OBJDUMP.replace("10 <helper>", "20 <r_16_64$constprop$0>"))["r_16_64$constprop$0"]["depth_bytes"], 256)
 
+  def test_objdump_of_constants(self):
+    # what is in front of the first function are the constants of all of them, and some look like the start of a function with a large frame
+    constants = "\n00000000 <__tiny_entry-0xbfc>:\n       0:\t.byte\t00\n       1:\tentry\ta1, 28800\n       4:\tee.vmulas.s8.qacc\tq0, q1\n"
+    self.assertEqual(parse_objdump(constants + OBJDUMP), parse_objdump(OBJDUMP))
+
   def test_traffic(self):
     signature = (("input0", None, dtypes.int8, (4096,)), ("output0", None, dtypes.int8, (4096,)))
     def kernel(*bufs:tuple, turn:int|None=None, copied:tuple=(), swings:bool=False) -> dict:
