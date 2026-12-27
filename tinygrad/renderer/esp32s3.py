@@ -125,7 +125,7 @@ pm_canon = _pm(
   (_FI.cast(_W_OP, name="u"), lambda x, u: x.cast(u.dtype) if _largest(x) <= 1 << 24 else None),
 )
 
-class MinCtx:
+class VectorContext:
   def __init__(self, lane, dt, c, valid=_TRUE, n_val=None):
     self.lane, self.dt, (self.axis, self.slot), self.valid, self.n_val, self.lanes = lane, dt, c, valid, n_val, LANES // dt.itemsize
     self.guards, self.gd, self.last_qread, self.consts, self.mem = tuple[UOp, ...](), tuple[UOp, ...](), (), {}, {}
@@ -548,7 +548,7 @@ pm_emit = _pm(
 
 # ***** 5. LinearScanRegallocContext + Xtensa LX7 PIE ASM table *****
 
-class MinLinearContext(LinearContext):
+class VectorLinearContext(LinearContext):
   def __init__(self, ren, uops):
     super().__init__(ren, uops)
     self.first, self.slots = _next_slot(uops), []  # each slot is a buffer of its own
@@ -804,7 +804,7 @@ def _emit_accx_dot(ctx, end, o, x):
   outer = _rs(end) if end.op is END else ()
   if len(reds:=[*filter(_is_red, _ts(x))]) != 1 or (dot:=_dot_rows(r:=reds[0], outer)) is None: return
   store, a, w, cond, inner = dot
-  m = MinCtx(end, w.dtype, ctx)
+  m = VectorContext(end, w.dtype, ctx)
   if store and (a:=_mat_a(m, a, inner)) is None: return
   n_v, sub, acc, ln = _prod(inner) // m.lanes, m.rngs([k for k in _rs(r) if k not in inner]), m.alloc(1, I32), m.lanes
   def rows(base):
@@ -822,11 +822,11 @@ def _lower_vec_store(ctx, o, x, lane, vdt, rem):
   if od not in _V_OP or _step(idx, lane) != 1 or n_val is None: return
   idx0 = _sym(_z0(idx, lane))
   def tail(m, vx): return (n_val, *m.scr(2, vx)) if od.itemsize == 1 and vdt == I16 else [n_val] * (ov is not _TRUE or not _div(idx0, lanes))
-  m, store = MinCtx(lane, vdt, ctx, ov, n_val), lambda _: _store_vec(m, _at(o, idx0), x, rem, tail)
+  m, store = VectorContext(lane, vdt, ctx, ov, n_val), lambda _: _store_vec(m, _at(o, idx0), x, rem, tail)
   if _ok(st:=store(m) if n_val.vmin > 0 else m.branch(_NOOP, _c(0) < n_val, store, None, *rem)): return st.end(*rem)
 def _reds(ts): return {r for u in ts if u.op is REDUCE for r in _rs(u)}
 def _lower_qacc_scalar(ctx, o, xc, lane, vdt, rem):
-  m, ts = MinCtx(lane, vdt, ctx, _val(o)), _ts(xc)
+  m, ts = VectorContext(lane, vdt, ctx, _val(o)), _ts(xc)
   ln, reds, repl = m.lanes, _reds(ts), dict[UOp, UOp]()
   ll = m.rng(ln)
   for raw in (False, True):
@@ -933,7 +933,7 @@ class ESP32S3Renderer(ClangRenderer):
   def render(self, uops):
     self.in_order = _sum_loops(uops)
     if any(map(_is_pie, uops)):
-      lc = MinLinearContext(self, uops)
+      lc = VectorLinearContext(self, uops)
       uops = line_rewrite(_sort_branches(uops), pm_pre_regalloc, lc)
       uops = line_rewrite(uops, pm_regalloc, LinearScanRegallocContext(lc, [u for u in uops if u.op is not BUFFER], self))  # type: ignore[arg-type]
       uops = line_rewrite([*dedup(u for x in lc.slots for u in _ts(x)), *uops], pm_post_regalloc)

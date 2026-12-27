@@ -27,7 +27,7 @@ There are five decisions, each in one place:
   `_qacc_split` stores it in pieces and adds these up. What decision 3 says is only true for the order in which the weights are in memory.
 - An exact `int32` sum of products (`_emit_accx_dot`) can be in ACCX, that has one sum of 40 bits: one instruction multiplies two rows that are consecutive
   in memory, and the loops around it are tinygrad's.
-- A condition that is the same for the whole vector, like the padding of an image, is a branch (`MinCtx.branch`). It is never left out: outside of it, the
+- A condition that is the same for the whole vector, like the padding of an image, is a branch (`VectorContext.branch`). It is never left out: outside of it, the
   index can be outside of the buffer.
 - What only an export needs is in `extra/esp32s3`: `export_esp32s3.py` places the buffers in SRAM and PSRAM and writes the C, `row_schedule.py` lets kernels
   that follow each other take turns to do one row each.
