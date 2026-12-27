@@ -593,6 +593,18 @@ class TestValues(unittest.TestCase):
       np.testing.assert_array_equal(f(Tensor(x).realize()).numpy(), np.concatenate(ys, 3).clip(-128, 127))
     self.assertTrue(any("ee.srcmb.s8.qacc" in code(c.body) for c in f.captured.src[0].src))
 
+  def test_prune_small_products(self):
+    # int8 weights are stored as int16 for a result of int16. If the data is int8 too, the product has no cast around its factors
+    rng = np.random.default_rng(13)
+    xs, wn = rng.integers(-128, 128, (3, 4, 64), dtype=np.int8), rng.integers(-3, 4, (64, 16), dtype=np.int8)
+    w = Tensor(wn).realize()
+    for dtype in (dtypes.int16, dtypes.int32):
+      with self.subTest(dtype=dtype):
+        @TinyJit(prune=True)
+        def f(x:Tensor) -> Tensor: return ((x.matmul(w, dtype=dtype).int() + 4) >> 3).clip(-32768, 32767).cast(dtypes.int16).realize()
+        for x in xs: np.testing.assert_array_equal(f(Tensor(x).realize()).numpy(), (x.astype(int) @ wn.astype(int) + 4) >> 3)
+        self.assertTrue(any("ee.vsmulas.s16.qacc" in code(c.body) for c in f.captured.src[0].src))
+
   def test_prune_keeps_state(self):
     # a state is not a weight, and an input neither: these are not laid out once and for all, also if they are the factors of a matmul
     rng, state, ref = np.random.default_rng(11), Tensor(np.zeros((32, 32), dtype=np.int8)).realize(), np.zeros((32, 32), dtype=int)

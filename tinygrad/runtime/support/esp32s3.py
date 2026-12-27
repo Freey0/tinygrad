@@ -289,8 +289,9 @@ def state_bounds(bounds:dict[Buffer, tuple[int, int]], body:UOp, args:Sequence[U
 def state_fits(body:UOp, const:ConstData, moved:dict[UOp, UOp]) -> UOp:
   """The kernel with its factors in their new places. It is told which sums fit in the narrow lanes of the vector accumulator"""
   shrs = [u for u in body.toposort() if u.op is Ops.SHR and u.dtype in (I32, I64)]
-  fits = {u: n for u in shrs if (n:=_fitting_cuts(u, const, lane_count(body), moved)) is not None}
-  body = body.substitute({u: u.replace(src=(fits_lanes(u.src[0], n), u.src[1])) for u, n in fits.items()}).substitute(moved, walk=True)
+  fits = {u: u.replace(src=(fits_lanes(u.src[0], n), u.src[1])) for u in shrs if (n:=_fitting_cuts(u, const, lane_count(body), moved)) is not None}
+  # a factor can be stored in a larger type, but its product keeps the type it had
+  body = body.substitute(fits).substitute({f: to.cast(f.dtype) for f, to in moved.items()}, walk=True)
   # what has only one value is not read at all
   return body.substitute({u: u.src[1].get_valid().where(u.const_like(u.src[0].vmin), u.const_like(0)) for u in _loads(body)
                           if u.src[0].vmin == u.src[0].vmax})
