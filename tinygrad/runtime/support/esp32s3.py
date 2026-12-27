@@ -109,7 +109,7 @@ def optimize_esp32s3(k):
       if total_reduce <= qacc_limit:
         qacc_safe = True
 
-    if qacc_safe and best_vec_out is not None:
+    if qacc_safe and best_vec_out is not None and best_dot is None:
       r, vec_len, sz, _ = best_vec_out
       ax = axis_of(r)
       if ax is not None:
@@ -131,22 +131,28 @@ def optimize_esp32s3(k):
 
     if best_dot is not None:
       r, vec_len, sz = best_dot
-      other_small_reduces = [rr for rr in reduce_rngs if rr is not r and isinstance(rr.vmax, int) and 1 < rr.vmax + 1 <= 3]
       ax = axis_of(r)
+      used_amt = 1
       if ax is not None:
         amt = vec_len * 2 if (sz >= vec_len * 2 and sz % (vec_len * 2) == 0 and vec_len * 2 <= 32) else vec_len
-        try: k.apply_opt(Opt(OptOps.SPLIT, ax, (amt, AxisType.UPCAST)))
+        try:
+          k.apply_opt(Opt(OptOps.SPLIT, ax, (amt, AxisType.UPCAST)))
+          used_amt = amt
         except Exception:
-          try: k.apply_opt(Opt(OptOps.SPLIT, ax, (vec_len, AxisType.UPCAST)))
+          try:
+            k.apply_opt(Opt(OptOps.SPLIT, ax, (vec_len, AxisType.UPCAST)))
+            used_amt = vec_len
           except Exception: pass
-      # Also unroll a small remaining spatial reduce axis (e.g. kw=3 in 3x3 Conv2D) for weight hoisting + AMAC_LD fusion
-      for rr in other_small_reduces:
-        ax = axis_of(rr)
-        rsz = rr.vmax + 1
-        if ax is not None:
-          try: k.apply_opt(Opt(OptOps.SPLIT, ax, (rsz, AxisType.UPCAST)))
-          except Exception: pass
-          break
+      # Also unroll a small remaining reduce axis (e.g. kw=3 in 1x3/3x3 Conv2D or K=48=3*16) for weight hoisting + AMAC_LD fusion
+      for rr in list(k.rngs):
+        if rr in k.reduce_ranges and isinstance(rr.vmax, int):
+          rsz = rr.vmax + 1
+          if 1 < rsz <= 3 and used_amt * rsz <= vec_len * 3:
+            ax = axis_of(rr)
+            if ax is not None:
+              try: k.apply_opt(Opt(OptOps.SPLIT, ax, (rsz, AxisType.UPCAST)))
+              except Exception: pass
+              break
       return k
 
     if best_vec_out is not None:

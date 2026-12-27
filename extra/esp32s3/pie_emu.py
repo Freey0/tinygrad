@@ -23,6 +23,7 @@ typedef struct {
   uint64_t macs;
   uint64_t pie_insns;
   uint64_t fused_insns;
+  uint64_t vld_u_insns;
 } PIEState;
 
 static PIEState _pie;
@@ -32,6 +33,9 @@ void pie_reset_stats(void) {
 }
 void pie_get_stats(uint64_t *cycles, uint64_t *macs, uint64_t *pie_insns, uint64_t *fused_insns) {
   *cycles = _pie.cycles; *macs = _pie.macs; *pie_insns = _pie.pie_insns; *fused_insns = _pie.fused_insns;
+}
+void pie_get_stats_ext(uint64_t *cycles, uint64_t *macs, uint64_t *pie_insns, uint64_t *fused_insns, uint64_t *vld_u_insns) {
+  *cycles = _pie.cycles; *macs = _pie.macs; *pie_insns = _pie.pie_insns; *fused_insns = _pie.fused_insns; *vld_u_insns = _pie.vld_u_insns;
 }
 
 static inline int32_t sat_s8(int32_t v) { return v < -128 ? -128 : (v > 127 ? 127 : v); }
@@ -49,7 +53,7 @@ static inline void pie_vld(int qd, const void *p) {
 }
 static inline void pie_vld_u(int qd, const void *p) {
   memcpy(_pie.q[qd], p, 16);
-  _pie.cycles += 3; _pie.pie_insns += 3;
+  _pie.cycles += 3; _pie.pie_insns += 3; _pie.vld_u_insns += 1;
 }
 static inline void pie_vldbc_8(int qd, const void *p) {
   uint8_t v = *(const uint8_t*)p;
@@ -352,11 +356,18 @@ def compile_and_run_kernel(c_src: str, fn_name: str, out_arr: np.ndarray, *in_ar
     fn = getattr(lib, fn_name)
     all_arrs = [out_arr, *in_arrs]
     ptrs = [a.ctypes.data_as(ctypes.c_void_p) for a in all_arrs]
-    fn.argtypes = [ctypes.c_void_p] * len(ptrs)
-    fn(*ptrs)
-    cyc, macs, insns, fused = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint64()
-    lib.pie_get_stats(ctypes.byref(cyc), ctypes.byref(macs), ctypes.byref(insns), ctypes.byref(fused))
-    return int(cyc.value), int(macs.value), int(insns.value), int(fused.value)
+    m_gidx = re.search(r"int gidx0 = __gidx0; /\* (\d+) \*/", c_src)
+    if "const int __gidx0" in c_src:
+      g_sz = int(m_gidx.group(1)) if m_gidx else 2
+      fn.argtypes = [ctypes.c_void_p] * len(ptrs) + [ctypes.c_int]
+      for g in range(g_sz):
+        fn(*ptrs, g)
+    else:
+      fn.argtypes = [ctypes.c_void_p] * len(ptrs)
+      fn(*ptrs)
+    cyc, macs, insns, fused, vld_u = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint64()
+    lib.pie_get_stats_ext(ctypes.byref(cyc), ctypes.byref(macs), ctypes.byref(insns), ctypes.byref(fused), ctypes.byref(vld_u))
+    return int(cyc.value), int(macs.value), int(insns.value), int(fused.value), int(vld_u.value)
 
 if __name__ == "__main__":
   from tinygrad import Tensor, dtypes
@@ -388,7 +399,7 @@ if __name__ == "__main__":
     # Check parameter count
     params = [p.strip() for p in m.group(2).split(",")]
     assert len(params) == 1 + len(np_inputs), f"{name}: param mismatch {params} vs {len(np_inputs)} inputs"
-    cyc, macs, insns, fused = compile_and_run_kernel(src, fn_name, out, *np_inputs)
+    cyc, macs, insns, fused, _vld_u = compile_and_run_kernel(src, fn_name, out, *np_inputs)
     if not np.array_equal(out, ref):
       diff = np.abs(out.astype(np.int64) - ref.astype(np.int64)).max()
       raise AssertionError(f"FAIL {name}: max_diff={diff}\nout[:8]={out.ravel()[:8]}\nref[:8]={ref.ravel()[:8]}")

@@ -605,12 +605,14 @@ def _lower_unrolled_qacc(sink:UOp, vctx:VecContext, slots:itertools.count) -> UO
     for j, (u, _, _) in enumerate(items_sorted):
       subs[u] = tmp_buf.after(qrd).index(UOp.const(j, I32)).load()
 
-  # Also lower completely unrolled widening-mul dot products (e.g. D=32 Attention Q@K^T, small-K MatMul) to ACCX
-  if not subs:
+  # Also lower completely unrolled widening-mul dot products (e.g. D=32 Attention Q@K^T, small-K MatMul) to ACCX.
+  # Strictly serialize multiple ACCX reductions via prev_aread so hardware ACCX live ranges never overlap or CSE-merge.
+  if not subs and not any(_native(x) is PIEOps.AZERO for x in toposort):
     def _vec_parent_u(u:UOp):
       return u.src[0] if u.op is Ops.INDEX and _const_val(u.src[1]) is not None else None
     def _vec_lane_u(u:UOp) -> int:
       return int(_const_val(u.src[1])) if u.op is Ops.INDEX and _const_val(u.src[1]) is not None else 0
+    prev_aread: UOp | None = None
     for u, dt0, muls in cand_sums:
       vec_len = LANES_BYTES // dt0.itemsize
       if len(muls) < vec_len or len(muls) % vec_len != 0: continue
@@ -635,13 +637,14 @@ def _lower_unrolled_qacc(sink:UOp, vctx:VecContext, slots:itertools.count) -> UO
         chunks.append((va, vb))
       if not ok: continue
       rngs = tuple(u.ranges.keys())
-      azero = _pie_ins(PIEOps.AZERO, dtype=VOID, after=rngs)
+      azero_deps = rngs + ((prev_aread,) if prev_aread is not None else ())
+      azero = _pie_ins(PIEOps.AZERO, dtype=VOID, after=azero_deps)
       chain = azero
       for va, vb in chunks:
         chain = _pie_ins(PIEOps.AMAC, va, vb, dtype=VOID, after=(chain,))
       aread = _pie_ins(PIEOps.AREAD, dtype=I32, after=(chain,))
       subs[u] = aread
-      break
+      prev_aread = aread
 
   return sink.substitute(subs) if subs else sink
 
