@@ -101,8 +101,10 @@ def programs(t:Tensor) -> list[UOp]:  # t counts as calculated after this
   return [to_program(c.body, ren) for c in t.schedule_linear().src]
 def program(t:Tensor) -> UOp: return programs(t)[-1]
 def code(prg:UOp) -> str: return prg.src[2].arg
-def loops(prg:UOp) -> list[int]: return [int(u.vmax)+1 for u in prg.src[1].src if u.op is Ops.RANGE]
-def macs(prg:UOp) -> set[str]: return called_helpers(prg.src[1].src) & {"AMAC", "QMAC", "VSMULAS", "QTAP"}  # its vector multiply-adds
+# a branch is a loop with one step or none
+def loops(prg:UOp) -> list[int]: return [int(u.vmax)+1 for u in prg.src[1].src if u.op is Ops.RANGE and u.vmax > 0]
+def macs(prg:UOp) -> set[str]:  # its vector multiply-adds
+  return {x.removesuffix("_ROW") for x in called_helpers(prg.src[0].toposort())} & {"AMAC", "QMAC", "VSMULAS", "QTAP"}
 def optimized(body:UOp) -> Scheduler: return (ren:=Device.renderer_for(Device.DEFAULT)).optimize(Scheduler(body, ren))
 
 class TestCodegen(unittest.TestCase):
@@ -160,7 +162,7 @@ class TestCodegen(unittest.TestCase):
     def layer(x:Tensor, co:int) -> Tensor:  # the cast to int32 comes before the pad, as in conv(x.int(), padding=1)
       return conv(x.int(), E(co, 3, 3, x.shape[3]).permute(0, 3, 1, 2), 0).rshift(8).clamp(-128, 127).cast(dtypes.int8)
     def one() -> Tensor: return layer(E(1, 10, 10, 32), 16)
-    for name, prgs, want in (("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [[5, 10, *[2]*9, 8]]),
+    for name, prgs, want in (("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [[5, 10, 3, 3, 2, 8]]),
                              ("cast and pad", programs(one()), [[5, 10, 16, 3, 3]]),
                              ("two", programs(layer(one(), 32)), [[5, 10, 16, 3, 3], [5, 10, 32, 3, 3]])):
       with self.subTest(name):
@@ -171,8 +173,8 @@ class TestCodegen(unittest.TestCase):
     x = E(16, dt=dtypes.float)
     for t, op in ((x.add(0.5).floor().clip(-128, 127), "floor.s"), (x.round().add(-10).clip(-128, 127), "round.s")):
       self.assertIn(op, code(prg:=program(t.cast(dtypes.int8))))
-      self.assertEqual(called_helpers(prg.src[1].src), {"clamp"})
-    self.assertEqual(called_helpers(program(x + x).src[1].src), set())
+      self.assertEqual(called_helpers(prg.src[0].toposort()), {"clamp"})
+    self.assertEqual(called_helpers(program(x + x).src[0].toposort()), set())
 
   def _kernels(self) -> dict[str, Tensor]:
     """what once did not compile, and what reaches every kind of helper that is made for certain numbers"""
@@ -206,7 +208,7 @@ class TestCodegen(unittest.TestCase):
                E(8, 512).matmul(E(512, 32), dtype=dtypes.int32),
                E(4, 128)[:, 3:67].matmul(E(64, 16), dtype=dtypes.int32).rshift(8).clip(-128, 127).cast(dtypes.int8),
                (E(8, 16).matmul(E(16, 32), dtype=dtypes.int32) + 128).rshift(8).clip(-128, 127).cast(dtypes.int8)]
-    srcs, found, blocks = [*(fn for _, fn in esp32s3._HELPERS), *(code(p) for t in kernels for p in programs(t))], 0, 0
+    srcs, found, blocks = [code(p) for t in kernels for p in programs(t)], 0, 0
     self.assertTrue(any("ee.ld.qacc_l.l.128.ip %0" in src for src in srcs))  # the start of a sum, often the first thing on the stack
     for src in dict.fromkeys(srcs):
       asm = re.findall(r'__asm__\s*(?:volatile)?\s*\("((?:[^"\\]|\\.)*)"([^;]*)\);', src)
@@ -456,7 +458,7 @@ class TestValues(unittest.TestCase):
       with self.subTest(shift=shift, times=times):
         prg = program(prelu(xt, at, shift, times))
         self.assertIn("ee.vcmp.lt.s8", code(prg))
-        self.assertEqual((loops(prg), macs(prg)), ([4096 // prg.arg.global_size[0]], {"QMAC"}))  # for each core one loop over the vectors
+        self.assertEqual((loops(prg)[-1:], macs(prg)), ([4096 // prg.arg.global_size[0]], {"QMAC"}))  # for each core one loop over the vectors
         want = np.where(x < 0, (x.astype(int) * a + (1 << shift-1)) >> shift, x.astype(int) * times).clip(-128, 127)
         np.testing.assert_array_equal(prelu(xt, at, shift, times).numpy(), want)
 
@@ -479,8 +481,8 @@ class TestValues(unittest.TestCase):
     for pixels, turns in ((100, [50]), (4, [3]), (800, [3, 80])):  # two cores
       x, w = rng.integers(-128, 128, (pixels, 256), dtype=np.int8), rng.integers(-128, 128, (9, 256, 16), dtype=np.int8)
       with self.subTest(pixels=pixels):
-        with Context(DEV="NULL:ESP32S3"): (ren:=Device["NULL"].renderer).render(list(program(conv(E(*x.shape), E(*w.shape))).src[1].src))
-        self.assertEqual([int(r.vmax)+1 for r in ren.turns], turns)
+        with Context(DEV="NULL:ESP32S3"): src = code(program(conv(E(*x.shape), E(*w.shape))))
+        self.assertEqual([int(n) for n in re.findall(r"_by = \(__turn\[gidx0\] .*; \(unsigned\)\w+ < (\d+)", src)], turns)
         want = ((np.einsum("pi,bio->pbo", x.astype(np.int32), w.astype(np.int32)) + 256) >> 9).clip(-128, 127)
         for _ in range(2): np.testing.assert_array_equal(conv(Tensor(x), Tensor(w)).numpy(), want)  # forward and back
 

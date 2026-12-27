@@ -14,8 +14,8 @@ from tinygrad.device import Buffer
 from tinygrad.dtype import dtypes
 from tinygrad.engine.realize import link_linear, run_linear
 from tinygrad.helpers import ceildiv, partition, prod, round_up
-from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_BITS, LANE_MAX, LANES, PIECE_MAX, _crng, _cval, _rlen, _step, _strip, fits_lanes, \
-                                      lane_axes, lane_count, pm_narrow_gate, split_lane
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer, LANE_BITS, LANE_MAX, LANES, PIECE_MAX, _axis_step, _const_value, _is_const_range, \
+                                      _size, _strip_casts, fits_lanes, lane_axes, lane_count, pm_narrow_gate, split_lane
 from tinygrad.uop.ops import Ops, UOp, graph_rewrite
 from tinygrad.uop.render import syms
 from tinygrad.uop.symbolic import parse_valid, sym
@@ -34,14 +34,14 @@ def evaluate(u:UOp, axes:Sequence[UOp]) -> list[int]|None:
   """an index or a condition for all steps of the axes. None if it depends on anything else"""
   if not {*u.ranges} <= {*axes} or any(x.is_invalid or x.op not in {Ops.CONST, Ops.RANGE, *syms} for x in u.toposort()): return None
   u = u.substitute({r: UOp.variable(f"i{i}", 0, int(r.vmax)) for i, r in enumerate(axes)})
-  return [u.sym_infer({f"i{i}": x for i, x in enumerate(at)}) for at in itertools.product(*[range(_rlen(r)) for r in axes])]
+  return [u.sym_infer({f"i{i}": x for i, x in enumerate(at)}) for at in itertools.product(*[range(_size(r)) for r in axes])]
 
 def split_concat(c:UOp, const:ConstData) -> list[UOp]:
   """A concat along the consecutive axis whose parts are no whole vectors, like 48, 24 and 24 channels: a kernel for each part, up to where the
   next one starts at a multiple of 16 from its own start"""
   if len(ends:=c.body.src) != 1 or (st:=ends[0].src[0]).op is not Ops.STORE or st.src[0].dtype not in _SMALL: return [c]
   for o in ends[0].ended_ranges:
-    if _step(st.src[0].src[1], o) != 1: continue
+    if _axis_step(st.src[0].src[1], o) != 1: continue
     starts, cuts = {u.src[1].val for u in st.toposort() if u.op is Ops.CMPLT and u.src[0] is o and u.src[1].op is Ops.CONST}, [0]
     for at in sorted(x for x in starts if 0 < x <= o.vmax):
       if (at - cuts[-1]) % lane_count(c.body) != 0: cuts.append(at)
@@ -60,23 +60,23 @@ def _factors(body:UOp) -> list[Factor]:
   """The factors of all sums of products. What has one value for each lane, like a bias, is one too: it only gets zeros behind it, up to a vector"""
   ret, uops = list[Factor](), body.toposort()
   for red in [u for u in uops if u.op is Ops.REDUCE and u.arg[0] is Ops.ADD]:
-    if (mul:=_strip(red.src[0])).op is not Ops.MUL: continue
+    if (mul:=_strip_casts(red.src[0])).op is not Ops.MUL: continue
     for f, other in (mul.src, mul.src[::-1]):
-      ret.append(Factor(f:=_strip(f), red.src[1:], other, prod(map(_rlen, {*red.ranges, *red.src[1:]})) // prod(map(_rlen, f.ranges))))
+      ret.append(Factor(f:=_strip_casts(f), red.src[1:], other, prod(map(_size, {*red.ranges, *red.src[1:]})) // prod(map(_size, f.ranges))))
   ret += [Factor(u, (), u, 1) for u in _loads(body) if len(u.src[1].get_idx().ranges) == 1]
-  return [x for i, x in enumerate(ret) if all(map(_crng, x.f.ranges)) and x.f not in [y.f for y in ret[:i]]]
+  return [x for i, x in enumerate(ret) if all(map(_is_const_range, x.f.ranges)) and x.f not in [y.f for y in ret[:i]]]
 
 Steps = dict[UOp, tuple[int, int]]  # of each axis the first step and the one after the last
 
 def _steps_read(load:UOp) -> Steps|None:
   """The steps for which a load of a constant is valid, None if it does not read every value once"""
-  steps, at, idx = {r: (0, _rlen(r)) for r in load.ranges}, 1, load.src[1].get_idx()
+  steps, at, idx = {r: (0, _size(r)) for r in load.ranges}, 1, load.src[1].get_idx()
   for c in load.src[1].get_valid().split_uop(Ops.AND):
     if c.op is Ops.CONST: continue
     if (parsed:=parse_valid(c)) is None or (r:=parsed[0]) not in steps: return None
     (_, is_upper, limit), (lo, hi) = parsed, steps[r]
     steps[r] = (lo, min(hi, limit + 1)) if is_upper else (max(lo, limit), hi)
-  for step, size in sorted((abs(_step(idx, r) or 0), hi - lo) for r, (lo, hi) in steps.items() if hi - lo != 1):
+  for step, size in sorted((abs(_axis_step(idx, r) or 0), hi - lo) for r, (lo, hi) in steps.items() if hi - lo != 1):
     if step != at: return None
     at *= size
   return steps if at == load.src[0].max_numel() else None
@@ -87,7 +87,7 @@ def _layout(x:Factor, steps:Steps, lane:UOp|None, n:int) -> tuple[UOp, int]:
   idxs = [[u.src[1].get_idx() for u in v.toposort() if u.op is Ops.INDEX] for v in (x.f, x.other)]
   # 0 is outermost: it is an axis that decides which of two buffers is read, like in a concat
   def ordered(axes:Iterable[UOp], idxs:list[UOp]) -> list[UOp]:
-    return sorted(axes, key=lambda r: (-(max([abs(_step(i, r) or 0) for i in idxs], default=0) or sys.maxsize), r.arg))
+    return sorted(axes, key=lambda r: (-(max([abs(_axis_step(i, r) or 0) for i in idxs], default=0) or sys.maxsize), r.arg))
   def read(r:UOp) -> tuple[UOp, int]: return r - steps[r][0], steps[r][1] - steps[r][0]
   # the outermost part first, each with its number of steps
   parts = [read(r) for r in ordered(x.f.ranges, idxs[0]) if r not in x.ks and r is not lane]
@@ -117,7 +117,7 @@ def lay_out(ren:ESP32S3Renderer, bounds:dict[Buffer, tuple[int, int]], onetime:l
     moved, args, once, before = dict[UOp, UOp](), list(c.src[1:]), list[UOp](), list[UOp]()
     for x in factors:
       if lane is not None and lane not in x.f.ranges: continue
-      params, dt, steps = [u for u in x.f.toposort() if u.op is Ops.PARAM], x.f.dtype, {r: (0, _rlen(r)) for r in x.f.ranges}
+      params, dt, steps = [u for u in x.f.toposort() if u.op is Ops.PARAM], x.f.dtype, {r: (0, _size(r)) for r in x.f.ranges}
       if constant:=x.f.op is Ops.INDEX and x.f.src[0].op is Ops.PARAM and const(slot:=params[0].arg.slot) is not None:
         if len(_loads(body, slot)) != 1 or (read:=_steps_read(x.f)) is None or (lane is not None and read[lane][0] % n != 0): continue
         # int8 weights of int16 data are stored as int16
@@ -146,7 +146,7 @@ def lay_out(ren:ESP32S3Renderer, bounds:dict[Buffer, tuple[int, int]], onetime:l
 
 def _constant(u:UOp, axes:Sequence[UOp], const:ConstData) -> list[int]|None:
   """the values of a constant for all steps of the axes, 0 where it is not read"""
-  if (u:=_strip(u)).op is Ops.CONST: return [int(u.val)] * prod(map(_rlen, axes))
+  if (u:=_strip_casts(u)).op is Ops.CONST: return [int(u.val)] * prod(map(_size, axes))
   if u.op is Ops.WHERE:  # like the bias of a layer that is one part of a concat
     gate, x, y = evaluate(u.src[0], axes), *[_constant(v, axes, const) for v in u.src[1:]]
     return None if gate is None or x is None or y is None else [a if g else b for g, a, b in zip(gate, x, y)]
@@ -157,10 +157,10 @@ def _constant(u:UOp, axes:Sequence[UOp], const:ConstData) -> list[int]|None:
 def _fitting_cuts(shr:UOp, const:ConstData, lanes:int, moved:dict[UOp, UOp]) -> tuple[int, ...]|None:
   """See fits_lanes, for (sum(a*w) + b) >> s with constants w and b, and any a that is possible: where the sum has to be cut"""
   sums, rest = partition(shr.src[0].split_uop(Ops.ADD), lambda u: u.op is Ops.REDUCE)
-  if len(sums) != 1 or sums[0].arg[0] is not Ops.ADD or (mul:=_strip(sums[0].src[0])).op is not Ops.MUL: return None
+  if len(sums) != 1 or sums[0].arg[0] is not Ops.ADD or (mul:=_strip_casts(sums[0].src[0])).op is not Ops.MUL: return None
   for f, a in (mul.src, mul.src[::-1]):
-    if (f:=_strip(f)).op is Ops.INDEX and f.src[0].op is Ops.PARAM and (w:=const(f.src[0].arg.slot)) is not None and \
-       a.dtype in dtypes.ints and {*(ks:=sums[0].src[1:])} <= {*f.ranges} and all(_step(f.src[1].get_idx(), r) is not None for r in ks): break
+    if (f:=_strip_casts(f)).op is Ops.INDEX and f.src[0].op is Ops.PARAM and (w:=const(f.src[0].arg.slot)) is not None and \
+       a.dtype in dtypes.ints and {*(ks:=sums[0].src[1:])} <= {*f.ranges} and all(_axis_step(f.src[1].get_idx(), r) is not None for r in ks): break
   else: return None
   own = [r for r in f.ranges if r not in ks]
   def index(load:UOp, axes:Sequence[UOp]) -> list[int]|None:  # the other axes are at their first step
@@ -181,7 +181,7 @@ def _fitting_cuts(shr:UOp, const:ConstData, lanes:int, moved:dict[UOp, UOp]) -> 
   # for int16 the lanes have 40 bits, but an int32 sum wraps around before
   if lanes == 8: return () if max(x[-1] for s in sides for x in s) <= min((1 << 39) - 1, int(shr.dtype.max)) else None
   # a sum that reaches the limit of its lane stays there. If the steps after that cannot bring it back into the range of int8, the result is the same
-  back = LANE_MAX - (127 << (_cval(shr.src[1]) or LANE_BITS))
+  back = LANE_MAX - (127 << (_const_value(shr.src[1]) or LANE_BITS))
   def stays(x:list[int], other:list[int], back:int) -> bool:
     return x[0] <= LANE_MAX and ((i:=bisect_right(x, LANE_MAX)) == len(x) or other[-1] - other[i] <= back)
   if all(stays(up, down, back) and stays(down, up, back - 1) for down, up in sides): return ()

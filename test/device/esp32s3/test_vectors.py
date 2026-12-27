@@ -41,7 +41,7 @@ class TestVectorCode(unittest.TestCase):
       ("i16_vmin", lambda: e16(64).minimum(e16(64)),
        ["ee.vmin.s16"]),
       ("prelu_emergent", lambda: _qprelu(e8(64), e8(64), 7),
-       ["ee.vmulas.s8.qacc", "ee.vcmp.lt.s8", "ee.andq", "ee.notq", "ee.orq"]),
+       ["ee.vmulas.s8.qacc", "ee.vcmp.lt.s8", "ee.andq", "ee.xorq"]),
       ("vld_unaligned", lambda: (e8(80)[3:67].int() + e8(64).int()).clip(-128, 127).cast(dtypes.int8),
        ["ee.ld.128.usar.ip", "ee.src.q", "ee.vadds.s8"]),
       ("maxpool_padded",
