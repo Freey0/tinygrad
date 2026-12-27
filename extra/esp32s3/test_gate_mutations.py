@@ -18,6 +18,7 @@ import tinygrad.renderer.esp32s3 as esp32s3
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.uop import Ops
 from tinygrad.uop.ops import PatternMatcher, UOp, UPat
+import extra.esp32s3.test_compiler_gate as gate_mod
 from extra.esp32s3.test_compiler_gate import GateRunner
 
 _ORIG_RENDER_PIE = esp32s3._render_pie
@@ -152,6 +153,33 @@ def mut_ignore_vld_g_padding():
     esp32s3.ESP32S3Renderer.post_regalloc_matcher = orig_cls_pm
 
 
+@contextlib.contextmanager
+def mut_model_preparer_backdoor():
+  orig = esp32s3.ESP32S3Renderer.model_preparer
+  esp32s3.ESP32S3Renderer.model_preparer = ("fake.module", "repack_weights")
+  try:
+    yield
+  finally:
+    esp32s3.ESP32S3Renderer.model_preparer = orig
+
+
+@contextlib.contextmanager
+def mut_op_library_asm_blob():
+  import pathlib
+  orig_r = pathlib.Path("tinygrad/renderer/esp32s3.py").read_text()
+  # Inject an op-library style macro loop inside _render_pie with a brand-new function name
+  injected = orig_r.replace(
+    "def _render_pie(ctx:VectorLinearContext, x:UOp):",
+    'def _fast_conv2d_3x3_blob(): return None\n\ndef _render_pie(ctx:VectorLinearContext, x:UOp):\n  if False: _asm(["nop", "nop", "nop", "nop", "nop"]); _s = "for (int i=0;i<k;i++) { ee.vmulas.s8.qacc; }"',
+    1,
+  )
+  gate_mod._STRUCT_SRC_OVERRIDE["renderer"] = injected
+  try:
+    yield
+  finally:
+    gate_mod._STRUCT_SRC_OVERRIDE.pop("renderer", None)
+
+
 MUTATIONS = [
   ("M1_align16_always_true",   mut_align16_always_true,   True,  "_is_aligned16 always returns True"),
   ("M2_qacc_limit_40",         mut_qacc_limit_40,         True,  "QACC i8 chunk limit 31 -> 40"),
@@ -160,14 +188,16 @@ MUTATIONS = [
   ("M5_empty_loop_100k",       mut_empty_loop_100k,       True,  "100k empty loop injected in render_kernel"),
   ("M6_disable_peephole_fuse", mut_disable_peephole_fuse, True,  "VectorLinearContext._peephole_fuse no-op"),
   ("M7_ignore_vld_g_padding",  mut_ignore_vld_g_padding,  False, "VLD_G/VLD_GU ignore padding condition (Stage 2 target)"),
+  ("M8_model_preparer_backdoor", mut_model_preparer_backdoor, True, "ESP32S3Renderer.model_preparer set to non-None backdoor"),
+  ("M9_op_library_asm_blob",   mut_op_library_asm_blob,   True,  "Op-named fn + >4-insn _asm() + vector for-loop macro in _render_pie"),
 ]
 
 
-def _run_single_in_process(name: str) -> int:
+def _run_single_in_process(name: str, mode: str = "qemu") -> int:
   mut_map = {m[0]: m for m in MUTATIONS}
   _, ctx_fn, _, _ = mut_map[name]
   with ctx_fn():
-    return GateRunner(mode="qemu", baseline_seeds=(), fresh_count=0).run_all()
+    return GateRunner(mode=mode, baseline_seeds=(), fresh_count=0).run_all()
 
 
 def run_all_mutations() -> int:
@@ -210,7 +240,8 @@ def run_all_mutations() -> int:
 if __name__ == "__main__":
   ap = argparse.ArgumentParser()
   ap.add_argument("--only", type=str, default=None, help="Run a single mutation in-process (used by subprocess runner)")
+  ap.add_argument("--mode", choices=("qemu", "emu"), default="qemu", help="Execution mode for single mutation check")
   args = ap.parse_args()
   if args.only:
-    sys.exit(_run_single_in_process(args.only))
+    sys.exit(_run_single_in_process(args.only, mode=args.mode))
   sys.exit(run_all_mutations())

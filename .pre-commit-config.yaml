@@ -25,6 +25,12 @@ repos:
         language: system
         always_run: true
         pass_filenames: false
+      - id: esp32s3-compiler-gate
+        name: ESP32-S3 compiler anti-op-library gate in QEMU
+        entry: python3 extra/esp32s3/test_compiler_gate.py --mode qemu
+        language: system
+        always_run: true
+        pass_filenames: false
       - id: tests
         name: tiny, all-device and core regression tests
         # Keep common ops and cases that failed on >=5 distinct branches in the Nov 1–23, 2026 GitHub Actions sample.

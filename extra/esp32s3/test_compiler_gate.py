@@ -25,10 +25,13 @@ def _ensure_espressif_on_path():
   except Exception: pass
   extra_dirs = []
   for base in dict.fromkeys(bases):
-    if not base.exists(): continue
-    for pat in ("tools/xtensa-esp-elf/*/xtensa-esp-elf/bin", "tools/qemu-xtensa/*/qemu/bin"):
-      hits = sorted(base.glob(pat), reverse=True)
-      if hits: extra_dirs.append(str(hits[0]))
+    try:
+      if not base.exists(): continue
+      for pat in ("tools/xtensa-esp-elf/*/xtensa-esp-elf/bin", "tools/qemu-xtensa/*/qemu/bin"):
+        hits = sorted(base.glob(pat), reverse=True)
+        if hits: extra_dirs.append(str(hits[0]))
+    except OSError:
+      continue
   if extra_dirs:
     os.environ["PATH"] = ":".join(extra_dirs) + (":" + cur_path if cur_path else "")
 
@@ -51,6 +54,10 @@ import tinygrad.engine.realize as _realize
 import tinygrad.runtime.ops_esp32s3 as _ops_esp32s3
 import test.mockgpu.esp32s3.qemu  # noqa: F401 - register MOCK interface for ESP32S3
 from extra.esp32s3.pie_emu import compile_and_run_kernel_v2
+from test.device.esp32s3.test_boundary import check_no_op_library_invariants
+
+# Optional source override hook used by mutation self-checks (never set in production)
+_STRUCT_SRC_OVERRIDE: dict[str, str] = {}
 
 NP_TO_TG = {
   np.int8: dtypes.int8, np.uint8: dtypes.uint8,
@@ -322,23 +329,25 @@ class GateRunner:
     print(f"  {status:11s} {name:<35s} | vec={vec_pct:5.1f}% | fused={fused:4d} | vld_u={vld_u:2d} | ic={ic_str}{extra}", flush=True)
     return (out, rec) if return_out else rec
 
-  # ----- Layer 2a: Structural Invariants -----
+  # ----- Layer 2a: Structural Invariants (Anti-Op-Library AST + Runtime Guard) -----
   def run_structural_invariants(self):
-    print("\n[Layer 2a] Structural Invariants (Anti-Regression Guard)")
-    for rel in ("tinygrad/renderer/esp32s3.py", "tinygrad/runtime/support/esp32s3.py"):
-      src = pathlib.Path(rel).read_text()
-      for tok in ("_vsmulas", "_qtap", "_amac_row", "prepare_model", "fits_lanes", "_lower_sink"):
-        if tok in src:
-          self.results.append(dict(section="2a", name=f"no_legacy_{tok}", status="FAIL_STRUCT",
-                                   detail=f"Found forbidden token '{tok}' in {rel}", op_type="",
-                                   ee_insns=0, vec_macs=0, expected_macs=0, vec_pct=0.0, fused=0, vld_u=0, icount=0, ms=0.0,
-                                   expect_vec=False, scalar_kind="", scalar_reason="", n_kernels=0))
-          print(f"  FAIL_STRUCT Found '{tok}' in {rel}")
-          return
+    print("\n[Layer 2a] Structural Invariants (Anti-Op-Library AST & Runtime Guard)")
+    violations = check_no_op_library_invariants(
+      renderer_src=_STRUCT_SRC_OVERRIDE.get("renderer"),
+      support_src=_STRUCT_SRC_OVERRIDE.get("support"),
+    )
+    if violations:
+      for i, msg in enumerate(violations):
+        self.results.append(dict(section="2a", name=f"anti_op_lib_{i}", status="FAIL_STRUCT",
+                                 detail=msg, op_type="",
+                                 ee_insns=0, vec_macs=0, expected_macs=0, vec_pct=0.0, fused=0, vld_u=0, icount=0, ms=0.0,
+                                 expect_vec=False, scalar_kind="", scalar_reason="", n_kernels=0))
+        print(f"  FAIL_STRUCT {msg}")
+      return
     self.results.append(dict(section="2a", name="structural_invariants", status="PASS", detail="", op_type="",
                              ee_insns=0, vec_macs=0, expected_macs=0, vec_pct=100.0, fused=0, vld_u=0, icount=0, ms=0.0,
                              expect_vec=False, scalar_kind="", scalar_reason="", n_kernels=0))
-    print("  PASS        zero legacy macro / weight-peeking / _lower_sink tokens")
+    print("  PASS        anti-op-library AST/runtime invariants clean (no macros, no op-named fns, model_preparer=None)")
 
   # ----- Fixed Correctness + Vectorization + Alignment + Fusion Suite -----
   def run_fixed_suite(self):
@@ -712,6 +721,97 @@ class GateRunner:
         recs.append(rec)
     return recs
 
+  # ----- Layer 1e: Anti-Op-Library Composability & Non-Standard Graph Suite -----
+  def run_composability_suite(self):
+    print("\n[Layer 1e] Anti-Op-Library Composability (Multi-Consumer DAG, Asymmetric Kernels, Pre/Post Fusions)")
+    rng = np.random.default_rng(123)
+    a = rng.integers(-64, 64, size=(64,), dtype=np.int8)
+    b = rng.integers(-64, 64, size=(64,), dtype=np.int8)
+    c = rng.integers(-64, 64, size=(64,), dtype=np.int8)
+    d = rng.integers(-64, 64, size=(64,), dtype=np.int8)
+    e = rng.integers(-64, 64, size=(64,), dtype=np.int8)
+
+    # 1. 3-step fused saturating add -> wrapping mul -> vmax chain (vadds + vmul + vmax in 1 kernel)
+    def tg_sat_chain(x, y, z, w):
+      t = (x.cast(dtypes.int32) + y.cast(dtypes.int32)).clip(-128, 127).cast(dtypes.int8)
+      return (t * z).maximum(w)
+    def np_sat_chain(x, y, z, w):
+      t = np.clip(x.astype(np.int32) + y.astype(np.int32), -128, 127).astype(np.int8)
+      return np.maximum((t.astype(np.int16) * z.astype(np.int16)).astype(np.int8), w)
+    self.run_case("1e", "comp_sat_add_mul_max_chain_i8", [a, b, c, d], tg_sat_chain, np_sat_chain, np.int8,
+                  expect_vec=True, max_vld_u=0)
+
+    # 2. Diamond DAG: single intermediate vector shared across 3 consumers (<, maximum, minimum)
+    def tg_diamond(x, y, z, w, u):
+      t = (x.cast(dtypes.int32) + y.cast(dtypes.int32)).clip(-128, 127).cast(dtypes.int8)
+      return (t < z).where(t.maximum(w), t.minimum(u))
+    def np_diamond(x, y, z, w, u):
+      t = np.clip(x.astype(np.int32) + y.astype(np.int32), -128, 127).astype(np.int8)
+      return np.where(t < z, np.maximum(t, w), np.minimum(t, u))
+    self.run_case("1e", "comp_diamond_dag_where_i8", [a, b, c, d, e], tg_diamond, np_diamond, np.int8,
+                  expect_vec=True, max_vld_u=0)
+
+    # 3. Chained max + sat sub + conditional where
+    self.run_case("1e", "comp_max_sub_where_chain_i8", [a, b, c, d, e],
+                  lambda x, y, z, w, u: (((x.maximum(y).cast(dtypes.int32) - z.cast(dtypes.int32)).clip(-128, 127).cast(dtypes.int8)) < 0).where(w, u),
+                  lambda x, y, z, w, u: np.where(np.clip(np.maximum(x, y).astype(np.int32) - z.astype(np.int32), -128, 127).astype(np.int8) < 0, w, u),
+                  np.int8, expect_vec=True, max_vld_u=0)
+
+    # 4 & 5. Asymmetric 2x3 dwconv & conv2d (breaks fixed 1x1/3x3/5x5 kernel lookup tables)
+    X_dw = rng.integers(-60, 60, size=(1, 6, 7, 16), dtype=np.int8)
+    W_dw = rng.integers(-60, 60, size=(2, 3, 16), dtype=np.int8)
+    def ref_dw(x, w):
+      kh, kw, C = w.shape
+      oh, ow = x.shape[1] - kh + 1, x.shape[2] - kw + 1
+      out = np.zeros((1, oh, ow, C), dtype=np.int32)
+      for dy in range(kh):
+        for dx in range(kw):
+          out += x[:, dy:dy+oh, dx:dx+ow, :].astype(np.int32) * w[dy, dx, :].astype(np.int32)[None, None, None, :]
+      return out
+    self.run_case("1e", "comp_asym_dwconv_2x3_i8", [X_dw, W_dw],
+                  lambda x, w: x.permute(0,3,1,2).cast(dtypes.int32).conv2d(w.permute(2,0,1).unsqueeze(1).cast(dtypes.int32), groups=16).permute(0,2,3,1).contiguous(),
+                  ref_dw, np.int32, expected_macs=5 * 5 * 16 * 6, expect_vec=True, max_vld_u=0, op_type="dwconv")
+
+    W_cv = rng.integers(-60, 60, size=(16, 2, 3, 16), dtype=np.int8)
+    def ref_cv(x, w):
+      Cout, kh, kw, _ = w.shape
+      oh, ow = x.shape[1] - kh + 1, x.shape[2] - kw + 1
+      out = np.zeros((1, oh, ow, Cout), dtype=np.int32)
+      for dy in range(kh):
+        for dx in range(kw):
+          out += np.einsum("nhwc,oc->nhwo", x[:, dy:dy+oh, dx:dx+ow, :].astype(np.int32), w[:, dy, dx, :].astype(np.int32))
+      return out
+    self.run_case("1e", "comp_asym_conv2d_2x3_i8", [X_dw, W_cv],
+                  lambda x, w: x.permute(0,3,1,2).cast(dtypes.int32).conv2d(w.permute(0,3,1,2).cast(dtypes.int32)).permute(0,2,3,1).contiguous(),
+                  ref_cv, np.int32, expected_macs=5 * 5 * 16 * 16 * 6, expect_vec=True, max_vld_u=0, op_type="conv2d")
+
+    # 6. Pre-activation ReLU fused directly into MatMul reduction
+    A_m = rng.integers(-64, 64, size=(6, 32), dtype=np.int8)
+    B_m = rng.integers(-64, 64, size=(16, 32), dtype=np.int8)
+    self.run_case("1e", "comp_relu_pre_matmul_i8", [A_m, B_m],
+                  lambda x, y: x.maximum(0).cast(dtypes.int32) @ y.T.cast(dtypes.int32),
+                  lambda x, y: np.maximum(x, 0).astype(np.int32) @ y.T.astype(np.int32),
+                  np.int32, expected_macs=6 * 16 * 32, expect_vec=True, max_vld_u=0, op_type="matmul")
+
+    # 7. Non-standard 3D batched dot product
+    P3 = rng.integers(-64, 64, size=(3, 5, 32), dtype=np.int8)
+    Q3 = rng.integers(-64, 64, size=(3, 5, 32), dtype=np.int8)
+    self.run_case("1e", "comp_3d_batched_dot_i8", [P3, Q3],
+                  lambda x, y: (x.cast(dtypes.int32) * y.cast(dtypes.int32)).sum(-1),
+                  lambda x, y: (x.astype(np.int32) * y.astype(np.int32)).sum(-1),
+                  np.int32, expected_macs=3 * 5 * 32, expect_vec=True, max_vld_u=0, op_type="matmul")
+
+    # 8. MatMul + custom where/clip post-op fusion
+    C_m = rng.integers(-64, 64, size=(6, 16), dtype=np.int8)
+    def tg_mm_where(x, y, z):
+      q = ((x.cast(dtypes.int32) @ y.T.cast(dtypes.int32)) >> 6).clip(-128, 127).cast(dtypes.int8)
+      return (q < z).where(z, q)
+    def np_mm_where(x, y, z):
+      q = np.clip((x.astype(np.int32) @ y.T.astype(np.int32)) >> 6, -128, 127).astype(np.int8)
+      return np.where(q < z, z, q)
+    self.run_case("1e", "comp_matmul_where_post_i8", [A_m, B_m, C_m], tg_mm_where, np_mm_where,
+                  np.int8, expected_macs=6 * 16 * 32, expect_vec=True, max_vld_u=0, op_type="matmul")
+
   def run_random_suites(self):
     if self.baseline_seeds and self.baseline_per_seed > 0:
       print(f"\n[Layer C1] Fixed-Seed Open-Set Baseline (seeds={list(self.baseline_seeds)}, {self.baseline_per_seed}/seed; monotone vec% guard)")
@@ -726,6 +826,7 @@ class GateRunner:
     print(f"=== ESP32-S3 Compiler Gate (mode={self.mode}, dev={self._dev_for(1)}, base_seeds={list(self.baseline_seeds)}, fresh_seed={self.fresh_seed}) ===")
     self.run_structural_invariants()
     self.run_fixed_suite()
+    self.run_composability_suite()
     self.run_random_suites()
 
     # Check aggregate gates: TODO_SCALAR ceiling, Layer D QEMU icount budget, Layer C1 per-op monotone baselines

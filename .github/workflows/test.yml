@@ -507,6 +507,8 @@ jobs:
       run: DEV=MOCK+ESP32S3 python -m pytest -n=auto test/test_tiny.py test/runtime/test_ops.py test/device/esp32s3 test/testextra/test_export_esp32s3.py test/testextra/test_esp32s3_bench.py --durations=20
     - name: Run device tests in qemu on one core, with code in flash and buffers in PSRAM
       run: DEV="MOCK+ESP32S3::xtensa-lx7-pie,1c:flash=1,sram_max=0" python -m pytest -n=auto test/device/esp32s3 test/testextra/test_export_esp32s3.py --durations=20
+    - name: Run ESP32-S3 compiler anti-op-library gate in qemu
+      run: python -m pytest -s extra/esp32s3/test_compiler_gate.py
 
   testlinux:
     strategy:
