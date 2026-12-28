@@ -32,7 +32,7 @@ def _qprelu(x:Tensor, slope:Tensor, shift:int=7) -> Tensor:
 
 class TestVectorCode(unittest.TestCase):
   def test_instructions(self):
-    """the vector instructions of a kernel, and that its code compiles. None has a bias: only an export knows its values, any int32 fits in no lane"""
+    """the vector instructions of a kernel, and that its code compiles. None has a bias"""
     comp = ESP32S3Compiler() if _xtensa_gcc() else None
     e8 = lambda *s: Tensor.empty(*s, dtype=dtypes.int8)  # noqa: E731
     e16 = lambda *s: Tensor.empty(*s, dtype=dtypes.int16)  # noqa: E731
@@ -93,6 +93,18 @@ class TestVectorCode(unittest.TestCase):
           self.assertIn("ee.", prg.src[2].arg)
           self.assertGreaterEqual(prg.src[0].arg.estimates.ops, least)
 
+  def test_residual_add_chain(self):
+    """a chain of n clipped residual adds has vector code, found in few steps: each value is used twice, without a cache it takes 2**n or more"""
+    def steps(n:int) -> int:
+      y = Tensor.empty(64, dtype=dtypes.int8)
+      for i in range(n): y = (y.int() + ((y.int() * (3 + i)) >> 3)).clip(-128, 127).cast(dtypes.int8)
+      with (patch.object(esp32s3, "_min_max", wraps=esp32s3._min_max) as limits, patch.object(esp32s3, "_merged", wraps=esp32s3._merged) as merged):
+        src, = _render(y, arch="xtensa-lx7-pie,1c")
+      self.assertIn("ee.vst.128.ip", src)
+      return limits.call_count + merged.call_count
+    few = steps(4)  # first, the long chain has the short one in it
+    self.assertLess(steps(7), 6*few)
+
   def test_values_that_are_used_twice(self):
     """they are lowered once: a chain of n of them takes n steps, not 2**n"""
     def steps(n:int) -> int:
@@ -148,7 +160,7 @@ def qconv(x, w, pad=0, shift=7, val=0, clip=True):  # w: kh kw ci co
 # the cases of TestVectorValues that no kernel has vector code for. The list only gets shorter
 SCALAR = """
 add_const_wrap add_i16_wrap add_i8_100 add_i8_wrap and_unfit cast_i32_i8 cast_i32_i8_add clip_wide cmp_unfit float_cast float_to_i64
-i16_mul_wrap i16_pos lut_pad_in max_unfit_add neg_i8 or_unfit pad_store prelu_unclipped round_shr_f2 shl_i16_wrap shl_i8_wrap
+i16_mul_wrap i16_pos lut_pad_in neg_i8 or_unfit pad_store prelu_unclipped round_shr_f2 shl_i16_wrap shl_i8_wrap
 shr_nocast softmax sub_i8_wrap u8_add u8i16_add u8i16_add_shr u8i16_mul u8i16_neg u8i16_shl u8i16_sub u8i16_table u8i16_where
 xor_unfit
 """.split()
@@ -384,6 +396,11 @@ class TestVectorValues(unittest.TestCase):
     case("i16_to_i8_trunc", lambda a: a.cast(i8), I16(5, 24, seed=1))
     case("i16_to_i8_vst", lambda a: a.clip(-128, 127).cast(i8), I16(5, 20, lim=3276, seed=1))
     case("i16_pos", lambda a, b: a.minimum(b) + b.maximum(a) // 2, I16(5, 24, lim=9000, seed=1), I16(5, 24, lim=9000, seed=2))
+    def res_chain(x, d):
+      for i in range(d): x = (x.int() + ((x.int() * (3 + i)) >> 3)).clip(-128, 127).cast(i8)
+      return x
+    case("res_chain_4", lambda a: res_chain(a, 4), I(64))
+    case("res_chain_7", lambda a: res_chain(a, 7), I(64))
 
   def test_branches(self):
     """values that are used in a branch, in both and after them"""

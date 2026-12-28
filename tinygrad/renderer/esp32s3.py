@@ -121,6 +121,7 @@ def _min_max(u:UOp) -> tuple[PIEOps, tuple[UOp, ...]]|None:
 def _bound_tag(u:UOp) -> tuple[int, int]|None:
   return (int(code[1]), int(code[2])) if isinstance(code:=_native(u), tuple) and code[0] == "bound" else None
 
+@functools.lru_cache(maxsize=8192)
 def _limits(u:UOp) -> tuple[int, int]:
   if (b:=_bound_tag(u)) is not None: return b
   if u.op is Ops.INDEX and u.src[0].op is Ops.LOAD: return _limits(u.src[0])
@@ -133,9 +134,19 @@ def _limits(u:UOp) -> tuple[int, int]:
     if p.buf_uop.op is Ops.PARAM and (vv:=p.buf_uop.arg.vmin_vmax) is not None:
       lo, hi = int(vv[0]), int(vv[1])
       return (min(lo, (al:=_limits(u.src[1]))[0]), max(hi, al[1])) if len(u.src) > 1 else (lo, hi)
-  if (m:=_min_max(u)) is None: return int(u.vmin), int(u.vmax)
-  (a, ha), (c, hc), f = _limits(m[1][0]), _limits(m[1][1]), min if m[0] is P.VMIN else max
-  return f(a, c), f(ha, hc)
+  if (m:=_min_max(u)) is not None:
+    (a, ha), (c, hc), f = _limits(m[1][0]), _limits(m[1][1]), min if m[0] is P.VMIN else max
+    return f(a, c), f(ha, hc)
+  lo, hi = int(u.vmin), int(u.vmax)
+  if u.op in {Ops.ADD, Ops.SUB, Ops.MUL} and dtypes.is_int(u.dtype):
+    (la, ha), (lb, hb) = _limits(u.src[0]), _limits(u.src[1])
+    xs = (la+lb, ha+hb) if u.op is Ops.ADD else (la-hb, ha-lb) if u.op is Ops.SUB else (la*lb, la*hb, ha*lb, ha*hb)
+    if u.dtype.min <= min(xs) and max(xs) <= u.dtype.max: return max(lo, min(xs)), min(hi, max(xs))
+  if u.op in {Ops.SHL, Ops.SHR} and dtypes.is_int(u.dtype) and isinstance(sh:=_const_val(u.src[1]), int) and 0 <= sh < u.dtype.bitsize:
+    la, ha = _limits(u.src[0])
+    xs = (la << sh, ha << sh) if u.op is Ops.SHL else (la >> sh, ha >> sh)
+    if u.dtype.min <= xs[0] and xs[1] <= u.dtype.max: return max(lo, xs[0]), min(hi, xs[1])
+  return lo, hi
 
 def _widened(u:UOp) -> UOp:
   while _bound_tag(u) is not None or (u.op is Ops.CAST and dtypes.is_int(u.src[0].dtype) and can_lossless_cast(u.src[0].dtype, u.dtype)):
@@ -224,6 +235,7 @@ def _same_operation(s:UOp) -> UOp|None:
 
 pm_lanes = PatternMatcher([(UPat(Ops.STACK, name="s"), _same_operation)])
 def _merged(lanes:Sequence[UOp]) -> UOp: return graph_rewrite(_operand(lanes), pm_lanes, name="lanes", bottom_up=True)
+@functools.lru_cache(maxsize=8192)
 def _can_vec(v:UOp) -> bool:
   return not v.shape or all(_is_pie(x) for x in _walk(_reg(graph_rewrite(v, pm_isel, name="check", bottom_up=True)),
                                                       lambda x: not x._shape or x.op is Ops.NATIVE))
@@ -582,10 +594,13 @@ def _isel_fixed_point(u:UOp) -> UOp|None:
 
 def _isel_halves(u:UOp) -> UOp|None:
   dt, st, x, n = u.dtype, u.src[0].dtype, u.src[0], LANES_BYTES//2//u.dtype.itemsize
-  if u.shape != (n*2,) or not dtypes.is_int(st) or st.itemsize <= dt.itemsize or not (dt.itemsize == 1 or st == I32): return None
+  if not dtypes.is_int(st) or st.itemsize <= dt.itemsize or not (dt.itemsize == 1 or st == I32): return None
+  if u.shape not in {(n*2,), (n,)} or (u.shape == (n,) and dt.itemsize != 1): return None
   if st.itemsize > dt.itemsize*2:
     if (c:=_clamped(u)) is None: return None
     x = _in_type(c[0], *c[1:], I16)
+  if u.shape == (n,): return _pie_ins(P.VUNZIP8, _reg(x), _reg(x), dtype=dt, lanes=n) if _can_vec(x) else None
+  @functools.cache
   def sh(v:UOp, k:int) -> UOp:
     return v if not v._shape or v.op is Ops.CALL else _merged(v.src[k:k+n]) if v.op is Ops.STACK else v.replace(src=tuple(sh(s, k) for s in v.src))
   return _pie_ins(P.VUNZIP8 if dt.itemsize == 1 else P.VUNZIP16, *map(_reg, hs), dtype=dt) if all(map(_can_vec, hs:=(sh(x, 0), sh(x, n)))) else None
