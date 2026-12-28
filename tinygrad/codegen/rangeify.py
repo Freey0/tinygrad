@@ -178,6 +178,7 @@ def _layout_reduce(red:UOp, out_dt:DType, out_s:dict[UOp, int]) -> UOp:
                   key=lambda r: (sizes[r] % lanes == 0, sizes[r]), default=None)
       if out_u is not None and have.get(out_u, 0) != 1 and not any(r not in red.src[1:] for r in want) and (not want or
          (out_s.get(out_u, 0) == 1 and out_dt.itemsize in (1, 2) and dt.itemsize in (1, 2) and sizes[out_u] % (lanes//2) == 0 and
+          # matches saturating narrow-accumulator limits (e.g. 20/40-bit -> 63/511); shared code cannot import backend or add a hook
           k_total <= (63 if dt.itemsize == 1 else 511) and reuse > k_total)):
         subs[one if wider else ld] = _reordered(ld, out_u, dt, other_s).cast(one.dtype if wider else dt); break  # noqa: E702
       if (u:=next(iter(want), None)) is None or have.get(u, 1) == 1: continue

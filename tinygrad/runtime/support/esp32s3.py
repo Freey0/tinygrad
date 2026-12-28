@@ -4,7 +4,7 @@ from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.rangeify import strides
 from tinygrad.dtype import DType
 from tinygrad.helpers import prod
-from tinygrad.renderer.esp32s3 import DCACHE_BYTES, LANES_BYTES, SIMD_INTS, SMALL_INTS
+from tinygrad.renderer.esp32s3 import DCACHE_BYTES, I8, I16, LANES_BYTES, SIMD_INTS, SMALL_INTS, qacc_limit
 
 def _contiguous(k, nodes=None) -> tuple[dict[UOp, list[DType]], dict[UOp, list[DType]]]:
   loads, stores, nodes = {r: list[DType]() for r in k.rngs}, {r: list[DType]() for r in k.rngs}, nodes if nodes is not None else k.ast.toposort()
@@ -83,13 +83,13 @@ def optimize_esp32s3(k):
       _apply(k, Opt(OptOps.PADTO, axis:=k.rngs.index(r), n:=_lanes(stores[r] or loads[r])), Opt(OptOps.SPLIT, axis, (n, AxisType.UPCAST)))
     return _tile_dcache(k)
   narrow_out = all(u.src[0].dtype in SMALL_INTS for u in k.ast.toposort() if u.op is Ops.STORE and u.src[0].op is Ops.INDEX)
-  qacc_limit = (63 if narrow_out else 31) if out is not None and any(dt.itemsize == 1 for dt in out[2]) else 511
+  qacc_max = qacc_limit(I8 if out is not None and any(dt.itemsize == 1 for dt in out[2]) else I16, narrow_out)
   def moving(x:UOp) -> set[UOp]:
     return {r for u in x.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM for r, s in strides(u.src[1]).items() if s == 1}
   both = {r for u in k.ast.toposort() if u.op is Ops.MUL and u.dtype in SIMD_INTS for r in moving(u.src[0]) & moving(u.src[1])}
   mul_axes = {r for u in k.ast.toposort() if u.op is Ops.MUL and u.dtype in SIMD_INTS for r in moving(u.src[0]) | moving(u.src[1])}
   dots: list[tuple[UOp, int]] = []
-  if not (out is not None and bool(out[2]) and out[0] in mul_axes and narrow_out and prod(_size(x) or 1000 for x in reduce) <= qacc_limit):
+  if not (out is not None and bool(out[2]) and out[0] in mul_axes and narrow_out and prod(_size(x) or 1000 for x in reduce) <= qacc_max):
     for s in sums():
       dot = None
       for least in ((2,) if out is not None and out[2] else (2, 1)):
@@ -107,7 +107,7 @@ def optimize_esp32s3(k):
   elif out is not None:
     r, n, small = out
     _unroll(k, r, n, 16)
-    if small and prod(_size(x) or 1000 for x in reduce) <= qacc_limit:
+    if small and prod(_size(x) or 1000 for x in reduce) <= qacc_max:
       ln = _lanes(small)
       for x in reduce:
         if 1 < _size(x) <= 5: _unroll(k, x, _size(x))

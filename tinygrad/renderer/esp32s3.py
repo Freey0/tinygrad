@@ -169,11 +169,13 @@ def _extract_widening_mul(u:UOp) -> tuple[UOp, UOp, DType]|None:
                                   C(int(c), dt) if (c:=_const_val(b)) is not None else b.cast(dt), dt)
 
 def _bound(a:UOp, b:UOp) -> int: return prod(max(abs(x) for x in _limits(u)) for u in (a, b))
-def _qacc_bound(dt:DType) -> int: return (1 << (19 if dt == I8 else 39)) - 1
+# QACC lane widths (20-bit signed for int8, 40-bit signed for int16); worst product is dt.min**2 (2^14 / 2^30):
+#   31 = (2^19-1)//2^14 (exact i32), 63 = (2*(2^19-1)-127)//2^14 (narrow_out saturating), 511 = (2^39-1)//2^30 (int16)
+def _qacc_bound(dt:DType) -> int: return (1 << ({I8: 20, I16: 40}[dt] - 1)) - 1
 def _stays_bound(dt:DType, sh:int, lo:int, hi:int, acc_dt:DType, addend:int) -> int:
-  if abs(addend) > (m:=_qacc_bound(dt)): return -1
-  return min(m, int(acc_dt.max)) if dt != I8 or not 0 <= sh <= 12 or hi << sh > m or (-(lo+1) << sh) > m+1 else \
-         min(2*m - (hi << sh), 2*m + 1 + ((lo+1) << sh), int(acc_dt.max))
+  return -1 if abs(addend) > (m:=_qacc_bound(dt)) else min(2*m - (hi << sh), 2*m + 1 + ((lo+1) << sh), int(acc_dt.max)) \
+         if dt == I8 and 0 <= sh <= 12 and hi << sh <= m and (-(lo+1) << sh) <= m+1 else min(m, int(acc_dt.max))
+def qacc_limit(dt:DType, n:bool) -> int: return (_stays_bound(dt, 0, int(dt.min), int(dt.max), I64, 0) if n else _qacc_bound(dt)) // int(dt.min)**2
 
 def _clamped(u:UOp) -> tuple[UOp, int, int]|None:
   if u.op is not Ops.CAST or (dt:=u.dtype) not in {I8, I16} or u.src[0].dtype not in SUMS: return None
