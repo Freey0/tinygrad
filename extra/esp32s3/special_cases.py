@@ -203,7 +203,9 @@ def private_hooks(changed:dict[str, str]|None=None) -> set[str]:
 
 # ***** how the compiler is built *****
 
-def _is_instruction(u:UOp) -> bool: return u.op is Ops.CALL and u.body.op is Ops.NATIVE and isinstance(u.body.arg.code, Enum)
+def _is_instruction(u:UOp) -> bool:
+  return u.op is Ops.CALL and u.body.op is Ops.NATIVE and (
+    isinstance(c:=u.body.arg.code, Enum) or (isinstance(c, tuple) and bool(c) and c[0] in {"sum", "vst", "gather"}))
 
 @contextlib.contextmanager
 def _made_by() -> Iterator[dict[tuple[Ops, tuple], list[int]]]:

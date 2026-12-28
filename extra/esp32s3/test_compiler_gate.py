@@ -67,14 +67,14 @@ NP_TO_TG = {
 
 # Stage 2a Baselines (monotone: TODO_SCALAR & ICOUNT may only decrease; RAND_VEC_BASELINE may only increase)
 MAX_TODO_SCALAR = 0
-ICOUNT_BASELINE_MAX = 510_000  # ~1.15x of Stage 2a calibrated fixed-suite QEMU icount; catches scalar/empty-loop regressions
+ICOUNT_BASELINE_MAX = 290_000  # catches scalar/empty-loop regressions (actual ~276k)
 # Per-MAC QEMU instruction ceilings for T1227-222500 real-board gaps A/B/C and accumulator counterexamples
-GAP_ICPM = {"A": 0.6, "A_s2": 0.8, "B16": 0.5, "B32": 1.0, "C": 1.0, "CE1": 0.6, "CE2": 1.8}
+GAP_ICPM = {"A": 0.6, "A_s2": 0.8, "B16": 0.5, "B32": 1.0, "C": 1.0, "CE1": 0.6, "CE2": 0.72}
 RAND_VEC_BASELINE = {
-  "matmul": 72.0,    # Calibrated on seeds (1,2,3) x 10/seed (actual 72.7%)
-  "conv2d": 11.0,    # Actual 11.1% after Stage 2a padding WHERE penetration
-  "dwconv": 10.0,    # Actual 10.0% after Stage 2a padding WHERE penetration
-  "weighted": 37.0,  # Calibrated MAC-weighted baseline (actual 37.3%)
+  "matmul": 98.0,    # Calibrated on seeds (1,2,3) x 10/seed (actual 99.4%)
+  "conv2d": 55.0,    # Calibrated on seeds (1,2,3) x 10/seed (actual 57.0%)
+  "dwconv": 45.0,    # Calibrated on seeds (1,2,3) x 10/seed (actual 46.7%)
+  "weighted": 75.0,  # Calibrated MAC-weighted baseline (actual 76.7%)
 }
 
 # Global capture hooks (active only during run_case execution)
