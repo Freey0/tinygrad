@@ -552,6 +552,15 @@ class TestValues(unittest.TestCase):
         want = np.where(x < 0, (x.astype(int) * a + (1 << shift-1)) >> shift, x.astype(int) * times).clip(-128, 127)
         np.testing.assert_array_equal(prelu(xt, at, shift, times).numpy(), want)
 
+  def test_float_compare(self):
+    """there are no vectors of floats: the result has the size of an int32, but not its instruction"""
+    x = np.array([0, -0.0, 1.5, -2, np.nan, 0.5, np.inf, -np.inf]*4, np.float32)
+    for name, f in {"==": lambda a: a == 0, "<": lambda a: a < 0.5, "!=": lambda a: a != a}.items():
+      for dt in (dtypes.int8, dtypes.int16, dtypes.int32):
+        with self.subTest(name=name, dt=dt):
+          np.testing.assert_array_equal(f(Tensor(x)).cast(dt).numpy(), f(x))
+          np.testing.assert_array_equal(f(Tensor(x)).where(Tensor(3, dtype=dt), 2).numpy(), np.where(f(x), 3, 2))
+
   def test_load_that_is_never_valid(self):
     # cut and joined twice at the same place: in the first part of the second concat is a load of the second part of the first one
     x = np.random.default_rng(0).integers(-128, 128, (100, 64), dtype=np.int8)

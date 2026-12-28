@@ -722,7 +722,7 @@ pm_isel = PatternMatcher([
    _isel_halves(m.cast(I16 if a.dtype.itemsize == 2 else I32).cast(u.dtype)) if u.shape and a.dtype.itemsize > u.dtype.itemsize else None),
   (UPat((Ops.CMPLT, Ops.CMPEQ), src=(_A, _B), name="m").cast(_INTS, name="u"), lambda u, m, a, b:
    _ins(P.VCMP_LT if m.op is Ops.CMPLT else P.VCMP_EQ, *((a, b) if a.dtype in _INTS else (_flip(a), _flip(b))), dtype=u.dtype)
-   if u.shape and a.dtype.itemsize == u.dtype.itemsize else None),
+   if u.shape and a.dtype in SIMD_INTS and a.dtype.itemsize == u.dtype.itemsize else None),
   (UPat((Ops.CAST, Ops.BITCAST), _VEC, src=(UPat.var("a", _VEC),), name="u"), lambda u, a:
    _ins(P.ORQ, a, a, dtype=u.dtype) if u.shape and a.dtype.itemsize == u.dtype.itemsize else None),
   (UPat(Ops.CAST, (I16, U16), src=(UPat.var("a", (I8, U8)),), name="u"), lambda u, a:
