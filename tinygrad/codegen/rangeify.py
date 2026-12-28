@@ -113,7 +113,7 @@ def strides(idx:UOp) -> dict[UOp, int]:
   idx = idx.get_idx()
   mid = {r: r.const_like(int(r.vmax+1)//4) for r in idx.ranges}
   steps = {r: (idx.substitute({**mid, r:c+1})-idx.substitute(mid)).simplify() for r,c in mid.items()}
-  return {r: int(s.arg) for r,s in steps.items() if s.op is Ops.CONST}
+  return {r: int(s.arg) for r,s in steps.items() if s.op is Ops.CONST and isinstance(s.arg, int)}
 
 def _loads(x:UOp) -> list[UOp]:
   """the loads a factor is calculated from, those of the index for a table"""

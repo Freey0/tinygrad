@@ -561,6 +561,14 @@ class TestValues(unittest.TestCase):
           np.testing.assert_array_equal(f(Tensor(x)).cast(dt).numpy(), f(x))
           np.testing.assert_array_equal(f(Tensor(x)).where(Tensor(3, dtype=dt), 2).numpy(), np.where(f(x), 3, 2))
 
+  def test_padding_of_values_that_are_not_stored(self):
+    """the steps of an index are looked at where a window has only padding: it has no value there"""
+    def f() -> np.ndarray:
+      Tensor.manual_seed(0)
+      return Tensor.uniform(1, 1, 3, 3).conv2d(Tensor(np.float32([[[[1, 2, 4]]]])), padding=(2, 2, 0, 0), dilation=(1, 2)).numpy()
+    with Context(DEV="CPU"): want = f()
+    np.testing.assert_allclose(f(), want, rtol=1e-6)
+
   def test_load_that_is_never_valid(self):
     # cut and joined twice at the same place: in the first part of the second concat is a load of the second part of the first one
     x = np.random.default_rng(0).integers(-128, 128, (100, 64), dtype=np.int8)
