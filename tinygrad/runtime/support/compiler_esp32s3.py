@@ -13,6 +13,10 @@ def _xtensa_gcc() -> str|None:
 _SECTIONS = {".text": "*(.literal*) *(.text.entry) *(.text*)", ".data": "*(.rodata*) *(.data*) *(.bss*) *(COMMON) LONG(0)",
              ".flash": "*(.flash)", ".psram": "*(.psram)", ".arena": "*(.arena)"}
 
+# for the C of a kernel and of an exported model. No limit of growth for the whole file, or in a large model the inner loops call the helpers. No
+# garbage collection below 4 GB: in files of more than 20 MB, gcc 13 and 14 collect what they still use, and crash
+CFLAGS = "-O2 -fno-tree-loop-distribute-patterns --param=inline-unit-growth=1000 --param=ggc-min-heapsize=4194304"
+
 class ESP32S3Compiler(Compiler):
   def __init__(self, only_c:bool=False):
     # only_c: the C of a kernel is its program, an export puts it into the file of a model. gcc only runs to show the machine code
@@ -25,8 +29,7 @@ class ESP32S3Compiler(Compiler):
       pathlib.Path(f"{td}/k.ld").write_text("ENTRY(__tiny_entry)\nSECTIONS { " + " ".join(
         f"{n} 0 : {{ {inputs} }}" for n, inputs in _SECTIONS.items()) +
         " /DISCARD/ : { *(.comment) *(.xtensa.info) *(.xt.*) } }\n")
-      # without the limit of growth for the whole file, or in a large model the inner loops call the helpers
-      cmd = (f"{cc} -x c -O2 -fno-tree-loop-distribute-patterns --param=inline-unit-growth=1000 -ffreestanding -nostdlib -mlongcalls -T{td}/k.ld "
+      cmd = (f"{cc} -x c {CFLAGS} -ffreestanding -nostdlib -mlongcalls -T{td}/k.ld "
              f"-Wl,--gc-sections,--emit-relocs,--no-check-sections {flags} - -x none -lgcc -lc -o {td}/k.elf")
       try: system(cmd, input=src.encode())
       except RuntimeError as e:

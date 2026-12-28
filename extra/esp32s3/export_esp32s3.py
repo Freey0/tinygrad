@@ -14,6 +14,7 @@ from tinygrad.engine.jit import JitError, _prepare_jit_inputs, prune_exports
 from tinygrad.engine.realize import capturing, link_linear, run_linear
 from tinygrad.helpers import DEBUG, DEV, Target, cpu_profile, dedup, disable_gc, flatten, merge_dicts, prod, round_up, unwrap
 from tinygrad.renderer import Compiler, TinyELF
+from tinygrad.runtime.support.compiler_esp32s3 import CFLAGS
 from tinygrad.tensor import all_tensors
 from tinygrad.uop.ops import Ops, UOp
 from extra.esp32s3.row_schedule import CACHE, interleave_rows, writes
@@ -444,8 +445,7 @@ def export_esp32s3_component(model:Any, *inputs:Tensor|UOp, out_dir:str|pathlib.
   (h:=out / f"{model_name}.h").write_text(header)
   (c:=out / f"{model_name}.c").write_text(source)
   (cm:=out / "CMakeLists.txt").write_text(f'idf_component_register(SRCS "{model_name}.c" INCLUDE_DIRS ".")\n'
-                                          # without the limit for the whole file, or in a large model the inner loops call the helpers
-                                          'target_compile_options(${COMPONENT_LIB} PRIVATE -O2 -fno-tree-loop-distribute-patterns --param=inline-unit-growth=1000 -Wno-unused-variable)\n')
+                                          f'target_compile_options(${{COMPONENT_LIB}} PRIVATE {CFLAGS} -Wno-unused-variable)\n')
   return {"header": h, "source": c, "cmake": cm, **stats}
 
 if __name__ == "__main__":
