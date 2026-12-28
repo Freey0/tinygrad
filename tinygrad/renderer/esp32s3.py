@@ -932,13 +932,17 @@ _COPY_HELPER = ("#ifndef PIE_COPY\n#define PIE_COPY\nstatic inline __attribute__
   "  int _v; " + _asm(["loopgtz %3, 1f", "l8ui %2, %0, 0", "addi %0, %0, 1", "s8i %2, %1, 0", "addi %1, %1, 1", "1:"],
                       '"r"(n)', '"+r"(s), "+r"(d), "=&r"(_v)') + "\n}\n#endif")
 def _qread_helper(bits:int) -> str:
-  sz, val = (20 if bits == 20 else 40), {20: "((int)(_v << 12)) >> 12", 40: "(int)_v", 64: "(long long)(signed char)(_w[_wi+1]>>_bi)<<32|_v"}[bits]
-  return ("#ifndef PIE_QREAD_%d\n#define PIE_QREAD_%d\nstatic inline void __pie_qread_%d(%s *out) {\n"
+  sz, n, T = (20 if bits == 20 else 40), 160//(20 if bits == 20 else 40), "long long" if bits == 64 else "int"
+  def lane(h:int, k:int) -> str:
+    w, b = h*8 + (k*sz >> 5), k*sz & 31
+    lo = f"_q[{w}]" if b == 0 else f"_q[{w}]>>{b}" if b + min(sz, 32) <= 32 else f"(_q[{w}]>>{b})|(_q[{w+1}]<<{32-b})"
+    if bits == 20: return f"((int)(({lo})<<12))>>12"
+    return f"(int)({lo})" if bits == 40 else f"(long long)(signed char)(_q[{w+1}]>>{b})<<32|(unsigned int)({lo})"
+  return (f"#ifndef PIE_QREAD_{bits}\n#define PIE_QREAD_{bits}\nstatic inline void __pie_qread_{bits}({T} *out) {{\n"
     '  unsigned int _q[16] __attribute__((aligned(16))), *_p = _q;\n'
-    '  __asm__ volatile("ee.st.qacc_l.l.128.ip %%0, 16\\nee.st.qacc_l.h.32.ip %%0, 16\\nee.st.qacc_h.l.128.ip %%0, 16\\n'
-    'ee.st.qacc_h.h.32.ip %%0, 0" : "+r"(_p) : : "memory");\n  for (int _h = 0; _h < 2; _h++) { const unsigned int *_w = _q + _h * 8; '
-    "for (int _k = 0; _k < %d; _k++) { int _b = _k*%d, _wi = _b>>5, _bi = _b&31; unsigned int _v = (_w[_wi]>>_bi)|(_bi>%d?(_w[_wi+1]<<(32-_bi)):0); "
-    "out[_h*%d+_k] = %s; } }\n}\n#endif") % (bits, bits, bits, "long long" if bits == 64 else "int", 160//sz, sz, max(32-sz, 0), 160//sz, val)
+    '  __asm__ volatile("ee.st.qacc_l.l.128.ip %0, 16\\nee.st.qacc_l.h.32.ip %0, 16\\nee.st.qacc_h.l.128.ip %0, 16\\n'
+    'ee.st.qacc_h.h.32.ip %0, 0" : "+r"(_p) : : "memory");\n  '
+    + " ".join(f"out[{h*n+k}] = {lane(h, k)};" for h in range(2) for k in range(n)) + "\n}\n#endif")
 
 # ***** 6. Extra Matcher & Renderer *****
 

@@ -529,3 +529,35 @@ class TestVectorValues(unittest.TestCase):
     y = np.clip((acc + b + 128) >> 8, -128, 127).astype(np.int8)
     ref = np.where(y < 0, np.clip((y.astype(np.int32) * s.astype(np.int32) + 64) >> 7, -128, 127).astype(np.int8), y)
     np.testing.assert_array_equal(got, ref)
+
+  def test_qread_extremes(self):
+    """20-, 40-, and 64-bit QACC readout: positive/negative extremes and -1 on every lane"""
+    def check(name, tok, fn, *xs):
+      with self.subTest(name=name):
+        with Context(DEV="CPU"): want = fn(*[Tensor(x, device="CPU").realize() for x in xs]).numpy()
+        ts = [Tensor(x).realize() for x in xs]
+        codes = [to_program(c.body, Device[Device.DEFAULT].renderer).src[2].arg for c in fn(*ts).schedule_linear().src]
+        self.assertTrue(any(tok in c for c in codes), f"{name}: missing {tok}")
+        np.testing.assert_array_equal(fn(*ts).numpy(), want)
+
+    # 20-bit (16 lanes, int8 -> int32): alternating +/- near 2^19 extremes and -1 on every lane
+    a20, b20 = np.zeros((4, 31), dtype=np.int8), np.zeros((31, 16), dtype=np.int8)
+    a20[0, :], a20[1, :], a20[2, 0], a20[3, :] = -128, 127, -1, np.arange(-15, 16, dtype=np.int8)
+    b20[:, 0::2], b20[:, 1::2], b20[0, :] = -128, 127, 1
+    check("qread_20", "__pie_qread_20", lambda a, b: a.matmul(b, dtype=i32), a20, b20)
+
+    # 40-bit (8 lanes, int16 -> int32): exact INT32_MAX, INT32_MIN, and -1 on every lane
+    a40, b40 = np.zeros((3, 9), dtype=np.int16), np.zeros((9, 8), dtype=np.int16)
+    a40[0, :4] = a40[1, 4:8] = [-32768, -32768, 1, -32768]
+    a40[2, 8] = -1
+    for j in range(8):
+      pos, neg = [-32768, -32767, 32767, 0], [32767, 32767, 0, 2]
+      b40[:4, j], b40[4:8, j], b40[8, j] = (pos, neg, 1) if j % 2 == 0 else (neg, pos, 1)
+    check("qread_40", "__pie_qread_40", lambda a, b: a.matmul(b, dtype=i32), a40, b40)
+
+    # 64-bit (8 lanes, int16 -> int64): alternating +/- near 2^39 extremes and -1 on every lane
+    a64, b64 = np.zeros((4, 511), dtype=np.int16), np.zeros((511, 8), dtype=np.int16)
+    a64[0, :], a64[1, :], a64[2, 0] = -32768, 32767, -1
+    a64[3, :] = np.resize(np.array([-32768, 32767, -12345, 23456], dtype=np.int16), 511)
+    b64[:, 0::2], b64[:, 1::2], b64[0, :] = -32768, 32767, 1
+    check("qread_64", "__pie_qread_64", lambda a, b: a.matmul(b, dtype=i64), a64, b64)
