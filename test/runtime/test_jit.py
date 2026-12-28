@@ -469,6 +469,13 @@ class TestJitPrune(unittest.TestCase):
           state = (state[0] + 1, state[2] + i, state[1] * 0.5)
           self.assertEqual(jf(Tensor([float(i)]*4).realize()).tolist(), [i * state[0] + state[1] - state[2]] * 4)
 
+  def test_prune_updated_weight(self):
+    w = Tensor([1, 2, 3, 4], dtype=dtypes.int32).realize()
+    jf = TinyJit(lambda x: (x + w.clip(0, 100)).realize(), prune=True)
+    for _ in range(3): jf(Tensor.zeros(4, dtype=dtypes.int32).realize())
+    w.assign(Tensor([-5, 200, 300, 7], dtype=dtypes.int32)).realize()
+    self.assertEqual(jf(Tensor.zeros(4, dtype=dtypes.int32).realize()).tolist(), [0, 100, 100, 7])
+
   @needs_devices(2)
   def test_prune_mstack_input(self):
     jf = TinyJit(lambda x: (x+1).realize(), prune=True)

@@ -554,7 +554,7 @@ class TestKernels(ExportTest):
     self.assertRegex(src, r"ee\.vs?mulas\.s8")
 
   def test_direct_run_is_the_export(self):
-    """TinyJit(prune=True) knows the weights as the export does: it runs the same kernels"""
+    """TinyJit(prune=True) runs the kernels of an export that does not know which values are in the weights"""
     data = [self.ints(*s) for s in ((32, 16, 1, 1), (32, 1, 3, 3), (256,))]
     data.append(self.ints(32, lo=-500, hi=500, dt=np.int32))
     def model() -> Callable:
@@ -566,8 +566,9 @@ class TestKernels(ExportTest):
       return f
     def body(src:str, name:str) -> str: return re.search(rf"void {re.escape(name)}(\(.*?^\}})", src, re.M | re.S)[1]
     xs = self.ints(3, 1, 6, 5, 16, lo=-128, hi=128)
-    want, (_, src, stats) = [model()(Tensor(x)).numpy() for x in xs], export_esp32s3(model(), Tensor(xs[0]), cores=self.cores)
-    self.assertRegex(src, r"ee\.vs?mulas\.s8")
+    want = [model()(Tensor(x)).numpy() for x in xs]
+    self.assertRegex(export_esp32s3(model(), Tensor(xs[0]), cores=self.cores)[1], r"ee\.vs?mulas\.s8")
+    with patch.object(ex, "_state_bounds", lambda kept, _: kept): _, src, stats = export_esp32s3(model(), Tensor(xs[0]), cores=self.cores)
     if not RUNS or _xtensa_gcc() is None: return
     with Context(DEV=self.dev):
       f = TinyJit(model(), prune=True)

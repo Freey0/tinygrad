@@ -131,10 +131,11 @@ The options after the third colon have commas between them:
 | `sram_max=N` | buffers over N bytes are in PSRAM, with 0 all of them. Without it they are in internal SRAM as long as there is some |
 | `flash=1` | every program runs from flash, see "Large programs" |
 
-To run a whole model as fast as its export, use `TinyJit(f, prune=True)`. With it, tinygrad knows that everything except the inputs stays as it is, and
+To run a whole model nearly as its export does, use `TinyJit(f, prune=True)`. With it, tinygrad knows that everything except the inputs stays as it is, and
 prepares the kernels in the same way as for an export (`tinygrad/runtime/support/esp32s3.py`): weights get the memory layout that the vector instructions
-read. The kernels are the same, only what needs all calls in one function is left to the export: where the buffers are in SRAM and PSRAM, and kernels that
-take turns to do a row each. Do not change a weight after the second call, the kernels may read a copy of it.
+read. Two things are left to the export. One is what needs all calls in one function: where the buffers are in SRAM and PSRAM, and kernels that take turns
+to do a row each. The other is the range of the values in the weights and biases (`_state_bounds`): a direct run makes kernels that are right for any
+values, some of them are slower. Do not change a weight after the second call, the kernels may read a copy of it.
 
 Biases have to be `int32`, also where the sum of an `int16` layer is `int64`: there are no vectors for a sum with an `int64` buffer.
 

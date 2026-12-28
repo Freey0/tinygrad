@@ -75,6 +75,46 @@ def first_values(first:tuple[UOp, ...], second:tuple[UOp, ...], inputs:Iterable[
     left.subtract(_writes(c))
   return ret
 
+def _state_bounds(kept:list[UOp], inputs:set[UOp]) -> list[UOp]:
+  def _wr_of(si:UOp) -> list[UOp]:
+    if si.body.op is Ops.SINK:
+      return [x for u in si.body.toposort() if u.op is Ops.STORE and (p:=u.src[0].buf_uop).op is Ops.PARAM
+              for x in _collect_bufs(si.src[1+p.arg.slot])]
+    return _collect_bufs(si.src[1]) if si.body.op is Ops.STORE and len(si.src) > 1 else [x for s in si.src[1:] for x in _collect_bufs(s)]
+  wr = {x.buffer for si in kept for x in _wr_of(si) if x.op is Ops.BUFFER}
+  in_bufs = {x.buffer for u in inputs for x in _collect_bufs(u) if x.op is Ops.BUFFER}
+  bounds, bad, out = dict[Any, tuple[int, int]](), set[Any](), list[UOp]()
+  for si in kept:
+    if si.body.op is not Ops.SINK:
+      for x in _wr_of(si):
+        if x.op is Ops.BUFFER: bad.add(x.buffer); bounds.pop(x.buffer, None)  # noqa: E702
+      out.append(si); continue  # noqa: E702
+    nodes, st_map = si.body.toposort(), dict[UOp, list[UOp]]()
+    for u in nodes:
+      if u.op is Ops.STORE and (p:=u.src[0].buf_uop).op is Ops.PARAM: st_map.setdefault(p, []).append(u)
+    wr_now = {x.buffer for p in st_map for x in _collect_bufs(si.src[1+p.arg.slot]) if x.op is Ops.BUFFER}
+    known: dict[UOp, UOp] = {}
+    for u in nodes:
+      if u.op is Ops.PARAM and u.dtype in dtypes.ints and u not in st_map and u.arg.vmin_vmax is None and (a:=si.src[1+u.arg.slot]).op is Ops.BUFFER:
+        b = a.buffer
+        if b in wr_now or b in bad: continue
+        if b not in in_bufs|wr and b.is_allocated() and not b.device.startswith("NULL") and b.nbytes<=1<<20 and a.dtype.fmt and b not in bounds:
+          if len(mv:=b.as_memoryview().cast(a.dtype.fmt)): bounds[b] = (int(min(mv)), int(max(mv)))
+        if (vv:=bounds.get(b)) is not None: known[u] = u.replace(arg=replace(u.arg, vmin_vmax=vv))
+    for p, sts in st_map.items():
+      a = si.src[1+p.arg.slot]
+      vs = [st.src[1].substitute(known) if known else st.src[1] for st in sts]
+      if a.op is Ops.BUFFER and p.dtype in dtypes.ints and a.buffer not in in_bufs and not a.buffer.is_allocated() and a.buffer not in bad and \
+         all(st.src[0].dtype == p.dtype and v.dtype == p.dtype and
+             isinstance(v.vmin, int) and isinstance(v.vmax, int) for st, v in zip(sts, vs)):
+        lo, hi = int(min(v.vmin for v in vs)), int(max(v.vmax for v in vs))
+        bounds[a.buffer] = (lo, hi) if (o:=bounds.get(a.buffer)) is None else (min(lo, o[0]), max(hi, o[1]))
+      else:
+        for x in _collect_bufs(a):
+          if x.op is Ops.BUFFER: bad.add(x.buffer); bounds.pop(x.buffer, None)  # noqa: E702
+    out.append(si.replace(src=(si.body.substitute(known), *si.src[1:])) if known else si)
+  return out
+
 @disable_gc()
 def capture(fxn:Callable[..., list[Tensor]], chip:Target, args:list[Tensor|UOp]) -> tuple[UOp, list[UOp], list[Tensor]]:
   """The kernels of a call with the buffers that they use, a PARAM for each input, then the buffers that have a value before or after the call, and the
@@ -117,7 +157,8 @@ def capture(fxn:Callable[..., list[Tensor]], chip:Target, args:list[Tensor|UOp])
   now = live()
   held = [u for u in bufs.values() if u.op is Ops.BUFFER and u not in inputs and (u in now or u.buffer.is_allocated())]
   params = {u: UOp.param(i, u.dtype, u.max_numel(), u.device) for i, u in enumerate(inputs)}
-  return linear.substitute({e: params.get(u, u) for e, u in bufs.items()}, walk=True), held, [Tensor(x) for x in outs]
+  linear = linear.substitute({e: params.get(u, u) for e, u in bufs.items()}, walk=True)
+  return linear.replace(src=tuple(_state_bounds(list(linear.src), set(inputs)))), held, [Tensor(x) for x in outs]
 
 def ctype(dt:DType) -> str:
   if (name:={dtypes.float32: "float", dtypes.float64: "double", dtypes.bool: "bool"}.get(dt)) is not None: return name
