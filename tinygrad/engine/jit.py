@@ -12,6 +12,29 @@ from tinygrad.nn.state import get_parameters, get_state_dict, safe_save, safe_lo
 from tinygrad.uop.movement import mop_cleanup
 from tinygrad.uop.uir import render_uir, parse_uir
 
+def _state_bounds(kept:list[UOp], inputs:set[UOp]) -> list[UOp]:
+  from tinygrad.dtype import dtypes
+  wr = {b for si in kept if si.body.op is Ops.SINK for u in si.body.toposort()
+        if u.op is Ops.STORE and (p:=u.src[0].buf_uop).op is Ops.PARAM for b in _collect_bufs(si.src[1+p.arg.slot])}
+  bounds, out = dict[Any, tuple[int, int]](), list[UOp]()
+  for si in kept:
+    if si.body.op is not Ops.SINK: out.append(si); continue  # noqa: E702
+    nodes = si.body.toposort()
+    st_map = {u.src[0].src[0]: u for u in nodes if u.op is Ops.STORE and u.src[0].op is Ops.INDEX}
+    known: dict[UOp, UOp] = {}
+    for u in nodes:
+      if u.op is Ops.PARAM and u.dtype in dtypes.ints and u not in st_map and u.arg.vmin_vmax is None and (a:=si.src[1+u.arg.slot]).op is Ops.BUFFER:
+        b = a.buffer
+        if a not in inputs|wr and b.is_allocated() and not b.device.startswith("NULL") and b.nbytes<=1<<20 and a.dtype.fmt and b not in bounds:
+          if len(mv:=b.as_memoryview().cast(a.dtype.fmt)): bounds[b] = (int(min(mv)), int(max(mv)))
+        if (vv:=bounds.get(b)) is not None: known[u] = u.replace(arg=replace(u.arg, vmin_vmax=vv))
+    for p, st in st_map.items():
+      if p.op is Ops.PARAM and p.dtype in dtypes.ints and (a:=si.src[1+p.arg.slot]).op is Ops.BUFFER and a not in inputs:
+        if not a.buffer.is_allocated() and isinstance((v:=st.src[1].substitute(known) if known else st.src[1]).vmin, int) and isinstance(v.vmax, int):
+          bounds[a.buffer] = (v.vmin, v.vmax) if (o:=bounds.get(a.buffer)) is None else (min(v.vmin, o[0]), max(v.vmax, o[1]))
+    out.append(si.replace(src=(si.body.substitute(known), *si.src[1:])) if known else si)
+  return out
+
 def prune_exports(exports:list[tuple[UOp, dict[UOp, UOp]]], needed:set[UOp], var_vals:dict[str, int]) -> list[tuple[UOp, dict[UOp, UOp]]]:
   linears = [l.substitute({e: x.unbound() if x.is_variable else x for e,x in externs.items()}, walk=True) for l,externs in exports]
   linear = link_linear(UOp(Ops.LINEAR, src=tuple(flatten(l.src for l in linears))))
@@ -19,6 +42,7 @@ def prune_exports(exports:list[tuple[UOp, dict[UOp, UOp]]], needed:set[UOp], var
   # what is written and had a value before is state, it is different in each call too
   stores = [(si, p) for si in linear.src for u in si.body.toposort() if u.op is Ops.STORE and (p:=u.src[0].buf_uop).op is Ops.PARAM]
   needed |= {b for si,p in stores for b in _collect_bufs(si.src[1+p.arg.slot]) if b.buffer.is_allocated()}
+  inputs = set(needed)
   for si in linear.src:
     si_bufs = {b for src in si.src[1:] for b in _collect_bufs(src)}
     if not si_bufs.isdisjoint(needed):
@@ -27,6 +51,7 @@ def prune_exports(exports:list[tuple[UOp, dict[UOp, UOp]]], needed:set[UOp], var
     else: onetime.append(si)
   if DEBUG >= 1: print(f"pruned from {len(linear.src)} -> {len(kept)} kernels")
   run_linear(link_linear(compile_linear(linear.replace(src=tuple(onetime)))), var_vals)
+  kept = _state_bounds(kept, inputs)
   externs = {u.as_extern(i): u for i,u in enumerate(linear.replace(src=tuple(kept)).toposort()) if u.op is Ops.BUFFER or u.is_variable}
   return [(linear.replace(src=tuple(kept)).substitute({u: e for e,u in externs.items()}, walk=True), externs)]
 

@@ -68,6 +68,8 @@ NP_TO_TG = {
 # Stage 2a Baselines (monotone: TODO_SCALAR & ICOUNT may only decrease; RAND_VEC_BASELINE may only increase)
 MAX_TODO_SCALAR = 0
 ICOUNT_BASELINE_MAX = 510_000  # ~1.15x of Stage 2a calibrated fixed-suite QEMU icount; catches scalar/empty-loop regressions
+# Per-MAC QEMU instruction ceilings for T1227-222500 real-board gaps A/B/C and accumulator counterexamples
+GAP_ICPM = {"A": 0.6, "A_s2": 0.8, "B16": 0.5, "B32": 1.0, "C": 1.0, "CE1": 0.6, "CE2": 1.8}
 RAND_VEC_BASELINE = {
   "matmul": 72.0,    # Calibrated on seeds (1,2,3) x 10/seed (actual 72.7%)
   "conv2d": 11.0,    # Actual 11.1% after Stage 2a padding WHERE penetration
@@ -222,7 +224,7 @@ class GateRunner:
                scalar_kind: str = "", scalar_reason: str = "",
                op_type: str = "", cores: int = 1, rtol: float = 0.0, atol: float = 0.0,
                min_vec_pct: float = 100.0, min_fused: int = 0, max_vld_u: int | None = None,
-               per_kernel_vec: bool = False, return_out: bool = False):
+               per_kernel_vec: bool = False, return_out: bool = False, max_ic_per_mac: float | None = None):
     global _capture_active
     dev = self._dev_for(cores)
     ref = np.ascontiguousarray(np_ref_fn(*np_inputs).astype(out_dtype))
@@ -321,6 +323,8 @@ class GateRunner:
             status, detail = "FAIL_FUSE", f"fused={fused} < min_fused={min_fused}"
           elif max_vld_u is not None and vld_u > max_vld_u:
             status, detail = "FAIL_ALIGN", f"vld_u={vld_u} > {max_vld_u}"
+          elif max_ic_per_mac is not None and self.mode == "qemu" and expected_macs and total_icount / expected_macs > max_ic_per_mac:
+            status, detail = "FAIL_ICOUNT", f"icount/MAC={total_icount / expected_macs:.3f} > {max_ic_per_mac}"
         else:
           status = scalar_kind or "RAND_OK"
           detail = scalar_reason
@@ -618,6 +622,44 @@ class GateRunner:
                   lambda x, w, r: ((((x.permute(0,3,1,2).cast(dtypes.int32).conv2d(w.permute(2,0,1).unsqueeze(1).cast(dtypes.int32), groups=16).permute(0,2,3,1).maximum(0) >> 7).clip(-128, 127)) + r.cast(dtypes.int32)).clip(-128, 127).cast(dtypes.int8)).contiguous(),
                   lambda x, w, r: np.clip(np.clip(np.maximum(ref_dwconv_hwc(x, w), 0) >> 7, -128, 127) + r.astype(np.int32), -128, 127).astype(np.int8),
                   np.int8, expected_macs=6 * 6 * 16 * 9, expect_vec=True, min_fused=144, max_vld_u=0, op_type="dwconv")
+
+    print("\n[Layer 1f] Real-Board Gaps A/B/C (T1227-222500) and Accumulator Counterexamples, with instructions per MAC ceilings")
+    rq7 = lambda y: ((y + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
+    nrq7 = lambda y: np.clip((y + 64) >> 7, -128, 127).astype(np.int8)
+    tconv = lambda x, w, **kw: x.permute(0, 3, 1, 2).int().conv2d(w.permute(0, 3, 1, 2).int(), **kw).permute(0, 2, 3, 1)
+    # A: the first layer of a model, 3 channels in
+    X_a = rng.integers(-60, 60, size=(1, 18, 18, 3), dtype=np.int8)
+    W_a = rng.integers(-60, 60, size=(16, 3, 3, 3), dtype=np.int8)
+    self.run_case("1f", "gapA_conv3ch_3x3_rq", [X_a, W_a], lambda x, w: rq7(tconv(x, w)).contiguous(), lambda x, w: nrq7(ref_conv(x, w)),
+                  np.int8, expected_macs=16 * 16 * 16 * 27, expect_vec=True, max_vld_u=None, op_type="conv2d", max_ic_per_mac=GAP_ICPM["A"])
+    X_a2 = rng.integers(-60, 60, size=(1, 17, 17, 3), dtype=np.int8)
+    self.run_case("1f", "gapA_conv3ch_3x3_s2_pad1_rq", [X_a2, W_a], lambda x, w: rq7(tconv(x, w, stride=2, padding=1)).contiguous(),
+                  lambda x, w: nrq7(ref_conv(x, w, pad=1)[:, ::2, ::2, :]), np.int8, expected_macs=9 * 9 * 16 * 27, expect_vec=True,
+                  op_type="conv2d", max_ic_per_mac=GAP_ICPM["A_s2"])
+    # B: pointwise convs of 16 and 32 channels with a bias, 16 outputs at once
+    for ci in (16, 32):
+      X_b = rng.integers(-60, 60, size=(1, 8, 8, ci), dtype=np.int8)
+      W_b = rng.integers(-60, 60, size=(ci, 1, 1, ci), dtype=np.int8)
+      b_b = rng.integers(-2000, 2000, size=(ci,), dtype=np.int16)
+      self.run_case("1f", f"gapB_pw{ci}_bias_rq", [X_b, W_b, b_b], lambda x, w, b: rq7(tconv(x, w) + b.int()).contiguous(),
+                    lambda x, w, b: nrq7(ref_conv(x, w) + b.astype(np.int32)), np.int8, expected_macs=64 * ci * ci, expect_vec=True, max_vld_u=0,
+                    op_type="conv2d", max_ic_per_mac=GAP_ICPM[f"B{ci}"])
+    # C: three branches written into one concat, each one is computed once
+    X_c = rng.integers(-60, 60, size=(1, 6, 6, 32), dtype=np.int8)
+    W_c3 = [rng.integers(-60, 60, size=(co, 1, 1, 32), dtype=np.int8) for co in (48, 24, 24)]
+    self.run_case("1f", "gapC_cat3_pw_48_24_24_rq", [X_c, *W_c3],
+                  lambda x, *ws: rq7(tconv(x, ws[0])).cat(rq7(tconv(x, ws[1])), rq7(tconv(x, ws[2])), dim=-1).contiguous(),
+                  lambda x, *ws: np.concatenate([nrq7(ref_conv(x, w)) for w in ws], -1), np.int8, expected_macs=36 * 96 * 32,
+                  expect_vec=True, op_type="conv2d", max_ic_per_mac=GAP_ICPM["C"])
+    # counterexamples of one accumulator: two sums in one kernel, and a long sum with a rounding that is loaded into QACC
+    A_d, B_d = rng.integers(-128, 128, size=(16, 32), dtype=np.int8), rng.integers(-128, 128, size=(16, 32), dtype=np.int8)
+    self.run_case("1f", "ce1_dual_sum_16x32", [A_d, B_d], lambda a, b: (a.int().sum(-1) + b.int().sum(-1)) >> 4,
+                  lambda a, b: (a.astype(np.int32).sum(-1) + b.astype(np.int32).sum(-1)) >> 4, np.int32, expected_macs=2 * 16 * 32,
+                  expect_vec=True, max_vld_u=0, op_type="matmul", max_ic_per_mac=GAP_ICPM["CE1"])
+    A_l, B_l = rng.integers(-128, 128, size=(4, 256), dtype=np.int8), rng.integers(-128, 128, size=(256, 16), dtype=np.int8)
+    self.run_case("1f", "ce2_matmul_4x256x16_rq", [A_l, B_l], lambda a, b: rq7(a.int() @ b.int()),
+                  lambda a, b: nrq7(a.astype(np.int32) @ b.astype(np.int32)), np.int8, expected_macs=4 * 256 * 16, expect_vec=True,
+                  max_vld_u=0, op_type="matmul", max_ic_per_mac=GAP_ICPM["CE2"])
 
     print("\n[Layer 3a] Partition Correctness (1c vs 2c __gidx0 Split)")
     xr = rng.integers(-128, 128, size=(128,), dtype=np.int8)

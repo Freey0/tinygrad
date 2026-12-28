@@ -19,7 +19,7 @@ MOST_INSTRUCTIONS = 5   # of the vector unit in one UOp, half a vector that is n
 KNOWN_HOOKS = {"Renderer.opt_heuristic", "Renderer.vector_bytes", "tinygrad/codegen/late/coalesce.py has a branch for esp32s3"}
 SLOWER_THAN_USUAL = 4.0
 # sums that are written out, and those that need the outputs side by side in a vector, are scalar. These gaps have to go too
-KNOWN_SLOW = {"sums over a window": {"without conv2d", "3 channels in", "4 groups"}, "sums of a channel": {"without conv2d"}}
+KNOWN_SLOW = {"sums over a window": {"4 groups"}, "sums of a channel": {"without conv2d"}}
 FASTER_THAN_USUAL = 2.0  # the fastest of a group against its median, 1.0 to 1.4 when this was written (2026-12-27)
 
 # ***** the same work, written or shaped in another way *****

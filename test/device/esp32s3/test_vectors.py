@@ -6,7 +6,8 @@ from tinygrad import Context, Device, Tensor, dtypes
 from tinygrad.codegen import to_program, to_program_cache
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.helpers import Target
-from tinygrad.renderer.esp32s3 import ESP32S3Renderer, VecContext
+from tinygrad.renderer.esp32s3 import ESP32S3Renderer
+import tinygrad.renderer.esp32s3 as esp32s3
 from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, _xtensa_gcc
 from tinygrad.uop.ops import AxisType, Ops
 
@@ -97,7 +98,7 @@ class TestVectorCode(unittest.TestCase):
     def steps(n:int) -> int:
       y, x = Tensor.empty(256, dtype=dtypes.int8), Tensor.empty(256, dtype=dtypes.int8)
       for i in range(n): y = (x < 3*i - 20).where(y.maximum(7*i - 100), y)
-      with patch.object(VecContext, "vec", autospec=True, side_effect=VecContext.vec) as ins: src, = _render(y)
+      with patch.object(esp32s3, "_pie_ins", wraps=esp32s3._pie_ins) as ins: src, = _render(y)
       self.assertIn("ee.vmax.s8", src)
       return ins.call_count
     self.assertLess(steps(10), 3*steps(5))
@@ -146,9 +147,9 @@ def qconv(x, w, pad=0, shift=7, val=0, clip=True):  # w: kh kw ci co
 
 # the cases of TestVectorValues that no kernel has vector code for. The list only gets shorter
 SCALAR = """
-add_const_wrap add_i16_wrap add_i8_100 add_i8_wrap and_unfit cast_i32_i8 cast_i32_i8_add cat3 clip_wide cmp_unfit float_cast float_to_i64
-i16_mul_wrap i16_pos lut_cat_three lut_pad_in max_unfit_add neg_i8 or_unfit pad_store prelu_unclipped round_shr_f2 shl_i16_wrap shl_i8_wrap
-shr_nocast softmax store_cat_short sub_i8_wrap u8_add u8i16_add u8i16_add_shr u8i16_mul u8i16_neg u8i16_shl u8i16_sub u8i16_table u8i16_where
+add_const_wrap add_i16_wrap add_i8_100 add_i8_wrap and_unfit cast_i32_i8 cast_i32_i8_add clip_wide cmp_unfit float_cast float_to_i64
+i16_mul_wrap i16_pos lut_pad_in max_unfit_add neg_i8 or_unfit pad_store prelu_unclipped round_shr_f2 shl_i16_wrap shl_i8_wrap
+shr_nocast softmax sub_i8_wrap u8_add u8i16_add u8i16_add_shr u8i16_mul u8i16_neg u8i16_shl u8i16_sub u8i16_table u8i16_where
 xor_unfit
 """.split()
 

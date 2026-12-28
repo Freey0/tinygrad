@@ -70,10 +70,11 @@ static inline void pie_vld_l(int qd, const void *p) {
   memcpy(_pie.q[qd], (const void*)(((uintptr_t)p) & ~(uintptr_t)7), 8);
   _pie.cycles += 1; _pie.pie_insns += 1;
 }
-static inline void pie_vld_u(int qd, const void *p) {
-  memcpy(_pie.q[qd], p, 16);
+static inline void pie_vld_u_n(int qd, const void *p, int n) {
+  memset(_pie.q[qd], 0x5a, 16); memcpy(_pie.q[qd], p, (size_t)n);
   _pie.cycles += 3; _pie.pie_insns += 3; _pie.vld_u_insns += 1;
 }
+static inline void pie_vld_u(int qd, const void *p) { pie_vld_u_n(qd, p, 16); }
 static inline void pie_vldbc_8(int qd, const void *p) {
   uint8_t v = *(const uint8_t*)p;
   memset(_pie.q[qd], v, 16);
@@ -216,6 +217,10 @@ static inline void pie_vsr_32(int qd, int qa) {
 
 static inline void pie_zero_accx(void) { _pie.accx = 0; _pie.cycles += 1; _pie.pie_insns += 1; }
 static inline int32_t pie_rur_accx_0(void) { _pie.cycles += 1; return (int32_t)_pie.accx; }
+static inline int32_t pie_rur_accx_1(void) { _pie.cycles += 1; return (int32_t)((_pie.accx >> 32) & 0xff); }
+static inline void pie_wur_accx(uint32_t lo, int32_t hi) {
+  _pie.accx = ((int64_t)(int8_t)hi << 32) | (uint64_t)lo; _pie.cycles += 2;
+}
 
 // products of a half vector: what is above it are zeros in both factors, they do not count as work
 static inline int pie_macs(int qa, int qb, int n) {
@@ -314,6 +319,29 @@ static inline void pie_st_qacc(unsigned int *qbuf) {
   }
   _pie.cycles += 4; _pie.pie_insns += 4;
 }
+static inline void pie_ld_qacc(const unsigned int *qbuf) {
+  for (int h = 0; h < 2; h++) {
+    unsigned int w[5] = { qbuf[h*4+0], qbuf[h*4+1], qbuf[h*4+2], qbuf[h*4+3], qbuf[8+h] };
+    for (int k = 0; k < 8; k++) {
+      int b = k * 20, wi = b >> 5, bi = b & 31;
+      uint32_t v = (w[wi] >> bi) | (bi > 12 ? (w[wi + 1] << (32 - bi)) : 0);
+      _pie.qacc_s8[h*8 + k] = ((int32_t)(v << 12)) >> 12;
+    }
+    for (int k = 0; k < 4; k++) {
+      int b = k * 40, wi = b >> 5, bi = b & 31;
+      uint64_t lo = (w[wi] >> bi) | (bi > 0 ? ((uint64_t)w[wi + 1] << (32 - bi)) : 0);
+      uint64_t hi = (bi == 0) ? w[wi + 1] : (bi > 24 ? (w[wi + 2] << (32 - bi)) | (w[wi + 1] >> bi) : (w[wi + 1] >> bi));
+      uint64_t v = (lo & 0xffffffffULL) | ((hi & 0xffULL) << 32);
+      _pie.qacc_s16[h*4 + k] = ((int64_t)(v << 24)) >> 24;
+    }
+  }
+  _pie.cycles += 4; _pie.pie_insns += 4;
+}
+static inline void pie_st_qacc_10(unsigned int *qbuf) {
+  unsigned int q16[16]; pie_st_qacc(q16);
+  for (int i = 0; i < 4; i++) { qbuf[i] = q16[i]; qbuf[4+i] = q16[8+i]; }
+  qbuf[8] = q16[4]; qbuf[9] = q16[12];
+}
 """
 
 def translate_asm_to_c(src: str) -> str:
@@ -321,30 +349,44 @@ def translate_asm_to_c(src: str) -> str:
   # Export kernel symbol (remove static __attribute__((noinline)))
   src = src.replace("static __attribute__((noinline)) void ", "void ")
 
-  # 1. Replace the qacc store asm of _qread_helper
+  # 0. an instruction that moves its pointer is the one that does not, and an addition
+  src = re.sub(r'__asm__ volatile\("([^"]*%0, )(-?\d+)([^"]*)" : "\+r"\((_p\d+)\) : (?:("m"[^;]*)| : "memory")\);', lambda m:
+    f'__asm__ volatile("{m[1]}0{m[3]}" :  : "r"({m[4]})' + (f', {m[5]}' if m[5] else ' : "memory"') + f'); {m[4]} += {m[2]};', src)
+  src = re.sub(r'__asm__ volatile\("([^"]*usar[^"]*%\[p\], )(-?\d+)([^"]*)" : \[e\]"=&r"\(_e\), \[p\]"\+&r"\((_p\d+)\) : "m"\(\*\(const char\(\*\)\[16\]\)\4\)\);',
+    r'const void *_p = \4; __asm__ volatile("\g<1>0\3" : [e]"=&r"(_e) : [p]"r"(_p), "m"(*(const char(*)[16])_p)); \4 += \2;', src)
+  src = re.sub(r'(__asm__ volatile\("[^"]*\.ld\.incp [^"]*" : \[p\]"\+r"\()(_p\d+)(\) : "m"\(\*\(const char\(\*\)\[16\]\))\2\)\);',
+    r'{ const void *_p = \2; \1_p\3_p)); \2 += 16; }', src)
+
+  # 1. Replace QACC store/load blocks
   src = re.sub(
     r'__asm__ volatile\("ee\.st\.qacc_l\.l\.128\.ip %0, 16\\nee\.st\.qacc_l\.h\.32\.ip %0, 16\\nee\.st\.qacc_h\.l\.128\.ip %0, 16\\nee\.st\.qacc_h\.h\.32\.ip %0, 0" : "\+r"\(_p\) : : "memory"\);',
     'pie_st_qacc(_p);', src
   )
-
-  # 2. Replace VLD_U block
   src = re.sub(
-    r'__asm__ volatile\("addi %\[e\], %\[p\], 15\\nee\.ld\.128\.usar\.ip q(\d+), %\[p\], 0\\nee\.vld\.128\.ip q\d+, %\[e\], 0\\nee\.src\.q q\1, q\1, q\d+" : \[e\]"=&r"\(_e\) : \[p\]"r"\(_p\), "m"\(\*\(const char\(\*\)\[16\]\)_p\)\);',
-    r'pie_vld_u(\1, _p);', src
+    r'__asm__ volatile\("ee\.st\.qacc_l\.l\.128\.ip %0, 16\\nee\.st\.qacc_h\.l\.128\.ip %0, 16\\nee\.st\.qacc_l\.h\.32\.ip %0, 4\\nee\.st\.qacc_h\.h\.32\.ip %0, 0" : "\+[ar]"\(_o\) : : "memory"\);',
+    'pie_st_qacc_10((unsigned int*)_o);', src
+  )
+  src = re.sub(
+    r'__asm__ volatile\("ee\.ld\.qacc_l\.l\.128\.ip %0, 16\\nee\.ld\.qacc_h\.l\.128\.ip %0, 16\\nee\.ld\.qacc_l\.h\.32\.ip %0, 4\\nee\.ld\.qacc_h\.h\.32\.ip %0, -36" :  : "a"\((.+?)\), "m"\(\*\(const unsigned int\(\*\)\[10\]\)\(?\1\)?\)\);',
+    r'pie_ld_qacc((const unsigned int*)(\1));', src
   )
 
-  # 2b. the unaligned half of a vector, and what clears the other half
+  # 2. Replace VLD_U / VLD_LU blocks (const or dynamic last byte offset)
   src = re.sub(
-    r'__asm__ volatile\("addi %\[e\], %\[p\], 7\\nee\.ld\.128\.usar\.ip q(\d+), %\[p\], 0\\nee\.vld\.128\.ip q\d+, %\[e\], 0\\nee\.src\.q q\1, q\1, q\d+" : \[e\]"=&r"\(_e\) : \[p\]"r"\(_p\), "m"\(\*\(const char\(\*\)\[16\]\)_p\)\);',
-    r'pie_vld_lu(\1, _p);', src
+    r'__asm__ volatile\("addi %\[e\], %\[p\], (\d+)\\nee\.ld\.128\.usar\.ip q(\d+), %\[p\], 0\\nee\.vld\.128\.ip q\d+, %\[e\], 0\\nee\.src\.q q\2, q\2, q\d+" : \[e\]"=&r"\(_e\) : \[p\]"r"\(_p\), "m"\(\*\(const char\(\*\)\[16\]\)_p\)\);',
+    lambda m: f'pie_vld_lu({m[2]}, _p);' if m[1] == "7" else f'pie_vld_u_n({m[2]}, _p, {int(m[1])+1});', src
+  )
+  src = re.sub(
+    r'__asm__ volatile\("add %\[e\], %\[p\], %\[last\]\\nee\.ld\.128\.usar\.ip q(\d+), %\[p\], 0\\nee\.vld\.128\.ip q\d+, %\[e\], 0\\nee\.src\.q q\1, q\1, q\d+" : \[e\]"=&r"\(_e\) : \[p\]"r"\(_p\), "m"\(\*\(const char\(\*\)\[16\]\)_p\), \[last\]"r"\((.+?)\)\);',
+    r'pie_vld_u_n(\1, _p, (\2) + 1);', src
   )
   src = re.sub(r'__asm__ volatile\("ee\.movi\.32\.q q(\d+), %0, 2\\nee\.movi\.32\.q q\1, %0, 3" :  : "r"\(0\)\);', r'pie_clear_h(\1);', src)
 
-  # 3. Replace rur.accx_0
-  src = re.sub(
-    r'__asm__ volatile\("rur\.accx_0 %0" : "=r"\(_v\)\);',
-    '_v = pie_rur_accx_0();', src
-  )
+  # 3. Replace rur/wur.accx
+  src = re.sub(r'__asm__ volatile\("rur\.accx_0 %0" : "=r"\(_v\)\);', '_v = pie_rur_accx_0();', src)
+  src = re.sub(r'__asm__ volatile\("rur\.accx_1 %0" : "=r"\(_h\)\);', '_h = pie_rur_accx_1();', src)
+  src = re.sub(r'__asm__ volatile\("rur\.accx_0 %0\\nrur\.accx_1 %1" : "=r"\(_l\), "=r"\(_h\)\);', '_l = (unsigned int)pie_rur_accx_0(); _h = pie_rur_accx_1();', src)
+  src = re.sub(r'__asm__ volatile\("wur\.accx_0 %0\\nwur\.accx_1 %1" :  : "r"\(_l\), "r"\(_h\)\);', 'pie_wur_accx(_l, _h);', src)
 
   # 4. Replace ee.vmulas.<st>.accx.ld.ip qL, %0, 0, qa, qb
   def _repl_amac_ld(m):
@@ -426,15 +468,18 @@ def translate_asm_to_c(src: str) -> str:
     re.sub(r"ee\.ldxq\.32 q(\d), q(\d), %0, (\d), (\d)", r"pie_ldxq_32(\1, \2, _p, \3, \4);", x) for x in m[1].split("\\n"))), src, flags=re.M)
   src = re.sub(r'__asm__ volatile\("ee\.srcmb\.(s8|s16)\.qacc q(\d+), %0, 0" :  : "r"\((\d+)\)\);', r'pie_srcmb_\1(\2, \3);', src)
 
-  # 10. Replace simple register-only PIE ops
+  # 10. Replace simple register-only PIE ops (including standalone ssai & SAR-decoupled vmul/vsl/vsr)
+  src = re.sub(r'__asm__ volatile\("ssai (\d+)" :  : \);', r'pie_ssai(\1);', src)
   src = re.sub(r'__asm__ volatile\("ee\.zero\.q q(\d+)" :  : \);', r'pie_vzero(\1);', src)
   src = re.sub(r'__asm__ volatile\("ee\.zero\.accx" :  : \);', r'pie_zero_accx();', src)
   src = re.sub(r'__asm__ volatile\("ee\.zero\.qacc" :  : \);', r'pie_zero_qacc();', src)
   src = re.sub(r'__asm__ volatile\("ee\.(andq|orq|xorq) q(\d+), q(\d+), q(\d+)" :  : \);', r'pie_\1(\2, \3, \4);', src)
   src = re.sub(r'__asm__ volatile\("ee\.(vadds|vsubs|vmin|vmax)\.(s8|s16|s32) q(\d+), q(\d+), q(\d+)" :  : \);', r'pie_\1_\2(\3, \4, \5);', src)
   src = re.sub(r'__asm__ volatile\("ee\.vcmp\.(lt|eq)\.(s8|s16|s32) q(\d+), q(\d+), q(\d+)" :  : \);', r'pie_vcmp_\1_\2(\3, \4, \5);', src)
-  src = re.sub(r'__asm__ volatile\("ssai (\d+)\\nee\.vmul\.(s8|u8|s16|u16) q(\d+), q(\d+), q(\d+)" :  : \);', r'{ pie_ssai(\1); pie_vmul_\2(\3, \4, \5); }', src)
-  src = re.sub(r'__asm__ volatile\("ssai (\d+)\\nee\.(vsl|vsr)\.32 q(\d+), q(\d+)" :  : \);', r'{ pie_ssai(\1); pie_\2_32(\3, \4); }', src)
+  src = re.sub(r'__asm__ volatile\("(?:ssai (\d+)\\n)?ee\.vmul\.(s8|u8|s16|u16) q(\d+), q(\d+), q(\d+)" :  : \);',
+               lambda m: f'{{ {"pie_ssai("+m[1]+"); " if m[1] else ""}pie_vmul_{m[2]}({m[3]}, {m[4]}, {m[5]}); }}', src)
+  src = re.sub(r'__asm__ volatile\("(?:ssai (\d+)\\n)?ee\.(vsl|vsr)\.32 q(\d+), q(\d+)" :  : \);',
+               lambda m: f'{{ {"pie_ssai("+m[1]+"); " if m[1] else ""}pie_{m[2]}_32({m[3]}, {m[4]}); }}', src)
   src = re.sub(r'__asm__ volatile\("ee\.vmulas\.(s8|u8|s16|u16)\.accx q(\d+), q(\d+)" :  : \);', r'pie_vmulas_\1_accx(\2, \3);', src)
   src = re.sub(r'__asm__ volatile\("ee\.vmulas\.(s8|s16)\.qacc q(\d+), q(\d+)" :  : \);', r'pie_vmulas_\1_qacc(\2, \3);', src)
 
