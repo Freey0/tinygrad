@@ -816,6 +816,13 @@ def _dedup_sar(uops:list[UOp]) -> list[UOp]:
       hw = None
   return res
 
+def entry_args(params:Iterable[tuple[AddrSpace|None, DType, str]]) -> Iterator[str]:
+  """the arguments of a program in C, from the words that the device gets: a value of 64 bits is in two, everything else in one"""
+  at = 0
+  for space, dt, ctype in params:
+    yield f"*(const {ctype}*)&a[{at}]" if space is AddrSpace.ALU else f"(void*)a[{at}]"
+    at += 2 if space is AddrSpace.ALU and dt.itemsize == 8 else 1
+
 class VectorLinearContext(LinearContext):
   def __init__(self, ren, uops):
     super().__init__(ren, uops)
@@ -1079,6 +1086,6 @@ class ESP32S3Renderer(ClangRenderer, ISARenderer):
     return super().render_kernel(function_name, kernel, bufs, [u for u in uops if u.op is not Ops.NATIVE or type(u.arg.code) is str], pre or None)
   def _render_entry(self, kernel, bufs):
     if self.target.device == "NULL": return ""
-    args = ["gidx0" if n in {"__gidx0", "__turn"} else f"*(const {self.render_dtype(u.dtype)}*)&a[{i}]"
-            if u.addrspace is AddrSpace.ALU else f"(void*)a[{i}]" for i, (n, (u, _)) in enumerate(bufs)]
+    words = entry_args((u.addrspace, u.dtype, self.render_dtype(u.dtype)) for _, (u, _) in bufs)
+    args = ["gidx0" if n in {"__gidx0", "__turn"} else w for (n, _), w in zip(bufs, words)]
     return f'__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) {{ {kernel}({", ".join(args)}); }}'

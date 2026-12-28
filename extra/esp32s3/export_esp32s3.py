@@ -14,6 +14,7 @@ from tinygrad.engine.jit import JitError, _prepare_jit_inputs, prune_exports
 from tinygrad.engine.realize import capturing, link_linear, run_linear
 from tinygrad.helpers import DEBUG, DEV, Target, cpu_profile, dedup, disable_gc, flatten, merge_dicts, prod, round_up, unwrap
 from tinygrad.renderer import Compiler, TinyELF
+from tinygrad.renderer.esp32s3 import entry_args
 from tinygrad.runtime.support.compiler_esp32s3 import CFLAGS
 from tinygrad.tensor import all_tensors
 from tinygrad.uop.ops import Ops, UOp
@@ -426,13 +427,13 @@ def esp32s3_program(header:str, source:str, signature:tuple, model_name:str="mod
   assert weights in ("flash", "psram")
   pfx, include = model_name.upper(), f'#include "{model_name}.h"\n'
   assert source.startswith(include)
-  args = ", ".join(f"*(const {ctype(dt)}*)&a[{i}]" if space is AddrSpace.ALU else f"(void*)a[{i}]" for i, (_, space, dt, _) in enumerate(signature))
   # the second core belongs to the firmware, that has the function to use it in the argument after the last
+  *args, run2 = entry_args([*((space, dt, ctype(dt)) for _, space, dt, _ in signature), (AddrSpace.GLOBAL, dtypes.void, "")])
   smp = "#define TINYGRAD_ESP32S3_SMP_H\nstatic void (*_tg_run2)(void (*)(const uintptr_t *, int), const uintptr_t *);\n" * ("_tg_run2" in source)
   src = (f'#define {pfx}_WEIGHT_ATTR __attribute__((section(".{weights}")))\n#define {pfx}_PSRAM_ATTR __attribute__((section(".arena")))\n'
          + ("#define CONFIG_SPIRAM_RODATA 1\n" if weights == "psram" else "") + header + smp + source.removeprefix(include) +
          '__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int g) { (void)g; '
-         + (f"_tg_run2 = (void*)a[{len(signature)}]; " if smp else "") + f"{model_name}_forward({args}); }}\n")
+         + (f"_tg_run2 = {run2}; " if smp else "") + f"{model_name}_forward({', '.join(args)}); }}\n")
   lib = (compiler:=compiler or ESP32S3Compiler()).compile_cached(src)
   # as for a kernel, but this is what runs: gcc knows the arguments of all calls here, and makes other code of a kernel than for the kernel alone
   if DEBUG >= 7: compiler.disassemble(lib)

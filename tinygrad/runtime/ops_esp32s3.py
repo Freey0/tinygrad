@@ -129,7 +129,7 @@ class ESP32S3Allocator(Allocator['ESP32S3Device']):
 class ESP32S3Program(Program['ESP32S3Device']):
   def __init__(self, dev:ESP32S3Device, obj:TinyELF, links:dict[str, ESP32S3Program]):
     self.dev, self.name, self.lib, self.profile_key, self.entry = dev, obj.name, obj.lib, obj.profile_key, 0
-    self.packer = struct.Struct("<2I" + "".join(f"{unwrap(dt.fmt)}{4-dt.itemsize}x" if a is AddrSpace.ALU else "I" for _, a, dt, _ in obj.signature))
+    self.packer = struct.Struct("<2I" + "".join(f"{unwrap(dt.fmt)}{-dt.itemsize%4}x" if a is AddrSpace.ALU else "I" for _, a, dt, _ in obj.signature))
     self.sizes = {**dict.fromkeys(_SECTIONS, 0), **{s.name: s.header.sh_size for s in elf_loader(obj.lib, link_syms={"": 1})[1]}}
 
   def _load(self):

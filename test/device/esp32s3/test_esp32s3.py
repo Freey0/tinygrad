@@ -574,6 +574,15 @@ class TestValues(unittest.TestCase):
     x = np.array([-2.5, 0.3, 16777217.5, 123456789.123, -1e10-0.5, 2.0**52-0.5, 5e18, 1e300, -0.0, np.inf])
     np.testing.assert_array_equal(Tensor(x).trunc().numpy(), np.trunc(x))
 
+  def test_variables_of_any_size(self):
+    """a value of 64 bits takes two words of the arguments, what comes after it is at the right place"""
+    @TinyJit
+    def f(x, a, b, c): return (x*(Tensor(b).clone(x.device) >> 33).cast(dtypes.int32) + a*100 + c).realize()
+    for i in range(4):
+      a, b, c = [Variable(n, 0, hi, dtype=dt).bind(v) for n, hi, dt, v in
+                 (("a", 9, dtypes.int8, i), ("b", 2**40, dtypes.long, 2**33*(i+3) + 5), ("c", 99, dtypes.int32, i*7))]
+      np.testing.assert_array_equal(f(Tensor([1, 2, 3]).realize(), a, b, c).numpy(), np.array([1, 2, 3])*(i+3) + i*100 + i*7)
+
   def test_load_that_is_never_valid(self):
     # cut and joined twice at the same place: in the first part of the second concat is a load of the second part of the first one
     x = np.random.default_rng(0).integers(-128, 128, (100, 64), dtype=np.int8)

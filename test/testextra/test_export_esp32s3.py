@@ -642,6 +642,18 @@ class TestInterface(ExportTest):
     self.assertIn("void model_forward(const float* input0, int32_t n, float* output0);", header)
     self.assertEqual([name for name, *_ in stats["signature"]], ["input0", "n", "output0"])
 
+  @unittest.skipUnless(RUNS, "runs on the device")
+  @needs_gcc
+  def test_variable_of_64_bits(self):
+    """it is two words of the arguments, the output comes after it"""
+    x, n = Tensor([1, 2, 3], dtype=dtypes.int32).realize(), Variable("n", 0, 2**40, dtype=dtypes.long).bind(2**35)
+    header, src, stats = export_esp32s3(lambda x, n: x + (Tensor(n).clone(x.device) >> 33).cast(dtypes.int32), x, n, cores=self.cores)
+    with another_device(self.dev[0]):
+      f = (dev:=Device["ESP32S3"]).runtime(esp32s3_program(header, src, stats["signature"], compiler=dev.compiler))
+      x, out = Tensor([1, 2, 3], dtype=dtypes.int32).realize(), Tensor([0, 0, 0], dtype=dtypes.int32).realize()
+      f(x.uop.base.buffer._buf, 2**35, out.uop.base.buffer._buf)
+      self.assertEqual(out.tolist(), [5, 6, 7])
+
   def test_errors(self):
     x, captured = Tensor(np.ones((8, 16), dtype=np.float32)).realize(), TinyJit(lambda x: (x + 1).realize())
     for _ in range(3): captured(x)
