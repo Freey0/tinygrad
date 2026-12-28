@@ -654,6 +654,28 @@ class TestValues(unittest.TestCase):
         outs = outs[0].custom_kernel(outs[1], *[Tensor(v.flatten()).realize() for v in (x, *ws)], fxn=two)[:2]
         for out, w in zip(outs, ws): np.testing.assert_array_equal(out.numpy(), (x.astype(int) @ w) >> 3)
 
+  def test_two_matmuls_in_a_kernel(self):
+    """each has its own accumulator: at one time only one of them can be in the register, and a negative one keeps its sign in the buffer"""
+    rng, shapes = np.random.default_rng(1), ((4, 16, 16), (4, 16, 12), (5, 31, 4))
+    for (m, k, n), dx, dws in itertools.product(shapes, (np.int8, np.int16), ((np.int8, np.int16), (np.int8, np.uint8))):
+      x, *ws = [rng.integers(-127 if t is not np.uint8 else 0, 128, s, dtype=t) for s, t in (((m, k), dx), ((k, n), dws[0]), ((k, n), dws[1]))]
+      a, b = [x.astype(int) @ w for w in ws]
+      def narrow(v, lib): return lib.clip((v + 32) >> 6, -128, 127) if lib is np else ((v + 32) >> 6).clip(-128, 127).cast(dtypes.int8).int()
+      for name, f in {"sum": lambda a, b, _: a + b, "product": lambda a, b, lib: narrow(a, lib) * narrow(b, lib)}.items():
+        with self.subTest(shape=(m, k, n), x=dx, weights=dws, f=name):
+          xt, *wt = [Tensor(v).realize() for v in (x, *ws)]
+          out = f(*[xt.matmul(w, dtype=dtypes.int32) for w in wt], Tensor)
+          self.assertEqual(sum(u.op is Ops.REDUCE for u in out.schedule_linear().src[-1].body.toposort()), 2)
+          np.testing.assert_array_equal(f(*[xt.matmul(w, dtype=dtypes.int32) for w in wt], Tensor).numpy(), f(a, b, np))
+
+  def test_sum_of_a_value_that_is_partly_a_vector(self):
+    """PIE has no sum of uint8 that wraps: then the product is no vector either, also if its other parts are"""
+    x, y, z = np.random.default_rng(3).integers(0, 256, (3, 3, 16), dtype=np.uint8)
+    xt, yt, zt = (Tensor(v).realize() for v in (x, y, z))
+    v, w = (yt < zt).where(yt, zt + 1), np.where(y < z, y, z + np.uint8(1))
+    np.testing.assert_array_equal((xt.int()*v.int() >> 4).clip(0, 120).cast(dtypes.uint8).int().sum(-1).numpy(),
+                                  (x.astype(int)*w >> 4).clip(0, 120).sum(-1))
+
   def test_cores_share_an_odd_loop(self):
     # one core does 23 rows and the other one 22: no step has a condition, that would be slow
     a, b = [np.random.default_rng(i).integers(-2000, 2000, (n, 256), dtype=np.int16) for i, n in enumerate((45, 16))]
