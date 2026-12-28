@@ -25,9 +25,17 @@ SECTIONS {
 # QEMU does one of them right: then its macro has to go.
 # ee.ldxq.32 loads the word before (espressif/qemu issue 162). ee.vadds and ee.vsubs stop one above the lowest value, at -127, the chip at -128 (TRM
 # 1.8.76): they are done lane by lane, below the stack, where nothing else writes as long as there are no interrupts
+# wur.accx_1 does not see the sign of the 40 bits: a negative sum that comes back from memory is a large one, and the next ee.vmulas makes the limit
+# of it. The sum is written with 2^39 added, multiplications take that away again: 64 times 8 of -2^15*(2^15-1), and 8 of -2^15*2^6
 # 32 bits: if the result has another sign than both operands (of a difference: the second one inverted), it is the limit on the side of the first one
 QEMU_FIXES = r"""__asm__(".macro ee.ldxq.32 qu,qs,as,sel4,sel8\n addi \\as,\\as,4\n"
   " _ee.ldxq.32 \\qu,\\qs,\\as,\\sel4,\\sel8\n addi \\as,\\as,-4\n .endm\n"
+  ".macro wur.accx_1 as\n addi a1,a1,-128\n s32i a2,a1,32\n s32i a3,a1,36\n mov a2,\\as\n bbsi a2,7,1f\n _wur.accx_1 a2\n j 3f\n"
+  " 1: ee.vst.128.ip q0,a1,16\n ee.vst.128.ip q1,a1,-16\n movi a3,128\n xor a2,a2,a3\n _wur.accx_1 a2\n"
+  " movi a2,-1\n slli a2,a2,15\n s16i a2,a1,40\n addi a2,a2,-1\n s16i a2,a1,42\n movi a2,64\n s16i a2,a1,44\n addi a3,a1,40\n"
+  " ee.vldbc.16.ip q0,a3,2\n ee.vldbc.16.ip q1,a3,2\n 2: ee.vmulas.s16.accx q0,q1\n addi a2,a2,-1\n bnez a2,2b\n"
+  " ee.vldbc.16.ip q1,a3,0\n ee.vmulas.s16.accx q0,q1\n ee.vld.128.ip q0,a1,16\n ee.vld.128.ip q1,a1,-16\n"
+  " 3: l32i a2,a1,32\n l32i a3,a1,36\n addi a1,a1,64\n addi a1,a1,64\n .endm\n"
   ".macro tg_lane op,at,ld,st,bits\n \\ld a2,a1,\\at\n \\ld a3,a1,\\at+16\n sext a2,a2,\\bits\n sext a3,a3,\\bits\n"
   " \\op a2,a2,a3\n clamps a2,a2,\\bits\n \\st a2,a1,\\at\n .endm\n"
   ".macro tg_sat op,step,ld,st,bits,qa,qx,qy\n addi a1,a1,-128\n s32i a2,a1,32\n s32i a3,a1,36\n"

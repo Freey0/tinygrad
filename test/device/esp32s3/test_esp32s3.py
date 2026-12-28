@@ -946,6 +946,20 @@ class TestRuntime(unittest.TestCase):
     with self.assertRaisesRegex(RuntimeError, "(?s)QEMU ended with code 82.*0123456789abcdef"): iface.call(CMD_EXEC, struct.pack("<2I", 0, 1))
 
   @needs_device
+  def test_accx_from_a_buffer(self):
+    """a sum that was in a buffer is still the same one for the next instruction, also if it is negative"""
+    src = """__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int g) {
+      static const signed char one[16] __attribute__((aligned(16))) = {1};
+      for (int *o = (int *)a[0]; o < (int *)a[0] + 16; o += 2)
+        __asm__ volatile("wur.accx_0 %0\\n wur.accx_1 %1\\n ee.vld.128.ip q0,%2,0\\n ee.vmulas.s8.accx q0,q0\\n rur.accx_0 %0\\n rur.accx_1 %1"
+                         : "+r"(o[0]), "+r"(o[1]) : "r"(one), "m"(one) : "memory"); }"""
+    dev, sums = Device["ESP32S3"], [0, 5, -1, -2, -240, 2**31, -2**31-7, -2**38]
+    prg = dev.runtime(TinyELF(dev.compiler.compile_cached(src), "accx", Target("ESP32S3"), (("o", AddrSpace.GLOBAL, dtypes.int64, (8,)),)))
+    out = Tensor(np.array(sums, np.int64)).realize()
+    prg(out.uop.base.buffer._buf, wait=True)
+    self.assertEqual([(int(x) & 0xffffffffff ^ 1 << 39) - (1 << 39) for x in out.numpy()], [x+1 for x in sums])
+
+  @needs_device
   def test_telemetry_leaves_no_hole(self):
     # a yolo26n_640 needs nearly all of the PSRAM in one piece, also after somebody else has measured something
     with another_device(DEV.target("ESP32S3")):

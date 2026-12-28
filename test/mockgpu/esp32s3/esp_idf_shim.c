@@ -190,6 +190,14 @@ static int saturates_one_too_high(void) {
   __asm__ volatile("ee.vldbc.8 q0,%1\n ee.vadds.s8 q0,q0,q0\n ee.vst.128.ip q0,%0,0" : : "r"(v), "r"(&low) : "memory");
   return v[0] == -127;
 }
+/* and a negative sum that wur writes to ACCX is a positive one for ee.vmulas: -2 + 0 gives the highest value */
+static int accx_loses_its_sign(void) {
+  static const int8_t zeros[16] __attribute__((aligned(16)));
+  uint32_t low;
+  __asm__ volatile("ee.zero.accx\n wur.accx_0 %1\n wur.accx_1 %1\n ee.vld.128.ip q0,%2,0\n ee.vmulas.s8.accx q0,q0\n rur.accx_0 %0"
+                   : "=&r"(low) : "r"(-2), "r"(zeros) : "memory");
+  return low != -2u;
+}
 
 #define TINYGRAD_NO_SMP 1
 #define memcpy shim_memcpy
@@ -200,6 +208,7 @@ __attribute__((used)) static void shim_main(void) {
   for (uint8_t *p = _bss_start; p < _bss_end; p++) *(volatile uint8_t *)p = 0;
   for (uint8_t *p = _bss_end; p < (uint8_t *)__builtin_frame_address(0) - 128; p++) *(volatile uint8_t *)p = 0xA5;  /* as FreeRTOS does */
   for (uint32_t i = 0; i < PSRAM_SIZE >> 16; i++) REG(0x600C5000 + 4 * i) = 1 << 15 | i;  /* MMU: 64 KB pages of PSRAM */
-  if (!ldxq_reads_the_word_before() || !saturates_one_too_high()) __asm__ volatile("movi a2, 1\n movi a3, 84\n simcall" ::: "a2", "a3");
+  if (!ldxq_reads_the_word_before() || !saturates_one_too_high() || !accx_loses_its_sign())
+    __asm__ volatile("movi a2, 1\n movi a3, 84\n simcall" ::: "a2", "a3");
   app_main();
 }
