@@ -569,6 +569,11 @@ class TestValues(unittest.TestCase):
     with Context(DEV="CPU"): want = f()
     np.testing.assert_allclose(f(), want, rtol=1e-6)
 
+  def test_trunc_of_a_double(self):
+    """it keeps the bits that a float does not have"""
+    x = np.array([-2.5, 0.3, 16777217.5, 123456789.123, -1e10-0.5, 2.0**52-0.5, 5e18, 1e300, -0.0, np.inf])
+    np.testing.assert_array_equal(Tensor(x).trunc().numpy(), np.trunc(x))
+
   def test_load_that_is_never_valid(self):
     # cut and joined twice at the same place: in the first part of the second concat is a load of the second part of the first one
     x = np.random.default_rng(0).integers(-128, 128, (100, 64), dtype=np.int8)

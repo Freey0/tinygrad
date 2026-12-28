@@ -1032,6 +1032,7 @@ class ESP32S3Renderer(ClangRenderer, ISARenderer):
   has_shared = packed_args = supports_float4 = False
   vector_bytes, code_for_workitem = LANES_BYTES, {"g": "__gidx{}".format}
   code_for_op = {k: v for k, v in ClangRenderer.code_for_op.items() if k is not Ops.SQRT} | {Ops.TRUNC: lambda x, dtype:
+    f"({{ double _x = {x}; __builtin_fabs(_x) < 0x1p52 ? __builtin_copysign((double)(long long)_x, _x) : _x; }})" if dtype == dtypes.float64 else
     f"({{ float _x = {x}; __builtin_fabsf(_x) < 8388608.0f ? __builtin_copysignf((float)(int)_x, _x) : _x; }})"}
   type_map = {**ClangRenderer.type_map, dtypes.int64: "long long", dtypes.uint64: "unsigned long long"}
   string_rewrite = PatternMatcher([
