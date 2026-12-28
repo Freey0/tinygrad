@@ -286,6 +286,12 @@ class TestRows(ExportTest):
     stats = self.check(f, self.image(100, 100, 16))[2]
     self.assertEqual([k["turn"] for k in stats["kernels"]], [0]*4)
 
+  def test_one_output(self):
+    """the range of its bias is one value: an export has that in the code, and the kernel does not read the buffer"""
+    ws, bias = [self.w(*s) for s in ((32, 16, 3, 3), (1, 32, 1, 1))], self.w(1, lo=100, hi=500, dt=np.int32)
+    def f(x:Tensor) -> Tensor: return nhwc(req(stored(req(nchw(x.int()).conv2d(ws[0], padding=1), 7)).int().conv2d(ws[1], bias), 6))
+    self.assertEqual([k["turn"] for k in self.check(f, self.image(64, 64, 16), scalar=1)[2]["kernels"]], [0]*2)
+
   def test_small_values(self):
     stats = self.check(self.residual(), self.image(12, 10, 16), scalar=1)[2]  # the one that reads the concat
     self.assertEqual({k["turn"] for k in stats["kernels"]}, {None})

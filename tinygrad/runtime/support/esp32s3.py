@@ -50,7 +50,7 @@ def _order_loops(k):
 
 def _tile_dcache(k):
   loops, core = [k.rngs[i] for i in k.axes_of(AxisType.WEAK, reduce=False)], next((r for r in k.rngs if r.axis_type is AxisType.GLOBAL), None)
-  bufs = [(x.src[0].base.max_numel()*x.dtype.itemsize, x.src[1].ranges) for x in k.bufs]
+  bufs = [(x.src[0].base.max_numel()*x.dtype.itemsize, x.src[1].ranges) for x in k.bufs if len(x.src) > 1]
   first = [(next((i for i, r in enumerate(loops) if r in ranges), 0), size) for size, ranges in bufs]
   most, at = max(((sum(size for j, size in first if j == i), i) for i in range(1, len(loops))), default=(0, 0))
   if most <= DCACHE_BYTES or not all(sizes:=[_size(r) for r in loops]): return k
