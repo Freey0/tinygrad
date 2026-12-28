@@ -735,20 +735,35 @@ def _move_pointers(uops:list[UOp]) -> list[UOp]:
     new[u] = x; ret += [x] if not rest else [x, UOp.native((f"{name} += {rest};",), dtype=VOID, fmt=True).call()]  # noqa: E702
   return ret
 
+def _clobbers_sar(u:UOp) -> bool:
+  if _is_pie(u): return _native(u) is P.QREAD_I32
+  if u.op in {Ops.CALL, Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD, Ops.FDIV, Ops.RECIP, Ops.SQRT, Ops.SIN, Ops.EXP2, Ops.LOG2, Ops.POW}:
+    return True
+  if u.op in {Ops.SHL, Ops.SHR}:
+    return not (isinstance(c:=_const_val(u.src[1]), int) and 0 <= c < 32 and u.dtype.itemsize <= 4)
+  return u.op in GroupOp.ALU | {Ops.CAST, Ops.BITCAST} and any(
+    x.dtype.itemsize > 4 or x.dtype in (dtypes.half, dtypes.bfloat16) for x in (u, *u.src))
+
 def _dedup_sar(uops:list[UOp]) -> list[UOp]:
-  dirty, st, res, logical, hw = set[UOp](), list[UOp](), list[UOp](), None, None
+  dirty, st, clob, res, logical, hw = set[UOp](), list[UOp](), set[UOp](), list[UOp](), None, None
   for u in uops:
     if u.op is Ops.RANGE: st.append(u)
-    elif u.op is Ops.END and st: st.pop()
-    elif _native(u) in {*SAR_OPS, P.SSAI, P.QREAD_I32} or (u.op in {Ops.SHL, Ops.SHR} and _const_val(u.src[1]) is None): dirty.update(st)
+    elif u.op is Ops.END:
+      for _ in u.src[1:]:
+        if st: st.pop()
+    else:
+      c = _clobbers_sar(u) or (u.op not in {Ops.IF, Ops.ENDIF, Ops.AFTER, Ops.BARRIER} and any(s in clob for s in u.src))
+      if c and not _is_pie(u) and u.op is not Ops.STORE: clob.add(u)
+      if c or _native(u) in {*SAR_OPS, P.SSAI}: dirty.update(st)
   for u in uops:
     if u is NOTHING: continue
     if (op:=_native(u)) is P.SSAI: logical = int(_const_val(_pie_operands(u)[0])); continue  # noqa: E702
     if op in SAR_OPS and logical is not None and hw != logical:
       res.append(C(logical, I32).ins(P.SSAI, NOTHING, dtype=I32, regs=(SAR,))); hw = logical  # noqa: E702
     res.append(u)
-    if op is P.QREAD_I32 or (u.op in {Ops.SHL, Ops.SHR} and _const_val(u.src[1]) is None) or u.op in {Ops.IF, Ops.ENDIF, Ops.BARRIER} or \
-       (u.op is Ops.RANGE and u in dirty) or (u.op is Ops.END and any(r in dirty for r in u.src[1:])): hw = None
+    if _clobbers_sar(u) or (u.op not in {Ops.END, Ops.IF, Ops.ENDIF, Ops.AFTER, Ops.BARRIER} and any(s in clob for s in u.src)) or \
+       u.op in {Ops.IF, Ops.ENDIF, Ops.BARRIER} or (u.op is Ops.RANGE and u in dirty) or (u.op is Ops.END and any(r in dirty for r in u.src[1:])):
+      hw = None
   return res
 
 class VectorLinearContext(LinearContext):

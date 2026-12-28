@@ -692,6 +692,44 @@ class TestValues(unittest.TestCase):
       ref = np.clip((ref + x.astype(int) * 3) >> 1, -128, 127)
       np.testing.assert_array_equal(f(Tensor(x).realize()).numpy(), np.clip((x.astype(int) @ ref + 128) >> 8, -128, 127))
 
+  def test_sar_clobbered_by_int64_shift(self):
+    # GCC compiles 64-bit constant shifts into ssai+src, clobbering hardware SAR between two PIE VMULs in the same kernel
+    def fxn(o:UOp, s_out:UOp, a:UOp, b:UOp, s:UOp) -> UOp:
+      i, j, z = UOp.range(16, 0, AxisType.UPCAST), UOp.range(16, 1, AxisType.UPCAST), UOp.const(0, dtypes.weakint)
+      st0 = o.index(i).store(a.index(i) * b.index(i)).end(i)
+      st1 = s_out.index(z).store((s.index(z) + o.after(st0).index(z).cast(dtypes.int64)) >> 25)
+      st2 = o.after(st0, st1).index(j + 16).store(a.after(st1).index(j + 16) * b.index(j + 16)).end(j)
+      return UOp.sink(st2, arg=KernelInfo(name="sar_int64"))
+    rng = np.random.default_rng(7)
+    a, b = rng.integers(-128, 128, (2, 32), dtype=np.int8)
+    s = np.array([123456789012345], dtype=np.int64)
+    with Context(DEV="NULL:ESP32S3"):
+      t = E(32).custom_kernel(E(1, dt=dtypes.int64), E(32), E(32), E(1, dt=dtypes.int64), fxn=fxn)[0]
+      src = code(to_program(t.schedule_linear().src[0].body, Device["NULL"].renderer))
+      self.assertEqual((src.count("ee.vmul.s8"), src.count("ssai 0")), (2, 2))
+    o, so = Tensor.empty(32, dtype=dtypes.int8), Tensor.empty(1, dtype=dtypes.int64)
+    o, so = o.custom_kernel(so, Tensor(a).realize(), Tensor(b).realize(), Tensor(s).realize(), fxn=fxn)[:2]
+    want_o = (a.astype(np.int16) * b.astype(np.int16)).astype(np.int8)
+    want_s = np.array([(int(s[0]) + int(want_o[0])) >> 25], dtype=np.int64)
+    np.testing.assert_array_equal(o.numpy(), want_o)
+    np.testing.assert_array_equal(so.numpy(), want_s)
+
+  def test_prune_multi_store_bounds(self):
+    # two STOREs to the same intermediate PARAM in one kernel must merge both ranges, never overwrite with the later narrow one
+    def write_two(o:UOp, x:UOp) -> UOp:
+      i, j = UOp.range(16, 0, AxisType.UPCAST), UOp.range(16, 1, AxisType.UPCAST)
+      st0 = o.index(i).store(x.index(i)).end(i)
+      st1 = o.after(st0).index(j + 16).store(UOp.const(1, dtypes.int8)).end(j)
+      return UOp.sink(st1, arg=KernelInfo(name="two_stores"))
+    @TinyJit(prune=True)
+    def f(x:Tensor) -> Tensor:
+      mid = Tensor.empty(32, dtype=dtypes.int8).custom_kernel(x, fxn=write_two)[0]
+      return (mid + 100).realize()
+    for v in (100, -100, 127, 100):
+      x = np.full(16, v, dtype=np.int8)
+      want = np.concatenate([np.full(16, np.array(v + 100, dtype=np.int32).astype(np.int8), dtype=np.int8), np.full(16, 101, dtype=np.int8)])
+      np.testing.assert_array_equal(f(Tensor(x).realize()).numpy(), want)
+
 class TestRuntime(unittest.TestCase):
   def test_rpc_frames(self):
     # after what the chip prints when it starts, and with an error in the last byte
