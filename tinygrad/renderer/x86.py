@@ -10,7 +10,7 @@ from tinygrad.helpers import unwrap, Target
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
 def regs(u:UOp) -> tuple[UOp, ...]:
   if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return (regbuf_reg(u),)
-  if u.op is not Ops.CALL: return ()
+  if u.op is not Ops.CALL or not u.body.src: return () # a NATIVE without a src is a statement, it defines nothing
   src = u.body.src[0]
   ret = src.src if src.op is Ops.AFTER and src.src[1].op is not Ops.PARAM else (src,)
   return tuple(r.src[0] if r.op is Ops.CAST else r for r in ret)
