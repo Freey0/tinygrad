@@ -83,7 +83,7 @@ def optimize_esp32s3(k):
       _apply(k, Opt(OptOps.PADTO, axis:=k.rngs.index(r), n:=_lanes(stores[r] or loads[r])), Opt(OptOps.SPLIT, axis, (n, AxisType.UPCAST)))
     return _tile_dcache(k)
   narrow_out = all(u.src[0].dtype in SMALL_INTS for u in k.ast.toposort() if u.op is Ops.STORE and u.src[0].op is Ops.INDEX)
-  qacc_max = qacc_limit(I8 if out is not None and any(dt.itemsize == 1 for dt in out[2]) else I16, narrow_out)
+  qacc_max = qacc_limit(I8 if out is not None and any(dt.itemsize == 1 for dt in out[2]) else I16, sums(), list(k.ast.toposort()))
   def moving(x:UOp) -> set[UOp]:
     return {r for u in x.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM for r, s in strides(u.src[1]).items() if s == 1}
   both = {r for u in k.ast.toposort() if u.op is Ops.MUL and u.dtype in SIMD_INTS for r in moving(u.src[0]) & moving(u.src[1])}

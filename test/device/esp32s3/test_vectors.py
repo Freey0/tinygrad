@@ -161,7 +161,7 @@ def qconv(x, w, pad=0, shift=7, val=0, clip=True):  # w: kh kw ci co
 SCALAR = """
 add_const_wrap add_i16_wrap add_i8_100 add_i8_wrap and_unfit cast_i32_i8 cast_i32_i8_add clip_wide cmp_unfit float_cast float_to_i64
 i16_mul_wrap i16_pos lut_pad_in neg_i8 or_unfit pad_store prelu_unclipped round_shr_f2 shl_i16_wrap shl_i8_wrap
-shr_nocast softmax sub_i8_wrap u8_add u8i16_add u8i16_add_shr u8i16_mul u8i16_neg u8i16_shl u8i16_sub u8i16_table u8i16_where
+shr_nocast softmax sub_i8_wrap u8_add u8i16_add u8i16_add_shr u8i16_mul u8i16_neg u8i16_shl u8i16_sub u8i16_table
 xor_unfit
 """.split()
 
@@ -244,6 +244,21 @@ class TestVectorValues(unittest.TestCase):
          full(2 ** 31 - 1 - 300000, 16, dt=np.int32))
     case("bias_i16layer", lambda x, w, b: rq(x.int().matmul(w.int(), dtype=i64) + b, 15, i16), I16(4, 16, lim=3000), I16(16, 16, lim=3000),
          I(16, lo=-10 ** 8, hi=10 ** 8, dt=np.int32))
+
+  def test_any_bias(self):
+    """nobody knows its values: they may not fit in a lane, or the sum wraps around. One instruction reads and clamps the sums if a lane has room"""
+    lo, hi = -2**31, 2**31-1
+    for n in (24, 48):
+      x, w, most = I(12, n), I(n, 16, seed=1), n << 14
+      x[:2], w[:, :2] = [[127], [-128]], [127, -128]
+      wraps = np.where((s:=x[2].astype(int) @ w) > 0, hi, lo) - s + np.arange(-8, 8)
+      edges = [lo, hi, lo + most, lo + most - 1, hi - most, hi - most + 1, 2**19, 2**19 - 1, -2**19, -2**19 - 1, 600000, -600000, most, -most, 0, -1]
+      for name, b in (("wraps", wraps), ("edges", np.array(edges))):
+        for kind, f in (("round", rq), ("relu", lambda y: (y >> 6).clip(0, 127).cast(i8))):
+          def model(x:Tensor, w:Tensor, b:Tensor, f=f) -> Tensor: return f(x.matmul(w, dtype=i32) + b)
+          xs = (x, w, b.clip(lo, hi).astype(np.int32))
+          self.same(f"{name}_{kind}_{n}", model, *xs)
+          if n == 24: self.assertIn("ee.srcmb.s8.qacc", "".join(_render(model(*map(Tensor, xs)))))
 
   def test_values_in_between(self):
     """a value that does not fit is not cut before it is used"""

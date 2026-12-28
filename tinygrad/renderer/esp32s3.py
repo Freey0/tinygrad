@@ -186,7 +186,6 @@ def _qacc_bound(dt:DType) -> int: return (1 << ({I8: 20, I16: 40}[dt] - 1)) - 1
 def _stays_bound(dt:DType, sh:int, lo:int, hi:int, acc_dt:DType, addend:int) -> int:
   return -1 if abs(addend) > (m:=_qacc_bound(dt)) else min(2*m - (hi << sh), 2*m + 1 + ((lo+1) << sh), int(acc_dt.max)) \
          if dt == I8 and 0 <= sh <= 12 and hi << sh <= m and (-(lo+1) << sh) <= m+1 else min(m, int(acc_dt.max))
-def qacc_limit(dt:DType, n:bool) -> int: return (_stays_bound(dt, 0, int(dt.min), int(dt.max), I64, 0) if n else _qacc_bound(dt)) // int(dt.min)**2
 
 def _clamped(u:UOp) -> tuple[UOp, int, int]|None:
   if u.op is not Ops.CAST or (dt:=u.dtype) not in {I8, I16} or u.src[0].dtype not in SUMS: return None
@@ -197,6 +196,28 @@ def _clamped(u:UOp) -> tuple[UOp, int, int]|None:
   lo, hi = lim.get(P.VMAX, max(lo, dt.min) if lo >= dt.min else dt.min-1), lim.get(P.VMIN, hi)
   return (x, max(lo, dt.min) if P.VMAX not in lim else lo, min(hi, dt.max)) if dt.min <= lo and hi <= dt.max else None
 
+def _shifted(x:UOp) -> tuple[UOp, int]:
+  return (x.src[0], int(by)) if x.op is Ops.SHR and (by:=_const_val(x.src[1])) is not None else (x, 0)
+
+def _sum_fits(s:UOp, nodes:Iterable[UOp]) -> bool:
+  if (bound:=prod(r.vmax+1 for r in s.src[1:])*max(abs(x) for x in _limits(s.src[0]))) <= _qacc_bound(I8): return True
+  for u in nodes:
+    if (c:=_clamped(u)) is not None: (y, sh), lo, hi = _shifted(c[0]), *c[1:]
+    elif u.op is Ops.MUL and u.src[0].op is Ops.CAST and isinstance(f:=_const_val(u.src[1]), float) and f > 0 and (n:=-math.log2(f)).is_integer():
+      y, sh, lo, hi = u.src[0].src[0], int(n), int(I8.min), int(I8.max)
+    else: continue
+    if s in (ts:=_flatten_add(y)):
+      addend = sum(max(abs(x) for x in _limits(t)) for t in ts if t is not s)
+      return bound + addend <= _stays_bound(I8, sh, lo, hi, s.dtype, addend)
+  return False
+def qacc_limit(dt:DType, sums:list[UOp], nodes:Iterable[UOp]) -> int:
+  """how many products a lane of QACC takes. More if the sums are known to be small, or if one instruction reads, shifts and clamps them"""
+  if dt == I8 and not all(_sum_fits(s, nodes) for s in sums if s.arg[0] is Ops.ADD and s.dtype in SUMS): return _qacc_bound(dt) // int(dt.min)**2
+  return _stays_bound(dt, 0, int(dt.min), int(dt.max), I64, 0) // int(dt.min)**2
+
+def _cut(x:UOp, lo:int, hi:int) -> UOp:
+  y = (x < C(lo, x.dtype)).where(C(lo, x.dtype), x) if lo > x.dtype.min else x
+  return (C(hi, x.dtype) < y).where(C(hi, x.dtype), y) if hi < x.dtype.max else y
 def _in_type(x:UOp, lo:int, hi:int, dt:DType) -> UOp:
   if (c:=_const_val(x)) is not None: return C(max(lo, min(hi, int(c))), dt)
   if lo <= (at:=_limits(x))[0] and at[1] <= hi: return w.cast(dt) if can_lossless_cast((w:=_widened(x)).dtype, dt) else x.cast(dt)
@@ -366,7 +387,7 @@ def _try_qread_fuse(lane_nodes:dict[int, UOp], n:int, dt:DType, bound:int, users
     if len(us) == 1 and us[0].op is Ops.CAST and us[0].dtype == dt: casts.append(us[0])
     else: return None
   if len(cl:=[x for c in casts if (x:=_clamped(c)) is not None]) != n: return None
-  ys = [(x[0].src[0], int(by)) if x[0].op is Ops.SHR and (by:=_const_val(x[0].src[1])) is not None else (x[0], 0) for x in cl]
+  ys = [_shifted(x[0]) for x in cl]
   if not (len(shs:={y[1] for y in ys}) == len(los:={x[1] for x in cl}) == len(his:={x[2] for x in cl}) == 1): return None
   if not 0 <= (sh:=shs.pop()) <= (12 if dt == I8 else 24): return None
   def extra(y0:UOp, stop:UOp) -> list[UOp]|None:
@@ -379,10 +400,24 @@ def _try_qread_fuse(lane_nodes:dict[int, UOp], n:int, dt:DType, bound:int, users
   adds = [(rem[l] if rem else []) + [t for t in e if not (rem and t in rem[l])] for l, e in enumerate(ex_list) if e is not None]
   c_add, v_add = [sum(int(v) for t in a if (v:=_const_val(t)) is not None) for a in adds], [[t for t in a if _const_val(t) is None] for a in adds]
   if len(set(c_add)) != 1 or any(len(v) > 1 for v in v_add): return None
-  b_lanes, lo, hi = [v[0] if v else C(0, I32) for v in v_add], los.pop(), his.pop()
-  addend = abs(c_add[0]) + max(max(abs(x) for x in _limits(b)) for b in b_lanes)
-  if bound + addend > _stays_bound(dt, sh, lo, hi, ys[0][0].dtype, addend): return None
-  return casts, sh, lo, hi, (_pack_qinit(b_lanes, c_add[0], dt, slots) if addend or any(_const_val(b) != 0 for b in b_lanes) else ())
+  b_lanes, lo, hi, add, far = [v[0] if v else C(0, I32) for v in v_add], los.pop(), his.pop(), c_add[0], list[UOp]()
+  addend = abs(add) + max(max(abs(x) for x in _limits(b)) for b in b_lanes)
+  if bound + addend > _stays_bound(dt, sh, lo, hi, acc_dt:=ys[0][0].dtype, addend):
+    # the addend can be any int32. Where the sum can wrap around, the lane starts with the distance to that: the sign of the result tells on which
+    # side the sum is, and both sides are limits. All other lanes give the same if they start with what a lane holds. That is much to calculate for
+    # a vector: if it is not outside of the innermost loop, the 32 bit sums are faster
+    m, near = min(_qacc_bound(dt), int(I32.max)), bound + abs(add)
+    if not (loops:=casts[0].ranges) or any(max(loops, key=lambda r: r.arg) in b.ranges for b in b_lanes): return None
+    if acc_dt != I32 or max(near + abs(add), bound + (max(hi, -lo) << sh)) > m or 2*near + (max(hi, -lo) << sh) > I32.max: return None
+    far = [(b < C(I32.min + near, I32)) | (C(I32.max - near, I32) < b) for b in b_lanes]
+    if not _can_vec(_merged(far).cast(dt)): return None
+    b_lanes = [f.where(b ^ C(I32.min, I32), _cut(b, -m - add, m - add)) for f, b in zip(far, b_lanes)]
+  init_w = _pack_qinit(b_lanes, add, dt, slots) if addend or any(_const_val(b) != 0 for b in b_lanes) else ()
+  def read(acc:UOp) -> tuple[UOp, dict[UOp, UOp]]:
+    rd = _sum_op(13, acc, C(sh, I32), *(C(int(x), I32) for x in ((dt.min, dt.max) if far else (lo, hi))), dtype=dt, shape=(n,))
+    xs = [rd.index(C(l, I32)) for l in range(n)]
+    return rd, dict(zip(casts, [f.where((x < C(0, dt)).where(C(hi, dt), C(lo, dt)), _cut(x, lo, hi)) for f, x in zip(far, xs)] if far else xs))
+  return init_w, read
 
 def _try_loop_keep(stores, loads, terms, work:Work, slots:itertools.count, users:dict[UOp, list[UOp]]) -> dict[UOp, UOp]|None:
   kind, macs, done, dt, bound = work
@@ -401,11 +436,9 @@ def _try_loop_keep(stores, loads, terms, work:Work, slots:itertools.count, users
       if (k:=_acc_lane(ld.src[0])) is not None: by_a.setdefault(_after_deps(ld), {})[inits[k][0]] = ld
     if len(by_a) == 1 and len(lane_lds:=(item:=next(iter(by_a.items())))[1]) == len(done) and \
        (fused:=_try_qread_fuse(lane_lds, len(done), dt, bound*prod(times), users, slots)) is not None:
-      casts, sh, lo, hi, init_w = fused
-      init_u = _sum_op(10, *init_w, after=outer)
-      qrd = _sum_op(13, init_u.after(*item[0]), C(sh, I32), C(lo, I32), C(hi, I32), dtype=dt, shape=(len(done),))
+      init_u = _sum_op(10, *fused[0], after=outer)
       return {**{x: _acc_chain(10, init_u.after(*inner_r), macs) if lane == 0 else NOTHING for x, (lane, _) in updates.items()},
-              **{c: qrd.index(C(l, I32)) for l, c in enumerate(casts)}}
+              **fused[1](init_u.after(*item[0]))[1]}
   if bound * prod(times) > _qacc_bound(dt): return None
   init_u, reads_by_a = _sum_op(kind, after=outer), dict[tuple[UOp, ...], list[UOp]]()
   subs = {x: _acc_chain(kind, init_u.after(*inner_r), macs) if lane == 0 else NOTHING for x, (lane, _) in updates.items()}
@@ -449,10 +482,8 @@ def _pre_isel_sink(ctx:itertools.count, sink:UOp) -> UOp|None:
         dep = (*next(iter(w[2])).ranges, *(() if w[0] not in last_rd else (last_rd[w[0]],)))
         if w[0] == 10 and (fused:=_try_qread_fuse(dict(enumerate(w[2])), len(w[2]), w[3], w[4], users, slots,
                                                   {l: [t for t in terms[u] if t not in ts] for l, (u, ts) in enumerate(w[2].items())})) is not None:
-          casts, sh, lo, hi, init_w = fused
-          init_u = _sum_op(10, *init_w, after=dep, extra=next(slots))
-          last_rd[10] = qrd = _sum_op(13, _acc_chain(10, init_u, w[1]), C(sh, I32), C(lo, I32), C(hi, I32), dtype=w[3], shape=(len(w[2]),))
-          subs |= {c: qrd.index(C(l, I32)) for l, c in enumerate(casts)}
+          last_rd[10], lanes_c = fused[1](_acc_chain(10, _sum_op(10, *fused[0], after=dep, extra=next(slots)), w[1]))
+          subs |= lanes_c
           for u in w[2]: rest.pop(u, None)
           continue
         last_rd[w[0]], lanes = _make_read(w, _acc_chain(w[0], _sum_op(w[0], after=dep, extra=next(slots)), w[1]), slots)
@@ -574,7 +605,7 @@ def _isel_limited_sum(u:UOp) -> UOp|None:
 def _isel_fixed_point(u:UOp) -> UOp|None:
   if not u.shape or (found:=_clamped(u)) is None: return None
   (y, lo, hi), dt = found, u.dtype
-  y, n = (y.src[0], int(by)) if y.op is Ops.SHR and (by:=_const_val(y.src[1])) is not None else (y, 0)
+  y, n = _shifted(y)
   if not 0 <= n <= (12 if dt == I8 else 24): return None
   if n == 0 and y.op is Ops.WHERE: return y.src[0].alu(Ops.WHERE, *(_in_type(x, lo, hi, dt) for x in y.src[1:]))
   terms, c = [t for t in _flatten_add(y) if _const_val(t) is None], sum(int(x) for t in _flatten_add(y) if (x:=_const_val(t)) is not None)
@@ -687,6 +718,8 @@ pm_isel = PatternMatcher([
    _ins(P.XORQ, m:=(a if _const_val(b) is True else a.alu(Ops.CMPEQ, b)).cast(u.dtype), _ins(P.VCMP_EQ, m, m)) if u.shape else None),
   (UPat((Ops.CMPLT, Ops.CMPEQ), src=(UPat.var("a", (I8, U8)), _B), name="m").cast(I16, name="u"), lambda u, m, a, b:
    _pie_ins(P.VZIP8, x:=_mask(m, a), x, dtype=I16) if u.shape else None),
+  (UPat((Ops.CMPLT, Ops.CMPEQ), src=(UPat.var("a", (I16, U16, I32)), _B), name="m").cast((I8, I16), name="u"), lambda u, m, a, b:
+   _isel_halves(m.cast(I16 if a.dtype.itemsize == 2 else I32).cast(u.dtype)) if u.shape and a.dtype.itemsize > u.dtype.itemsize else None),
   (UPat((Ops.CMPLT, Ops.CMPEQ), src=(_A, _B), name="m").cast(_INTS, name="u"), lambda u, m, a, b:
    _ins(P.VCMP_LT if m.op is Ops.CMPLT else P.VCMP_EQ, *((a, b) if a.dtype in _INTS else (_flip(a), _flip(b))), dtype=u.dtype)
    if u.shape and a.dtype.itemsize == u.dtype.itemsize else None),
