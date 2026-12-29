@@ -70,6 +70,16 @@ def expand_wmma(ctx:dict[tuple, int], u:UOp):
   wmma = u.replace(src=(contract_axis(u.src[0], in0), contract_axis(u.src[1], in1), u.src[2]), arg=(*u.arg[:3], None))
   return unroll_axis(wmma, out0, [sz for _,sz in u.arg[3][2]])
 
+def expand_native(ctx:dict[tuple, int], x:UOp) -> UOp|None:
+  # native code for a scalar has a call for every step of the ranges. This sees the ranges, after them a vector could also be an argument
+  if x.shape != () or not (rngs:=sorted([r for r in x.ranges if r.arg in ctx], key=lambda r: ctx[r.arg])): return None
+  steps = itertools.product(*[range(int(r.vmax)+1) for r in rngs])
+  src = [x.substitute({r:r.const_like(i) for r,i in zip(rngs, idx)}) for idx in steps]
+  if x.dtype is dtypes.void: return UOp.group(*src)
+  sizes = {ctx[r.arg]:int(r.vmax)+1 for r in rngs}
+  return UOp.stack(*src).reshape(tuple(sizes.get(i, 1) for i in range(len(ctx))))
+pm_expand_native = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.NATIVE),), allow_any_len=True, name="x"), expand_native)])
+
 expander = PatternMatcher([
   (UPat(Ops.REDUCE, name="r"), expand_reduce),
   (UPat(Ops.RANGE, name="r"),
@@ -314,7 +324,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, sym+pm_move_where_on_load+pm_flatten_range+pm_reduce_unparented, name="postopt symbolic")
 
   # expand
-  sink = graph_rewrite(sink, expander, ctx=build_range_map(sink), name="expander")
+  sink = graph_rewrite(sink, expander, ctx=build_range_map(sink), bpm=pm_expand_native, name="expander")
 
   slots = itertools.count(max([u.arg.slot+1 for u in sink.toposort() if u.op in {Ops.ALLOC, Ops.BUFFER}], default=0))
 
