@@ -134,6 +134,20 @@ class TestVectorCode(unittest.TestCase):
     self.assertEqual(src.count("ee.vsmulas.s8.qacc") + src.count("ee.vmulas.s8.qacc"), 4)  # there are two sums
     self.assertNotIn(r"ee.st.qacc_l.l.128.ip %0, 16\nee.st.qacc_h.l", src)  # how the register allocator saves it. To read the sum is another order
 
+  def test_clamped_sums_are_read_at_once(self):
+    """the instruction that reads the accumulators also shifts and clamps: a sum is never stored as int32, whatever is done with the result"""
+    def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
+    def fc() -> Tensor: return ((e8(64, 16).int().matmul(e8(16, 32).int(), dtype=dtypes.int32) + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
+    def add(a:Tensor, b:Tensor) -> Tensor: return (a.int() + b.int()).clip(-128, 127).cast(dtypes.int8)
+    forms = {"alone": fc, "relu": lambda: fc().relu(), "prelu": lambda: _qprelu(fc(), e8(32)), "residual": lambda: add(fc(), e8(64, 32)),
+             "residual relu": lambda: add(e8(64, 32), fc()).relu(), "scaled": lambda: add(fc(), (e8(64, 32).int()*3 >> 2).cast(dtypes.int8)),
+             "maximum minimum": lambda: (((e8(64, 16).int() @ e8(16, 32).int()) >> 7).maximum(-128).minimum(127) + e8(64, 32)).cast(dtypes.int8)}
+    for name, f in forms.items():
+      with self.subTest(name):
+        src, = _render(f())
+        self.assertIn("ee.srcmb.s8.qacc", src)
+        self.assertNotIn("__pie_qread_20((", src)
+
   def test_partial_stores_call_nothing(self):
     """gcc does not know which vector registers are in use, so a function that it calls, like memcpy/memset, could overwrite them"""
     src, = _render((Tensor.empty(3, 37, dtype=dtypes.int8)[:, 8:].int() * 2).clip(-128, 127).cast(dtypes.int8))
