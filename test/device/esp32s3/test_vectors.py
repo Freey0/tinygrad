@@ -148,6 +148,20 @@ class TestVectorCode(unittest.TestCase):
         self.assertIn("ee.srcmb.s8.qacc", src)
         self.assertNotIn("__pie_qread_20((", src)
 
+  def test_a_bias_is_prepared_once(self):
+    """the innermost loop over the outputs is the one in which the bias stays the same. Without a bias the order of the loops does not change"""
+    def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
+    def rows(add) -> str:
+      sums = e8(56, 16).int().matmul(e8(16, 64).int(), dtype=dtypes.int32)
+      src, = _render(((sums + add) >> 7).clip(-128, 127).cast(dtypes.int8), "xtensa-lx7-pie,1c")
+      return src
+    src = rows(Tensor.empty(64, dtype=dtypes.int32) + 64)
+    outer, inner = [m.start() for m in re.finditer(r"for \(int \w+ = 0; \w+ < (?:4|56);", src)]
+    self.assertIn("< 4;", src[outer:outer+40])
+    self.assertEqual([outer < m.start() < inner for m in re.finditer("1048575", src)], [True]*src.count("1048575"))
+    self.assertIn("1048575", src)
+    self.assertRegex(rows(64), r"(?s)< 56;.*< 4;")
+
   def test_a_product_does_not_wait_for_its_factor(self):
     """an instruction that reads the register that the one before it has loaded waits one cycle: every product would take two"""
     def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)

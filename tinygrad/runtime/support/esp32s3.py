@@ -43,8 +43,14 @@ def _share(k):
           and all(k.rngs[i] in end.src[1:] for end in k.ast.src)]
   if axes: _apply(k, Opt(OptOps.SPLIT, max(axes, key=score), (cores, AxisType.GLOBAL, True)))
 
-def _order_loops(k):
+def _order_loops(k, reduce:bool):
   stores, axes = [u for u in k.ast.toposort() if u.op is Ops.STORE and u.src[0].op is Ops.INDEX], k.axes_of(AxisType.WEAK, reduce=False)
+  if reduce:
+    # what is read outside of the sums and is the same in all steps of a loop, like a bias, is only prepared once if that loop is the innermost
+    once = [u.ranges for st in stores for u in st.src[1].toposort(gate=lambda u: u.op is not Ops.REDUCE) if u.op is Ops.INDEX]
+    if len(axes) > 1 and (best:=max(reversed(axes), key=lambda a: sum(k.rngs[a] not in rngs for rngs in once))) != axes[-1]:
+      _apply(k, Opt(OptOps.SWAP, best, axes[-1]))
+    return
   if len(stores) == 1 and len(axes) == 2 and (st:=strides(stores[0].src[0].src[1])).get(k.rngs[axes[0]], 0) < st.get(k.rngs[axes[1]], 0):
     _apply(k, Opt(OptOps.SWAP, axes[0], axes[1]))
 
@@ -67,7 +73,7 @@ def _tile_dcache(k):
 def optimize_esp32s3(k):
   _share(k:=k.copy())
   def sums() -> list[UOp]: return [u for u in k.reduceops if not u.src[0].op_in_backward_slice_with_self(Ops.REDUCE)]
-  if not (reduce:=[r for r in k.rngs if any(r in u.src[1:] for u in sums())]): _order_loops(k)
+  _order_loops(k, bool(reduce:=[r for r in k.rngs if any(r in u.src[1:] for u in sums())]))
   loads, stores, others = *_contiguous(k), [r for r in reversed(k.rngs) if r not in k.reduce_ranges]
   rloads = _contiguous(k, [u for s in sums() for u in s.toposort()])[0] if reduce else loads
   out: tuple[UOp, int, list[DType]]|None = None
