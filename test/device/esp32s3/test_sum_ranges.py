@@ -1,5 +1,6 @@
 """How far the sums of a kernel go, from the constants that it reads, and the code for sums that are known to stay small"""
 import itertools, random, unittest
+from dataclasses import replace
 import numpy as np
 from tinygrad import Context, Device, Tensor, dtypes
 from tinygrad.codegen import to_program
@@ -32,7 +33,8 @@ class TestRanges(unittest.TestCase):
         k = want.shape[1]
         sums = [sum(int(a)*x for a, x, p in zip(row, xs, part) if p) for row in want
                 for part in itertools.product((0, 1), repeat=k) for xs in itertools.product(limits, repeat=k)]
-        self.assertEqual(sum_range(red, lambda p: stored if p.arg.slot == 0 else None), (min(sums), max(sums)))
+        size = max(sum(abs(int(a)*x) for a, x in zip(row, xs)) for row in want for xs in itertools.product(limits, repeat=k))
+        self.assertEqual(sum_range(red, lambda p: stored if p.arg.slot == 0 else None), (min(sums), max(sums), size))
 
   def test_nothing_is_known(self):
     red, *_ = self._case(0)
@@ -40,10 +42,11 @@ class TestRanges(unittest.TestCase):
     body = red.sink()
     self.assertIs(with_sum_ranges(body, lambda p: None), body)
 
-def _kernel(w:np.ndarray, skip:bool=False):
-  """8 rows, 16 sums of k products each: (x @ w + 64) >> 7 as int8, plus another value if skip"""
+def _kernel(w:np.ndarray, skip:bool=False, least:int=-128):
+  """8 rows, 16 sums of k products each: (x @ w + 64) >> 7 as int8, plus another value if skip. least: x is known to be no less"""
   k = len(w)
   def f(o:UOp, x:UOp, weights:UOp, *y:UOp) -> UOp:
+    x = x.replace(arg=replace(x.arg, vmin_vmax=(least, 127)))
     n, j, i, u = UOp.range(8, 0), UOp.range(16, 1, AxisType.UPCAST), UOp.range(k//16, 2), UOp.range(16, 3, AxisType.UPCAST)
     at = i*16 + u
     s = (x.index(n*k + at).cast(dtypes.int32) * weights.index(at*16 + j).cast(dtypes.int32)).reduce(i, u, arg=Ops.ADD)
@@ -77,6 +80,14 @@ class TestKnownSums(unittest.TestCase):
   def test_values(self):
     rng = np.random.default_rng(5)
     up = np.where(np.arange(256)[:, None] < 128, 15, -15).repeat(16, 1).astype(np.int8)  # far up, and back
+    # With positive data the first half adds up to more than 20 bits hold, and the other half takes all of it back. Neither half is too far for a
+    # sum of which nothing comes back, but if the accumulator is full what comes back is too much
+    x = np.full((8, 256), 127, dtype=np.int8)
+    x[4:, 128:] = 0
+    for w in (up*2+up//2, -(up*2+up//2)):
+      with self.subTest("positive data"):
+        got = Tensor.empty(8*16, dtype=dtypes.int8).custom_kernel(*[Tensor(a.reshape(-1)).realize() for a in (x, w)], fxn=_kernel(w, least=0))[0]
+        np.testing.assert_array_equal(got.numpy().reshape(8, 16), np.clip((x.astype(int) @ w.astype(int) + 64) >> 7, -128, 127))
     for name, w in {"up": np.full((256, 16), 15, np.int8), "back": up, "any": rng.integers(-31, 32, (256, 16), dtype=np.int8)}.items():
       for skip in (False, True):
         with self.subTest(name, skip=skip):

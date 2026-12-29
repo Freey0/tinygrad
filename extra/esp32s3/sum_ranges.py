@@ -51,8 +51,8 @@ def value_range(u:UOp, steps:dict[UOp, np.ndarray], constant:Constant) -> Range:
   if u.op is not Ops.INDEX and u.dtype in dtypes.ints and (ret[0].min() < u.dtype.min or ret[1].max() > u.dtype.max): return _any_value(u)
   return np.maximum(ret[0], int(u.vmin)), np.minimum(ret[1], int(u.vmax))
 
-def sum_range(red:UOp, constant:Constant, most:int=1 << 24) -> tuple[int, int]|None:
-  """The smallest and the largest value that any part of the terms of a sum can add up to, in any order"""
+def sum_range(red:UOp, constant:Constant, most:int=1 << 24) -> tuple[int, int, int]|None:
+  """The smallest and the largest value that any part of the terms of a sum can add up to, in any order, and how large all of them are together"""
   # each step of the loops that read constants is told apart. The others can have any value that is possible
   told = {r for u in red.src[0].toposort(gate=lambda x: x.op is not Ops.REDUCE)
           if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM and constant(u.src[0]) is not None for r in u.ranges}
@@ -61,7 +61,7 @@ def sum_range(red:UOp, constant:Constant, most:int=1 << 24) -> tuple[int, int]|N
   steps = {r: np.arange(n, dtype=np.int64).reshape([n if i == j else 1 for j in range(len(loops))]) for i, (r, n) in enumerate(zip(loops, sizes))}
   axes = tuple(range(len(red.src)-1))
   lo, hi = [np.broadcast_to(x, sizes) for x in value_range(red.src[0], steps, constant)]
-  return int(np.minimum(lo, 0).sum(axes).min()), int(np.maximum(hi, 0).sum(axes).max())
+  return int(np.minimum(lo, 0).sum(axes).min()), int(np.maximum(hi, 0).sum(axes).max()), int(np.maximum(-lo, hi).sum(axes).max())
 
 def with_sum_ranges(body:UOp, constant:Constant) -> UOp:
   """The kernel, where the terms of its sums say how far any part of them goes, see partial_sums"""
