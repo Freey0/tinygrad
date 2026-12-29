@@ -156,6 +156,11 @@ class TestVectorCode(unittest.TestCase):
     self.assertEqual(len(products), 16)
     self.assertGreater(sum(loaded != "" for loaded, *_ in products), 12)
     self.assertEqual([(a, b) for a, b in zip(products, products[1:]) if a[0] and a[0] in b[1:]], [])
+    # with two loaded factors one is loaded with the product before, the other one before that
+    i16 = dtypes.int16
+    src, = _render(Tensor.empty(6, 24, dtype=i16).matmul(Tensor.empty(10, 24, dtype=i16).T, dtype=dtypes.int32), "xtensa-lx7-pie,1c")
+    self.assertEqual([x.split(".")[-1] for x in re.findall(r'"ee\.(vld|vmulas\.s16\.accx\.ld|vmulas\.s16\.accx)\b', src[src.index("ee.zero.accx"):])],
+                     ["vld", "vld", "vld", "ld", "vld", "ld", "accx"])
 
   def test_partial_stores_call_nothing(self):
     """gcc does not know which vector registers are in use, so a function that it calls, like memcpy/memset, could overwrite them"""

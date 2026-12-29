@@ -351,16 +351,18 @@ def _macs_node(kind:int, init_u:UOp, macs) -> UOp:
 def _emit_macs_step(c:UOp) -> UOp|None:
   if not (isinstance(code:=_native(c), tuple) and code[0] == "macs"): return None
   if not (flags:=code[2]): return c.src[1]
-  # A register that was just loaded can be read one instruction later. So what the next product needs is loaded before this one, and no earlier.
+  # A register that was just loaded can be read one instruction later. So a factor of the next product is loaded before this one, and no earlier.
+  # If both are loaded, the instruction of this product loads the other one: one that is aligned and has no condition, if there is one.
   # The vector with one factor for all lanes is not loaded for each product, 16 of them share it
-  def soon(xs:Iterable[UOp], shared:bool, *after:UOp) -> list[UOp]:
-    return [UOp.native(("soon",), dtype=x.dtype, shape=x.shape).call(x, *after) if not (i and shared) and _loaded(x) is not None else x
+  def soon(xs:Iterable[UOp], which:tuple[int, ...], *after:UOp) -> list[UOp]:
+    return [UOp.native(("soon",), dtype=x.dtype, shape=x.shape).call(x, *after) if i in which and _loaded(x) is not None else x
             for i, x in enumerate(xs)]
   acc, srcs, n = c.src[1], c.src[2:], 3 if flags[0] else 2
   ops = [UOp.native(("gather",), dtype=x.dtype, shape=(len(x.src),)).call(*x.src) if x.op is Ops.STACK and not _can_vec(x) else x
-         for x in soon(srcs[:n], flags[0], acc)]
+         for x in soon(srcs[:n], (0,) if flags[0] else (0, 1), acc)]
   if len(flags) == 1: return _sum_op(code[1] + 1, acc, *ops, extra=flags[0])
-  ahead = soon(srcs[n:n+2], flags[1], acc, *(x for x in ops if _native(x) == ("soon",)))
+  with_product = [(v:=_loaded(x)) is not None and _native(v) is P.VLD for x in srcs[n:n+2]]
+  ahead = soon(srcs[n:n+2], (0,) if flags[1] or with_product == [False, True] else (1,), acc, *(x for x in ops if _native(x) == ("soon",)))
   nxt = _sum_op(code[1] + 1, acc, *ops, after=tuple(x for x in ahead if _native(x) == ("soon",)), extra=flags[0])
   return UOp.native(("macs", code[1], flags[1:]), dtype=I64).call(nxt, *ahead, *srcs[n+2:])
 def _make_read(kind:int, dt:DType, bound:int, out:DType, n_lanes:int, acc:UOp, slot:int, times:int=1) -> list[UOp]:
