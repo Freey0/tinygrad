@@ -852,11 +852,79 @@ def _move(u:UOp, by:int) -> int:
   if (op:=_native(u)) is P.VLD_WITH:
     lo, hi, step = (16, 16, 16) if WITH_LOAD[P(int(_const_val(_pie_operands(u)[1])))] else (-512, 496, 16)
     return 16 if lo == 16 else by if lo <= by <= hi and by % step == 0 else 0
-  lo, hi, step = (0, 127*u.dtype.itemsize, u.dtype.itemsize) if op is P.VLDBC else MOVES[op]
+  lo, hi, step = (0, 127*u.dtype.itemsize, u.dtype.itemsize) if op is P.VLDBC else MOVES.get(op, (0, 0, 1))
   return by if lo <= by <= hi and by % step == 0 else 0
 
-def _move_pointers(uops:list[UOp]) -> list[UOp]:
-  groups, moves, names = dict[Any, list[tuple[int, int]]](), dict[int, tuple[str, int, int, bool]](), itertools.count()
+def _instruction(u:UOp, p:str, by:int) -> list[str]|None:
+  """one vector instruction in assembly, p is the name of its pointer, which it moves by some bytes. None: it needs more than that and registers"""
+  op, ops = _native(u), _pie_operands(u)
+  if op in {P.VLD, P.VLD_L} and len(ops) == 1: return [f"ee.vld.{'128' if op is P.VLD else 'l.64'}.ip {_qname(u)}, {p}, {by}"]
+  if op in {P.VST, P.VST_L} and len(ops) == 2: return [f"ee.vst.{'128' if op is P.VST else 'l.64'}.ip {_qname(ops[1])}, {p}, {by}"]
+  if op is P.VLDBC and _is_pointer(ops[0]): return [f"ee.vldbc.{u.dtype.itemsize*8}.ip {_qname(u)}, {p}, {by}"]
+  if op not in ASM and op is not P.VLD_WITH: return None
+  fused = op is P.VLD_WITH
+  base, args = P(int(_const_val(ops[1]))) if fused else op, [x for x in ops[2*fused:] if vdef(x) not in HW_STATE]
+  names = [_qname(x) if (c:=_const_val(x)) is None else str(int(c)) for x in args]
+  t = SUFFIXES.get(next((x.dtype for x in args[fused and "{x}" in ASM[base]:] if _const_val(x) is None), VOID), "")
+  if base in {P.VCMP_LT, P.VCMP_EQ}: t = t.replace("u", "s")
+  if not fused: return ASM[base].format(*names, x=_qname(u) if "{x}" in ASM[base] else "", t=t).split("\n")
+  lines = ASM[base].format(*names["{x}" in ASM[base]:], x=names[0], t=t).split("\n")
+  lines[-1] = lines[-1].replace(" ", f".ld.incp {_qname(u)}, {p}, " if WITH_LOAD[base] else f".ld.ip {_qname(u)}, {p}, {by}, ", 1)
+  return lines
+
+def _is_pointer(u:UOp) -> bool: return u.op is Ops.INDEX and u.dtype != dtypes.bool and u.src[0].addrspace is not AddrSpace.ALU
+def _c(code:str, *values:UOp) -> UOp: return UOp.native((code,), dtype=VOID, fmt=True).call(*values)  # a line of C, {0} is the first of the values
+
+def _hardware_loop(r:UOp, body:list[UOp], names:Iterator[int], done:set[UOp]) -> list[UOp]|None:
+  """A loop that the hardware counts, without a branch: if there is nothing but vector instructions in it, and an address moves by the same number of
+  bytes with every step. gcc never does this around assembly. Each instruction stays a line of its own, together they are one statement for gcc"""
+  pies = [u for u in body if _is_pie(u)]
+  if not pies or any(_instruction(u, "", 0) is None if _is_pie(u) else u.op not in GroupOp.ALU | {Ops.INDEX, Ops.CAST, Ops.CONST, Ops.AFTER}
+                     for u in body): return None
+  def step(t:UOp) -> int|None:  # what one step of the loop adds to a term of an address
+    if r not in t.toposort(): return 0
+    if t is r: return 1
+    if t.op not in {Ops.MUL, Ops.SHL} or t.src[0] is not r or (c:=_const_val(t.src[1])) is None: return None
+    return int(c) if t.op is Ops.MUL else 1 << int(c)
+  pointers = dict[tuple[UOp, frozenset[UOp], int], list[tuple[int, int, int]]]()
+  for i, u in enumerate(pies):
+    for x in (x for x in _pie_operands(u) if vdef(x) is None and _const_val(x) is None):
+      if not _is_pointer(x): return None
+      terms, const = _offset(x.src[1].get_idx())
+      if None in (steps:={t: step(t) for t in terms}).values(): return None
+      key = (x.src[0].without_after, frozenset(t for t in terms if steps[t] == 0), sum(n or 0 for n in steps.values()))
+      pointers.setdefault(key, []).append((i, const, x.dtype.itemsize))
+  if len(pointers) > 6: return None
+  ret, lines, outputs = list[UOp](), [_instruction(u, "", 0) or [] for u in pies], list[str]()
+  def before(u:UOp) -> UOp:
+    if u not in done: [before(x) for x in u.src]; done.add(u); ret.append(u)  # noqa: E702
+    return u
+  for (buf, fixed, by), at in pointers.items():
+    itemsize, first = at[0][2], at[0][1]
+    place = before(buf.index(functools.reduce(operator.add, [*sorted(fixed, key=lambda t: t.key), C(first, I32)])))
+    ret.append(_c(f"const char *{(name:=f'_p{next(names)}')} = (const char*)({{0}});", place))
+    outputs.append(f'[{name}]"+r"({name})')
+    for (i, here, _), (_, then, _) in zip(at, [*at[1:], (0, first + by, 0)]):
+      rest = (then-here)*itemsize - (own:=_move(pies[i], (then-here)*itemsize))
+      if not -32768 <= rest < 32512: return None
+      low = (rest + 128) % 256 - 128
+      lines[i] = [*(_instruction(pies[i], f"%[{name}]", own) or []), *[f"addmi %[{name}], %[{name}], {rest-low}"]*(rest != low),
+                  *[f"addi %[{name}], %[{name}], {low}"]*(low != 0)]
+  return [*ret, _c('__asm__ volatile("loopgtz %[n], 1f\\n"'), *(_c(f'  "{line}\\n"') for ls in lines for line in ls),
+          _c('  "1:" : %s : [n]"r"({0}) : "memory");' % ", ".join(outputs), before(r.src[0]))]
+
+def _hardware_loops(uops:list[UOp], names:Iterator[int]) -> list[UOp]:
+  ret, done, start = list[UOp](), set[UOp](), 0  # start: the last RANGE, if no loop has ended since then
+  for u in uops:
+    body = ret[start:] if u.op is Ops.END and start and len(u.src) == 2 else []
+    if body and (loop:=_hardware_loop(ret[start-1], body, names, done.difference(body))) is not None: ret[start-1:] = loop
+    else: ret.append(u)
+    start = len(ret) if u.op is Ops.RANGE else 0 if u.op in {Ops.END, Ops.IF, Ops.ENDIF, Ops.BARRIER} else start
+    done.add(u)
+  return ret
+
+def _move_pointers(uops:list[UOp], names:Iterator[int]) -> list[UOp]:
+  groups, moves = dict[Any, list[tuple[int, int]]](), dict[int, tuple[str, int, int, bool]]()
   for i, u in enumerate([*uops, NOTHING]):
     if u is NOTHING or u.op in {Ops.RANGE, Ops.END, Ops.IF, Ops.ENDIF, Ops.BARRIER}:
       for at in sorted((g for g in groups.values() if len(g) > 1), key=len)[-6:]:
@@ -940,7 +1008,7 @@ class VectorLinearContext(LinearContext):
         i = j
       else: res.append(u)
       i += 1
-    return [*dedup(x for s in self.slots for x in (s.src[0], s.src[1], s)), *_move_pointers(res)]
+    return [*dedup(x for s in self.slots for x in (s.src[0], s.src[1], s)), *_move_pointers(_hardware_loops(res, names:=itertools.count()), names)]
 
 def _virtual_register(ctx:VectorLinearContext, x:UOp):
   if not _is_pie(x): return None
@@ -988,20 +1056,11 @@ def _render_pie(ctx:VectorLinearContext, x:UOp):
     st = UOp.native((fmt,), dtype=x.dtype if expr else VOID, fmt=True).call(*values)
     return (st, [st]) if expr else ((st if vdef(x) is None else vdef(x)), [st])
 
-  if op in ASM or op is P.VLD_WITH:
-    p, by, moved = pointer(ops[0]) if (fused:=op is P.VLD_WITH) else ("", 0, False)
-    base, args = (P(int(_const_val(ops[1]))), [u for u in ops[2:] if vdef(u) not in HW_STATE]) if fused else \
-                 (op, [u for u in ops if vdef(u) not in HW_STATE])
-    names = [_qname(u) if (c:=_const_val(u)) is None else str(int(c)) for u in args]
-    t = SUFFIXES.get(next((u.dtype for u in args[bool(p) and "{x}" in ASM[base]:] if _const_val(u) is None), VOID), "")
-    if base in {P.VCMP_LT, P.VCMP_EQ}: t = t.replace("u", "s")
-    if not p: return finish(_asm(ASM[op].format(*names, x=_qname(x) if "{x}" in ASM[op] else "", t=t).split("\n"), memory=False))
-    lines = ASM[base].format(*names["{x}" in ASM[base]:], x=names[0], t=t).split("\n")
-    if not WITH_LOAD[base]:
-      lines[-1] = lines[-1].replace(" ", f".ld.ip {_qname(x)}, %0, {by}, ", 1)
-      return finish(_asm(lines, *_loads(p, 16, moved), memory=False))
-    lines[-1] = lines[-1].replace(" ", f".ld.incp {_qname(x)}, %[p], ", 1)
-    code = _asm(lines, '"m"(*(const char(*)[16])%s)' % (v:=p if moved else "_p"), f'[p]"+r"({v})', memory=False)
+  if op in ASM: return finish(_asm(_instruction(x, "", 0) or [], memory=False))
+  if op is P.VLD_WITH:
+    p, by, moved = pointer(ops[0])
+    if not WITH_LOAD[P(int(_const_val(ops[1])))]: return finish(_asm(_instruction(x, "%0", by) or [], *_loads(p, 16, moved), memory=False))
+    code = _asm(_instruction(x, "%[p]", by) or [], '"m"(*(const char(*)[16])%s)' % (v:=p if moved else "_p"), f'[p]"+r"({v})', memory=False)
     return finish(code if moved else "{ const void *_p = %s; %s }" % (p, code))
 
   if op in {P.VCONST, P.VGATHER}:
