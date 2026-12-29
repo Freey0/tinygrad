@@ -359,10 +359,18 @@ def _macs_node(kind:int, init_u:UOp, macs) -> UOp:
 def _emit_macs_step(c:UOp) -> UOp|None:
   if not (isinstance(code:=_native(c), tuple) and code[0] == "macs"): return None
   if not (flags:=code[2]): return c.src[1]
+  # A register that was just loaded can be read one instruction later. So what the next product needs is loaded before this one, and no earlier.
+  # The vector with one factor for all lanes is not loaded for each product, 16 of them share it
+  def soon(xs:Iterable[UOp], shared:bool, *after:UOp) -> list[UOp]:
+    return [UOp.native(("soon",), dtype=x.dtype, shape=x.shape).call(x, *after) if not (i and shared) and _loaded(x) is not None else x
+            for i, x in enumerate(xs)]
+  acc, srcs, n = c.src[1], c.src[2:], 3 if flags[0] else 2
   ops = [UOp.native(("gather",), dtype=x.dtype, shape=(len(x.src),)).call(*x.src) if x.op is Ops.STACK and not _can_vec(x) else x
-         for x in c.src[2:5 if flags[0] else 4]]
-  nxt = _sum_op(code[1] + 1, c.src[1], *ops, extra=flags[0])
-  return nxt if len(flags) == 1 else UOp.native(("macs", code[1], flags[1:]), dtype=I64).call(nxt, *c.src[5 if flags[0] else 4:])
+         for x in soon(srcs[:n], flags[0], acc)]
+  if len(flags) == 1: return _sum_op(code[1] + 1, acc, *ops, extra=flags[0])
+  ahead = soon(srcs[n:n+2], flags[1], acc, *(x for x in ops if _native(x) == ("soon",)))
+  nxt = _sum_op(code[1] + 1, acc, *ops, after=tuple(x for x in ahead if _native(x) == ("soon",)), extra=flags[0])
+  return UOp.native(("macs", code[1], flags[1:]), dtype=I64).call(nxt, *ahead, *srcs[n+2:])
 def _make_read(kind:int, dt:DType, bound:Bound, out:DType, n_lanes:int, acc:UOp, slot:int, times:int=1) -> list[UOp]:
   if kind == 0: return [_sum_op(2, acc, dtype=I64 if out == I64 else I32).cast(out)]
   buf = UOp.placeholder((LANES_BYTES//dt.itemsize,), at:=I64 if dt == I16 and out == I64 else I32, slot, AddrSpace.LOCAL)
@@ -728,9 +736,15 @@ def _mask(m:UOp, x:UOp) -> UOp:
   known = _consts([-1 if c else 0 for c in vals], dt)
   return _ins(P.ORQ, _mask(some[0], x), known) if some else known
 
+def _loaded(u:UOp) -> UOp|None:
+  """the instruction for a vector that is loaded, not calculated"""
+  if u.op is not Ops.STACK or (v:=_isel_row(u) if _isel_row(u) is not None else _isel_all_known(u)) is None: return None
+  return v if _native(v) in {P.VLD, P.VLD_U, P.VLD_G, P.VLD_GU, P.VLD_L, P.VLD_LU, P.VLDBC} else None
 def _isel_sum_call(c:UOp) -> UOp|None:
   if not isinstance(code:=_native(c), tuple): return None
   if code == ("gather",): return _pie_ins(P.VGATHER, *c.src[1:], dtype=c.dtype)
+  if code == ("soon",) and (v:=_loaded(c.src[1])) is not None:
+    return _pie_ins(_native(v), *_pie_operands(v), dtype=v.dtype, lanes=v.max_numel(), after=c.src[2:])
   if code[0] == "vst_raw":
     ptr, val, *cond = c.src[1:]
     if _can_vec(v:=_merged(val.src) if val.op is Ops.STACK else val):
@@ -750,18 +764,12 @@ def _isel_sum_call(c:UOp) -> UOp|None:
   if code[0] != "sum": return None
   kind, extra, args = code[1], code[2], _pie_operands(c)
   after = tuple(itertools.dropwhile(lambda u: u.without_after is not NOTHING, c.src[1:]))[1:]
-  def ld(u:UOp, acc:UOp) -> UOp:
-    if u.op is Ops.STACK and (v:=_isel_row(u) if _isel_row(u) is not None else _isel_all_known(u)) is not None and \
-       _native(v) in {P.VLD, P.VLD_U, P.VLD_G, P.VLD_GU, P.VLD_L, P.VLD_LU, P.VLDBC}:
-      return _pie_ins(_native(v), *_pie_operands(v), dtype=v.dtype, lanes=v.max_numel(), after=(acc,))
-    return _reg(u)
   aft = (*after, *((C(extra, I32),) if isinstance(extra, int) else ()))
   if kind == 0: return _pie_ins(P.AZERO, dtype=I64, after=aft)
-  if kind == 1: return _pie_ins(P.AMAC, args[0], ld(args[1], args[0]), ld(args[2], args[0]), dtype=I64, after=after)
+  if kind == 1: return _pie_ins(P.AMAC, args[0], _reg(args[1]), _reg(args[2]), dtype=I64, after=after)
   if kind == 2: return _pie_ins(P.AREAD, args[0], dtype=c.dtype, after=after)
   if kind == 10: return _pie_ins(P.QINIT, *args, dtype=I64, after=aft) if args else _pie_ins(P.QZERO, dtype=I64, after=aft)
-  if kind == 11: return _pie_ins(P.QSMAC, args[0], ld(args[1], args[0]), _reg(args[2]), args[3], dtype=I64, after=after) if extra else \
-                        _pie_ins(P.QMAC, args[0], ld(args[1], args[0]), ld(args[2], args[0]), dtype=I64, after=after)
+  if kind == 11: return _pie_ins(P.QSMAC if extra else P.QMAC, args[0], *map(_reg, args[1:3]), *args[3:], dtype=I64, after=after)
   if kind == 12: return _pie_ins(P.QREAD_I32, *args[:4], dtype=VOID, after=after)
   if kind == 13:
     return _limit(_pie_ins(P.QREAD, args[0], args[1], dtype=c.dtype, lanes=c.max_numel(), after=after),
