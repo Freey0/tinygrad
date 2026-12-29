@@ -719,7 +719,7 @@ class TestValues(unittest.TestCase):
     for x in xs:
       ys = [(np.einsum("ncyx,oc->nyxo", x.astype(int), w[:, :, 0, 0].astype(int)) + b) >> 7 for w, b in data]
       np.testing.assert_array_equal(f(Tensor(x).realize()).numpy(), np.concatenate(ys, 3).clip(-128, 127))
-    self.assertTrue(any("ee.srcmb.s8.qacc" in (c_src:=code(c.body)) or "ee.vmulas.s8.accx" in c_src for c in f.captured.src[0].src))
+    self.assertTrue(any(re.search(r"ee\.vs?mulas\.s8\.(qacc|accx)", code(c.body)) for c in f.captured.src[0].src))
 
   def test_prune_small_products(self):
     # int8 weights are stored as int16 for a result of int16. If the data is int8 too, the product has no cast around its factors
