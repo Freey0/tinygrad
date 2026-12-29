@@ -182,18 +182,20 @@ class TestCodegen(unittest.TestCase):
         self.assertEqual((loops(prg), macs(prg)), (want, {"AMAC"}))
 
   def test_padded_conv(self):
-    """No loop goes over the channels one by one. What is padded with 0 is a branch around the products of a tap. With 16 output channels or more
-    the weights are stored in the order of the loops first, all that one vector of outputs needs is in a row"""
+    """No loop goes over the channels one by one. With 16 output channels or more the weights are stored in the order of the loops first, all that one
+    vector of outputs needs is in a row. The first and the last column are no steps of the loop over the others: there all taps of a row are inside,
+    and with their channels they are one loop. How many rows are inside is the size of a loop"""
     def layer(x:Tensor, co:int) -> Tensor:  # the cast to int32 comes before the pad, as in conv(x.int(), padding=1)
       return conv(x.int(), E(co, 3, 3, x.shape[3]).permute(0, 3, 1, 2), 0).rshift(8).clamp(-128, 127).cast(dtypes.int8)
     def one() -> Tensor: return layer(E(1, 10, 10, 32), 16)
     for name, prgs, copies, want, mac in (
-      ("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [], [[5, 10, 8, 3, 3]], {"AMAC"}),
-      ("cast and pad", programs(one()), [[288]], [[5, 10, 2, 3, 3]], {"QSMAC"}),
-      ("two", programs(layer(one(), 32)), [[288], [2, 144]], [[5, 10, 2, 3, 3]]*2, {"QSMAC"})):
+      ("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [], [[5, 10, 8, 3, 3]], [{"AMAC"}]),
+      ("cast and pad", programs(one()), [[288]], [first:=[5, 3, 4, 8, 3, 6, 3, 4]], [{"QSMAC"}]),
+      # its input has every value of int8: a sum is put together from what is above 20 bits, a vector, and the rest
+      ("two", programs(layer(one(), 32)), [[288], [2, 144]], [first, [5, 2, 3, 2, 8, 2, 3, 3, 2, 3, 2]], [{"QSMAC"}, {"QSMAC", "QMAC"}])):
       with self.subTest(name):
         self.assertEqual([loops(p) for p in prgs], copies + want)
-        self.assertEqual([macs(p) for p in prgs], [set()]*len(copies) + [mac]*len(want))
+        self.assertEqual([macs(p) for p in prgs], [set()]*len(copies) + mac)
 
   def test_floor_and_round_with_a_clamp(self):
     x = E(16, dt=dtypes.float)

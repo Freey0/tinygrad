@@ -2,9 +2,10 @@ import itertools
 from tinygrad.uop.ops import Ops, UOp, AxisType
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.rangeify import strides
+from tinygrad.codegen.simplify import true_steps, zero_unless
 from tinygrad.dtype import DType
-from tinygrad.helpers import prod
-from tinygrad.renderer.esp32s3 import DCACHE_BYTES, I8, I16, LANES_BYTES, SIMD_INTS, SMALL_INTS, qacc_limit
+from tinygrad.helpers import dedup, prod
+from tinygrad.renderer.esp32s3 import DCACHE_BYTES, I16, LANES_BYTES, SIMD_INTS, SMALL_INTS, qacc_limit
 
 def _contiguous(k, nodes=None) -> tuple[dict[UOp, list[DType]], dict[UOp, list[DType]]]:
   loads, stores, nodes = {r: list[DType]() for r in k.rngs}, {r: list[DType]() for r in k.rngs}, nodes if nodes is not None else k.ast.toposort()
@@ -70,6 +71,22 @@ def _tile_dcache(k):
   tiles, ret = (*zip(loops, block), *zip(loops[at+1:], sizes[at+1:]), (loops[at], part)), k.copy()
   return ret if all(_apply(ret, Opt(OptOps.SPLIT, ret.rngs.index(r), (n, AxisType.LOOP))) for r, n in tiles if n > 1) else k
 
+def _without_conditions(k):
+  """a condition, like that of a padded input, is evaluated for a loop and not in its steps. Then the loop with the smallest steps is innermost"""
+  conds = dedup(c for u in k.reduceops for c in zero_unless(u.src[0]))
+  for r in [r for r in reversed(k.rngs) if r not in k.reduce_ranges and r.axis_type in {AxisType.WEAK, AxisType.LOOP}]:
+    if not (ats:=[at for c in conds if (at:=true_steps(c, r)) is not None]): continue
+    lo, hi = max([0, *(int(at.vmax) for stop, at in ats if not stop)]), min([_size(r), *(int(at.vmin) for stop, at in ats if stop)])
+    cuts = tuple(x for x in ((*range(1, lo+1), *range(hi, _size(r))) if lo+_size(r)-hi <= 6 else (lo, hi)) if 0 < x < _size(r))
+    if lo < hi and cuts: _apply(k, Opt(OptOps.CUT, k.rngs.index(r), cuts))
+    break
+  def loops(u:UOp) -> list[UOp]: return [r for r in k.rngs if r in u.src[1:] and r.axis_type is AxisType.WEAK]
+  while any(_apply(k, Opt(OptOps.BOUND, k.rngs.index(r))) for u in k.reduceops for r in loops(u)): pass
+  def step(r:UOp) -> int: return max((strides(u.src[1]).get(r, 0) for u in k.bufs if u.src[0].op is Ops.PARAM), default=0)
+  while any(step(a) < step(b) and _apply(k, Opt(OptOps.SWAP, k.rngs.index(a), k.rngs.index(b)))
+            for u in k.reduceops for a, b in itertools.pairwise(loops(u))): pass
+  return k
+
 def optimize_esp32s3(k):
   _share(k:=k.copy())
   def sums() -> list[UOp]: return [u for u in k.reduceops if not u.src[0].op_in_backward_slice_with_self(Ops.REDUCE)]
@@ -89,13 +106,14 @@ def optimize_esp32s3(k):
       _apply(k, Opt(OptOps.PADTO, axis:=k.rngs.index(r), n:=_lanes(stores[r] or loads[r])), Opt(OptOps.SPLIT, axis, (n, AxisType.UPCAST)))
     return _tile_dcache(k)
   narrow_out = all(u.src[0].dtype in SMALL_INTS for u in k.ast.toposort() if u.op is Ops.STORE and u.src[0].op is Ops.INDEX)
-  qacc_max = qacc_limit(I8 if out is not None and any(dt.itemsize == 1 for dt in out[2]) else I16, sums(), list(k.ast.toposort()))
+  # a sum of products of int8 is added up in parts, if the accumulator does not hold all of it
+  held = out is not None and (any(dt.itemsize == 1 for dt in out[2]) or prod(_size(x) or 1000 for x in reduce) <= qacc_limit(I16))
   def moving(x:UOp) -> set[UOp]:
     return {r for u in x.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM for r, s in strides(u.src[1]).items() if s == 1}
   both = {r for u in k.ast.toposort() if u.op is Ops.MUL and u.dtype in SIMD_INTS for r in moving(u.src[0]) & moving(u.src[1])}
   mul_axes = {r for u in k.ast.toposort() if u.op is Ops.MUL and u.dtype in SIMD_INTS for r in moving(u.src[0]) | moving(u.src[1])}
   dots: list[tuple[UOp, int]] = []
-  if not (out is not None and bool(out[2]) and out[0] in mul_axes and narrow_out and prod(_size(x) or 1000 for x in reduce) <= qacc_max):
+  if not (out is not None and bool(out[2]) and out[0] in mul_axes and narrow_out and held):
     for s in sums():
       dot = None
       for least in ((2,) if out is not None and out[2] else (2, 1)):
@@ -113,14 +131,14 @@ def optimize_esp32s3(k):
   elif out is not None:
     r, n, small = out
     _unroll(k, r, n, 16)
-    if small and prod(_size(x) or 1000 for x in reduce) <= qacc_max:
+    if small and held:
       ln = _lanes(small)
-      for x in reduce:
-        if 1 < _size(x) <= 5: _unroll(k, x, _size(x))
-        elif _size(x) >= ln and _size(x) % ln == 0 and any(dt in SMALL_INTS for dt in loads[x]): _unroll(k, x, ln); break  # noqa: E702
+      wide = [x for x in reduce if _size(x) >= ln and _size(x) % ln == 0 and any(dt in SMALL_INTS for dt in loads[x])][:1]
+      for x in wide or reduce:
+        if wide or 1 < _size(x) <= 5: _unroll(k, x, ln if wide else _size(x))
     elif small:
       ln = _lanes(small)
       for i in range(len(sums())):
         steps = [(ln if _size(x) % ln == 0 else max(_steps(_size(x), 4, 32), default=0), x) for x in sums()[i].src[1:] if _size(x)]
         if steps and (best:=max(steps, key=lambda x: x[0]))[0]: _unroll(k, best[1], best[0])
-  return _tile_dcache(k)
+  return _without_conditions(_tile_dcache(k))

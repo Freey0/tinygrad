@@ -93,7 +93,7 @@ def _place(p:UOp, lane:int, conds:tuple[UOp, ...]) -> Place:
   return (buf, terms, _all_true(p_off.get_valid(), *conds)), const+lane, off+C(lane, I32) if lane else off
 
 def _address(u:UOp) -> Place|None:
-  if _bound_tag(u) is not None: u = u.src[1]
+  if _is_tag(u): u = u.src[1]
   lane, ld = (_const_val(u.src[1]), u.src[0]) if u.op is Ops.INDEX else (0, u)
   return _place(ld.src[0], lane, ld.src[2:]) if lane is not None and ld.op is Ops.LOAD and \
          (len(ld.src) == 1 or _is_zero(ld.src[1])) and ld.src[0].op in {Ops.INDEX, Ops.SHRINK} else None
@@ -123,16 +123,24 @@ def _min_max(u:UOp) -> tuple[PIEOps, tuple[UOp, ...]]|None:
 def partial_sums(term:UOp, name:int, lo:int, hi:int, size:int, *outer:UOp) -> UOp:
   """The term of a sum as it is, with what is known about the sum: any part of its terms adds up to lo at least and hi at most, and the absolute
   values of all terms to size at most. name: which sum. outer: the loops of a sum of these sums, it has another one of them in each step"""
-  return UOp.native(("bound", lo, hi, size, name), dtype=term.dtype).call(term, *outer)
-def _bound_tag(u:UOp) -> tuple[int, int, int]|None:
-  return (int(code[1]), int(code[2]), int(code[3])) if isinstance(code:=_native(u), tuple) and code[0] == "bound" else None
+  tag = UOp.native(("bound", lo, hi, size, name), dtype=term.dtype)
+  # on the factor of a value that is only loaded, a condition of the load can still be seen. That product never becomes a sum of products
+  for i, x in enumerate(term.src if term.op is Ops.MUL else ()):
+    while x.op is Ops.CAST or (x.op is Ops.WHERE and _const_val(x.src[2]) == 0): x = x.src[x.op is Ops.WHERE]
+    if x.op is Ops.INDEX: return term.replace(src=tuple(s if j == i else tag.call(s, *outer, inline=True) for j, s in enumerate(term.src)))
+  return tag.call(term, *outer, inline=True)
+def _is_tag(u:UOp) -> bool: return isinstance(code:=_native(u), tuple) and code[0] == "bound"
+def _tagged(term:UOp) -> UOp|None:
+  if _is_tag(term): return term
+  if term.op is Ops.WHERE and _const_val(term.src[2]) == 0: return _tagged(term.src[1])
+  return next((x for x in term.src if _is_tag(x)), None) if term.op is Ops.MUL else None
 def _most(terms:Iterable[UOp]) -> tuple[int, int]:
   """how far any part of these terms goes, and how large all of them are together, if they are known to belong to sums that do not go further"""
-  known = [b for _, b in {(_native(t), t.src[2:]): _bound_tag(t) for t in terms}.items()]
-  return (sum(max(-b[0], b[1]) for b in known if b), sum(b[2] for b in known if b)) if known and None not in known else (I64.max, I64.max)
+  known = {None if (tag:=_tagged(t)) is None else (_native(tag), tag.src[2:]) for t in terms}
+  return (sum(max(-b[0][1], b[0][2]) for b in known if b), sum(b[0][3] for b in known if b)) if known and None not in known else (I64.max, I64.max)
 @functools.lru_cache(maxsize=8192)
 def _limits(u:UOp) -> tuple[int, int]:
-  if (b:=_bound_tag(u)) is not None: return max(b[0], (x:=_limits(u.src[1]))[0]), min(b[1], x[1])
+  if _is_tag(u): return _limits(u.src[1])
   if u.op is Ops.INDEX and u.src[0].op is Ops.LOAD: return _limits(u.src[0])
   if u.op is Ops.CAST and dtypes.is_int(u.src[0].dtype) and u.dtype.min <= (x:=_limits(u.src[0]))[0] and x[1] <= u.dtype.max: return x
   if u.op is Ops.STACK and u.dtype in SIMD_INTS: return min((ls:=[_limits(x) for x in u.src]))[0], max(x[1] for x in ls)
@@ -158,8 +166,7 @@ def _limits(u:UOp) -> tuple[int, int]:
   return lo, hi
 
 def _widened(u:UOp) -> UOp:
-  while _bound_tag(u) is not None or (u.op is Ops.CAST and dtypes.is_int(u.src[0].dtype) and can_lossless_cast(u.src[0].dtype, u.dtype)):
-    u = u.src[1] if _bound_tag(u) is not None else u.src[0]
+  while _is_tag(u) or (u.op is Ops.CAST and dtypes.is_int(u.src[0].dtype) and can_lossless_cast(u.src[0].dtype, u.dtype)): u = u.src[_is_tag(u)]
   return u
 
 def _small(u:UOp) -> UOp:
@@ -229,9 +236,8 @@ def sum_fits(s:UOp, nodes:Iterable[UOp]) -> bool:
       addend = sum(max(abs(x) for x in _limits(t)) for t in ts if t is not s)
       return size + addend <= _stays_bound(I8, sh, lo, hi, s.dtype, addend)
   return False
-def qacc_limit(dt:DType, sums:list[UOp], nodes:Iterable[UOp]) -> int:
-  """how many products a lane of QACC takes. More if the sums are known to be small, or if one instruction reads, shifts and clamps them"""
-  if dt == I8 and not all(sum_fits(s, nodes) for s in sums if s.arg[0] is Ops.ADD and s.dtype in SUMS): return _qacc_bound(dt) // int(dt.min)**2
+def qacc_limit(dt:DType) -> int:
+  """how many products a lane of QACC takes, if one instruction reads, shifts and clamps their sum"""
   return _stays_bound(dt, 0, int(dt.min), int(dt.max), I64, 0) // int(dt.min)**2
 
 def _cut(x:UOp, lo:int, hi:int) -> UOp:
@@ -492,7 +498,7 @@ def _lower_reg_items(ctx:itertools.count, buf:UOp, items:list, kind:int, prev_rd
   if not (sums:={u: v[1] for u, v in ex.items() if v[1]}) or \
      not (work:=list(_work_accx(_place_fn(sums), *next(iter(sums.items())))) if kind == 0 else _pick_qacc(sums)): return None, None
   (_, macs, done, dt, bnd), times, lo = work[0], [int(r.vmax)+1 for r in inner_r if isinstance(r.vmax, int)], tuple(ex[u][3] for u in work[0][2])
-  others = {r for ts in done.values() for t in ts if _bound_tag(t) is not None for x in t.src[2:] for r in x.ranges}
+  others = {r for ts in done.values() for t in ts if (tag:=_tagged(t)) is not None for x in tag.src[2:] for r in x.ranges}
   if any(r in others for r in inner_r): bnd = (bnd[0], *(min(I64.max, x*prod(int(r.vmax)+1 for r in inner_r if r in others)) for x in bnd[1:]))
   max_b = _stays_bound(dt, 0, int(dt.min), int(dt.max), I64, 0) if kind and all(_const_val(inits[l]) == 0 for l in lo) else _qacc_bound(dt)
   if len(work) == 1 and len(done) == len(items) and len(times) == len(inner_r) and \
@@ -509,8 +515,9 @@ def _lower_acc_loop_store(ctx:itertools.count, st:UOp) -> UOp|None:
   return r[0] if (r:=_lower_reg_items(ctx, i[0], [(st, *i[1:])], 0, ()))[0] is not None else (r[1][st] if r[1] else None)
 def _lower_store_group(ctx:itertools.count, a:UOp) -> UOp|None:
   if (off:=int(a.op is Ops.AFTER)) and not (a.src[0].op is Ops.STACK and a.src[0].dtype == VOID) or len(a.src) <= off: return None
+  # a sum in a loop of its own is not one of them, loops have an order already
   all_rds = dedup(u for r in a.src[off:] for u in _walk(r, lambda x: x.op in {Ops.CONST, Ops.RANGE, Ops.BUFFER, Ops.PARAM})
-                  if isinstance(c:=_native(u), tuple) and c[:2] in {("sum", 12), ("sum", 13)})
+                  if isinstance(c:=_native(u), tuple) and c[:2] in {("sum", 12), ("sum", 13)} and all(r in a.ranges for r in u.ranges))
   prev_rds = [u for u in all_rds if (c:=_native(u)) and c[1] == 12] + [u for u in all_rds if (c:=_native(u)) and c[1] == 13][-1:]
   by_buf: dict[UOp, list] = {}
   for s in a.src[off:]:
@@ -724,8 +731,8 @@ def _isel_row(s:UOp) -> UOp|None:
     if _const_val(row[0]) is True:
       return _pie_ins(P.VLD if nb == LANES_BYTES else P.VLD_L, ptr, dtype=dt, lanes=n) if al else \
              _pie_ins(P.VLD_LU if nb == LANES_BYTES//2 and n > count else P.VLD_U, ptr, C(nb-1, I32), dtype=dt, lanes=n)
-    op = (P.VLD_GU, P.VLD_G)[al] if nb == LANES_BYTES else (P.VLD_LU, P.VLD_L)[al]
-    return _pie_ins(op, row[0], C(row[1]*dt.itemsize, I32), ptr, dtype=dt, lanes=n)
+    op = (P.VLD_LU, P.VLD_L)[al] if nb == LANES_BYTES//2 else (P.VLD_GU, P.VLD_G)[al]
+    return _pie_ins(op, row[0], C(row[1]*dt.itemsize, I32), *([C(nb-1, I32)] if op is P.VLD_GU else []), ptr, dtype=dt, lanes=n)
   return None
 
 def _isel_all_known(s:UOp) -> UOp|None:
@@ -1131,7 +1138,7 @@ def _loads(p:str, sz:int, moved:bool) -> tuple[str, str]:
   return (at, f'"+r"({p})') if moved else (f'"r"({p}), {at}', "")
 
 def _render_pie(ctx:VectorLinearContext, x:UOp):
-  if _bound_tag(x) is not None: return x.src[1], []
+  if _is_tag(x): return x.src[1], []
   if not _is_pie(x): return None
   op, ops, values = _native(x), _pie_operands(x), list[UOp]()
   def c_arg(u:UOp) -> str: values.append(u); return f"@{len(values)-1}@"  # noqa: E702
@@ -1157,7 +1164,7 @@ def _render_pie(ctx:VectorLinearContext, x:UOp):
     qd, qt, gated = f"q{regs(x)[0].arg.slot}", f"q{regs(x)[-1].arg.slot}", op in {P.VLD_G, P.VLD_GU} or (op in {P.VLD_L, P.VLD_LU} and len(ops) == 3)
     (p, by, moved), half, zero = pointer(ops[-1] if gated else ops[0]), op in {P.VLD_L, P.VLD_LU}, _asm([f"ee.zero.q {qd}"], memory=False)
     if op in {P.VLD_U, P.VLD_GU, P.VLD_LU}:
-      lu = ops[1] if not gated and len(ops) > 1 else C(7 if half else 15, I32)
+      lu = C(7, I32) if half else ops[2 if gated else 1] if len(ops) > (3 if gated else 1) else C(15, I32)
       ei, ex = (f"addi %[e], %[p], {int(lc)}", "") if (lc:=_const_val(lu)) is not None else ("add %[e], %[p], %[last]", f', [last]"r"({c_arg(lu)})')
       in_m = (f'"m"(*(const char(*)[16]){p})' if moved else '[p]"r"(_p), "m"(*(const char(*)[16])_p)') + ex
       ins = [ei, f"ee.ld.128.usar.ip {qd}, %[p], {by}", f"ee.vld.128.ip {qt}, %[e], 0", f"ee.src.q {qd}, {qd}, {qt}"]
