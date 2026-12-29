@@ -148,6 +148,15 @@ class TestVectorCode(unittest.TestCase):
         self.assertIn("ee.srcmb.s8.qacc", src)
         self.assertNotIn("__pie_qread_20((", src)
 
+  def test_a_product_does_not_wait_for_its_factor(self):
+    """an instruction that reads the register that the one before it has loaded waits one cycle: every product would take two"""
+    def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
+    src, = _render(((e8(64, 32).int().matmul(e8(32, 16).int(), dtype=dtypes.int32) + 64) >> 7).clip(-128, 127).cast(dtypes.int8), "xtensa-lx7-pie,1c")
+    products = re.findall(r"ee\.vsmulas\.s8\.qacc(?:\.ld\.incp (q\d), %\[p\],)? (q\d), (q\d), \d+", src)
+    self.assertEqual(len(products), 16)
+    self.assertGreater(sum(loaded != "" for loaded, *_ in products), 12)
+    self.assertEqual([(a, b) for a, b in zip(products, products[1:]) if a[0] and a[0] in b[1:]], [])
+
   def test_partial_stores_call_nothing(self):
     """gcc does not know which vector registers are in use, so a function that it calls, like memcpy/memset, could overwrite them"""
     src, = _render((Tensor.empty(3, 37, dtype=dtypes.int8)[:, 8:].int() * 2).clip(-128, 127).cast(dtypes.int8))
