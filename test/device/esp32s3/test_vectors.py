@@ -59,7 +59,7 @@ class TestVectorCode(unittest.TestCase):
        ["ee.st.qacc_l.l.128.ip"]),
       ("accx_i8_n30_2c", lambda: (e8(32, 16).matmul(e8(30, 16).T, dtype=dtypes.int32) >> 7).cast(dtypes.int8),
        ["ee.vmulas.s8.accx", "rur.accx_0", "__gidx0"]),
-      ("accx_i16_odd_2c", lambda: (e16(45, 256).matmul(e16(16, 256).T, dtype=dtypes.int32) >> 8).cast(dtypes.int16),
+      ("accx_i16_odd_2c", lambda: (e16(3, 45, 256).matmul(e16(3, 3, 256).transpose(1, 2), dtype=dtypes.int32) >> 8).cast(dtypes.int16),
        ["ee.vmulas.s16.accx", "rur.accx_0", "__gidx0"]),
       ("accx_i32_out_i8", lambda: e8(8, 32).matmul(e8(12, 32).T, dtype=dtypes.int32),
        ["ee.vmulas.s8.accx", "rur.accx_0"]),
@@ -153,8 +153,7 @@ class TestVectorCode(unittest.TestCase):
     def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
     def rows(add) -> str:
       sums = e8(56, 16).int().matmul(e8(16, 64).int(), dtype=dtypes.int32)
-      src, = _render(((sums + add) >> 7).clip(-128, 127).cast(dtypes.int8), "xtensa-lx7-pie,1c")
-      return src
+      return _render(((sums + add) >> 7).clip(-128, 127).cast(dtypes.int8), "xtensa-lx7-pie,1c")[-1]  # the one before stores the weights
     src = rows(Tensor.empty(64, dtype=dtypes.int32) + 64)
     outer, inner = [m.start() for m in re.finditer(r"for \(int \w+ = 0; \w+ < (?:4|56);", src)]
     self.assertIn("< 4;", src[outer:outer+40])
@@ -175,6 +174,17 @@ class TestVectorCode(unittest.TestCase):
     src, = _render(Tensor.empty(6, 24, dtype=i16).matmul(Tensor.empty(10, 24, dtype=i16).T, dtype=dtypes.int32), "xtensa-lx7-pie,1c")
     self.assertEqual([x.split(".")[-1] for x in re.findall(r'"ee\.(vld|vmulas\.s16\.accx\.ld|vmulas\.s16\.accx)\b', src[src.index("ee.zero.accx"):])],
                      ["vld", "vld", "vld", "ld", "vld", "ld", "accx"])
+
+  def test_weights_in_the_order_of_the_loops(self):
+    """what a vector of outputs needs is in a row in memory: with a step as large as the number of outputs every load is a miss of the cache"""
+    for co in (16, 64, 256, 1280):
+      with self.subTest(co=co), Context(DEV="NULL:ESP32S3:xtensa-lx7-pie,1c"):
+        x, w = Tensor.empty(49, 64, dtype=dtypes.int8), Tensor.empty(64, co, dtype=dtypes.int8)
+        srcs = _render(((x.int().matmul(w.int(), dtype=dtypes.int32) + 128) >> 8).clip(-128, 127).cast(dtypes.int8))
+        src, = [s for s in srcs if "ee.vsmulas.s8.qacc" in s]  # another kernel may store the weights in a new order
+        steps = [int(x) for x in re.findall(r"_p\d+ \+= (-?\d+);", src) + re.findall(r"ee\.vld\.128\.ip q\d, %\S+, (-?\d+)", src)]
+        self.assertIn(16, steps)
+        self.assertEqual([x for x in steps if abs(x) >= 64], [])
 
   def test_loops_of_the_hardware(self):
     """an innermost loop of nothing but vector instructions has no branch, and each address is moved by the instruction that reads or writes"""
