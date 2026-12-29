@@ -42,6 +42,14 @@ class TestRanges(unittest.TestCase):
     body = red.sink()
     self.assertIs(with_sum_ranges(body, lambda p: None), body)
 
+def _sum_of_clamped(o:UOp, x:UOp, weights:UOp) -> UOp:
+  """16 sums over 8 rows, each term is a sum of 32 products itself, clamped to int8 and not below 0"""
+  n, j, i, u = UOp.range(8, 1), UOp.range(16, 0, AxisType.UPCAST), UOp.range(2, 2), UOp.range(16, 3, AxisType.UPCAST)
+  at = i*16 + u
+  s = (x.index(n*32 + at).cast(dtypes.int32) * weights.index(at*16 + j).cast(dtypes.int32)).reduce(i, u, arg=Ops.ADD)
+  one = ((s + 64) >> 7).maximum(-128).minimum(127).cast(dtypes.int8).maximum(0)
+  return o.index(j).store(one.cast(dtypes.int32).reduce(n, arg=Ops.ADD)).end(j).sink(arg=KernelInfo(name="sum_of_clamped", opts_to_apply=()))
+
 def _kernel(w:np.ndarray, skip:bool=False, least:int=-128, shift:int=7, bias:np.ndarray|None=None, known:bool=True):
   """8 rows, 16 sums of k products each: (x @ w + 64) >> 7 as int8, plus another value if skip. least: x is known to be no less. known: the
   weights are constants"""
@@ -83,6 +91,13 @@ class TestKnownSums(unittest.TestCase):
     self.assertIn("< 8;", self._code(np.full((256, 16), 60, dtype=np.int8), shift=9))
     self.assertIn("< 16;", self._code(np.full((256, 16), 60, dtype=np.int8), shift=9, known=False))
 
+  def test_a_clamped_sum_is_a_factor(self):
+    with Context(DEV="NULL:ESP32S3:xtensa-lx7-pie,1c"):
+      out = Tensor.empty(16, dtype=dtypes.int32).custom_kernel(*[Tensor.empty(n, dtype=dtypes.int8) for n in (8*32, 32*16)], fxn=_sum_of_clamped)[0]
+      src = next(u.arg for u in to_program(out.schedule_linear().src[0].body, Device["NULL"].renderer).src if u.op is Ops.SOURCE)
+    self.assertEqual(src.count("ee.srcmb.s8.qacc"), 1)
+    self.assertEqual(src.count("__pie_qread_20(("), 1)  # only the 16 sums that are stored as int32
+
   def test_an_accumulator_is_saved_once(self):
     """it is written with every product, but only what a later instruction reads has to go to the stack"""
     src = self._code(np.full((256, 16), 15, dtype=np.int8), skip=True)
@@ -111,6 +126,16 @@ class TestKnownSums(unittest.TestCase):
           inputs = [Tensor(a.reshape(-1)).realize() for a in ((x, w, y) if skip else (x, w))]
           got = Tensor.empty(8*16, dtype=dtypes.int8).custom_kernel(*inputs, fxn=_kernel(w, skip))[0]
           np.testing.assert_array_equal(got.numpy().reshape(8, 16), want)
+
+  @unittest.skipUnless("ESP32S3" in Device.DEFAULT, "runs the code")
+  def test_values_of_a_clamped_factor(self):
+    rng = np.random.default_rng(3)
+    for most in (20, 127):
+      with self.subTest(most=most):
+        x, w = rng.integers(-128, 128, (8, 32), dtype=np.int8), rng.integers(-most, most+1, (32, 16), dtype=np.int8)
+        want = np.clip((x.astype(int) @ w.astype(int) + 64) >> 7, 0, 127).sum(0)
+        got = Tensor.empty(16, dtype=dtypes.int32).custom_kernel(*[Tensor(a.reshape(-1)).realize() for a in (x, w)], fxn=_sum_of_clamped)[0]
+        np.testing.assert_array_equal(got.numpy(), want)
 
   @unittest.skipUnless("ESP32S3" in Device.DEFAULT, "runs the code")
   def test_values_of_large_sums(self):

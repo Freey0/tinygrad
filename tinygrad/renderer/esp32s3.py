@@ -626,6 +626,15 @@ def _lower_qread(ctx:itertools.count, u:UOp, prev_rds:Sequence[UOp]=(), used_qd:
         return rd if wi == list(range(len(casts))) else u.replace(src=tuple({wi[i]: rd.index(C(i, I32)) for i in range(len(wi))}.get(i, x)
                                                                             for i, x in enumerate(u.src))) if u.op is Ops.STACK else None
   return None
+def _lower_factor(ctx:itertools.count, c:UOp) -> UOp|None:
+  """a factor of a product that is a clamped sum itself: one instruction reads, shifts and clamps it, as if it was stored"""
+  if _native(c) != ("g",): return None
+  for u in dedup(u for x in c.src[1:] if x.shape for u in _walk(x, lambda x: x.op in _WALK_STOP) if u.op is Ops.CAST and u.shape and _clamped(u)):
+    if (qr:=_lower_qread(ctx, u, (), uq:=list[UOp]())) is None: continue
+    new = tuple(_sub(x, {u: qr, u.src[0]: qr.cast(u.src[0].dtype)}, {}) for x in c.src[1:])
+    # what else reads this sum would compute it once more
+    if not uq or not any(q is uq[0] for x in new for q in _walk(x, lambda x: x.op in _WALK_STOP)): return c.replace(src=(c.src[0], *new))
+  return None
 def _lower_nonloop_accx(u:UOp) -> UOp|None:
   return next((u.replace(src=(*u.src[:i], _apply_work(0, w[0], {s: p[0]}, (), int.from_bytes(s.key[:4], "little") & 0x7fffffff)[s], *u.src[i+1:]))
     for i, s in enumerate(u.src) if s.op is Ops.ADD and s.dtype in SIMD_INTS|SUMS and (p:=_extract_prods(s))[1] and
@@ -684,7 +693,7 @@ def _collapse_idx_stack(s:UOp) -> UOp|None:
   return None
 _NON_ADD_USERS = (Ops.STORE, Ops.CAST, Ops.SHR, Ops.SHL, Ops.MAX, Ops.WHERE, Ops.MUL, Ops.SUB, Ops.CMPLT, Ops.CMPEQ, Ops.STACK)
 pm_pre_isel = PatternMatcher([
-  (UPat(Ops.CALL, name="c"), _emit_macs_step), (UPat(Ops.STORE, name="st"), _lower_acc_loop_store),
+  (UPat(Ops.CALL, name="c"), _emit_macs_step), (UPat(Ops.CALL, name="c"), _lower_factor), (UPat(Ops.STORE, name="st"), _lower_acc_loop_store),
   (UPat((Ops.AFTER, Ops.SINK), name="u"), _coalesce_param_stores), (UPat((Ops.AFTER, Ops.SINK), name="a"), _lower_store_group),
   (UPat(Ops.AFTER, name="a"), _lower_post_loop_after), (UPat(Ops.LOAD, name="ld"), _lower_post_loop_load),
   (UPat((Ops.CAST, Ops.STACK), name="u"), _lower_qread), (UPat(Ops.STACK, name="s"), _collapse_idx_stack),
