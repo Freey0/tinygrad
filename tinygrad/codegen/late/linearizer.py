@@ -77,6 +77,12 @@ def add_control_flow(sink:UOp) -> UOp:
       edges[r] = r.replace(src=(r.src[0].after(x),))
   return sink.substitute(edges, name="add control flow")
 
+def redo_control_flow(sink:UOp) -> UOp:
+  # a rewrite has replaced loops: without the edge that add_control_flow gave a RANGE, the loops that are there now get their order
+  waits = {u: u.replace(src=(u.src[0].src[0],)) for u in sink.toposort() if u.op is Ops.RANGE and u.src and u.src[0].op is Ops.AFTER
+           and u.src[0].src[1].op in {Ops.RANGE, Ops.END, Ops.BACKEDGE}}
+  return add_control_flow(sink.substitute(waits, name="remove control flow"))
+
 def do_split_ends(e:UOp):
   ret = e.src[0]
   rngs = dedup(r for s in e.src[1:] for r in ((s,) if s.op is Ops.RANGE else s.ranges))
