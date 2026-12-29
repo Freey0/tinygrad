@@ -80,8 +80,15 @@ def expand_native(ctx:dict[tuple, int], x:UOp) -> UOp|None:
   return UOp.stack(*src).reshape(tuple(sizes.get(i, 1) for i in range(len(ctx))))
 pm_expand_native = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.NATIVE),), allow_any_len=True, name="x"), expand_native)])
 
+def native_scalar_args(x:UOp) -> UOp|None:
+  # a REDUCE inside of an argument has left an axis of 1 for each range that it had
+  if x.shape != (): return None
+  args = tuple(s.reshape(()) if s._shape and s.max_numel() == 1 and s.without_after.base.op not in GroupOp.Defines else s for s in x.src[1:])
+  return x.replace(src=(x.src[0], *args)) if args != x.src[1:] else None
+
 expander = PatternMatcher([
   (UPat(Ops.REDUCE, name="r"), expand_reduce),
+  (UPat(Ops.CALL, src=(UPat(Ops.NATIVE),), allow_any_len=True, name="x"), native_scalar_args),
   (UPat(Ops.RANGE, name="r"),
    lambda ctx, r: UOp.const(tuple(range(r.vmax+1)), r.dtype) \
     .reshape(tuple([r.vmax+1 if i == ctx[r.arg] else 1 for i in range(len(ctx))])) if r.arg in ctx else None),
