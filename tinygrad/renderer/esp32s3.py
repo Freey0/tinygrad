@@ -108,7 +108,7 @@ def _in_a_row(at:list[Place]) -> tuple[UOp, int]|None:
                              for i, a in enumerate(at)) else None
 
 def _inverted(u:UOp) -> UOp|None:
-  if (c:=_const_val(u)) is not None: return C(~c, u.dtype) if isinstance(c, int) and u.dtype in dtypes.sints else None
+  if (c:=_const_val(u)) is not None: return C(~c, u.dtype) if isinstance(c, int) and u.dtype in (*dtypes.sints, dtypes.weakint) else None
   return u.src[0] if u.op is Ops.XOR and _const_val(u.src[1]) == -1 else None
 
 def _min_max(u:UOp) -> tuple[PIEOps, tuple[UOp, ...]]|None:
@@ -195,6 +195,11 @@ def _clamped(u:UOp) -> tuple[UOp, int, int]|None:
   lo, hi = _limits(x)
   lo, hi = lim.get(P.VMAX, max(lo, dt.min) if lo >= dt.min else dt.min-1), lim.get(P.VMIN, hi)
   return (x, max(lo, dt.min) if P.VMAX not in lim else lo, min(hi, dt.max)) if dt.min <= lo and hi <= dt.max else None
+
+def _narrow_clamps(u:UOp) -> UOp|None:
+  # a value clamped to the limits of a small type has that type: symbolic removes the cast in a larger sum, and with it the vector of 16 values
+  src = tuple(c.cast(s.dtype) if s.op is not Ops.CAST and _min_max(s) is not None and _clamped(c:=s.cast(I8)) is not None else s for s in u.src)
+  return u.replace(src=src) if src != u.src else None
 
 def _shifted(x:UOp) -> tuple[UOp, int]:
   return (x.src[0], int(by)) if x.op is Ops.SHR and (by:=_const_val(x.src[1])) is not None else (x, 0)
@@ -434,25 +439,29 @@ def _lower_store_group(ctx:itertools.count, a:UOp) -> UOp|None:
     if ns: return a.replace(src=(*a.src[:off], *(ns.get(s, s) for s in a.src[off:])))
   def _qds(rs): return {u for r in rs for u in _walk(r, lambda x: x.op in {Ops.CONST, Ops.RANGE, Ops.BUFFER, Ops.PARAM})
                         if isinstance(c:=_native(u), tuple) and c[:2] == ("qdone", 10)}
-  for idx, s in enumerate(a.src[off:], off):
-    if (is_st:=s.op is Ops.STORE and _acc_after_info(s.src[0]) is None) or (isinstance(c:=_native(s), tuple) and c[0] in {"vst", "vst_raw"}):
-      vi = 1 if is_st else 2
-      if s.src[vi].op in {Ops.CAST, Ops.STACK} and (qr:=_lower_qread(ctx, s.src[vi], prev_rds, uq:=list[UOp]())) is not None:
-        nsrc = (*a.src[off:idx], s.replace(src=(*s.src[:vi], qr, *s.src[vi+1:])), *a.src[idx+1:])
-        if not uq or uq[0] not in _qds(nsrc): return a.replace(src=(*a.src[:off], *nsrc))
-  by_cl: dict[tuple[DType, frozenset[UOp], UOp|None], list[tuple[int, UOp]]] = {}
-  for s in a.src[off:]:
-    if s.op is Ops.STORE or (isinstance(c:=_native(s), tuple) and c[0] in {"vst", "vst_raw"}):
-      for u in _walk(s.src[1] if s.op is Ops.STORE else s.src[2], lambda x: x.op in _WALK_STOP):
-        if u.op is Ops.CAST and not u.shape and _clamped(u) is not None:
-          qhit = next(((x.src[0], int(p)) for x in _walk(u, lambda x: x.op in _WALK_STOP | {Ops.LOAD})
-                       if x.op is Ops.INDEX and isinstance(c:=_native(x.src[0]), tuple) and c[:2] == ("qdone", 10)
-                       and (p:=_const_val(x.src[1])) is not None), None)
-          by_cl.setdefault((u.dtype, frozenset(u.ranges), qhit[0] if qhit else None), []).append((qhit[1] if qhit else 0, u))
   def _sub_st(s:UOp, repl:dict[UOp, UOp]) -> UOp:
     return s.replace(src=(*s.src[:2], _sub(s.src[2], repl, {}), *s.src[3:])) if isinstance(c:=_native(s), tuple) and c[0] in {"vst", "vst_raw"} \
            else _sub(s, repl, {})
-  for (_, _, qref), items_cl in by_cl.items():
+  for s in a.src[off:]:
+    if (is_st:=s.op is Ops.STORE and _acc_after_info(s.src[0]) is None) or (isinstance(c:=_native(s), tuple) and c[0] in {"vst", "vst_raw"}):
+      # what is stored, or a sum somewhere in it: the instruction that reads it also shifts and clamps it
+      val = s.src[1 if is_st else 2]
+      for u in dedup([val, *(x for x in _walk(val, lambda x: x.op in _WALK_STOP) if x.op is Ops.CAST and x.shape and _clamped(x) is not None)]):
+        if u.op not in {Ops.CAST, Ops.STACK} or (qr:=_lower_qread(ctx, u, prev_rds, uq:=list[UOp]())) is None: continue
+        same = {u: qr} if u.op is Ops.STACK or not u.shape else {u: qr, u.src[0]: qr.cast(u.src[0].dtype)}  # it is the same before the cast
+        nsrc = tuple(_sub_st(x, same) for x in a.src[off:])
+        if not uq or uq[0] not in _qds(nsrc): return a.replace(src=(*a.src[:off], *nsrc))
+  by_cl: dict[tuple, list[tuple[int, UOp]]] = {}  # what one instruction can read: one type, one shift, the same limits
+  for s in a.src[off:]:
+    if s.op is Ops.STORE or (isinstance(c:=_native(s), tuple) and c[0] in {"vst", "vst_raw"}):
+      for u in _walk(s.src[1] if s.op is Ops.STORE else s.src[2], lambda x: x.op in _WALK_STOP):
+        if u.op is Ops.CAST and not u.shape and (cl:=_clamped(u)) is not None:
+          qhit = next(((x.src[0], int(p)) for x in _walk(u, lambda x: x.op in _WALK_STOP | {Ops.LOAD})
+                       if x.op is Ops.INDEX and isinstance(c:=_native(x.src[0]), tuple) and c[:2] == ("qdone", 10)
+                       and (p:=_const_val(x.src[1])) is not None), None)
+          key = (qhit[0] if qhit else None, u.dtype, frozenset(u.ranges), _shifted(cl[0])[1], *cl[1:])
+          by_cl.setdefault(key, []).append((qhit[1] if qhit else 0, u))
+  for (qref, *_), items_cl in by_cl.items():
     cs = dedup([u for _, u in (sorted(items_cl, key=lambda x: x[0]) if qref is not None else items_cl)])
     if len(cs) >= 4 and (qr:=_lower_qread(ctx, UOp.stack(*cs), prev_rds, uq:=list[UOp]())) is not None:
       repl = {k: v for i, k in enumerate(cs) if k is not (v:=qr.index(C(i, I32)) if qr.op is not Ops.STACK else qr.src[i])}
@@ -1097,6 +1106,7 @@ def _clamped_int(value, low, high, out):
   return None
 
 pm_extra = pm_narrow_uint + PatternMatcher([
+  (UPat((Ops.ADD, Ops.MUL), I32, name="u"), _narrow_clamps),
   (UPat.var("cond").where(UPat.var("x", (I8, I16)).cast(I32), UPat.cvar("pad", I32)), lambda cond, x, pad:
    cond.where(x, x.const_like(pad.val)).cast(I32) if x.dtype.min <= pad.val <= x.dtype.max else None),
   (UPat.var("cond").where(UPat(Ops.MUL, dtypes.sints, (UPat.var("a"), UPat.var("b"))), UPat.cvar("c")), lambda cond, a, b, c:
