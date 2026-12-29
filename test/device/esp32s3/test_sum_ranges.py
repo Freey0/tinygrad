@@ -67,6 +67,12 @@ class TestKnownSums(unittest.TestCase):
     self.assertIn("ee.srcmb.s8.qacc", self._code(small))
     self.assertIn("__pie_qread_20((", self._code(large))
 
+  def test_an_accumulator_is_saved_once(self):
+    """it is written with every product, but only what a later instruction reads has to go to the stack"""
+    src = self._code(np.full((256, 16), 15, dtype=np.int8), skip=True)
+    self.assertEqual(src.count("ee.srcmb.s8.qacc"), 2)
+    self.assertLessEqual(src.count("ee.st.qacc_l.l.128.ip"), 2)  # before the loop, and at the end of its body
+
   @unittest.skipUnless("ESP32S3" in Device.DEFAULT, "runs the code")
   def test_values(self):
     rng = np.random.default_rng(5)
