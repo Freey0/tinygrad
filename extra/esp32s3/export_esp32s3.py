@@ -4,6 +4,7 @@ import itertools, pathlib, re, sys
 from collections import Counter
 from dataclasses import replace
 from typing import Any, Callable, Iterable, Iterator
+import numpy as np
 from tinygrad import Context, Device, Tensor, dtypes
 from tinygrad.codegen import create_linear, simplify_axes, to_program
 from tinygrad.codegen.compile import compile_linear, lower_and_compile
@@ -19,6 +20,7 @@ from tinygrad.runtime.support.compiler_esp32s3 import CFLAGS
 from tinygrad.tensor import all_tensors
 from tinygrad.uop.ops import Ops, UOp
 from extra.esp32s3.row_schedule import CACHE, interleave_rows, writes
+from extra.esp32s3.sum_ranges import with_sum_ranges
 from extra.export_model import compile_net, iter_kernel_calls
 
 def _move(u:UOp, old:str, new:str) -> UOp:
@@ -114,7 +116,10 @@ def _state_bounds(kept:list[UOp], inputs:set[UOp]) -> list[UOp]:
       else:
         for x in _collect_bufs(a):
           if x.op is Ops.BUFFER: bad.add(x.buffer); bounds.pop(x.buffer, None)  # noqa: E702
-    out.append(si.replace(src=(si.body.substitute(known), *si.src[1:])) if known else si)
+    def constant(p:UOp) -> np.ndarray|None:
+      if (a:=si.src[1+p.arg.slot]).op is not Ops.BUFFER or (b:=a.buffer) in in_bufs|wr or not b.is_allocated() or b.device.startswith("NULL"): return None
+      return np.asarray(b.as_memoryview().cast(a.dtype.fmt)) if a.dtype in dtypes.ints and a.dtype.fmt else None
+    out.append(si.replace(src=(with_sum_ranges(si.body.substitute(known) if known else si.body, constant), *si.src[1:])))
   return out
 
 @disable_gc()
