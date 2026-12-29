@@ -152,7 +152,7 @@ class TestVectorCode(unittest.TestCase):
     """an instruction that reads the register that the one before it has loaded waits one cycle: every product would take two"""
     def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
     src, = _render(((e8(64, 32).int().matmul(e8(32, 16).int(), dtype=dtypes.int32) + 64) >> 7).clip(-128, 127).cast(dtypes.int8), "xtensa-lx7-pie,1c")
-    products = re.findall(r"ee\.vsmulas\.s8\.qacc(?:\.ld\.incp (q\d), %\[p\],)? (q\d), (q\d), \d+", src)
+    products = re.findall(r"ee\.vsmulas\.s8\.qacc(?:\.ld\.incp (q\d), %\[\w+\],)? (q\d), (q\d), \d+", src)
     self.assertEqual(len(products), 16)
     self.assertGreater(sum(loaded != "" for loaded, *_ in products), 12)
     self.assertEqual([(a, b) for a, b in zip(products, products[1:]) if a[0] and a[0] in b[1:]], [])
@@ -161,6 +161,24 @@ class TestVectorCode(unittest.TestCase):
     src, = _render(Tensor.empty(6, 24, dtype=i16).matmul(Tensor.empty(10, 24, dtype=i16).T, dtype=dtypes.int32), "xtensa-lx7-pie,1c")
     self.assertEqual([x.split(".")[-1] for x in re.findall(r'"ee\.(vld|vmulas\.s16\.accx\.ld|vmulas\.s16\.accx)\b', src[src.index("ee.zero.accx"):])],
                      ["vld", "vld", "vld", "ld", "vld", "ld", "accx"])
+
+  def test_loops_of_the_hardware(self):
+    """an innermost loop of nothing but vector instructions has no branch, and each address is moved by the instruction that reads or writes"""
+    def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
+    def body(src:str) -> list[str]: return re.findall(r'^ *"(\w[^"]*)\\n"$', src, re.M)
+    arch = "xtensa-lx7-pie,1c"
+    src, = _render(e8(64, 64).maximum(e8(64, 64)), arch)
+    self.assertNotIn("for (", src)
+    self.assertIn('[n]"r"(256)', src)
+    self.assertEqual([x.split(" ")[0] for x in body(src)], ["ee.vld.128.ip", "ee.vld.128.ip", "ee.vmax.s8", "ee.vst.128.ip"])
+    self.assertEqual([x.split(", ")[-1] for x in body(src) if ".ip" in x], ["16"]*3)
+    # the pointer goes to the next row by an instruction of its own if that is too far for the one that reads: a sum over rows of 4096 bytes
+    src, = _render(e8(32, 4096).int().sum(0).rshift(5).cast(dtypes.int8), arch)
+    self.assertIn("for (", src)
+    self.assertEqual([x for x in body(src) if x.startswith("add")][-1:], ["addmi %[_p0], %[_p0], 4096"], src)
+    # not with a branch, a table or a division by the loop in it
+    for t in (e8(64, 64).maximum(e8(64, 64)).pad((None, (16, 16))), e8(256)[Tensor.empty(64, dtype=dtypes.int32)]):
+      for src in _render(t.contiguous(), arch): self.assertNotIn("loopgtz %[n]", src)
 
   def test_partial_stores_call_nothing(self):
     """gcc does not know which vector registers are in use, so a function that it calls, like memcpy/memset, could overwrite them"""

@@ -172,8 +172,8 @@ class TestCodegen(unittest.TestCase):
     i16, i32 = dtypes.int16, dtypes.int32
     for name, t, want in (
         ("matmul", E(8, 32).matmul(E(12, 32).T, dtype=i32), [8, 12]), ("one row", E(1, 32).matmul(E(12, 32).T, dtype=i32), [12]),
-        ("long row", E(512).matmul(E(128, 512).T, dtype=i32), [64, 16]), ("one vector", E(16).matmul(E(16), dtype=i32), []),
-        ("one product", E(1024).matmul(E(1024), dtype=i32), [32]), ("int16", E(6, 24, dt=i16).matmul(E(10, 24, dt=i16).T, dtype=i32), [6, 10]),
+        ("long row", E(512).matmul(E(128, 512).T, dtype=i32), [64]), ("one vector", E(16).matmul(E(16), dtype=i32), []),
+        ("one product", E(1024).matmul(E(1024), dtype=i32), []), ("int16", E(6, 24, dt=i16).matmul(E(10, 24, dt=i16).T, dtype=i32), [6, 10]),
         # the gate is read from memory, it is not the pointer. The products are in a branch
         ("gate", E(4, 1, dt=dtypes.bool).where(E(4, 32), 0).matmul(E(8, 32).T, dtype=i32), [4, 8])):
       with self.subTest(name):
@@ -547,7 +547,9 @@ class TestValues(unittest.TestCase):
       with self.subTest(shift=shift, times=times):
         prg = program(prelu(xt, at, shift, times))
         self.assertIn("ee.vcmp.lt.s8", code(prg))
-        self.assertEqual(loops(prg)[-1:], [4096 // prg.arg.global_size[0]])  # for each core one loop over the vectors
+        # for each core one loop over the vectors, the hardware may count it
+        counted = [int(n) for n in re.findall(r'\[n\]"r"\((\d+)\)', code(prg))]
+        self.assertEqual((loops(prg)+counted)[-1:], [4096 // prg.arg.global_size[0]])
         self.assertTrue(instructions(prg) & {"QMAC", "VMUL"})
         want = np.where(x < 0, (x.astype(int) * a + (1 << shift-1)) >> shift, x.astype(int) * times).clip(-128, 127)
         np.testing.assert_array_equal(prelu(xt, at, shift, times).numpy(), want)

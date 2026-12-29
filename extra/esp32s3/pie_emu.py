@@ -351,6 +351,21 @@ def translate_asm_to_c(src: str) -> str:
   # Host x86_64 clang emits movdqa for aligned(16) vector typedefs, which SIGSEGVs on unaligned offsets (e.g. odd row strides)
   src = re.sub(r'__attribute__\(\(aligned\(\d+\),vector_size\(', '__attribute__((aligned(1),vector_size(', src)
 
+  # a loop that the hardware counts is a loop in C, with a statement for each of its instructions
+  def _repl_loop(m):
+    ret = []
+    for line in re.findall(r'"([^"]*)\\n"', m[1]):
+      if (at:=re.search(r"%\[(_p\d+)\]", line)) is None: ret.append(f'__asm__ volatile("{line}" :  : );')
+      elif line.startswith("add"): ret.append(f"{at[1]} += {line.split(', ')[-1]};")
+      elif ".ld.incp" in line:
+        ret.append(f'__asm__ volatile("{line.replace(at[0], "%[p]")}" : [p]"+r"({at[1]}) : "m"(*(const char(*)[16]){at[1]}));')
+      else:
+        size = 8 if ".l.64." in line else int(b[1])//8 if (b:=re.search(r"vldbc\.(\d+)", line)) else 16
+        ret.append(f'__asm__ volatile("{line.replace(at[0], "%0")}" : "+r"({at[1]}) : ' +
+                   (' : "memory");' if ".vst." in line else f'"m"(*(const char(*)[{size}])({at[1]})));'))
+    return f"for (int _n = {m[2]}; _n > 0; _n--) {{\n" + "\n".join(ret) + "\n}"
+  src = re.sub(r'__asm__ volatile\("loopgtz %\[n\], 1f\\n"\n(.*?)"1:" : [^\n]*? : \[n\]"r"\(([^\n]*)\) : "memory"\);', _repl_loop, src, flags=re.S)
+
   # 0. an instruction that moves its pointer is the one that does not, and an addition
   src = re.sub(r'__asm__ volatile\("([^"]*%0, )(-?\d+)([^"]*)" : "\+r"\((_p\d+)\) : (?:("m"[^;]*)| : "memory")\);', lambda m:
     f'__asm__ volatile("{m[1]}0{m[3]}" :  : "r"({m[4]})' + (f', {m[5]}' if m[5] else ' : "memory"') + f'); {m[4]} += {m[2]};', src)
