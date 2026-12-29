@@ -6,8 +6,10 @@ RENDERER, MODEL, RUNTIME, COMPILER = (
   "tinygrad/renderer/esp32s3.py", "tinygrad/runtime/support/esp32s3.py", "tinygrad/runtime/ops_esp32s3.py",
   "tinygrad/runtime/support/compiler_esp32s3.py")
 # everything outside of our own directories that may know about this backend
-SHARED = {".github/workflows/test.yml", ".pre-commit-config.yaml", "test/README", "extra/hcq/hcq_smi.py", "tinygrad/runtime/ops_null.py",
-          "tinygrad/uop/ops.py", "tinygrad/codegen/late/coalesce.py", "test/testextra/test_export_esp32s3.py", "test/testextra/test_esp32s3_bench.py"}
+SHARED = {".github/workflows/test.yml", ".github/workflows/esp32s3.yml", ".github/workflows/esp32s3-hw.yml",
+          ".github/actions/setup-esp32s3/action.yml", ".pre-commit-config.yaml", "test/README", "extra/hcq/hcq_smi.py",
+          "tinygrad/runtime/ops_null.py", "tinygrad/uop/ops.py", "tinygrad/codegen/late/coalesce.py",
+          "test/testextra/test_export_esp32s3.py", "test/testextra/test_esp32s3_bench.py"}
 
 def tree(path:str, root:pathlib.Path=ROOT) -> ast.Module: return ast.parse((root / path).read_text())
 def git(*args:str) -> list[str]: return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()

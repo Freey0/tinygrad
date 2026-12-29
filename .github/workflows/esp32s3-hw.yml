@@ -1,0 +1,367 @@
+name: ESP32-S3 Hardware Bench
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - esp32s3
+  workflow_dispatch:
+    inputs:
+      full:
+        description: 'Run full 23-model benchmark (default: 5 canary models)'
+        type: boolean
+        default: false
+      targets:
+        description: 'Optional space-separated target regex filters'
+        type: string
+        default: ''
+      profile:
+        description: 'Memory profile'
+        type: choice
+        default: psram_only
+        options:
+          - psram_only
+          - coexist
+          - standalone
+      cores:
+        description: 'CPU cores'
+        type: choice
+        default: '1'
+        options:
+          - '1'
+          - '2'
+
+concurrency:
+  group: esp32s3-physical-board
+  cancel-in-progress: false
+
+jobs:
+  hw-bench:
+    name: Physical ESP32-S3 Benchmark
+    if: github.repository_owner == 'Freey0' && github.actor == 'Freey0'
+    runs-on: [self-hosted, esp32s3-hw]
+    timeout-minutes: 45
+    env:
+      INPUT_FULL: ${{ inputs.full }}
+      INPUT_TARGETS: ${{ inputs.targets }}
+      INPUT_PROFILE: ${{ inputs.profile }}
+      INPUT_CORES: ${{ inputs.cores }}
+      VAR_ESP32S3_PORT: ${{ vars.ESP32S3_PORT }}
+      PYTHONPATH: ${{ github.workspace }}
+      PYTHONFAULTHANDLER: '1'
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - name: Setup lightweight Python venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          VENV_DIR="$HOME/.cache/tinygrad/esp32s3_hw_venv"
+          mkdir -p "$(dirname "$VENV_DIR")"
+          if [ ! -x "$VENV_DIR/bin/python" ]; then
+            if command -v uv >/dev/null 2>&1; then
+              uv venv --python 3.12 "$VENV_DIR" || uv venv --python 3.11 "$VENV_DIR"
+            elif command -v python3.12 >/dev/null 2>&1; then
+              python3.12 -m venv "$VENV_DIR"
+            elif command -v python3.11 >/dev/null 2>&1; then
+              python3.11 -m venv "$VENV_DIR"
+            else
+              echo "::error::Neither uv nor python3.12/python3.11 found to create $VENV_DIR"
+              exit 1
+            fi
+          fi
+          if ! "$VENV_DIR/bin/python" -c "import numpy" >/dev/null 2>&1; then
+            if command -v uv >/dev/null 2>&1; then
+              uv pip install --python "$VENV_DIR/bin/python" numpy
+            else
+              "$VENV_DIR/bin/python" -m pip install --quiet numpy
+            fi
+          fi
+          echo "VENV_DIR=$VENV_DIR" >> "$GITHUB_ENV"
+          "$VENV_DIR/bin/python" --version
+
+      - name: Detect ESP32-S3 serial port and ESP-IDF
+        shell: bash
+        run: |
+          set -euo pipefail
+          PORT="${VAR_ESP32S3_PORT:-${ESP32S3_PORT:-}}"
+          if [ -z "$PORT" ]; then
+            shopt -s nullglob
+            port_candidates=(/dev/serial/by-id/*Espressif* /dev/cu.usbmodem* /dev/ttyACM*)
+            shopt -u nullglob
+            if [ "${#port_candidates[@]}" -gt 0 ]; then
+              PORT="${port_candidates[0]}"
+            fi
+          fi
+          if [ -z "$PORT" ] || [ ! -e "$PORT" ]; then
+            echo "::error::No ESP32-S3 serial port found"
+            ls -la /dev/cu.* /dev/ttyACM* /dev/ttyUSB* /dev/serial/by-id/* 2>/dev/null || true
+            exit 1
+          fi
+
+          TOOLS_BASE="${IDF_TOOLS_PATH:-$HOME/.espressif}"
+          IDF_DIR="${IDF_PATH:-}"
+          if [ -z "$IDF_DIR" ] || [ ! -f "$IDF_DIR/export.sh" ]; then
+            IDF_DIR="$("$VENV_DIR/bin/python" -c '
+          import pathlib, re, sys
+          tools_base, home = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          def vkey(p):
+            return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", str(p))]
+          for hits in (
+            list(tools_base.glob("v*/esp-idf")),
+            list(home.glob("esp/v*/esp-idf")),
+            [home / "esp/esp-idf"],
+          ):
+            valid = [p for p in hits if (p / "export.sh").is_file()]
+            if valid:
+              print(max(valid, key=vkey))
+              break
+          ' "$TOOLS_BASE" "$HOME")"
+          fi
+          if [ -z "$IDF_DIR" ] || [ ! -f "$IDF_DIR/export.sh" ]; then
+            echo "::error::ESP-IDF not found (checked IDF_PATH, $TOOLS_BASE/v*/esp-idf, ~/esp/v*/esp-idf, ~/esp/esp-idf)"
+            exit 1
+          fi
+
+          echo "BOARD_PORT=$PORT" >> "$GITHUB_ENV"
+          echo "DETECTED_IDF_PATH=$IDF_DIR" >> "$GITHUB_ENV"
+          echo "Detected port: $PORT"
+          echo "Detected ESP-IDF: $IDF_DIR"
+
+      - name: Prepare cached tinygrad RPC firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS_BASE="${IDF_TOOLS_PATH:-$HOME/.espressif}"
+          FW_CACHE_DIR="$HOME/.cache/tinygrad/esp32s3_hw_fw"
+          mkdir -p extra/esp32s3/espdl_bench/build "$FW_CACHE_DIR"
+
+          FW_HASH="$("$VENV_DIR/bin/python" -c '
+          import hashlib, pathlib, sys
+          idf_path = sys.argv[1]
+          h = hashlib.sha256()
+          h.update(f"idf_path:{idf_path}\n".encode())
+          ver_file = pathlib.Path(idf_path) / "version.txt"
+          if ver_file.is_file():
+            h.update(ver_file.read_bytes())
+          files = []
+          rpc_dir = pathlib.Path("extra/esp32s3/rpc_firmware")
+          for p in sorted(rpc_dir.rglob("*")):
+            if p.is_file() and "build" not in p.relative_to(rpc_dir).parts:
+              files.append(p)
+          smp_h = pathlib.Path("extra/esp32s3/esp32s3_smp.h")
+          if smp_h.is_file():
+            files.append(smp_h)
+          files.extend(sorted(pathlib.Path("extra/esp32s3/espdl_bench").glob("sdkconfig.*")))
+          for p in files:
+            h.update(f"file:{p.as_posix()}\n".encode())
+            h.update(p.read_bytes())
+          print(h.hexdigest())
+          ' "$DETECTED_IDF_PATH")"
+
+          FW_CACHE="$FW_CACHE_DIR/${FW_HASH}.bin"
+          if [ -f "$FW_CACHE" ]; then
+            echo "Firmware cache hit: $FW_CACHE"
+            cp "$FW_CACHE" extra/esp32s3/espdl_bench/build/tinygrad.bin
+            exit 0
+          fi
+
+          echo "Firmware cache miss ($FW_HASH): building tinygrad RPC firmware with ESP-IDF"
+          unset CC CXX
+          export IDF_PATH="$DETECTED_IDF_PATH"
+          shopt -s nullglob
+          idf_ver=""
+          case "$(basename "$(dirname "$IDF_PATH")")" in
+            v[0-9]*.[0-9]*)
+              vdir="$(basename "$(dirname "$IDF_PATH")")"
+              vdir="${vdir#v}"
+              idf_ver="${vdir%%.*}.$(printf '%s' "${vdir#*.}" | cut -d. -f1)"
+              ;;
+          esac
+          py_envs=()
+          if [ -n "$idf_ver" ]; then
+            py_envs=("$TOOLS_BASE/python_env/idf${idf_ver}_py"*"_env/bin")
+          fi
+          if [ "${#py_envs[@]}" -eq 0 ]; then
+            py_envs=("$TOOLS_BASE/python_env/idf"*"_py"*"_env/bin")
+          fi
+          shopt -u nullglob
+          if [ "${#py_envs[@]}" -gt 0 ]; then
+            export PATH="${py_envs[$(( ${#py_envs[@]} - 1 ))]}:$PATH"
+          fi
+
+          saved_pypath="${PYTHONPATH:-}"
+          unset PYTHONPATH
+          set +euo pipefail
+          idf_rc=0
+          # shellcheck disable=SC1091
+          source "$IDF_PATH/export.sh" || idf_rc=$?
+          set -euo pipefail
+          export PYTHONPATH="$saved_pypath"
+          if [ "$idf_rc" -ne 0 ]; then
+            echo "::error::Failed to source $IDF_PATH/export.sh (exit $idf_rc)"
+            exit "$idf_rc"
+          fi
+
+          "$VENV_DIR/bin/python" extra/esp32s3/espdl_bench/bench.py build --only tinygrad
+          cp extra/esp32s3/espdl_bench/build/tinygrad.bin "${FW_CACHE}.tmp.$$"
+          mv "${FW_CACHE}.tmp.$$" "$FW_CACHE"
+
+      - name: Run hardware benchmark and summarize
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROFILE="${INPUT_PROFILE:-psram_only}"
+          case "$PROFILE" in
+            psram_only|coexist|standalone) ;;
+            *)
+              echo "::error::Invalid profile: $PROFILE"
+              exit 1
+              ;;
+          esac
+
+          CORES="${INPUT_CORES:-1}"
+          case "$CORES" in
+            1|2) ;;
+            *)
+              echo "::error::Invalid cores: $CORES"
+              exit 1
+              ;;
+          esac
+
+          TARGET_ARR=()
+          if [ -n "${INPUT_TARGETS:-}" ]; then
+            # POSIX ERE character class equivalent of ^[A-Za-z0-9_ .|^$+?()\[\]-]*$ (bash 3.2 safe)
+            allowed_re='^[]A-Za-z0-9_ .|^$+?()[-]*$'
+            if ! [[ "$INPUT_TARGETS" =~ $allowed_re ]]; then
+              echo "::error::Invalid characters in targets input"
+              exit 1
+            fi
+            case "$INPUT_TARGETS" in
+              *'$('*)
+                echo "::error::Invalid sequence in targets input"
+                exit 1
+                ;;
+            esac
+            set -f
+            for tok in $INPUT_TARGETS; do
+              case "$tok" in
+                -*)
+                  echo "::error::Target token must not start with '-': $tok"
+                  exit 1
+                  ;;
+              esac
+              TARGET_ARR+=("$tok")
+            done
+            set +f
+          fi
+          if [ "${#TARGET_ARR[@]}" -eq 0 ] && [ "${INPUT_FULL:-false}" != "true" ]; then
+            TARGET_ARR=(
+              human_face_detect_mnp_s8_v1
+              person_reid_feat_osn_s8_v1
+              espdet_pico_224_224_cat
+              coco_detect_yolo11n_320_s8_v1
+              doanet_int16_no_stft_streaming_mf1536
+            )
+          fi
+
+          TOOLS_BASE="${IDF_TOOLS_PATH:-$HOME/.espressif}"
+          export IDF_PATH="$DETECTED_IDF_PATH"
+          shopt -s nullglob
+          idf_ver=""
+          case "$(basename "$(dirname "$IDF_PATH")")" in
+            v[0-9]*.[0-9]*)
+              vdir="$(basename "$(dirname "$IDF_PATH")")"
+              vdir="${vdir#v}"
+              idf_ver="${vdir%%.*}.$(printf '%s' "${vdir#*.}" | cut -d. -f1)"
+              ;;
+          esac
+          py_envs=()
+          if [ -n "$idf_ver" ]; then
+            py_envs=("$TOOLS_BASE/python_env/idf${idf_ver}_py"*"_env/bin")
+          fi
+          if [ "${#py_envs[@]}" -eq 0 ]; then
+            py_envs=("$TOOLS_BASE/python_env/idf"*"_py"*"_env/bin")
+          fi
+          shopt -u nullglob
+          if [ "${#py_envs[@]}" -gt 0 ]; then
+            export PATH="${py_envs[$(( ${#py_envs[@]} - 1 ))]}:$PATH"
+          fi
+
+          saved_pypath="${PYTHONPATH:-}"
+          unset PYTHONPATH
+          set +euo pipefail
+          idf_rc=0
+          # shellcheck disable=SC1091
+          source "$IDF_PATH/export.sh" || idf_rc=$?
+          set -euo pipefail
+          export PYTHONPATH="$saved_pypath"
+          if [ "$idf_rc" -ne 0 ]; then
+            echo "::error::Failed to source $IDF_PATH/export.sh (exit $idf_rc)"
+            exit "$idf_rc"
+          fi
+
+          # Prepend newest xtensa-esp-elf/bin for tinygrad kernel compilation
+          newest_xtensa="$("$VENV_DIR/bin/python" -c '
+          import pathlib, re, sys
+          hits = list(pathlib.Path(sys.argv[1]).glob("tools/xtensa-esp-elf/*/xtensa-esp-elf/bin"))
+          if hits:
+            print(max(hits, key=lambda p: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", str(p))]))
+          ' "$TOOLS_BASE")"
+          if [ -n "$newest_xtensa" ]; then
+            export PATH="$newest_xtensa:$PATH"
+          fi
+
+          # Set host CC only for bench.py run (avoid esp-clang shadowing host compiler)
+          if [ "$(uname -s)" = "Darwin" ]; then
+            export CC=/usr/bin/clang
+          else
+            clang_bin="$(command -v clang || true)"
+            if [ -n "$clang_bin" ] && [[ "$clang_bin" != *".espressif"* ]] && { [ -z "$TOOLS_BASE" ] || [[ "$clang_bin" != *"$TOOLS_BASE"* ]]; }; then
+              export CC="$clang_bin"
+            elif [ -x /usr/bin/clang ]; then
+              export CC=/usr/bin/clang
+            elif [ -x /usr/bin/gcc ]; then
+              export CC=/usr/bin/gcc
+            fi
+          fi
+
+          HW_OUT="$HOME/.cache/tinygrad/esp32s3_hw_out"
+          mkdir -p "$HW_OUT"
+
+          rc=0
+          if [ "${#TARGET_ARR[@]}" -gt 0 ]; then
+            "$VENV_DIR/bin/python" extra/esp32s3/espdl_bench/bench.py run \
+              --only tinygrad --port "$BOARD_PORT" --profile "$PROFILE" --cores "$CORES" \
+              --jobs "${BENCH_JOBS:-2}" --out "$HW_OUT" -- "${TARGET_ARR[@]}" || rc=$?
+          else
+            "$VENV_DIR/bin/python" extra/esp32s3/espdl_bench/bench.py run \
+              --only tinygrad --port "$BOARD_PORT" --profile "$PROFILE" --cores "$CORES" \
+              --jobs "${BENCH_JOBS:-2}" --out "$HW_OUT" || rc=$?
+          fi
+
+          {
+            echo "## ESP32-S3 Hardware Benchmark (${PROFILE}, ${CORES} core)"
+            echo ""
+            if [ "${#TARGET_ARR[@]}" -gt 0 ]; then
+              "$VENV_DIR/bin/python" extra/esp32s3/espdl_bench/bench.py report \
+                --profile "$PROFILE" --cores "$CORES" --out "$HW_OUT" -- "${TARGET_ARR[@]}" || true
+              echo ""
+              "$VENV_DIR/bin/python" extra/esp32s3/espdl_bench/audit_summary.py \
+                --out "$HW_OUT" --sub model --profile "$PROFILE" --cores "$CORES" \
+                --title "Hardware Run Codegen Audit" -- "${TARGET_ARR[@]}" || true
+            else
+              "$VENV_DIR/bin/python" extra/esp32s3/espdl_bench/bench.py report \
+                --profile "$PROFILE" --cores "$CORES" --out "$HW_OUT" || true
+              echo ""
+              "$VENV_DIR/bin/python" extra/esp32s3/espdl_bench/audit_summary.py \
+                --out "$HW_OUT" --sub model --profile "$PROFILE" --cores "$CORES" \
+                --title "Hardware Run Codegen Audit (all 23 models)" || true
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          exit "$rc"

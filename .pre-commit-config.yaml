@@ -14,43 +14,26 @@ repos:
         always_run: true
         pass_filenames: false
       - id: sz
-        name: line count of tinygrad/ (CI allows 26500)
+        name: line count (<= 28000, upstream 26500)
         entry: env MAX_LINE_COUNT=28000 python3 sz.py
         language: system
         always_run: true
         pass_filenames: false
-      - id: esp32s3
-        name: ESP32-S3 backend tests in QEMU
-        entry: env DEV=MOCK+ESP32S3 python3 -m pytest -q -n4 test/device/esp32s3 test/testextra/test_export_esp32s3.py test/testextra/test_esp32s3_bench.py
+      - id: esp32s3-fast
+        name: ESP32-S3 fast codegen & boundary tests (NULL:ESP32S3)
+        entry: env DEV=NULL:ESP32S3 python3 -m pytest -q -n4 test/device/esp32s3/test_boundary.py test/device/esp32s3/test_vectors.py test/device/esp32s3/test_mlperf_tiny.py
         language: system
         always_run: true
         pass_filenames: false
-      - id: esp32s3-official
-        name: official operator, loop and ONNX tests on the ESP32-S3 in QEMU
-        entry: env DEV=MOCK+ESP32S3 python3 -m pytest -q -n5 test/runtime/test_ops.py test/runtime/test_nn.py test/runtime/test_dtype_alu.py
-          test/runtime/test_symbolic_ops.py test/runtime/test_wait_loop.py test/runtime/test_effect.py test/runtime/test_tensor_variable.py
-          test/external/external_test_onnx_backend.py test/external/external_test_onnx_ops.py
+      - id: esp32s3-hooks
+        name: ESP32-S3 special-case & private-hook check
+        entry: python3 extra/esp32s3/test_compiler_gate.py --mode emu --part hooks
         language: system
         always_run: true
         pass_filenames: false
-      - id: esp32s3-compiler-gate
-        name: ESP32-S3 compiler gate in QEMU, no special cases
-        entry: python3 extra/esp32s3/test_compiler_gate.py --mode qemu
-        language: system
-        always_run: true
-        pass_filenames: false
-      - id: tests
-        name: tiny, all-device and core regression tests
-        # Keep common ops and cases that failed on >=5 distinct branches in the Nov 1–23, 2026 GitHub Actions sample.
-        # CI runs the full test_ops.py matrix.
-        entry: >-
-          env OMP_NUM_THREADS=1 PARALLEL=1 python3 -m pytest -n auto --maxprocesses=12 --dist=worksteal
-          test/test_tiny.py test/external/external_test_example.py test/runtime/test_ops.py test/runtime/test_schedule.py
-          test/runtime/test_assign.py test/runtime/test_tensor.py test/runtime/test_jit.py test/runtime/test_schedule_cache.py
-          test/null/test_pattern_matcher.py test/null/test_uop_symbolic.py test/runtime/test_helpers.py
-          -k 'not test_ops or matmul or matvec or test_sum or test_relu or test_div or test_fancy_indexing or test_slice_in_bounds
-          or entropy or nll_loss or softplus or pow_neg_inf or (test_pad and not test_pad_) or negative_padding_conv2d
-          or fancy_conv2d or simple_conv_transpose2d or grouped_conv_transpose2d or cummin or test_cumsum or cmp_ne_backwards'
+      - id: tiny-cpu
+        name: tinygrad CPU smoke test
+        entry: env DEV=CPU OMP_NUM_THREADS=1 python3 -m pytest -q test/test_tiny.py
         language: system
         always_run: true
         pass_filenames: false

@@ -1,0 +1,64 @@
+name: Setup ESP32-S3 Toolchain & QEMU
+description: Download, cache, and configure Espressif xtensa-esp-elf GCC and qemu-xtensa for ESP32-S3 CI.
+inputs:
+  gcc-version:
+    description: 'Espressif xtensa-esp-elf GCC release version'
+    required: false
+    default: '14.4.0_20261030'
+  gcc-sha256:
+    description: 'SHA256 checksum of xtensa-esp-elf tarball'
+    required: false
+    default: 'affc6bad2249c80bf08d524af49d81bcc0fb49f0f47fccd6c7283af6d99a7e0a'
+  qemu-version:
+    description: 'Espressif qemu-xtensa release version'
+    required: false
+    default: '9.2.2_20260417'
+  qemu-sha256:
+    description: 'SHA256 checksum of qemu-xtensa tarball'
+    required: false
+    default: '0eecb2a34a5586c0e59110f77b9343b7b336e82fdb0e1a30e1dc1bab8a547e35'
+runs:
+  using: 'composite'
+  steps:
+    - name: Cache Espressif gcc and qemu
+      id: cache-espressif
+      uses: actions/cache@v5
+      with:
+        path: ~/espressif
+        key: espressif-${{ runner.os }}-${{ runner.arch }}-${{ inputs.gcc-version }}-${{ inputs.qemu-version }}
+
+    - name: Download Espressif gcc and qemu
+      if: steps.cache-espressif.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        GCC_VERSION: ${{ inputs.gcc-version }}
+        GCC_SHA256: ${{ inputs.gcc-sha256 }}
+        QEMU_VERSION: ${{ inputs.qemu-version }}
+        QEMU_SHA256: ${{ inputs.qemu-sha256 }}
+      run: |
+        set -euo pipefail
+        gh=https://github.com/espressif
+        curl -fsSL --retry 3 -o /tmp/gcc.tar.xz \
+          "$gh/crosstool-NG/releases/download/esp-$GCC_VERSION/xtensa-esp-elf-$GCC_VERSION-x86_64-linux-gnu.tar.xz"
+        curl -fsSL --retry 3 -o /tmp/qemu.tar.xz \
+          "$gh/qemu/releases/download/esp-develop-${QEMU_VERSION/_/-}/qemu-xtensa-softmmu-esp_develop_$QEMU_VERSION-x86_64-linux-gnu.tar.xz"
+        echo "$GCC_SHA256  /tmp/gcc.tar.xz" | sha256sum -c
+        echo "$QEMU_SHA256  /tmp/qemu.tar.xz" | sha256sum -c
+        mkdir -p ~/espressif
+        tar xf /tmp/gcc.tar.xz -C ~/espressif
+        tar xf /tmp/qemu.tar.xz -C ~/espressif
+        rm -f /tmp/gcc.tar.xz /tmp/qemu.tar.xz
+
+    - name: Install qemu libraries
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get -qq update || true
+        sudo apt-get install -y -qq --no-install-recommends libgcrypt20 libpixman-1-0 libsdl2-2.0-0 libslirp0
+
+    - name: Add Espressif gcc and qemu to PATH
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "$HOME/espressif/xtensa-esp-elf/bin" >> "$GITHUB_PATH"
+        echo "$HOME/espressif/qemu/bin" >> "$GITHUB_PATH"
