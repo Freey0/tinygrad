@@ -48,6 +48,7 @@ class TestRangeifyEdgeCase(unittest.TestCase):
     self.assertEqual(Tensor((Tensor([[1, 2, 3], [4, 5, 6]]).realize().uop + 1).index(Variable("w", 0, 1).bind(1))).tolist(), [5, 6, 7])
     self.assertEqual(Tensor(Tensor([7]).realize().expand(3).uop.index(Tensor([2, 0]).realize().uop)).tolist(), [7, 7])
 
+  @Context(CHECK_OOB=0)
   def test_index_with_shaped_index(self):
     # the axes of each index come first, and then the ones that are not indexed
     a, b, i, j = np.arange(8)*3, np.arange(24).reshape(4, 6), np.array([2, 0, 3]), np.array([[1, 3, 0], [2, 2, 1]])

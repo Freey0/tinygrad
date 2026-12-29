@@ -348,6 +348,8 @@ def translate_asm_to_c(src: str) -> str:
   """Translate ESP32-S3 PIE inline assembly blocks in generated C kernel to bit-exact host C."""
   # Export kernel symbol (remove static __attribute__((noinline)))
   src = src.replace("static __attribute__((noinline)) void ", "void ")
+  # Host x86_64 clang emits movdqa for aligned(16) vector typedefs, which SIGSEGVs on unaligned offsets (e.g. odd row strides)
+  src = re.sub(r'__attribute__\(\(aligned\(\d+\),vector_size\(', '__attribute__((aligned(1),vector_size(', src)
 
   # 0. an instruction that moves its pointer is the one that does not, and an addition
   src = re.sub(r'__asm__ volatile\("([^"]*%0, )(-?\d+)([^"]*)" : "\+r"\((_p\d+)\) : (?:("m"[^;]*)| : "memory")\);', lambda m:

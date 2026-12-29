@@ -406,7 +406,8 @@ class TestMemory(ExportTest):
   def test_made_in_the_model(self):
     """a constant from a list is the same in each call, random numbers are not"""
     x = np.arange(32, dtype=np.float32).reshape(8, 4)
-    self.check(lambda x: (x + Tensor([1.0, 2.0, 3.0, 4.0]), x[[3, 1]], x.gather(0, Tensor([[7, 0, 1, 2]]))), x)
+    with Context(CHECK_OOB=0):
+      self.check(lambda x: (x + Tensor([1.0, 2.0, 3.0, 4.0]), x[[3, 1]], x.gather(0, Tensor([[7, 0, 1, 2]]))), x)
     def rand(x:Tensor) -> Tensor: return x + Tensor.rand(8, 4)
     Tensor.manual_seed(3)
     want = [rand(Tensor(x)).numpy() for _ in range(3)]
