@@ -917,7 +917,8 @@ class VectorLinearContext(LinearContext):
 
 def _virtual_register(ctx:VectorLinearContext, x:UOp):
   if not _is_pie(x): return None
-  op = _native(x)
+  # the instructions are in order now: what only had to come before is no value that this one reads, it would be kept in a register until here
+  op, x = _native(x), x.replace(src=(x.src[0], *(_pie_operands(x) or x.src[1:2]), NOTHING))
   if op is P.AREAD: return (ret:=x.replace(src=(*x.src, C(next(ctx.vregs), I32)))), [ret]
   if op in {P.SSAI, P.QZERO, P.QINIT, P.AZERO, P.ALOAD}:
     reg, dt = (SAR, I32) if op is P.SSAI else (QACC if op in {P.QZERO, P.QINIT} else ACCX, I64)
@@ -929,7 +930,7 @@ def _virtual_register(ctx:VectorLinearContext, x:UOp):
   elif op is P.QREAD: dst = (vreg(next(ctx.vregs), x.dtype, Q), vreg(next(ctx.vregs), I64, (QACC,)))
   elif op.name.startswith("VLD") or op in {P.VCONST, P.VGATHER, P.VZIP8, P.VUNZIP8, P.VUNZIP16} or "{x}" in ASM.get(op, ""):
     dst = tuple(vreg(next(ctx.vregs), x.dtype, Q) for _ in range(1 + (op in {P.VLD_U, P.VLD_GU, P.VLD_LU, P.VZIP8, P.VUNZIP8, P.VUNZIP16})))
-  else: return None
+  else: return x, [x]
   return (ret:=x.src[1].ins(op, *x.src[2:], dtype=x.dtype, regs=dst)), [ret]
 
 pm_pre_regalloc = PatternMatcher([

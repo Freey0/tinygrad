@@ -127,6 +127,13 @@ class TestVectorCode(unittest.TestCase):
     self.assertTrue(pairs)
     self.assertEqual([p for p in pairs if p[1] == p[2]], [])
 
+  def test_order_keeps_no_accumulator(self):
+    """an instruction that only has to come after a sum does not read it: the sum of the convolution is not saved for the one of the PReLU"""
+    x, w = Tensor.empty(1, 16, 16, 3, dtype=dtypes.int8), Tensor.empty(3, 3, 3, 16, dtype=dtypes.int8)
+    src, = _render(_qprelu(_qconv2d_nhwc(x, w), Tensor.empty(16, dtype=dtypes.int8), 6), arch="xtensa-lx7-pie,1c")
+    self.assertEqual(src.count("ee.vsmulas.s8.qacc") + src.count("ee.vmulas.s8.qacc"), 4)  # there are two sums
+    self.assertNotIn(r"ee.st.qacc_l.l.128.ip %0, 16\nee.st.qacc_h.l", src)  # how the register allocator saves it. To read the sum is another order
+
   def test_partial_stores_call_nothing(self):
     """gcc does not know which vector registers are in use, so a function that it calls, like memcpy/memset, could overwrite them"""
     src, = _render((Tensor.empty(3, 37, dtype=dtypes.int8)[:, 8:].int() * 2).clip(-128, 127).cast(dtypes.int8))
