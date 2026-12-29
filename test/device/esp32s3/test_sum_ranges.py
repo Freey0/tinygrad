@@ -42,33 +42,46 @@ class TestRanges(unittest.TestCase):
     body = red.sink()
     self.assertIs(with_sum_ranges(body, lambda p: None), body)
 
-def _kernel(w:np.ndarray, skip:bool=False, least:int=-128):
-  """8 rows, 16 sums of k products each: (x @ w + 64) >> 7 as int8, plus another value if skip. least: x is known to be no less"""
+def _kernel(w:np.ndarray, skip:bool=False, least:int=-128, shift:int=7, bias:np.ndarray|None=None, known:bool=True):
+  """8 rows, 16 sums of k products each: (x @ w + 64) >> 7 as int8, plus another value if skip. least: x is known to be no less. known: the
+  weights are constants"""
   k = len(w)
   def f(o:UOp, x:UOp, weights:UOp, *y:UOp) -> UOp:
     x = x.replace(arg=replace(x.arg, vmin_vmax=(least, 127)))
     n, j, i, u = UOp.range(8, 0), UOp.range(16, 1, AxisType.UPCAST), UOp.range(k//16, 2), UOp.range(16, 3, AxisType.UPCAST)
     at = i*16 + u
     s = (x.index(n*k + at).cast(dtypes.int32) * weights.index(at*16 + j).cast(dtypes.int32)).reduce(i, u, arg=Ops.ADD)
-    val = ((s + 64) >> 7).maximum(-128).minimum(127)
+    if bias is not None: s = s + y[0].replace(arg=replace(y[0].arg, vmin_vmax=(int(bias.min()), int(bias.max())))).index(j)
+    val = ((s + (1 << shift >> 1)) >> shift).maximum(-128).minimum(127)
     if skip: val = (val + ((y[0].index(n*16 + j).cast(dtypes.int32) * 3 + 1) >> 1).maximum(-128).minimum(127)).maximum(-128).minimum(127)
     body = o.index(n*16 + j).store(val.cast(dtypes.int8)).end(n, j).sink(arg=KernelInfo(name="known_sums", opts_to_apply=()))
-    return with_sum_ranges(body, lambda p: w.reshape(-1) if p.arg.slot == weights.arg.slot else None)
+    return with_sum_ranges(body, lambda p: w.reshape(-1) if known and p.arg.slot == weights.arg.slot else None)
   return f
 
 class TestKnownSums(unittest.TestCase):
-  def _code(self, w:np.ndarray, skip:bool=False) -> str:
+  def _code(self, w:np.ndarray, skip:bool=False, **options) -> str:
     with Context(DEV="NULL:ESP32S3:xtensa-lx7-pie,1c"):
       inputs = [Tensor.empty(n, dtype=dtypes.int8) for n in (8*len(w), w.size, *([8*16] if skip else []))]
-      out = Tensor.empty(8*16, dtype=dtypes.int8).custom_kernel(*inputs, fxn=_kernel(w, skip))[0]
+      out = Tensor.empty(8*16, dtype=dtypes.int8).custom_kernel(*inputs, fxn=_kernel(w, skip, **options))[0]
       return next(u.arg for u in to_program(out.schedule_linear().src[0].body, Device["NULL"].renderer).src if u.op is Ops.SOURCE)
 
   def test_one_read(self):
-    # 20 bits hold 32 products of any int8. With small weights they hold more, and with large ones the sum is cut
-    small, large = np.full((256, 16), 15, dtype=np.int8), np.full((256, 16), 100, dtype=np.int8)
-    self.assertNotIn("__pie_qread_20((", self._code(small))
-    self.assertIn("ee.srcmb.s8.qacc", self._code(small))
-    self.assertIn("__pie_qread_20((", self._code(large))
+    # 20 bits hold 32 products of any int8. With small weights they hold more
+    small = self._code(np.full((256, 16), 15, dtype=np.int8))
+    self.assertNotIn("__pie_qread_20((", small)
+    self.assertEqual(small.count("ee.srcmb.s8.qacc"), 1)
+
+  def test_large_sums_stay_in_vectors(self):
+    # a sum that is too large for 20 bits is cut, and what it has above the rest goes to a vector of int8, not through int32
+    for most in (60, 100):
+      for known in (True, False):
+        with self.subTest(most=most, known=known):
+          src = self._code(np.full((256, 16), most, dtype=np.int8), shift=9, known=known)
+          self.assertNotIn("__pie_qread_20((", src)
+          self.assertIn("ee.vadds.s8", src)
+    # what is known about the weights says how often: 256*60*128 is 4.3 times what the accumulator holds without a rest
+    self.assertIn("< 8;", self._code(np.full((256, 16), 60, dtype=np.int8), shift=9))
+    self.assertIn("< 16;", self._code(np.full((256, 16), 60, dtype=np.int8), shift=9, known=False))
 
   def test_an_accumulator_is_saved_once(self):
     """it is written with every product, but only what a later instruction reads has to go to the stack"""
@@ -97,6 +110,24 @@ class TestKnownSums(unittest.TestCase):
           if skip: want = np.clip(want + np.clip((y.astype(int)*3 + 1) >> 1, -128, 127), -128, 127)
           inputs = [Tensor(a.reshape(-1)).realize() for a in ((x, w, y) if skip else (x, w))]
           got = Tensor.empty(8*16, dtype=dtypes.int8).custom_kernel(*inputs, fxn=_kernel(w, skip))[0]
+          np.testing.assert_array_equal(got.numpy().reshape(8, 16), want)
+
+  @unittest.skipUnless("ESP32S3" in Device.DEFAULT, "runs the code")
+  def test_values_of_large_sums(self):
+    for seed in range(24):
+      rng = np.random.default_rng(seed)
+      k, most, shift = int(rng.choice([64, 160, 256, 640])), int(rng.choice([40, 80, 127])), int(rng.integers(5, 13))
+      w = rng.integers(-most, most+1, (k, 16)).astype(np.int8)
+      if seed % 4 == 1: w[:] = rng.choice([-most, most], (1, 16))
+      if seed % 4 == 2: w = np.where(np.arange(k)[:, None] < k//2, abs(w), -abs(w)).astype(np.int8)  # far up, and back
+      bias = rng.integers(-60000, 60001, 16).astype(np.int32) if seed % 3 else None
+      x = rng.integers(-128, 128, (8, k)).astype(np.int8)
+      x[0], x[1], x[2], x[3] = np.where(w[:, 3] > 0, 127, -128), np.where(w[:, 5] > 0, -128, 127), 127, -128
+      want = np.clip((x.astype(int) @ w.astype(int) + (0 if bias is None else bias) + (1 << shift >> 1)) >> shift, -128, 127)
+      inputs = [Tensor(a.reshape(-1)).realize() for a in ((x, w) if bias is None else (x, w, bias))]
+      for known in (True, False):
+        with self.subTest(seed=seed, k=k, most=most, shift=shift, bias=bias is not None, known=known):
+          got = Tensor.empty(8*16, dtype=dtypes.int8).custom_kernel(*inputs, fxn=_kernel(w, shift=shift, bias=bias, known=known))[0]
           np.testing.assert_array_equal(got.numpy().reshape(8, 16), want)
 
 if __name__ == "__main__": unittest.main()
