@@ -6,6 +6,10 @@ from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import getenv, dedup, TUPLE_ORDER
 
 def linearize(sink:UOp) -> list[UOp]:
+  # the edges that give loops an order are only in the graph here: no value depends on what runs before its loops
+  edges = control_flow(orig:=sink)
+  sink = orig.substitute(edges, name="add control flow")
+
   # this is a toposort with priority
   out_degree:defaultdict[UOp, int] = defaultdict(int)
   priorities:dict[UOp, tuple[int, int, Any]] = {}
@@ -43,9 +47,13 @@ def linearize(sink:UOp) -> list[UOp]:
   if getenv("DEBUG_LINEARIZE"):
     for i,u in enumerate(newlst):
       print(f"{i:4d} {str(u.op):20s} {multirange_str(u.ranges, color=True, pad=10)} {priorities[u]}")
-  return newlst
 
-def add_control_flow(sink:UOp) -> UOp:
+  # the ops without the edges, in this order
+  ops, waits = {sink: orig}, {r.src[0] for r in edges.values()}
+  for u in reversed(newlst): ops.update(zip(u.src, edges.get(ops[u], ops[u]).src))
+  return [ops[u] for u in newlst if ops[u] not in waits]
+
+def control_flow(sink:UOp) -> dict[UOp, UOp]:
   # there are 3 relationships between ranges:
   # nested, meaning endrange y is a dependency of endrange x and range x is a dependency of endrange y
   # dependent, meaning endrange y is a dependency of endrange x and range x is not a dependency of endrange y
@@ -75,13 +83,7 @@ def add_control_flow(sink:UOp) -> UOp:
       assert r not in deps[x]
       # the ordering dep goes on the bound wrapped in AFTER, so a RANGE always has exactly one src
       edges[r] = r.replace(src=(r.src[0].after(x),))
-  return sink.substitute(edges, name="add control flow")
-
-def redo_control_flow(sink:UOp) -> UOp:
-  # a rewrite has replaced loops: without the edge that add_control_flow gave a RANGE, the loops that are there now get their order
-  waits = {u: u.replace(src=(u.src[0].src[0],)) for u in sink.toposort() if u.op is Ops.RANGE and u.src and u.src[0].op is Ops.AFTER
-           and u.src[0].src[1].op in {Ops.RANGE, Ops.END, Ops.BACKEDGE}}
-  return add_control_flow(sink.substitute(waits, name="remove control flow"))
+  return edges
 
 def do_split_ends(e:UOp):
   ret = e.src[0]
