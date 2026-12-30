@@ -375,13 +375,13 @@ class GateRunner:
     rng = np.random.default_rng(42)
 
     print("\n[Layer 1a] QACC 20-bit/40-bit Saturation & Chunking Boundaries (Uniform + Per-Channel Distinct Extreme)")
-    for K, mf in [(31, 0), (32, 60), (48, 90), (64, 120)]:
+    for K, mf in [(31, 100), (32, 60), (48, 90), (64, 120)]:
       A_ext = np.full((4, K), -128, dtype=np.int8)
       B_ext = np.full((K, 16), -128, dtype=np.int8)
       self.run_case("1a", f"qacc_i8_K{K}_uniform_ext", [A_ext, B_ext],
                     lambda a, b: a.cast(dtypes.int32) @ b.cast(dtypes.int32),
                     lambda a, b: a.astype(np.int32) @ b.astype(np.int32), np.int32,
-                    expected_macs=4 * K * 16, expect_vec=True, min_fused=mf, max_vld_u=0, op_type="matmul")
+                    expected_macs=4 * K * 16, expect_vec=True, min_fused=mf, max_vld_u=8 if K % 16 else 0, op_type="matmul")  # rows of 31 bytes
     A_dist = np.where((np.arange(4)[:, None] + np.arange(64)[None, :]) % 2 == 0, -128, 127).astype(np.int8)
     B_dist = np.array([[(-128 if ((k + c) % 3 == 0) else (127 if (k + c) % 3 == 1 else -(100 + c)))
                         for c in range(16)] for k in range(64)], dtype=np.int8)

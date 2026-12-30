@@ -126,10 +126,17 @@ def _stored_type(x:UOp) -> DType:
   if x.op is Ops.CAST and can_lossless_cast(x.src[0].dtype, x.dtype): return _stored_type(x.src[0])
   return _stored_type(x.src[1]) if x.op is Ops.WHERE and Ops.CONST in (x.src[2].op, *(s.op for s in x.src[2].src)) else x.dtype
 
-def _reordered(ld:UOp, u:UOp, dt:DType, by:dict[UOp, int]|None=None) -> UOp:
+def _reordered(ld:UOp, u:UOp, dt:DType, by:dict[UOp, int]|None=None, block:int=0) -> UOp:
+  """the load from a copy with u innermost, or with blocks of u: all that is read for one block is in a row, however large u is"""
   order = sorted(have:=strides(ld.src[1]), key=lambda r: (r is u, -(by or {}).get(r, 0), -have[r]))
-  rngs = new_ranges(tuple(r.src[0] for r in order))
-  return ld.cast(dt).substitute(dict(zip(order, rngs))).stage(*rngs, arg=StageOpts(ld.device)).index(*order)
+  if not block or (n:=int(u.vmax)+1) <= block:
+    rngs = new_ranges(tuple(r.src[0] for r in order))
+    return ld.cast(dt).substitute(dict(zip(order, rngs))).stage(*rngs, arg=StageOpts(ld.device)).index(*order)
+  # the last block is filled up with 0
+  b, *others, lane = new_ranges((-(-n//block), *(r.src[0] for r in order[:-1]), block))
+  if n % block: ld = ld.replace(src=(ld.src[0], ld.src[1].get_idx().valid(ld.src[1].get_valid() & (u < n))))
+  return ld.cast(dt).substitute({**dict(zip(order, others)), u: b*block+lane}).stage(b, *others, lane, arg=StageOpts(ld.device)).index(
+    u//block, *order[:-1], u%block)
 
 def _transposed(ld:UOp, u:UOp, step:int) -> UOp:
   i, c = new_ranges((step, u.src[0]))
@@ -144,16 +151,20 @@ def split_concat(a:UOp) -> UOp|None:
   if len(a.src) != 2 or (end:=a.src[1]).op is not Ops.END or (st:=end.src[0]).op is not Ops.STORE or st.src[0].op is not Ops.INDEX: return None
   if st.src[0].dtype.itemsize not in (1, 2) or not isinstance(d:=st.device, str) or not (w:=Device.vector_bytes(d)): return None
   nodes, lanes, out_s = st.src[1].toposort(gate=lambda u: not kernel_boundary(u)), w // st.src[0].dtype.itemsize, strides(st.src[0].src[1])
-  reduces = sum(u.op is Ops.REDUCE for u in nodes)
+  # a lookup is a REDUCE with a point-equality gate (idx == r) that load_collapse turns into one load
+  reduces = [u for u in nodes if u.op is Ops.REDUCE]
+  sums = {u for u in reduces if not (len(u.src) == 2 and u.src[0].op is Ops.WHERE and u.src[0].src[0].op in {Ops.CMPEQ, Ops.CMPNE} and
+                                     u.src[1] in u.src[0].src[0].ranges)}
   for o in end.src[1:]:
     if o.op is not Ops.RANGE or not isinstance(o.vmax, int): continue
-    lt = {int(u.src[1].arg) for u in nodes if u.op is Ops.CMPLT and u.src[0] is o and u.src[1].op is Ops.CONST}
+    lt = {u: int(u.src[1].arg) for u in nodes if u.op is Ops.CMPLT and u.src[0] is o and u.src[1].op is Ops.CONST}
     gt = {int(u.src[0].arg)+1 for u in nodes if u.op is Ops.CMPLT and u.src[1] is o and u.src[0].op is Ops.CONST}
-    wlt = {int(u.src[0].src[1].arg) for u in nodes if u.op is Ops.WHERE and u.src[0].op is Ops.CMPLT and u.src[0].src[0] is o and
-           u.src[0].src[1].op is Ops.CONST and not (u.src[2].op is Ops.CONST and u.src[2].arg == 0)}
+    parts = [(lt[c], a, b) for c, a, b in (u.src for u in nodes if u.op is Ops.WHERE) if c in lt and not (b.op is Ops.CONST and b.arg == 0)]
+    # a part that is only copied does not calculate the sum of another one, and the weights of that one are not stored for it
+    copied = {at for at, *ab in parts if len({sums.isdisjoint(x.toposort()) for x in ab}) > 1}
     cuts = [0]
-    for at in sorted(x for x in ((lt & gt) | wlt) if 0 < x <= o.vmax):
-      if reduces > 1 or (out_s.get(o, 0) == 1 and (at - cuts[-1]) % lanes != 0): cuts.append(at)
+    for at in sorted(x for x in ({*lt.values()} & gt) | {p[0] for p in parts} if 0 < x <= o.vmax):
+      if len(reduces) > 1 or at in copied or (out_s.get(o, 0) == 1 and (at - cuts[-1]) % lanes != 0): cuts.append(at)
     if 1 < len(cuts) <= 16:
       return a.replace(src=(a.src[0], *(graph_rewrite(st.substitute({o: (no:=o.replace(src=(o.src[0].const_like(hi-lo),))) + lo}), symbolic,
         bpm=pm_gate_boundary, name="split concat").end(*(no if r is o else r for r in end.src[1:]))
@@ -174,13 +185,20 @@ def _layout_reduce(red:UOp, out_dt:DType, out_s:dict[UOp, int]) -> UOp:
       have, lanes, other_s = strides(ld.src[1]), width//dt.itemsize, {r: s for o in olds for r, s in strides(o.src[1]).items()}
       if set(have) != set(ld.ranges): continue
       want = [r for r, s in other_s.items() if s == 1 and sizes[r]*2 >= lanes]
-      out_u = max((r for r in have if r not in other.ranges and r not in red.src[1:] and sizes[r]*2 >= lanes),
+      def same_in_blocks(r:UOp) -> bool:
+        if r not in other.ranges: return True
+        if other_s.get(r) != 0 or not isinstance(sz:=sizes[r], int) or sz < lanes: return False
+        sub = {r: UOp.variable("_b", 0, (sz-1)//lanes, r.dtype)*lanes + (ln:=UOp.variable("_l", 0, lanes-1, r.dtype))}
+        return all(ln not in o.src[1].substitute(sub).simplify().variables() for o in olds)
+      out_u = max((r for r in have if same_in_blocks(r) and r not in red.src[1:] and sizes[r]*2 >= lanes),
                   key=lambda r: (sizes[r] % lanes == 0, sizes[r]), default=None)
-      if out_u is not None and have.get(out_u, 0) != 1 and not any(r not in red.src[1:] for r in want) and (not want or
+      # in a row, but the next vector for the same outputs is a cache line away or more, or does not start where a vector does
+      far = out_u is not None and have.get(out_u, 0) == 1 and (gaps:=[s for r, s in have.items() if r is not out_u]) and \
+        sizes[out_u] % (lanes//2) == 0 and sizes[out_u] > lanes and (min(gaps) >= 4*lanes or any(s % lanes for s in gaps))
+      if out_u is not None and (have.get(out_u, 0) != 1 or far) and not any(r not in red.src[1:] for r in want) and (not want or
          (out_s.get(out_u, 0) == 1 and out_dt.itemsize in (1, 2) and dt.itemsize in (1, 2) and sizes[out_u] % (lanes//2) == 0 and
-          # matches saturating narrow-accumulator limits (e.g. 20/40-bit -> 63/511); shared code cannot import backend or add a hook
-          k_total <= (63 if dt.itemsize == 1 else 511) and reuse > k_total)):
-        subs[one if wider else ld] = _reordered(ld, out_u, dt, other_s).cast(one.dtype if wider else dt); break  # noqa: E702
+          (far or k_total <= (63 if dt.itemsize == 1 else 511)) and reuse > lanes)):
+        subs[one if wider else ld] = _reordered(ld, out_u, dt, other_s, lanes).cast(one.dtype if wider else dt); break  # noqa: E702
       if (u:=next(iter(want), None)) is None or have.get(u, 1) == 1: continue
       if any(s == 1 and r not in other.ranges and sizes[r] % lanes == 0 for r,s in have.items()): continue
       subs[one if wider else ld] = _reordered(ld, u, dt).cast(one.dtype if wider else dt); break  # noqa: E702

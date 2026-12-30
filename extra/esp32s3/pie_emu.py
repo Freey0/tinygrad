@@ -387,6 +387,9 @@ def translate_asm_to_c(src: str) -> str:
     return f"for (int _n = {m[2]}; _n > 0; _n--) {{\n" + "\n".join(ret) + "\n}"
   src = re.sub(r'__asm__ volatile\("loopgtz %\[n\], 1f\\n"\n(.*?)"1:" : [^\n]*? : \[n\]"r"\(([^\n]*)\) : "memory"\);', _repl_loop, src, flags=re.S)
 
+  # a load of half a vector, after the rest of the register was set to 0
+  src = re.sub(r'__asm__ volatile\("ee\.zero\.q q(\d+)\\n(ee\.vld\.l\.64)', r'pie_vzero(\1); __asm__ volatile("\2', src)
+
   # 0. an instruction that moves its pointer is the one that does not, and an addition
   src = re.sub(r'__asm__ volatile\("([^"]*%0, )(-?\d+)([^"]*)" : "\+r"\((_p\d+)\) : (?:("m"[^;]*)| : "memory")\);', lambda m:
     f'__asm__ volatile("{m[1]}0{m[3]}" :  : "r"({m[4]})' + (f', {m[5]}' if m[5] else ' : "memory"') + f'); {m[4]} += {m[2]};', src)

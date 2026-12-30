@@ -106,7 +106,7 @@ def code(prg:UOp) -> str: return prg.src[2].arg
 def loops(prg:UOp) -> list[int]: return [int(u.vmax)+1 for u in prg.src[1].src if u.op is Ops.RANGE and u.vmax > 0]
 def instructions(prg:UOp) -> set[str]:  # its vector instructions, and if it has a clamp
   return {x.name if isinstance(x, PIEOps) else "clamp" for u in prg.src[0].toposort() if (x:=_native(u)) is not None}
-def macs(prg:UOp) -> set[str]: return {x.removesuffix("_ROW") for x in instructions(prg)} & {"AMAC", "QMAC", "VSMULAS", "QTAP"}
+def macs(prg:UOp) -> set[str]: return {x.removesuffix("_ROW") for x in instructions(prg)} & {"AMAC", "QMAC", "QSMAC"}
 def optimized(body:UOp) -> Scheduler: return optimize_scheduler(Scheduler(body, Device.renderer_for(Device.DEFAULT)))
 
 class TestCodegen(unittest.TestCase):
@@ -182,17 +182,28 @@ class TestCodegen(unittest.TestCase):
         self.assertEqual((loops(prg), macs(prg)), (want, {"AMAC"}))
 
   def test_padded_conv(self):
-    """No loop goes over the channels one by one. What is padded with 0 is a branch around the products of a tap. With another value the window is
-    stored for all output channels, also by vectors: in runs of 2 for its 32 channels"""
+    """No loop goes over the channels one by one. Border columns are cut out so interior steps have no padding conditions; when the sum fits in QACC
+    (e.g. 3 input channels) weights are blocked for QSMAC, while larger sums stay on 40-bit AMAC without carry overhead"""
     def layer(x:Tensor, co:int) -> Tensor:  # the cast to int32 comes before the pad, as in conv(x.int(), padding=1)
       return conv(x.int(), E(co, 3, 3, x.shape[3]).permute(0, 3, 1, 2), 0).rshift(8).clamp(-128, 127).cast(dtypes.int8)
     def one() -> Tensor: return layer(E(1, 10, 10, 32), 16)
-    for name, prgs, want in (("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [[5, 10, 8, 3, 3]]),
-                             ("cast and pad", programs(one()), [[5, 10, 16, 3, 3]]),
-                             ("two", programs(layer(one(), 32)), [[5, 10, 16, 3, 3], [10, 10, 16, 3]])):
+    for name, prgs, copies, want, mac in (
+      ("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [], [[5, 10, 8, 3, 3]], [{"AMAC"}]),
+      ("cast and pad", programs(one()), [], [first:=[5, 16, 3, 8, 16, 3, 16, 3]], [{"AMAC"}]),
+      ("3ch pad", programs(layer(E(1, 10, 10, 3), 16)), [[27]], [[5, 3, 8, 3, 3]], [{"QSMAC"}]),
+      ("two", programs(layer(one(), 32)), [], [first, [10, 16, 2, 8, 16, 3, 16, 2]], [{"AMAC"}, {"AMAC"}])):
       with self.subTest(name):
-        self.assertEqual([loops(p) for p in prgs], want)
-        for p in prgs: self.assertEqual(macs(p), {"AMAC"})
+        self.assertEqual([loops(p) for p in prgs], copies + want)
+        self.assertEqual([macs(p) for p in prgs], [set()]*len(copies) + mac)
+
+  def test_names_without_the_range_of_the_values(self):
+    """An export knows the smallest and the largest weight of a layer. Layers that differ in nothing else are one function: GCC puts two with the same
+    machine code together, and the audit does not find the second one"""
+    y = E(1, 8, 8, 32).int().permute(0, 3, 1, 2).conv2d(E(32, 1, 1, 32).permute(0, 3, 1, 2), E(32, dt=dtypes.int32))
+    body = ((y + 32) >> 6).clip(-128, 127).cast(dtypes.int8).permute(0, 2, 3, 1).contiguous().schedule_linear().src[-1].body
+    def with_range(n:int) -> UOp:
+      return body.substitute({p: p.replace(arg=replace(p.arg, vmin_vmax=(-n, n))) for p in body.toposort() if p.op is Ops.PARAM and p.arg.slot})
+    self.assertEqual(len({re.sub(r"\br_\w+", "", code(to_program(with_range(n), Device["NULL"].renderer))) for n in (100, 101, 102)}), 1)
 
   def test_floor_and_round_with_a_clamp(self):
     x = E(16, dt=dtypes.float)
@@ -683,11 +694,11 @@ class TestValues(unittest.TestCase):
     a, b = [np.random.default_rng(i).integers(-2000, 2000, (n, 256), dtype=np.int16) for i, n in enumerate((45, 16))]
     def mul(a:Tensor, b:Tensor) -> Tensor: return ((a.int() @ b.int().T + 16384) >> 15).clip(-32768, 32767).cast(dtypes.int16)
     with Context(DEV="NULL:ESP32S3"):
-      body = mul(E(*a.shape, dt=dtypes.int16), E(*b.shape, dt=dtypes.int16)).schedule_linear().src[0].body
-      self.assertEqual([int(r.vmax)+1 for r in optimized(body).rngs[:3]], [2, 23, 16])
+      body = mul(E(*a.shape, dt=dtypes.int16), E(*b.shape, dt=dtypes.int16)).schedule_linear().src[-1].body  # the one before stores b in a new order
+      self.assertEqual([int(r.vmax)+1 for r in optimized(body).rngs[:3]], [2, 23, 2])
       prg = to_program(body, Device["NULL"].renderer)
       self.assertFalse(any(u.op is Ops.IF for u in prg.src[1].src))
-      self.assertEqual((macs(prg), "ee.vmulas.s16.accx" in code(prg)), ({"AMAC"}, True))
+      self.assertEqual(macs(prg), {"QSMAC"})
     want = ((a.astype(np.int64) @ b.T.astype(np.int64) + 16384) >> 15).clip(-32768, 32767)
     np.testing.assert_array_equal(mul(Tensor(a), Tensor(b)).numpy(), want)
 
