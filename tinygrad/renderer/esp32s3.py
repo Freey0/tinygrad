@@ -250,8 +250,9 @@ def _own_loops(vals:Sequence[UOp], loops:Iterable[UOp]) -> tuple[list[UOp], list
   sizes = [int(r.vmax)+1 if r.arg[0] in {AxisType.WEAK, AxisType.LOOP} and (n:=r.src[0].without_after).vmin == n.vmax else 1 << 20 for r in own]
   again = any(r not in own and (not own or r.arg < own[-1].arg) for r in loops)
   return (own, sizes) if again and prod(sizes) <= 80 and all(u.op is not Ops.AFTER for u in parts) else None
-# what a buffer is named after. An export is compiled for another device than the one that runs it, its buffers have the same names
-def _content(u:UOp) -> bytes: return u.substitute({p: p.replace(arg=replace(p.arg, device=None)) for p in u.toposort() if p.op is Ops.PARAM}).key[:6]
+# what a buffer is named after. An export is compiled for another device than the one that runs it, and knows more about the values: same names
+def _content(u:UOp) -> bytes:
+  return u.substitute({p: p.replace(arg=replace(p.arg, device=None, vmin_vmax=None)) for p in u.toposort() if p.op is Ops.PARAM}).key[:6]
 def _prepared(vals:Sequence[UOp], loops:Iterable[UOp]=()) -> UOp:
   """where these values are in memory. They are there for each step of the loops that they depend on before the first of the other loops begins.
   The number of the buffer is what is in it: other loops that need the same values share it"""
@@ -1030,7 +1031,7 @@ def _hardware_loop(r:UOp, body:list[UOp], names:Iterator[int], done:set[UOp]) ->
     return u
   for (buf, fixed, by), at in pointers.items():
     itemsize, first = at[0][2], at[0][1]
-    place = before(buf.index(functools.reduce(operator.add, [*sorted(fixed, key=lambda t: t.key), C(first, I32)])))
+    place = before(buf.index(functools.reduce(operator.add, [*sorted(fixed, key=_content), C(first, I32)])))
     ret.append(_c(f"const char *{(name:=f'_p{next(names)}')} = (const char*)({{0}});", place))
     outputs.append(f'[{name}]"+r"({name})')
     for (i, here, _), (_, then, _) in zip(at, [*at[1:], (0, first + by, 0)]):

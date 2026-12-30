@@ -198,6 +198,15 @@ class TestCodegen(unittest.TestCase):
         self.assertEqual([loops(p) for p in prgs], copies + want)
         self.assertEqual([macs(p) for p in prgs], [set()]*len(copies) + mac)
 
+  def test_names_without_the_range_of_the_values(self):
+    """An export knows the smallest and the largest weight of a layer. Layers that differ in nothing else are one function: GCC puts two with the same
+    machine code together, and the audit does not find the second one"""
+    y = E(1, 8, 8, 32).int().permute(0, 3, 1, 2).conv2d(E(32, 1, 1, 32).permute(0, 3, 1, 2), E(32, dt=dtypes.int32))
+    body = ((y + 32) >> 6).clip(-128, 127).cast(dtypes.int8).permute(0, 2, 3, 1).contiguous().schedule_linear().src[-1].body
+    def with_range(n:int) -> UOp:
+      return body.substitute({p: p.replace(arg=replace(p.arg, vmin_vmax=(-n, n))) for p in body.toposort() if p.op is Ops.PARAM and p.arg.slot})
+    self.assertEqual(len({re.sub(r"\br_\w+", "", code(to_program(with_range(n), Device["NULL"].renderer))) for n in (100, 101, 102)}), 1)
+
   def test_floor_and_round_with_a_clamp(self):
     x = E(16, dt=dtypes.float)
     for t, op in ((x.add(0.5).floor().clip(-128, 127), "floor.s"), (x.round().add(-10).clip(-128, 127), "round.s")):
