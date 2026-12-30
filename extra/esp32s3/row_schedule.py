@@ -4,7 +4,7 @@ A value between two kernels that is larger than the cache goes over the PSRAM bu
 line is written back, and the next kernel reads it. If every kernel of a group calculates one row of its output at a time, as soon as the
 rows that it needs are there, only a few rows of such a value are used at once. They are kept in a small ring buffer: row y is at y % rows."""
 from __future__ import annotations
-import functools
+import collections, functools
 from dataclasses import dataclass
 from typing import Any, Callable
 import numpy as np
@@ -156,8 +156,8 @@ class Group:
   order: tuple[int, ...]    # the kernel that does its next row
   rings: dict[Key, int]     # the rows of the buffers that are only used in the group
 
-def _group(ks:tuple[RowKernel, ...], uses:dict[Key, int], kept:set[Key]) -> Group|None:
-  """how to do these kernels in turns. uses: how many kernels of the model read a buffer"""
+def _group(ks:tuple[RowKernel, ...], uses:dict[Key, int], written:dict[Key, int], kept:set[Key]) -> Group|None:
+  """how to do these kernels in turns. uses, written: how many kernels of the model read and write a buffer"""
   outs = [_key(k.call.src[1]) for k in ks]
   elems = {_key(a): a.max_numel()*a.dtype.itemsize for k in ks for a in k.call.src[1:]}
   read = [{_key(k.call.src[1+_slot(u)]) for u, _ in k.loads} for k in ks]
@@ -199,7 +199,7 @@ def _group(ks:tuple[RowKernel, ...], uses:dict[Key, int], kept:set[Key]) -> Grou
     done[i] += 1
   if done != count: return None
   rings = {key: live[key] for key in dedup(outs) if key in readers and key not in kept and live[key]*size[key] < elems[key]
-           and uses[key] == len({j for j, _, _ in readers[key]})}
+           and uses[key] == len({j for j, _, _ in readers[key]}) and written[key] == outs.count(key)}
   window = {key: n*size[key] for key, n in live.items()} | {key: size[key] for key in outs if key not in live}
   keep = sum(window.values()) + sum(k.consts for k in ks)
   if keep >= CACHE: return None
@@ -267,15 +267,14 @@ def interleave_rows(linear:UOp, outputs:list[Buffer], instructions:Callable[[lis
   if any(c.op is not Ops.CALL or c.body.op is not Ops.SINK for c in linear.src): return linear, []
   calls, kept = list(linear.src), set[Key](id(b.base) for b in outputs)
   values = {key for c in calls for key in writes(c)} | {_key(a) for c in calls for a in c.src[1:] if a.op is Ops.PARAM}
-  uses: dict[Key, int] = {}
-  for key in (key for c in calls for key in reads(c)): uses[key] = uses.get(key, 0) + 1
+  uses, written = [collections.Counter(key for c in calls for key in f(c)) for f in (reads, writes)]
   sizes: dict[Key, int] = {}
   kernels: dict[UOp, RowKernel|None] = {}
   for c in calls:
     if (k:=kernels.setdefault(c, _by_rows(c, sizes, values))) is not None: sizes[_key(c.src[1])] = k.out.size
   # most groups are the same in both orders
   @functools.cache
-  def group(*ks:RowKernel) -> Group|None: return _group(ks, uses, kept)
+  def group(*ks:RowKernel) -> Group|None: return _group(ks, uses, written, kept)
   _, ret, parts = max((_interleaved(order, kernels, group, instructions) for order in (calls, in_chains(calls))), key=lambda x: x[0])
   return linear.replace(src=tuple(ret)), parts
 
