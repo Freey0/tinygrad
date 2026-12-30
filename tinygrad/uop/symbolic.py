@@ -97,6 +97,9 @@ pm_data_invalid = PatternMatcher([
   (UPat(GroupOp.Binary, src=(UPat.var("y"), invalid_gate), name="alu"), lambda cond,x,y,alu,i: cond.where(y.alu(alu.op,x), i)),
   (UPat(GroupOp.Binary, src=[invalid_pat, UPat()]), lambda i: i),
   (invalid_gate.reduce(allow_any_len=True, name="red"), lift_reduce_gate),
+  # also around the value of a call that is only an expression
+  (UPat(Ops.CALL, name="c"), lambda c: next((g.src[0].where(c.replace(src=(*c.src[:j], g.src[1], *c.src[j+1:])), g.src[2])
+    for j,g in enumerate(c.src) if g.op is Ops.WHERE and g.src[2].is_invalid), None) if c.arg.inline else None),
   # an Invalid condition poisons the whole where; a gated Invalid condition lifts the gate out
   (invalid_pat.where(UPat(), UPat()), lambda i: i),
   (invalid_gate.where(UPat.var("a"), UPat.var("b")), lambda cond,x,i,a,b: cond.where(x.where(a,b), i)),

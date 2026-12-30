@@ -5,7 +5,7 @@ import z3
 from tinygrad.dtype import dtypes, ConstType, DType, Invalid
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, graph_rewrite, sym_infer, resolve
 from tinygrad.uop.spec import spec_shared, type_verify
-from tinygrad.uop.symbolic import sym, symbolic, commutative, pm_simplify_valid, pm_move_where_on_load, symbolic_simple
+from tinygrad.uop.symbolic import sym, symbolic, commutative, pm_simplify_valid, pm_move_where_on_load, symbolic_simple, pm_data_invalid
 from tinygrad.uop.validate import uops_to_z3
 
 def check_uop_against_string(self, v:UOp, s:str):
@@ -1533,6 +1533,13 @@ class TestInvalidIndex(unittest.TestCase):
     ridx = Variable("ridx", 0, 10)
     self.assertIs((10*(ridx<5).where(ridx, UOp.invalid())).simplify(), (ridx<5).where(ridx*10, UOp.invalid()),
       "Invalid should poison either binary operand position")
+
+  def test_gate_moves_out_of_inline_call(self):
+    cond, x = Variable("c", 0, 1) < 1, UOp.variable("x", 0, 10, dtypes.int32)
+    def call(v:UOp, **kwargs) -> UOp: return UOp.native("f(%s)", dtype=v.dtype).call(v, **kwargs)
+    self.assertIs(graph_rewrite(call(gated:=cond.where(x, UOp.invalid()), inline=True), pm_data_invalid),
+                  cond.where(call(x, inline=True), UOp.invalid()))
+    self.assertIs(graph_rewrite(call(gated), pm_data_invalid), call(gated))  # this one is not only an expression
 
   def test_merge_invalid_conditions(self):
     ridx0 = Variable("ridx0", 0, 10)
