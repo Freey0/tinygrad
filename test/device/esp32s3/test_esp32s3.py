@@ -181,6 +181,7 @@ class TestCodegen(unittest.TestCase):
         self.assertIn("ee.vmulas.s16.accx" if name == "int16" else "ee.vmulas.s8.accx", code(prg))
         self.assertEqual((loops(prg), macs(prg)), (want, {"AMAC"}))
 
+  @Context(PRUNE=1)
   def test_padded_conv(self):
     """No loop goes over the channels one by one. With 16 output channels or more the weights are stored in the order of the loops first, all that one
     vector of outputs needs is in a row. The first and the last column are no steps of the loop over the others: there all taps of a row are inside,
@@ -685,7 +686,7 @@ class TestValues(unittest.TestCase):
     # one core does 23 rows and the other one 22: no step has a condition, that would be slow
     a, b = [np.random.default_rng(i).integers(-2000, 2000, (n, 256), dtype=np.int16) for i, n in enumerate((45, 16))]
     def mul(a:Tensor, b:Tensor) -> Tensor: return ((a.int() @ b.int().T + 16384) >> 15).clip(-32768, 32767).cast(dtypes.int16)
-    with Context(DEV="NULL:ESP32S3"):
+    with Context(DEV="NULL:ESP32S3", PRUNE=1):
       body = mul(E(*a.shape, dt=dtypes.int16), E(*b.shape, dt=dtypes.int16)).schedule_linear().src[-1].body  # the one before stores b in a new order
       self.assertEqual([int(r.vmax)+1 for r in optimized(body).rngs[:3]], [2, 23, 2])
       prg = to_program(body, Device["NULL"].renderer)
