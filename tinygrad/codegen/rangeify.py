@@ -151,7 +151,8 @@ def split_concat(a:UOp) -> UOp|None:
   if len(a.src) != 2 or (end:=a.src[1]).op is not Ops.END or (st:=end.src[0]).op is not Ops.STORE or st.src[0].op is not Ops.INDEX: return None
   if st.src[0].dtype.itemsize not in (1, 2) or not isinstance(d:=st.device, str) or not (w:=Device.vector_bytes(d)): return None
   nodes, lanes, out_s = st.src[1].toposort(gate=lambda u: not kernel_boundary(u)), w // st.src[0].dtype.itemsize, strides(st.src[0].src[1])
-  sums = {u for u in nodes if u.op is Ops.REDUCE}
+  # a lookup is a sum with a condition here, it becomes one load
+  reduces, sums = [u for u in nodes if u.op is Ops.REDUCE], {u for u in nodes if u.op is Ops.REDUCE and u.src[0].op is not Ops.WHERE}
   for o in end.src[1:]:
     if o.op is not Ops.RANGE or not isinstance(o.vmax, int): continue
     lt = {u: int(u.src[1].arg) for u in nodes if u.op is Ops.CMPLT and u.src[0] is o and u.src[1].op is Ops.CONST}
@@ -161,7 +162,7 @@ def split_concat(a:UOp) -> UOp|None:
     copied = {at for at, *ab in parts if len({sums.isdisjoint(x.toposort()) for x in ab}) > 1}
     cuts = [0]
     for at in sorted(x for x in ({*lt.values()} & gt) | {p[0] for p in parts} if 0 < x <= o.vmax):
-      if len(sums) > 1 or at in copied or (out_s.get(o, 0) == 1 and (at - cuts[-1]) % lanes != 0): cuts.append(at)
+      if len(reduces) > 1 or at in copied or (out_s.get(o, 0) == 1 and (at - cuts[-1]) % lanes != 0): cuts.append(at)
     if 1 < len(cuts) <= 16:
       return a.replace(src=(a.src[0], *(graph_rewrite(st.substitute({o: (no:=o.replace(src=(o.src[0].const_like(hi-lo),))) + lo}), symbolic,
         bpm=pm_gate_boundary, name="split concat").end(*(no if r is o else r for r in end.src[1:]))
