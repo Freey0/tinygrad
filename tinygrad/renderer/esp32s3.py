@@ -3,12 +3,12 @@ from dataclasses import replace
 import collections, functools, itertools, math, operator, re
 from typing import Any, Iterable, Iterator, Sequence
 from tinygrad.dtype import AddrSpace, DType, can_lossless_cast, dtypes
-from tinygrad.helpers import Target, dedup, prod
+from tinygrad.helpers import Target, dedup, prod, round_up
 from tinygrad.renderer import Renderer
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, pm_narrow_uint
 from tinygrad.renderer.x86 import ISARenderer, LinearContext, vdef, vreg, regs
 from tinygrad.uop import FastEnum, GroupOp, Ops
-from tinygrad.uop.ops import PatternMatcher, UOp, UPat, graph_rewrite
+from tinygrad.uop.ops import AxisType, PatternMatcher, UOp, UPat, graph_rewrite
 
 I8, U8, I16, U16, I32, U32, I64, F32, VOID = (getattr(dtypes, x) for x in "int8 uint8 int16 uint16 int32 uint32 int64 float32 void".split())
 SMALL_INTS, SIMD_INTS, SUMS, LANES_BYTES, DCACHE_BYTES = {I8, U8, I16, U16}, {I8, U8, I16, U16, I32}, {I32, I64}, 16, 32768
@@ -22,16 +22,16 @@ HW_STATE = {QACC, ACCX, SAR}
 class PIEOps(FastEnum):
   VLD, VLD_U, VLD_G, VLD_GU, VLD_L, VLD_LU, VCONST, VGATHER, VLDBC, VST, VST_U, VZERO, VADDS, VSUBS, VMUL, VMIN, VMAX, \
   VCMP_LT, VCMP_EQ, ANDQ, ORQ, XORQ, VSL32, VSR32, SSAI, AZERO, AMAC, AREAD, ASTORE, ALOAD, QZERO, QINIT, QSTORE, QMAC, \
-  QSMAC, QREAD, QREAD_I32, VLD_WITH, VST_L, VST_LU, VZIP8, VUNZIP8, VUNZIP16, VLDX = range(44)
+  QSMAC, QREAD, QREAD_I32, VLD_WITH, VST_L, VST_LU, VST_H, VZIP8, VZIP16, VUNZIP8, VUNZIP16, VLDX = range(46)
 P = PIEOps
 
-ASM = {
-  P.VZERO: "ee.zero.q {x}", P.AZERO: "ee.zero.accx", P.QZERO: "ee.zero.qacc", P.SSAI: "ssai {0}",
-  P.VMUL: "ee.vmul.{t} {x}, {0}, {1}", P.VADDS: "ee.vadds.{t} {x}, {0}, {1}", P.VSUBS: "ee.vsubs.{t} {x}, {0}, {1}",
-  P.VMIN: "ee.vmin.{t} {x}, {0}, {1}", P.VMAX: "ee.vmax.{t} {x}, {0}, {1}", P.VSL32: "ee.vsl.32 {x}, {0}", P.VSR32: "ee.vsr.32 {x}, {0}",
-  P.VCMP_LT: "ee.vcmp.lt.{t} {x}, {0}, {1}", P.VCMP_EQ: "ee.vcmp.eq.{t} {x}, {0}, {1}", P.ANDQ: "ee.andq {x}, {0}, {1}",
-  P.ORQ: "ee.orq {x}, {0}, {1}", P.XORQ: "ee.xorq {x}, {0}, {1}", P.AMAC: "ee.vmulas.{t}.accx {0}, {1}",
-  P.QMAC: "ee.vmulas.{t}.qacc {0}, {1}", P.QSMAC: "ee.vsmulas.{t}.qacc {0}, {1}, {2}"}
+STORES, ASM = {P.VST: "128", P.VST_L: "l.64", P.VST_H: "h.64"}, {
+  P.VZERO: "ee.zero.q {x}", P.AZERO: "ee.zero.accx", P.QZERO: "ee.zero.qacc", P.SSAI: "ssai {0}", P.VMUL: "ee.vmul.{t} {x}, {0}, {1}",
+  P.VADDS: "ee.vadds.{t} {x}, {0}, {1}", P.VSUBS: "ee.vsubs.{t} {x}, {0}, {1}", P.VMIN: "ee.vmin.{t} {x}, {0}, {1}",
+  P.VMAX: "ee.vmax.{t} {x}, {0}, {1}", P.VSL32: "ee.vsl.32 {x}, {0}", P.VSR32: "ee.vsr.32 {x}, {0}", P.VCMP_LT: "ee.vcmp.lt.{t} {x}, {0}, {1}",
+  P.VCMP_EQ: "ee.vcmp.eq.{t} {x}, {0}, {1}", P.ANDQ: "ee.andq {x}, {0}, {1}", P.ORQ: "ee.orq {x}, {0}, {1}", P.XORQ: "ee.xorq {x}, {0}, {1}",
+  P.AMAC: "ee.vmulas.{t}.accx {0}, {1}", P.QMAC: "ee.vmulas.{t}.qacc {0}, {1}", P.QSMAC: "ee.vsmulas.{t}.qacc {0}, {1}, {2}"}
+ZIPS = {P.VZIP8: "ee.vzip.8", P.VZIP16: "ee.vzip.16", P.VUNZIP8: "ee.vunzip.8", P.VUNZIP16: "ee.vunzip.16"}
 WITH_LOAD = {**dict.fromkeys((P.VADDS, P.VSUBS, P.VMUL, P.VMIN, P.VMAX, P.QSMAC), True), P.AMAC: False, P.QMAC: False}
 SAME_LANES, ACC_IN_OPS, SAR_OPS = {op for op, a in ASM.items() if "{x}, {0}" in a}, {P.AMAC, P.QMAC, P.QSMAC}, {P.VMUL, P.VSL32, P.VSR32}
 
@@ -42,12 +42,11 @@ def _const_val(u:UOp):
   return u.arg if u.op is Ops.CONST else None
 
 def _is_aligned16(off:UOp, itemsize:int, nbytes:int=16) -> bool:
-  def f(u:UOp) -> int:
-    if (c:=_const_val(u)) is not None: return int(c)
-    if u.op is Ops.ADD: return math.gcd(*(f(x) for x in u.src))
-    return f(u.src[0])*f(u.src[1]) if u.op is Ops.MUL else f(u.src[0])<<int(_const_val(u.src[1]) or 0) if u.op is Ops.SHL else \
-           f(u.src[0]) if u.op is Ops.CAST else 1
-  return f(off.get_idx().simplify()) % (nbytes // itemsize) == 0
+  def f(u:UOp, n:int) -> bool:
+    if u.op is Ops.SHL and (by:=_const_val(u.src[1])) is not None: return f(u.src[0], -(-n >> int(by)))
+    return int(c) % n == 0 if (c:=_const_val(u)) is not None else (all if u.op is Ops.ADD else any)(f(x, n) for x in u.src) \
+      if u.op in {Ops.ADD, Ops.MUL, Ops.CAST} else n == 1
+  return f(off.get_idx().simplify(), nbytes // itemsize)
 
 def _pie_ins(op:PIEOps, *operands:UOp, dtype:DType=VOID, after:tuple[UOp, ...]=(), lanes:int|None=None) -> UOp:
   sh: Any = () if op in {P.AREAD, P.QREAD_I32, P.SSAI, P.AZERO, P.AMAC, P.ALOAD, P.QZERO, P.QINIT, P.QMAC, P.QSMAC} or dtype not in SIMD_INTS else \
@@ -65,13 +64,18 @@ def _is_zero(u:UOp) -> bool: return _const_val(u) == 0 or (u.op is Ops.STACK and
 Place = tuple[tuple[UOp, frozenset[UOp], UOp], int, UOp]
 Products = dict[UOp, tuple[UOp, UOp, DType]]
 # how large the terms of one step of the loops are together, how far any part of all terms goes, and how large all of them are together
-Bound = tuple[int, int, int]
+Bound = tuple[int, int, int, tuple]
+# a part of a sum: loops, loops inside of them, the products of one step, how far the inner loops go and how far all of it goes
+Part = tuple[tuple[UOp, ...], tuple[UOp, ...], Any, int, Bound]
 Work = tuple[int, list[tuple[bool, tuple[UOp, ...]]], dict[UOp, set[UOp]], DType, Bound]
 
 def _flatten_add(u:UOp, inner:set[UOp]|None=None) -> list[UOp]:
   out, st = [], [u]
   while st:
     if (cur:=st.pop()).op is Ops.ADD and (cur is u or inner is None or cur in inner): st.extend((cur.src[1], cur.src[0]))
+    # a sum of smaller integers that does not wrap
+    elif inner is None and cur.op is Ops.CAST and cur.dtype in SUMS and (y:=cur.src[0]).op is Ops.ADD and y.dtype in SIMD_INTS and \
+         can_lossless_cast(y.dtype, cur.dtype) and _fits(y): st.extend((y.src[1].cast(cur.dtype), y.src[0].cast(cur.dtype)))
     else: out.append(cur)
   return out
 
@@ -134,10 +138,11 @@ def _tagged(term:UOp) -> UOp|None:
   if _is_tag(term): return term
   if term.op is Ops.WHERE and _const_val(term.src[2]) == 0: return _tagged(term.src[1])
   return next((x for x in term.src if _is_tag(x)), None) if term.op is Ops.MUL else None
-def _most(terms:Iterable[UOp]) -> tuple[int, int]:
-  """how far any part of these terms goes, and how large all of them are together, if they are known to belong to sums that do not go further"""
-  known = {None if (tag:=_tagged(t)) is None else (_native(tag), tag.src[2:]) for t in terms}
-  return (sum(max(-b[0][1], b[0][2]) for b in known if b), sum(b[0][3] for b in known if b)) if known and None not in known else (I64.max, I64.max)
+def _most(terms:Iterable[UOp]) -> tuple[int, int, tuple]:
+  """how far any part of these terms goes, how large all of them are together, and which sums say so, if they are known to belong to such sums"""
+  known = {None if (tag:=_tagged(t)) is None else (_native(tag), tuple(r.key for r in tag.src[2:])) for t in terms}
+  if not known or None in known: return I64.max, I64.max, ()
+  return sum(max(-b[0][1], b[0][2]) for b in known if b), sum(b[0][3] for b in known if b), tuple(sorted(b for b in known if b))
 @functools.lru_cache(maxsize=8192)
 def _limits(u:UOp) -> tuple[int, int]:
   if _is_tag(u): return _limits(u.src[1])
@@ -165,6 +170,10 @@ def _limits(u:UOp) -> tuple[int, int]:
     if u.dtype.min <= xs[0] and xs[1] <= u.dtype.max: return max(lo, xs[0]), min(hi, xs[1])
   return lo, hi
 
+def _fits(u:UOp) -> bool:
+  """this sum or difference does not wrap"""
+  (a, b), (c, d) = (_limits(x) for x in u.src)
+  return u.dtype.min <= (a+c if u.op is Ops.ADD else a-d) and (b+d if u.op is Ops.ADD else b-c) <= u.dtype.max
 def _widened(u:UOp) -> UOp:
   while _is_tag(u) or (u.op is Ops.CAST and dtypes.is_int(u.src[0].dtype) and can_lossless_cast(u.src[0].dtype, u.dtype)): u = u.src[_is_tag(u)]
   return u
@@ -225,7 +234,7 @@ def _shifted(x:UOp) -> tuple[UOp, int]:
 
 def sum_fits(s:UOp, nodes:Iterable[UOp]) -> bool:
   """the accumulator holds all products of two int8, up to where they are read"""
-  part, size = (min(x, prod(r.vmax+1 for r in s.src[1:])*max(abs(x) for x in _limits(s.src[0]))) for x in _most(s.src[:1]))
+  part, size = (min(x, prod(r.vmax+1 for r in s.src[1:])*max(abs(x) for x in _limits(s.src[0]))) for x in _most(s.src[:1])[:2])
   if part <= _qacc_bound(I8): return True
   for u in nodes:
     if (c:=_clamped(u)) is not None: (y, sh), lo, hi = _shifted(c[0]), *c[1:]
@@ -248,39 +257,62 @@ def _in_type(x:UOp, lo:int, hi:int, dt:DType) -> UOp:
   if lo <= (at:=_limits(x))[0] and at[1] <= hi: return w.cast(dt) if can_lossless_cast((w:=_widened(x)).dtype, dt) else x.cast(dt)
   return (y:=x.alu(Ops.MAX, C(lo, x.dtype))).alu(Ops.CMPLT, top:=C(hi, x.dtype)).alu(Ops.WHERE, y, top).cast(dt)
 
-def _pack_qinit(lanes:Sequence[UOp], add:int, dt:DType, slots:itertools.count) -> tuple[UOp, ...]:
-  n, is40 = LANES_BYTES//dt.itemsize, dt != I8
-  padded = [*lanes, *[C(0, I32)]*(n - len(lanes))]
-  if all(_const_val(x) is not None for x in padded):
-    vals, words = [int(_const_val(x)) + add for x in padded], [0]*10
-    for h in range(2):
-      ps = [p for v in vals[h*(n//2):(h+1)*(n//2)] for p in ((v&0xfffff, (v>>20)&0xfffff) if is40 else (v&0xfffff,))]
-      for i, idx in enumerate((*range(h*4, h*4+4), 8+h)):
-        words[idx] = functools.reduce(operator.or_, [((x<<at) if (at:=20*j-32*i)>=0 else (x>>-at))&0xffffffff
-                                                     for j, x in enumerate(ps) if -20 < 20*j-32*i < 32], 0)
-    return tuple(C(w, U32) for w in words)
-  buf, sts, c20, cm = UOp.placeholder((12,), U32, next(slots), AddrSpace.LOCAL), list[UOp](), C(20, I32), C(0xfffff, I32)
+def _own_loops(vals:Sequence[UOp], loops:Iterable[UOp]) -> tuple[list[UOp], list[int]]|None:
+  """the loops that these values depend on and their sizes, if other ones of the loops would calculate them again and there are not too many"""
+  parts = {u for x in vals for u in _walk(x, lambda u: u.op is Ops.RANGE)}
+  own = sorted({r for u in parts for r in u.src if r.op is Ops.RANGE}, key=lambda r: r.arg)
+  sizes = [int(r.vmax)+1 if r.arg[0] in {AxisType.WEAK, AxisType.LOOP} and (n:=r.src[0].without_after).vmin == n.vmax else 1 << 20 for r in own]
+  again = any(r not in own and (not own or r.arg < own[-1].arg) for r in loops)
+  return (own, sizes) if again and prod(sizes) <= 80 and all(u.op is not Ops.AFTER for u in parts) else None
+# what a buffer is named after. An export is compiled for another device than the one that runs it, its buffers have the same names
+def _content(u:UOp) -> bytes: return u.substitute({p: p.replace(arg=replace(p.arg, device=None)) for p in u.toposort() if p.op is Ops.PARAM}).key[:6]
+def _prepared(vals:Sequence[UOp], loops:Iterable[UOp]=()) -> UOp:
+  """where these values are in memory. They are there for each step of the loops that they depend on before the first of the other loops begins.
+  The number of the buffer is what is in it: other loops that need the same values share it"""
+  own, sizes = _own_loops(vals, loops) or ([], [])
+  def renamed(name:int): return {r: r.replace(src=(r.src[0].without_after,), arg=(AxisType.WEAK, name+i)) for i, r in enumerate(own)}
+  name = int.from_bytes(_content(UOp.group(*vals).substitute(renamed(0))), "little")*8
+  # each step has its vectors
+  buf = UOp.placeholder(((n:=round_up(len(vals), LANES_BYTES//(dt:=vals[0].dtype).itemsize))*prod(sizes),), dt, -10000 - name, AddrSpace.LOCAL)
+  at = functools.reduce(operator.add, [r.cast(I32)*C(n*prod(sizes[i+1:]), I32) for i, r in enumerate(own)], C(0, I32))
+  sts = UOp.group(*(buf.index(at + C(i, I32) if own else C(i, I32)).store(x) for i, x in enumerate(vals)))
+  return buf.after(_wrap_ends(sts.substitute(new:=renamed(100000 + name)), tuple(new.values()))).index(at)
+
+def _pack_qinit(lanes:Sequence[UOp], add:int, dt:DType, loops:Iterable[UOp]=()) -> tuple[UOp, ...]:
+  """lanes + add as the accumulator holds it"""
+  n, is40, c20, cm = LANES_BYTES//dt.itemsize, dt != I8, C(20, I32), C(0xfffff, I32)
+  padded, words = [*lanes, *[C(0, I32)]*(n - len(lanes))], [C(0, U32)]*10
   for h in range(2):
     pu = [p for x in padded[h*(n//2):(h+1)*(n//2)] for xv in (x.cast(I32) if x.dtype != I32 else x,)
           for lo in ((xv & cm) + C(add & 0xfffff, I32),)
           for p in ((lo & cm).cast(U32), *((((xv >> c20) + C(add >> 20, I32) + (lo >> c20)) & cm).cast(U32),)*is40)]
     for i, idx in enumerate((*range(h*4, h*4+4), 8+h)):
-      sts.append(buf.index(C(idx, I32)).store(functools.reduce(operator.or_, [
-        p<<C(at, U32) if (at:=20*j-32*i)>=0 else p>>C(-at, U32) for j, p in enumerate(pu) if -20 < 20*j-32*i < 32])))
-  return (buf.after(UOp.group(*sts)).index(C(0, I32)),)
+      words[idx] = functools.reduce(operator.or_, [p << C(by, U32) if by >= 0 else p >> C(-by, U32) for j, p in enumerate(pu)
+                                                   if -20 < (by:=20*j-32*i) < 32])
+  if all(_const_val(x) is not None for x in padded): return tuple(C(int(_const_val(w.simplify())), U32) for w in words)
+  return (_prepared(words, loops),)
 
 # ***** 2. Pre-ISEL Local Rules *****
 
 def _operand(lanes:Sequence[UOp]) -> UOp:
   return lanes[0] if all(u is lanes[0] for u in lanes) and (_const_val(lanes[0]) is not None or lanes[0].dtype == dtypes.bool) else UOp.stack(*lanes)
 def _same_operation(s:UOp) -> UOp|None:
-  if len(s.src) < 4 or (x:=s.src[0]).op not in GroupOp.ALU|{Ops.CAST, Ops.BITCAST} or all(u is x for u in s.src): return None
+  if len(s.src) < 4 or (x:=s.src[0]).op not in GroupOp.ALU|{Ops.CAST, Ops.BITCAST} or x.op is not Ops.CAST and all(u is x for u in s.src): return None
   if len({(u.op, u.dtype, u.arg, *[y.dtype for y in u.src]) for u in s.src}) > 1 or any(_const_val(u) is not None for u in s.src): return None
   return x.replace(src=tuple(_operand(xs) for xs in zip(*[u.src for u in s.src])))
 pm_lanes = PatternMatcher([(UPat(Ops.STACK, name="s"), _same_operation)])
 def _merged(lanes:Sequence[UOp]) -> UOp: return graph_rewrite(_operand(lanes), pm_lanes, name="lanes", bottom_up=True)
+def _part(v:UOp, k:int, n:int, memo:dict[UOp, UOp]) -> UOp:
+  """the lanes of a vector from k to k+n"""
+  if not v._shape or v in memo: return memo.get(v, v)
+  if v.op in GroupOp.ALU|{Ops.CAST, Ops.BITCAST}: return memo.setdefault(v, v.replace(src=tuple(_part(s, k, n, memo) for s in v.src)))
+  if n == 1: return v.src[k] if v.op is Ops.STACK else v.index(C(k, I32))
+  return _merged(v.src[k:k+n]) if v.op is Ops.STACK else v if v.max_numel() <= n else UOp.stack(*(v.index(C(i, I32)) for i in range(k, k+n)))
 @functools.lru_cache(maxsize=8192)
 def _can_vec(v:UOp) -> bool:
+  # what has to be done before is no part of the value, and all that the kernel did until then
+  after = {s for u in v.toposort(gate=lambda x: x.op is not Ops.AFTER) for s in u.src if s.op is Ops.AFTER}
+  v = v.substitute({s: s.without_after.after(NOTHING) for s in after})
   return not v.shape or all(_is_pie(x) for x in _walk(_reg(graph_rewrite(v, pm_isel, name="check", bottom_up=True)),
                                                       lambda x: not x._shape or x.op is Ops.NATIVE))
 def _acc_lane(u:UOp) -> tuple[UOp, int]|None:
@@ -296,6 +328,10 @@ def _runs(at:Iterable[int], *sizes:int) -> Iterator[list[int]]:
     todo = todo[max(size, 1):]
 def _in_all(bound:Bound, times:int=1) -> int: return min(bound[0]*times, bound[1])
 def _size(bound:Bound, times:int=1) -> int: return min(bound[0]*times, bound[2])
+def _together(bounds:Sequence[Bound]) -> Bound:
+  """the bound of all terms of some loops. Parts of the same sum do not go further than all of it"""
+  if len({b[3] for b in bounds}) == 1 and bounds[0][3]: return sum(b[0] for b in bounds), max(b[1] for b in bounds), max(b[2] for b in bounds), ()
+  return sum(b[0] for b in bounds), sum(_in_all(b) for b in bounds), sum(_size(b) for b in bounds), ()
 def _parts(bounds:list[int], most:int, limit:int) -> list[list[int]]:
   ret, total = list[list[int]](), 0
   for i, b in enumerate(bounds):
@@ -321,8 +357,9 @@ def _place_fn(roots:Iterable[UOp]):
     return places.setdefault(u, (numbers.setdefault(what, len(numbers)), where))
   return place
 def _pack_pair_stacks(products:list[tuple[UOp, UOp]], dt:DType) -> tuple[UOp, UOp]|None:
-  zeros = (C(0, dt),) * (LANES_BYTES // dt.itemsize - len(products))
-  sa, sb = (_merged(tuple(p[k] for p in products) + zeros) for k in (0, 1))
+  # in the lanes that are left one factor is 0, so the other one can be anything there
+  zeros, more = (C(0, dt),) * (rest:=LANES_BYTES // dt.itemsize - len(products)), next((k for k in (0, 1) if len({p[k] for p in products}) == 1), 2)
+  sa, sb = (_merged(tuple(p[k] for p in products) + ((products[0][k],)*rest if k == more else zeros)) for k in (0, 1))
   ca, cb = _can_vec(sa), _can_vec(sb)
   return None if not ca and not cb else (sa if ca else UOp.stack(*(p[0] for p in products), *zeros),
                                          sb if cb else UOp.stack(*(p[1] for p in products), *zeros))
@@ -365,9 +402,9 @@ def _work_qacc(place, sums:dict[UOp, Products], dt:DType) -> Iterator[Work]:
       if len(macs) * 2 < len(lanes): continue
       used |= {g[i][0] for i in run}
       keys, bounds = list(macs), [max(_bound(*p) for p in lanes[k]) for k in macs]
-      most, size = (max(xs) for xs in zip(*[_most(g[i][1][k] for k in keys) for i in run]))
-      for part in _parts(bounds, most, _qacc_bound(dt)):
-        bound = (sum(bounds[i] for i in part), most, size)
+      most, size, who = zip(*[_most(g[i][1][k] for k in keys) for i in run])
+      for part in _parts(bounds, max(most), _qacc_bound(dt)):
+        bound = (sum(bounds[i] for i in part), max(most), max(size), who if all(who) else ())
         yield 10, [macs[keys[i]] for i in part], {g[i][0]: {g[i][1][keys[k]] for k in part} for i in run}, dt, bound
 def _grp(*xs:UOp) -> UOp: return UOp.native(("g",), dtype=VOID).call(*xs)
 def _macs_node(kind:int, init_u:UOp, macs) -> UOp:
@@ -396,14 +433,13 @@ def _make_read(kind:int, dt:DType, bound:Bound, out:DType, n_lanes:int, acc:UOp,
   return [buf.after(rd).index(C(lane, I32)).load().cast(out) for lane in range(n_lanes)]
 def _wrap_ends(b:UOp, rs:Sequence[UOp]): return functools.reduce(lambda x, r: UOp(Ops.END, src=(x, r)), sorted(rs, key=lambda r: -len(r.ranges)), b)
 def _run_qloop(kind:int, outer_r:tuple[UOp, ...], inner_r:tuple[UOp, ...], macs, init_args:tuple[UOp, ...]=(), slot:int|None=None,
-               prev_rds:Sequence[UOp]=()) -> UOp:
-  iu = _sum_op(kind, *init_args, after=(*outer_r, *prev_rds), extra=slot)
+               prev_rds:Sequence[UOp]=(), acc:UOp|None=None) -> UOp:
+  iu = acc if acc is not None else _sum_op(kind, *init_args, after=(*outer_r, *prev_rds), extra=slot)
   return iu.after(_wrap_ends(_macs_node(kind, iu.after(*inner_r), macs), inner_r))
 def _is_sum_read(t:UOp) -> bool:
   u = t.src[0] if t.op is Ops.CAST else t
-  return (isinstance(c:=_native(u), tuple) and c[0] == "sum") or \
-         (u.op is Ops.LOAD and u.src[0].op is Ops.INDEX and u.src[0].src[0].op is Ops.AFTER and
-          isinstance(c:=_native(u.src[0].src[0].src[1]), tuple) and c[:2] == ("sum", 12))
+  return (isinstance(c:=_native(u), tuple) and c[0] == "sum") or (u.op is Ops.LOAD and u.src[0].op is Ops.INDEX and
+    u.src[0].src[0].op is Ops.AFTER and isinstance(c:=_native(u.src[0].src[0].src[1]), tuple) and c[:2] == ("sum", 12))
 def _extract_prods(u:UOp) -> tuple[list[UOp], Products]:
   return (ts:=_flatten_add(u)), {t: m for t in ts if not _is_sum_read(t) and not (t.op is Ops.LOAD and _acc_lane(t.src[0]) is not None)
                                  and (m:=_extract_widening_mul(t))}
@@ -413,6 +449,11 @@ def _acc_after_info(dst:UOp) -> tuple[UOp, UOp, int, tuple[UOp, ...], dict[int, 
   if (k:=_acc_lane(dst)) is None or (a:=dst.src[0] if dst.op is Ops.INDEX else dst).op is not Ops.AFTER or a.src[0] is not k[0]: return None
   inits = {lk[1]: st.src[1] for st in a.src[1:] if st.op is Ops.STORE and (lk:=_acc_lane(st.src[0])) is not None and lk[0] is k[0]}
   return (k[0], a, k[1], r, inits) if (r:=tuple(x for x in a.src[1:] if x.op is Ops.RANGE)) and k[1] in inits else None
+def _comes_later(t:UOp) -> bool:
+  """a term that a loop with products has added up, and that is no sum of the accumulator yet: this rule comes to the values after a loop first"""
+  if t.op is not Ops.LOAD or _acc_lane(p:=t.src[0]) is None or (a:=p.src[0] if p.op is Ops.INDEX else p).op is not Ops.AFTER: return False
+  return any(st.op is Ops.STORE and st.src[1].op is Ops.ADD and _extract_prods(st.src[1])[1] for e in a.src[1:] if e.op is Ops.END
+             for st in _walk(e, lambda x: x.op not in {Ops.END, Ops.AFTER, Ops.STORE}))
 def _pick_qacc(sums:dict[UOp, Products], dts:tuple[DType, ...]=(I8, I16), min_cost:int=0) -> list[Work]:
   return [w for dt in dts for w in _work_qacc(_place_fn(sums), sums, dt)
           if not min_cost or sum(1 if _const_val(sums[u][t][1]) == 1 else 2 for u, ts in [next(iter(w[2].items()))] for t in ts) >= min_cost]
@@ -421,8 +462,9 @@ def _apply_work(kind:int, w:Work, terms:dict[UOp, list[UOp]], prev_rds:Sequence[
   return {u: functools.reduce(operator.add, [t for t in terms[u] if t not in ts] + [val])
           for (u, ts), val in zip(w[2].items(), _make_read(kind, w[3], w[4], u0.dtype, len(w[2]), acc, slot))}
 _WALK_STOP = {Ops.CALL, Ops.CONST, Ops.RANGE, Ops.BUFFER, Ops.PARAM, Ops.END, Ops.AFTER}
+def _is_vst(u:UOp) -> bool: return isinstance(c:=_native(u), tuple) and c[0] == "vst"
 def _sub(u:UOp, repl:dict[UOp, UOp], memo:dict[UOp, UOp]) -> UOp:
-  if u in repl or u in memo or u.op in _WALK_STOP: return repl.get(u, memo.get(u, u))
+  if u in repl or u in memo or u.op in _WALK_STOP and not _is_vst(u): return repl.get(u, memo.get(u, u))
   return memo.setdefault(u, u if (ns:=tuple(_sub(s, repl, memo) for s in u.src)) == u.src else u.replace(src=ns))
 def _try_qread_fuse(casts:Sequence[UOp], dt:DType, bound:int, size:int, adds:list[list[UOp]], acc_dt:DType, slots:itertools.count,
                     sh:int, lo:int, hi:int):
@@ -432,44 +474,44 @@ def _try_qread_fuse(casts:Sequence[UOp], dt:DType, bound:int, size:int, adds:lis
   addend = abs(add) + max(max(abs(x) for x in _limits(b)) for b in b_lanes)
   if bound + addend > min(_qacc_bound(dt), int(acc_dt.max)) and size + addend > _stays_bound(dt, sh, lo, hi, acc_dt, addend):
     m, near = min(_qacc_bound(dt), int(I32.max)), bound + abs(add)
-    if not (loops:=casts[0].ranges) or any(max(loops, key=lambda r: r.arg) in b.ranges for b in b_lanes) or acc_dt != I32 or \
+    if not (loops:=casts[0].ranges) or acc_dt != I32 or \
+       any(max(loops, key=lambda r: r.arg) in b.ranges for b in b_lanes) and not _own_loops(b_lanes, loops) or \
        max(near+abs(add), bound+(max(hi, -lo)<<sh)) > m or 2*near+(max(hi, -lo)<<sh) > I32.max or \
        not _can_vec(_merged(far:=[(b < C(I32.min+near, I32)) | (C(I32.max-near, I32) < b) for b in b_lanes]).cast(dt)): return None
     b_lanes = [f.where(b ^ C(I32.min, I32), _cut(b, -m - add, m - add)) for f, b in zip(far, b_lanes)]
   rd_slot = next(slots)
-  return (_pack_qinit(b_lanes, add, dt, slots) if addend or any(_const_val(b) != 0 for b in b_lanes) else (),
+  return (_pack_qinit(b_lanes, add, dt, casts[0].ranges) if addend or any(_const_val(b) != 0 for b in b_lanes) else (),
           lambda acc: _merged(far).where(((rd:=_sum_op(13, acc, C(sh, I32), C(int(dt.min), I32), C(int(dt.max), I32), dtype=dt, shape=(len(casts),),
             extra=rd_slot)) < C(0, dt)).where(C(hi, dt), C(lo, dt)), _cut(rd, lo, hi)) if far else
             _sum_op(13, acc, C(sh, I32), C(int(lo), I32), C(int(hi), I32), dtype=dt, shape=(len(casts),), extra=rd_slot))
-def _carried(loops:tuple[UOp, ...], qd:UOp, adds:list[list[UOp]], slots:itertools.count, sh:int, lo:int, hi:int, prev_rds:Sequence[UOp]) -> UOp|None:
-  """(sum >> sh).clip(lo, hi) as int8, for 16 sums that are too large for the accumulator, but not what one step of the loops adds to them: qd, or
-  what is in it if the loops are its own. A sum is high << t plus the rest, which is less than 1 << t. After each step what the accumulator has above
-  the rest is added to high, a vector of int8, and the rest is where the next step begins"""
-  (_, _, dt, bnd, times, _, lanes, _, _), (outer, inner, _, macs, _) = _native(qd), _qloop_parts(qd.src[1])
-  if own:=loops == inner: inner, times = (), 1
+def _carried(sums:list[Part], outer:tuple[UOp, ...], adds:list[list[UOp]], slots:itertools.count, sh:int, lo:int, hi:int,
+             prev_rds:Sequence[UOp]) -> UOp|None:
+  """(sum >> sh).clip(lo, hi) as int8, for 16 sums that are too large for the accumulator, but not what one step of their loops adds to them.
+  A sum is high << t plus the rest, which is less than 1 << t. After each step what the accumulator has above the rest is added to high, a vector of
+  int8, and the rest is where the next step begins"""
   consts, others = [sum(int(v) for t in a if (v:=_const_val(t)) is not None) for a in adds], [[t for t in a if _const_val(t) is None] for a in adds]
-  if dt != I8 or len(lanes) != LANES_BYTES or len(set(consts)) != 1 or any(len(o) > 1 for o in others): return None
-  bias, steps = [o[0] if o else C(0, I32) for o in others], prod(int(r.vmax)+1 if isinstance(r.vmax, int) else I64.max for r in loops)
-  addend, step = abs(consts[0]) + max(max(abs(x) for x in _limits(b)) for b in bias), _in_all(bnd, times)
-  whole = min(step*steps, bnd[1] if own else I64.max) + addend
-  t = max(sh, (whole//I8.max).bit_length())
-  if t - sh > 7 or step + max(1 << t, addend) > _qacc_bound(I8): return None
-  outer = tuple(r for r in outer if r not in loops)
+  if len(adds) != LANES_BYTES or len(set(consts)) != 1 or any(len(o) > 1 for o in others): return None
+  bias, dt = [o[0] if o else C(0, I32) for o in others], I8
+  addend = abs(consts[0]) + max(max(abs(x) for x in _limits(b)) for b in bias)
+  t = max(sh, ((_in_all(_together([s[4] for s in sums])) + addend)//I8.max).bit_length())
+  if t - sh > 7 or max(s[3] for s in sums) + max(1 << t, addend) > _qacc_bound(I8): return None
   def row(buf:UOp, at:int, n:int) -> UOp: return UOp.stack(*(buf.index(C(at+i, I32)).load() for i in range(n)))
   def put(buf:UOp, at:int, val:UOp) -> UOp:
     return UOp.native(("vst", LANES_BYTES//val.dtype.itemsize), dtype=VOID).call(buf.index(C(at, I32)), val)
   rest, high = (UOp.placeholder((n,), d, next(slots), AddrSpace.LOCAL) for n, d in ((12, I32), (LANES_BYTES, I8)))
-  first = _sum_op(10, *_pack_qinit(bias, consts[0], dt, slots), after=(*outer, *prev_rds), extra=next(slots))
-  rest_in = rest.after(_sum_op(14, first, rest.index(C(0, I32)), dtype=VOID), *loops)
-  high_in = high.after(put(high.after(*outer), 0, C(0, I8)), *loops)
-  acc = _run_qloop(10, (*outer, *loops), inner, macs, (rest_in.index(C(0, I32)),), next(slots)) if inner else \
-        _macs_node(10, _sum_op(10, rest_in.index(C(0, I32)), after=(*outer, *loops), extra=next(slots)), macs)
-  saved = rest_in.after(st:=_sum_op(14, acc, rest_in.index(C(0, I32)), dtype=VOID))
-  above = _sum_op(13, acc, C(t, I32), C(int(I8.min), I32), C(int(I8.max), I32), after=(st,), dtype=I8, shape=(LANES_BYTES,), extra=next(slots))
-  mask = [C(int(_const_val(w)) - ((int(_const_val(w)) >> 31) << 32), I32) for w in _pack_qinit([C((1 << t) - 1, I32)]*LANES_BYTES, 0, dt, slots)]
+  first = _sum_op(10, *_pack_qinit(bias, consts[0], dt, outer), after=(*outer, *prev_rds), extra=next(slots))
+  mask = [C(int(_const_val(w)) - ((int(_const_val(w)) >> 31) << 32), I32) for w in _pack_qinit([C((1 << t) - 1, I32)]*LANES_BYTES, 0, dt)]
   mask += [C(0, I32)]*2
-  end = _wrap_ends(UOp.group(put(high_in, 0, _cut(row(high_in, 0, LANES_BYTES).cast(I32) + above.cast(I32), int(I8.min), int(I8.max)).cast(I8)),
-                             *(put(saved, i, row(saved, i, 4).alu(Ops.AND, UOp.stack(*mask[i:i+4]))) for i in (0, 4, 8))), loops)
+  rest_at, high_at = _sum_op(14, first, rest.index(C(0, I32)), dtype=VOID), put(high.after(*outer), 0, C(0, I8))
+  for loops, inner, macs, _, _ in sums:
+    rest_in, high_in = rest.after(rest_at, *loops), high.after(high_at, *loops)
+    acc = _run_qloop(10, (*outer, *loops), inner, macs, (rest_in.index(C(0, I32)),), next(slots)) if inner else \
+          _macs_node(10, _sum_op(10, rest_in.index(C(0, I32)), after=(*outer, *loops), extra=next(slots)), macs)
+    saved = rest_in.after(st:=_sum_op(14, acc, rest_in.index(C(0, I32)), dtype=VOID))
+    above = _sum_op(13, acc, C(t, I32), C(int(I8.min), I32), C(int(I8.max), I32), after=(st,), dtype=I8, shape=(LANES_BYTES,), extra=next(slots))
+    rest_at = high_at = end = _wrap_ends(UOp.group(
+      put(high_in, 0, _cut(row(high_in, 0, LANES_BYTES).cast(I32) + above.cast(I32), int(I8.min), int(I8.max)).cast(I8)),
+      *(put(saved, i, row(saved, i, 4).alu(Ops.AND, UOp.stack(*mask[i:i+4]))) for i in (0, 4, 8))), loops)
   low = _sum_op(13, _sum_op(10, rest.after(end).index(C(0, I32)), extra=next(slots)), C(sh, I32), C(int(I8.min), I32), C(int(I8.max), I32),
                 dtype=I8, shape=(LANES_BYTES,), extra=next(slots))
   above = row(high.after(end), 0, LANES_BYTES).cast(I32)
@@ -499,12 +541,12 @@ def _lower_reg_items(ctx:itertools.count, buf:UOp, items:list, kind:int, prev_rd
      not (work:=list(_work_accx(_place_fn(sums), *next(iter(sums.items())))) if kind == 0 else _pick_qacc(sums)): return None, None
   (_, macs, done, dt, bnd), times, lo = work[0], [int(r.vmax)+1 for r in inner_r if isinstance(r.vmax, int)], tuple(ex[u][3] for u in work[0][2])
   others = {r for ts in done.values() for t in ts if (tag:=_tagged(t)) is not None for x in tag.src[2:] for r in x.ranges}
-  if any(r in others for r in inner_r): bnd = (bnd[0], *(min(I64.max, x*prod(int(r.vmax)+1 for r in inner_r if r in others)) for x in bnd[1:]))
+  if any(r in others for r in inner_r):
+    bnd = (bnd[0], *(min(I64.max, x*prod(int(r.vmax)+1 for r in inner_r if r in others)) for x in bnd[1:3]), bnd[3])
   max_b = _stays_bound(dt, 0, int(dt.min), int(dt.max), I64, 0) if kind and all(_const_val(inits[l]) == 0 for l in lo) else _qacc_bound(dt)
-  if len(work) == 1 and len(done) == len(items) and len(times) == len(inner_r) and \
-     (_in_all(bnd, prod(times)) <= _qacc_bound(dt) or _size(bnd, prod(times)) <= max_b or kind == 10 and dt == I8) and all(
-      len(r:=[t for t in ex[u][0] if t not in ts]) == 1 and r[0].op is Ops.LOAD and _acc_lane(r[0].src[0]) == (buf, ex[u][3])
-      for u, ts in done.items()):
+  if len(work) == 1 and len(done) == len(items) and len(times) == len(inner_r) and (_in_all(bnd, n:=prod(times)) <= _qacc_bound(dt) or
+     _size(bnd, n) <= max_b or kind == 10 and dt == I8) and all(len(r:=[t for t in ex[u][0] if t not in ts]) == 1 and
+      r[0].op is Ops.LOAD and _acc_lane(r[0].src[0]) == (buf, ex[u][3]) for u, ts in done.items()):
     return UOp.native(("qloop", kind, dt, bnd, prod(times), buf.arg.slot, lo, next(iter(done)).dtype, next(ctx)), dtype=VOID).call(
       _grp(*(r for r in next(iter(done)).ranges if r not in inner_r)), _grp(*inner_r), _grp(*(inits[l] for l in lo)),
       _grp(*(_grp(*m[1]) for m in macs)), after_b), None
@@ -515,10 +557,12 @@ def _lower_acc_loop_store(ctx:itertools.count, st:UOp) -> UOp|None:
   return r[0] if (r:=_lower_reg_items(ctx, i[0], [(st, *i[1:])], 0, ()))[0] is not None else (r[1][st] if r[1] else None)
 def _lower_store_group(ctx:itertools.count, a:UOp) -> UOp|None:
   if (off:=int(a.op is Ops.AFTER)) and not (a.src[0].op is Ops.STACK and a.src[0].dtype == VOID) or len(a.src) <= off: return None
+  def made(rs:Iterable[UOp], *kinds:tuple) -> list[UOp]:
+    return dedup(u for r in rs for u in _walk(r, lambda x: x.op in {Ops.CONST, Ops.RANGE, Ops.BUFFER, Ops.PARAM})
+                 if isinstance(c:=_native(u), tuple) and c[:2] in kinds)
   # a sum in a loop of its own is not one of them, loops have an order already
-  all_rds = dedup(u for r in a.src[off:] for u in _walk(r, lambda x: x.op in {Ops.CONST, Ops.RANGE, Ops.BUFFER, Ops.PARAM})
-                  if isinstance(c:=_native(u), tuple) and c[:2] in {("sum", 12), ("sum", 13)} and all(r in a.ranges for r in u.ranges))
-  prev_rds = [u for u in all_rds if (c:=_native(u)) and c[1] == 12] + [u for u in all_rds if (c:=_native(u)) and c[1] == 13][-1:]
+  before = [[u for u in made(a.src[off:], ("sum", k)) if all(r in a.ranges for r in u.ranges)] for k in (12, 13)]
+  prev_rds = [*before[0], *before[1][-1:]]
   by_buf: dict[UOp, list] = {}
   for s in a.src[off:]:
     if s.op is Ops.STORE and s.src[1].op is Ops.ADD and s.src[1].dtype in SIMD_INTS|SUMS and (i:=_acc_after_info(s.src[0])):
@@ -529,37 +573,31 @@ def _lower_store_group(ctx:itertools.count, a:UOp) -> UOp|None:
     if ql is not None:
       return ql if off and not (k:=[s for s in a.src[off:] if s not in {x[0] for x in items}]) else a.replace(src=(*a.src[:off], *k, ql))
     if ns: return a.replace(src=(*a.src[:off], *(ns.get(s, s) for s in a.src[off:])))
-  def _qds(rs): return {u for r in rs for u in _walk(r, lambda x: x.op in {Ops.CONST, Ops.RANGE, Ops.BUFFER, Ops.PARAM})
-                        if isinstance(c:=_native(u), tuple) and c[:2] == ("qdone", 10)}
-  def _sub_st(s:UOp, repl:dict[UOp, UOp]) -> UOp:
-    return s.replace(src=(*s.src[:2], _sub(s.src[2], repl, {}), *s.src[3:])) if isinstance(c:=_native(s), tuple) and c[0] in {"vst", "vst_raw"} \
-           else _sub(s, repl, {})
-  for s in a.src[off:]:
-    if (is_st:=s.op is Ops.STORE and _acc_after_info(s.src[0]) is None) or (isinstance(c:=_native(s), tuple) and c[0] in {"vst", "vst_raw"}):
+  stored = [(s, s.src[1 if s.op is Ops.STORE else 2]) for s in a.src[off:] if s.op is Ops.STORE or _is_vst(s)]
+  for s, val in stored:
+    if s.op is not Ops.STORE or _acc_after_info(s.src[0]) is None:
       # what is stored, or a sum somewhere in it: the instruction that reads it also shifts and clamps it
-      val = s.src[1 if is_st else 2]
       for u in dedup([val, *(x for x in _walk(val, lambda x: x.op in _WALK_STOP) if x.op is Ops.CAST and x.shape and _clamped(x) is not None)]):
         if u.op not in {Ops.CAST, Ops.STACK} or (qr:=_lower_qread(ctx, u, prev_rds, uq:=list[UOp]())) is None: continue
         same = {u: qr} if u.op is Ops.STACK or not u.shape else {u: qr, u.src[0]: qr.cast(u.src[0].dtype)}  # it is the same before the cast
-        nsrc = tuple(_sub_st(x, same) for x in a.src[off:])
-        if not uq or uq[0] not in _qds(nsrc): return a.replace(src=(*a.src[:off], *nsrc))
+        nsrc = tuple(_sub(x, same, {}) for x in a.src[off:])
+        if not any(q in uq for q in made(nsrc, ("qdone", 10))): return a.replace(src=(*a.src[:off], *nsrc))
   by_cl: dict[tuple, list[tuple[int, UOp]]] = {}  # what one instruction can read: one type, one shift, the same limits
-  for s in a.src[off:]:
-    if s.op is Ops.STORE or (isinstance(c:=_native(s), tuple) and c[0] in {"vst", "vst_raw"}):
-      for u in _walk(s.src[1] if s.op is Ops.STORE else s.src[2], lambda x: x.op in _WALK_STOP):
-        if u.op is Ops.CAST and not u.shape and (cl:=_clamped(u)) is not None:
-          qhit = next((q for x in _walk(u, lambda x: x.op in _WALK_STOP | {Ops.LOAD}) for y in (x, *x.src)
-                       if (q:=_acc_lane(y.src[0]) if y.op is Ops.LOAD else _lane_of_qdone(y)) is not None), None)
-          key = (qhit[0] if qhit else None, u.dtype, frozenset(u.ranges), _shifted(cl[0])[1], *cl[1:])
-          by_cl.setdefault(key, []).append((qhit[1] if qhit else 0, u))
+  for _, val in stored:
+    for u in _walk(val, lambda x: x.op in _WALK_STOP):
+      if u.op is Ops.CAST and not u.shape and (cl:=_clamped(u)) is not None:
+        qhit = next((q for x in _walk(u, lambda x: x.op in _WALK_STOP | {Ops.LOAD}) for y in (x, *x.src)
+                     if (q:=_acc_lane(y.src[0]) if y.op is Ops.LOAD else _lane_of_qdone(y)) is not None), None)
+        key = (qhit[0] if qhit else None, u.dtype, frozenset(u.ranges), _shifted(cl[0])[1], *cl[1:])
+        by_cl.setdefault(key, []).append((qhit[1] if qhit else 0, u))
   for (qref, *_), items_cl in by_cl.items():
     cs = dedup([u for _, u in (sorted(items_cl, key=lambda x: x[0]) if qref is not None else items_cl)])
     if len(cs) >= 4 and (qr:=_lower_qread(ctx, UOp.stack(*cs), prev_rds, uq:=list[UOp]())) is not None:
       repl = {k: v for i, k in enumerate(cs) if k is not (v:=qr.index(C(i, I32)) if qr.op is not Ops.STACK else qr.src[i])}
-      if repl and (not uq or uq[0] not in _qds(nsrc:=tuple(_sub_st(s, repl) for s in a.src[off:]))):
-        return a.replace(src=(*a.src[:off], *(nsrc if uq else (_sub_st(s, repl) for s in a.src[off:]))))
+      nsrc = tuple(_sub(s, repl, {}) for s in a.src[off:])
+      if repl and not any(q in uq for q in made(nsrc, ("qdone", 10))): return a.replace(src=(*a.src[:off], *nsrc))
   found = {u: p for s in a.src[off:] if s.op is Ops.STORE for is_acc in (_acc_after_info(s.src[0]) is not None,)
-           for u in _walk(s.src[1], lambda x: x.op in _WALK_STOP)
+           for u in _walk(s.src[1], lambda x: x.op in _WALK_STOP or not is_acc and x.op is Ops.ADD and any(map(_comes_later, _flatten_add(x))))
            if not (is_acc and u is s.src[1]) and u.op is Ops.ADD and u.dtype in SIMD_INTS|SUMS and (p:=_extract_prods(u))[1]}
   if len(found) < 4 or not (works:=_pick_qacc({u: ps for u, (_, ps) in found.items()}, min_cost=4)): return None
   repl = _apply_work(10, works[0], {u: ts for u, (ts, _) in found.items()}, prev_rds, next(ctx))
@@ -577,58 +615,64 @@ def _lower_post_loop_load(ld:UOp) -> UOp|None:
   qd, l = (ld.src[0].src[0], _const_val(ld.src[0].src[1])) if ld.src[0].op is Ops.INDEX else (ld.src[0], 0)
   if not (isinstance(c:=_native(qd), tuple) and c[0] == "qdone") or l is None or int(l) not in c[6]: return None
   if c[1] != 0: return qd.index(C(c[6].index(int(l)), I32))
-  o, r, ins, m, _ = _qloop_parts(qd.src[1])
-  return (rd:=_make_read(0, c[2], c[3], ld.dtype, 1, _run_qloop(0, o, r, m, slot=c[8]), c[8], c[4])[0]) if _const_val(ins[0]) == 0 else rd + ins[0]
+  return qd if _const_val(first:=_qloop_parts(qd.src[1])[2][0]) == 0 else qd + first
 def _isel_qdone(u:UOp) -> UOp|None:
   if not (isinstance(c:=_native(u.src[0]), tuple) and c[:2] == ("qdone", 10)) or (pos:=_const_val(u.src[1])) is None: return None
   (_, _, dt, bnd, times, _, lo, odt, slot), (o, r, ins, m, ab), i = c, _qloop_parts(u.src[0].src[1]), int(pos)
-  if _in_all(bnd, times) <= _qacc_bound(dt):
-    return (v:=_make_read(10, dt, bnd, odt, len(lo), _run_qloop(10, o, r, m, slot=slot), slot, times)[i]) if _const_val(ins[i]) == 0 else v + ins[i]
-  lns = _make_read(10, dt, bnd, odt, len(lo), _macs_node(10, _sum_op(10, after=(*o, *r), extra=slot), m), slot)
-  sts = [ab.index(C(l, I32)).store(ab.index(C(l, I32)).load() + lns[k]) for k, l in enumerate(lo)]
-  return ab.src[0].after(_wrap_ends(UOp.group(*sts), r)).index(C(lo[i], I32)).load()
+  # the accumulator takes as many of the inner loops as it has room for, the loops around them add up what it has
+  r, k = tuple(sorted(r, key=lambda x: x.arg)), 0
+  while _in_all(bnd, times) > _qacc_bound(dt) and k < len(r): times, k = times//(int(r[k].vmax)+1), k+1
+  lns = _make_read(10, dt, bnd, odt, len(lo), _run_qloop(10, (*o, *r[:k]), r[k:], m, slot=slot), slot, times)
+  if k == 0: return lns[i] if _const_val(ins[i]) == 0 else lns[i] + ins[i]
+  sts = [ab.index(C(l, I32)).store(ab.index(C(l, I32)).load() + lns[j]) for j, l in enumerate(lo)]
+  return ab.src[0].after(_wrap_ends(UOp.group(*sts), r[:k])).index(C(lo[i], I32)).load()
 def _lower_qread(ctx:itertools.count, u:UOp, prev_rds:Sequence[UOp]=(), used_qd:list[UOp]|None=None) -> UOp|None:
   if (dt:=u.dtype) not in {I8, I16}: return None
-  if u.op is Ops.CAST:
-    if not u.shape or not (cl:=_clamped(u)) or not (0 <= (sh:=(y0:=_shifted(cl[0]))[1]) <= 12+12*(dt == I16)): return None
-    lo, hi, n_s, ts, acc_dt = cl[1], cl[2], u.max_numel(), _flatten_add(y0[0]), y0[0].dtype
-    if (st:=next((t for t in ts if t.op is Ops.STACK and len(t.src) == n_s), None)) is None: return None
-    casts, y_terms = (u,)*n_s, [(s, [t.src[i] if t.op is Ops.STACK and len(t.src) == n_s else t if not t.shape or _const_val(t) is not None else
-                                     t.index(C(i, I32)) for t in ts if t is not st]) for i, s in enumerate(st.src)]
-  elif len(u.src) >= 4 and len(cls:=[c for x in u.src if (c:=_clamped(x))]) == len(u.src):
-    ys = [_shifted(x[0]) for x in cls]
-    if len(shs:={y[1] for y in ys}) != 1 or len(los:={x[1] for x in cls}) != 1 or len(his:={x[2] for x in cls}) != 1 or \
-       not (0 <= (sh:=shs.pop()) <= 12+12*(dt == I16)): return None
-    lo, hi, casts, acc_dt, y_terms = los.pop(), his.pop(), u.src, ys[0][0].dtype, [(y0, []) for y0, _ in ys]
-  else: return None
+  if u.op is Ops.CAST and u.shape and (cl:=_clamped(u)) and \
+     (n:=u.max_numel()) in {len(t.src) for t in _flatten_add(_shifted(cl[0])[0]) if t.op is Ops.STACK}:
+    casts, cls = (u,)*n, [(_part(cl[0], i, 1, {}), *cl[1:]) for i in range(n)]
+  else: casts, cls = u.src, [c for x in u.src if (c:=_clamped(x))]
+  if not 4 <= len(casts) == len(cls) or len({(_shifted(x)[1], *lims) for x, *lims in cls}) != 1: return None
+  ys, sh, (lo, hi) = [_shifted(x[0])[0] for x in cls], _shifted(cls[0][0])[1], cls[0][1:]
+  if not 0 <= sh <= 12+12*(dt == I16): return None
   def _as_qd(t:UOp) -> tuple[UOp, int]|None:
-    w = _widened(t)
-    if w.op is Ops.INDEX and isinstance(c:=_native(w.src[0]), tuple) and c[:2] == ("qdone", 10) and (pos:=_const_val(w.src[1])) is not None:
-      if w is t or _in_all(c[3], c[4]) <= min(int(c[7].max), -int(c[7].min)): return w.src[0], int(pos)
-    return None
-  traced = [(qds[0][1][0], qds[0][1][1], [t for t in ts if t is not qds[0][0]]) for y0, ext in y_terms
-            for ts in (_flatten_add(y0) + ext,) for qds in ([(t, q) for t, q in ((t, _as_qd(t)) for t in ts) if q is not None],) if len(qds) == 1]
-  if used_qd is not None and len(traced) == len(y_terms) and len({t[0] for t in traced}) == 1 and all(t[1] == i for i, t in enumerate(traced)):
-    (_, _, qdt, bnd, times, _, lo_ord, _, slot), (o, r, ins, m, _) = _native(qd:=traced[0][0]), _qloop_parts(qd.src[1])
-    if qdt == dt and len(lo_ord) == len(casts) and all(_const_val(v) == 0 for v in ins) and \
-       (f:=_try_qread_fuse(casts, dt, _in_all(bnd, times), _size(bnd, times), [t[2] for t in traced], acc_dt, ctx, sh, lo, hi)):
-      used_qd.append(qd)
-      return f[1](_run_qloop(10, o, r, m, f[0], slot=slot, prev_rds=prev_rds))
-    if dt == I8 and all(_const_val(v) == 0 for v in ins) and \
-       (ret:=_carried(r, qd, [t[2] for t in traced], ctx, sh, lo, hi, prev_rds)) is not None:
-      used_qd.append(qd)
-      return ret
-  if used_qd is not None and dt == I8 and (reads:=[_sum_of_reads(_flatten_add(y0) + ext) for y0, ext in y_terms])[0] is not None and \
+    if (qd:=_lane_of_qdone(w:=_widened(t))) is None or w is t: return qd
+    return qd if _in_all(*(c:=_native(qd[0]))[3:5]) <= min(int(c[7].max), -int(c[7].min)) else None
+  # sums that are added up, like those of a loop that was cut, stay in the accumulator: the next loop goes on where the one before it has ended
+  traced, carry = [([q for t in ts if (q:=_as_qd(t)) is not None], [t for t in ts if _as_qd(t) is None]) for ts in map(_flatten_add, ys)], None
+  qds = dedup(q[0] for q in traced[0][0])
+  if (used_qd is not None or not qds) and all(len(t[0]) == len(qds) and set(t[0]) == {(qd, i) for qd in qds} for i, t in enumerate(traced)):
+    cs, loops, adds = [_native(qd) for qd in qds], [_qloop_parts(qd.src[1]) for qd in qds], [t[1] for t in traced]
+    if all(c[2] == dt and len(c[6]) == len(casts) for c in cs) and all(_const_val(v) == 0 for x in loops for v in x[2]):
+      # products that are in no loop come after them
+      prods = {y: ps for y, ts in zip(ys, adds) if (ps:={t: m for t, m in _extract_prods(y)[1].items() if t in ts})}
+      flat = [w for w in _pick_qacc(prods, (dt,), 0 if qds else 4) if list(w[2]) == ys] if prods else []
+      adds = [[t for t in ts if not any(t in w[2][y] for w in flat)] for y, ts in zip(ys, adds)]
+      parts: list[Part] = [(x[1], (), x[3], _in_all(c[3]), (c[3][0]*c[4], *c[3][1:])) for c, x in zip(cs, loops)]
+      parts += [((), (), w[1], _in_all(w[4]), w[4]) for w in flat]
+      outer, bnd = loops[0][0] if loops else tuple(u.ranges), _together([p[4] for p in parts])
+      if parts and (f:=_try_qread_fuse(casts, dt, _in_all(bnd), _size(bnd), adds, ys[0].dtype, ctx, sh, lo, hi)):
+        if used_qd is not None: used_qd += qds
+        acc = None if loops else _sum_op(10, *f[0], after=(*outer, *prev_rds), extra=next(ctx))
+        for c, (o, r, _, m, _) in zip(cs, loops): acc = _run_qloop(10, o, r, m, f[0], slot=c[8], prev_rds=prev_rds, acc=acc)
+        return f[1](functools.reduce(lambda acc, w: _macs_node(10, acc, w[1]), flat, acc))
+      if parts: carry = qds, parts, outer, adds
+  if carry is None and used_qd is not None and (reads:=[_sum_of_reads(_flatten_add(y)) for y in ys])[0] is not None and \
      all(x is not None and x[0] is reads[0][0] and x[3] == i for i, x in enumerate(reads)):
-    if (ret:=_carried(reads[0][2], reads[0][1], [x[4] for x in reads if x], ctx, sh, lo, hi, prev_rds)) is not None:
-      used_qd.append(reads[0][1])
-      return ret
-  ex = {y0: (_extract_prods(y0), ext) for y0, ext in y_terms if y0.op is Ops.ADD and y0.dtype in SIMD_INTS|SUMS}
-  if (sums:={y0: v[0][1] for y0, v in ex.items() if v[0][1]}) and (works:=_pick_qacc(sums, (dt,), 4)):
-    w, idx_map = works[0], {y0: i for i, (y0, _) in enumerate(y_terms)}
+    (_, qd, rs, *_), adds = reads[0], [x[4] for x in reads if x]
+    (o, r, _, m, _), step = _qloop_parts(qd.src[1]), _in_all(*_native(qd)[3:5])
+    whole = step*prod(int(r.vmax)+1 if isinstance(r.vmax, int) else I64.max for r in rs)
+    carry = [qd], [(rs, r, m, step, (whole, I64.max, I64.max, ()))], tuple(x for x in o if x not in rs), adds
+  if used_qd is not None and dt == I8 and carry is not None and (ret:=_carried(*carry[1:], ctx, sh, lo, hi, prev_rds)) is not None:
+    used_qd += carry[0]
+    return ret
+  if any(_comes_later(t) for y in ys for t in _flatten_add(y)): return None
+  ex = {y: _extract_prods(y) for y in ys if y.op is Ops.ADD and y.dtype in SIMD_INTS|SUMS}
+  if (sums:={y: v[1] for y, v in ex.items() if v[1]}) and (works:=_pick_qacc(sums, (dt,), 4)):
+    w, idx_map = works[0], {y: i for i, y in enumerate(ys)}
     if all(x in idx_map for x in w[2]):
-      wi, adds = [idx_map[x] for x in w[2]], [[t for t in ex[x][0][0] if t not in w[2][x]] + ex[x][1] for x in w[2]]
-      if (f:=_try_qread_fuse([casts[i] for i in wi], dt, _in_all(w[4]), _size(w[4]), adds, acc_dt, ctx, sh, lo, hi)):
+      wi, adds = [idx_map[x] for x in w[2]], [[t for t in ex[x][0] if t not in w[2][x]] for x in w[2]]
+      if (f:=_try_qread_fuse([casts[i] for i in wi], dt, _in_all(w[4]), _size(w[4]), adds, ys[0].dtype, ctx, sh, lo, hi)):
         rd = f[1](_macs_node(10, _sum_op(10, *f[0], after=(*u.ranges, *prev_rds), extra=next(ctx)), w[1]))
         return rd if wi == list(range(len(casts))) else u.replace(src=tuple({wi[i]: rd.index(C(i, I32)) for i in range(len(wi))}.get(i, x)
                                                                             for i, x in enumerate(u.src))) if u.op is Ops.STACK else None
@@ -640,30 +684,43 @@ def _lower_factor(ctx:itertools.count, c:UOp) -> UOp|None:
     if (qr:=_lower_qread(ctx, u, (), uq:=list[UOp]())) is None: continue
     new = tuple(_sub(x, {u: qr, u.src[0]: qr.cast(u.src[0].dtype)}, {}) for x in c.src[1:])
     # what else reads this sum would compute it once more
-    if not uq or not any(q is uq[0] for x in new for q in _walk(x, lambda x: x.op in _WALK_STOP)): return c.replace(src=(c.src[0], *new))
+    if not any(q in uq for x in new for q in _walk(x, lambda x: x.op in _WALK_STOP)): return c.replace(src=(c.src[0], *new))
   return None
+def _isel_accx(s:UOp) -> UOp|None:
+  """a sum with dot products, those of loops first: each goes on with what the one before it has left in the accumulator"""
+  if s.dtype not in SIMD_INTS|SUMS or s.op not in {Ops.ADD, Ops.CALL}: return None
+  ts, acc, bounds, slot = _flatten_add(s), None, list[Bound](), int.from_bytes(s.key[:4], "little") >> 1
+  todo: list = [t for t in ts if isinstance(c:=_native(t), tuple) and c[:2] == ("qdone", 0)]
+  if s.op is Ops.ADD: todo += _work_accx(_place_fn([s]), s, _extract_prods(s)[1])
+  for x in todo:
+    bound = ((c:=_native(x))[3][0]*c[4], *c[3][1:]) if isinstance(x, UOp) else x[4]
+    if bounds and _in_all(_together([*bounds, bound])) > _qacc_bound(I16): break
+    bounds.append(bound)
+    if isinstance(x, UOp):
+      outer, inner, _, macs, _ = _qloop_parts(x.src[1])
+      acc = _run_qloop(0, outer, inner, macs, slot=c[8], acc=acc)
+    else: acc = _macs_node(0, _sum_op(0, after=(*s.ranges,), extra=slot) if acc is None else acc, x[1])
+    ts = [t for t in ts if t is not x and (isinstance(x, UOp) or t not in x[2][s])]
+  return functools.reduce(operator.add, [*ts, *_make_read(0, I16, bounds[0], s.dtype, 1, acc, 0)]) if acc is not None else None
 def _lower_nonloop_accx(u:UOp) -> UOp|None:
-  return next((u.replace(src=(*u.src[:i], _apply_work(0, w[0], {s: p[0]}, (), int.from_bytes(s.key[:4], "little") & 0x7fffffff)[s], *u.src[i+1:]))
-    for i, s in enumerate(u.src) if s.op is Ops.ADD and s.dtype in SIMD_INTS|SUMS and (p:=_extract_prods(s))[1] and
-    (w:=list(_work_accx(_place_fn([s]), s, p[1])))), None)
+  return next((u.replace(src=(*u.src[:i], new, *u.src[i+1:])) for i, s in enumerate(u.src) if (new:=_isel_accx(s)) is not None), None)
 def _coalesce_param_stores(u:UOp) -> UOp|None:
   if (off:=int(u.op is Ops.AFTER)) and not (u.src[0].op is Ops.STACK and u.src[0].dtype == VOID): return None
   groups: dict[Any, list[tuple[Place, UOp, UOp]]] = {}
   for st in u.src[off:]:
     if st.op is Ops.STORE and st.src[0].op in {Ops.INDEX, Ops.SHRINK} and (val:=st.src[1]).dtype in SIMD_INTS and st.src[0].buf_uop.op is Ops.PARAM:
       vals = val.src if val.op is Ops.STACK else tuple(val.index(C(i, I32)) for i in range(val.max_numel())) if val.shape else (val,)
-      if len(vals)*val.dtype.itemsize < LANES_BYTES:
-        groups.setdefault((st.src[0].buf_uop, val.dtype, frozenset(st.ranges)), []).extend(
-          (_place(st.src[0], i, st.src[2:]), v, st) for i, v in enumerate(vals))
+      ls = groups.setdefault((st.src[0].buf_uop, val.dtype, frozenset(st.ranges)), [])
+      ls.extend((_place(st.src[0], i, st.src[2:]), v, st) for i, v in enumerate(vals))
   st_subs: dict[UOp, UOp] = {}
   for ls in groups.values():
     dt, step = ls[0][1].dtype, LANES_BYTES // ls[0][1].dtype.itemsize
-    if len(ls)*dt.itemsize % (LANES_BYTES//2) or len({x[2] for x in ls}) < 2: continue
+    if len(ls)*dt.itemsize % (LANES_BYTES//2) or len({x[2] for x in ls}) < 2 or len(ls) == step*len({x[2] for x in ls}): continue
     ls.sort(key=lambda x: x[0][1])
     parts = [ls[i:i+step] for i in range(0, len(ls), step)]
     rows = [(r, tuple(x[1] for x in p), p[0][0]) for p in parts if (r:=_in_a_row([x[0] for x in p]))]
     if len(rows) == len(parts) and all(_can_vec(_merged(vt)) or all(_clamped(v.src[0] if v.op is Ops.INDEX else v) for v in vt) for _, vt, _ in rows):
-      nst = [UOp.native(("vst_raw", len(vt)), dtype=VOID).call(p0[0][0].index(p0[2]), UOp.stack(*vt),
+      nst = [UOp.native(("vst", len(vt)), dtype=VOID).call(p0[0][0].index(p0[2]), UOp.stack(*vt),
              *(() if _const_val(r[0]) is True else (r[0], C(r[1]*dt.itemsize, I32)))) for r, vt, p0 in rows]
       st_subs |= {**{x[2]: NOTHING for x in ls}, ls[0][2]: UOp.group(*nst) if len(nst) > 1 else nst[0]}
   return u.replace(src=(*u.src[:off], *(st_subs.get(s, s) for s in u.src[off:]))) if st_subs else None
@@ -685,28 +742,23 @@ def _drop_qloop_end(u:UOp) -> UOp|None:
   if not any(is_ql(s) for s in u.src[o:]): return None
   kept = tuple(dedup(r for s in u.src[o:] for r in ((s.ranges if o else ()) if is_ql(s) else (s,))))
   return u.src[0] if o and not kept else u.replace(src=(*u.src[:o], *kept))
+def _is_vector(u:UOp) -> bool: return isinstance(c:=_native(u), P) or isinstance(c, tuple) and c[:2] == ("sum", 13)
 def _spill_qread(u:UOp) -> UOp|None:
-  q = u.src[0]
-  if not (isinstance(c:=_native(q), P) or (isinstance(c, tuple) and c[:2] == ("sum", 13))): return None
-  if not _can_vec(q): return None  # a part of it is no instruction: _can_vec would not see that behind the buffer
+  # if a part of it is no instruction, _can_vec would not see that behind the buffer
+  if not _is_vector(q:=u.src[0]) or not _can_vec(q): return None
   # there is no counter in the instruction selection: the content of the vector is the number of its buffer, two vectors never share one
-  slot = c[2] if isinstance(c, tuple) and isinstance(c[2], int) else -10000 - int.from_bytes(q.key[:8], "little")
+  slot = c[2] if isinstance(c:=_native(q), tuple) and isinstance(c[2], int) else -10000 - int.from_bytes(_content(q), "little")
   b = UOp.placeholder((LANES_BYTES//q.dtype.itemsize,), q.dtype, slot, AddrSpace.LOCAL)
   return b.after(UOp.native(("vst", q.max_numel()), dtype=VOID).call(b.index(C(0, I32)), q)).index(u.src[1]).load()
 def _collapse_idx_stack(s:UOp) -> UOp|None:
-  if len(s.src) >= 4 and s.src[0].op is Ops.INDEX and len(s.src) == s.src[0].src[0].max_numel() and all(
-     u.op is Ops.INDEX and u.src[0] is s.src[0].src[0] and _const_val(u.src[1]) == i and
-     (isinstance(c:=_native(u.src[0]), P) or (isinstance(c, tuple) and c[:2] == ("sum", 13))) for i, u in enumerate(s.src)): return s.src[0].src[0]
-  return None
+  return v if len(s.src) >= 4 and s.src[0].op is Ops.INDEX and _is_vector(v:=s.src[0].src[0]) and len(s.src) == v.max_numel() and \
+              all(u.op is Ops.INDEX and u.src[0] is v and _const_val(u.src[1]) == i for i, u in enumerate(s.src)) else None
 _NON_ADD_USERS = (Ops.STORE, Ops.CAST, Ops.SHR, Ops.SHL, Ops.MAX, Ops.WHERE, Ops.MUL, Ops.SUB, Ops.CMPLT, Ops.CMPEQ, Ops.STACK)
 pm_pre_isel = PatternMatcher([
   (UPat(Ops.CALL, name="c"), _emit_macs_step), (UPat(Ops.CALL, name="c"), _lower_factor), (UPat(Ops.STORE, name="st"), _lower_acc_loop_store),
   (UPat((Ops.AFTER, Ops.SINK), name="u"), _coalesce_param_stores), (UPat((Ops.AFTER, Ops.SINK), name="a"), _lower_store_group),
-  (UPat(Ops.AFTER, name="a"), _lower_post_loop_after), (UPat(Ops.LOAD, name="ld"), _lower_post_loop_load),
-  (UPat((Ops.CAST, Ops.STACK), name="u"), _lower_qread), (UPat(Ops.STACK, name="s"), _collapse_idx_stack),
-  (UPat(Ops.STORE, name="st"), _lower_single_vst),
-  (UPat((Ops.END, Ops.AFTER, Ops.SINK), name="u"), lambda u: u.replace(src=(*u.src[:(o:=0 if u.op is Ops.SINK else 1)],
-   *(s for s in u.src[o:] if s is not NOTHING))) if NOTHING in u.src[0 if u.op is Ops.SINK else 1:] else None)])
+  (UPat(Ops.AFTER, name="a"), _lower_post_loop_after), (UPat(Ops.LOAD, name="ld"), _lower_post_loop_load), (UPat(Ops.STORE, name="st"),
+  _lower_single_vst), (UPat((Ops.CAST, Ops.STACK), name="u"), _lower_qread), (UPat(Ops.STACK, name="s"), _collapse_idx_stack)])
 
 # ***** 3. Official Bottom-Up Instruction Selection (isel_matcher) *****
 
@@ -743,10 +795,13 @@ def _isel_all_known(s:UOp) -> UOp|None:
                   _const_val(x.src[0].src[1].get_valid()) is True else x, dtype=dt)
 
 def _isel_lookup(s:UOp) -> UOp|None:
-  (n, dt), ps = (len(s.src), s.src[0].dtype), [u.src[0] for u in s.src if u.op is Ops.LOAD and (len(u.src) == 1 or _is_zero(u.src[1]))]
+  # a table of words has the lower part of what is loaded as the value
+  if (dt:=s.dtype) in {I8, U8, I16, U16} and s.op is Ops.CAST and s.src[0].op is Ops.STACK and s.src[0].dtype.itemsize == 4: s = s.src[0]
+  elif s.op is Ops.CAST: return None
+  n, ps = len(s.src), [u.src[0] for u in s.src if u.op is Ops.LOAD and (len(u.src) == 1 or _is_zero(u.src[1]))]
   if n < 4 or len(ps) != n or any(p.op is not Ops.INDEX or (tbl:=p.src[0]) is not ps[0].src[0] or tbl.op is not Ops.PARAM for p in ps): return None
   conds, limits = [_all_true(p.src[1].get_valid(), *u.src[2:]) for u, p in zip(s.src, ps)], [_limits(p.src[1].get_idx()) for p in ps]
-  always, parts, step = all(_const_val(c) is True for c in conds), list[UOp](), 4//dt.itemsize
+  always, parts, step = all(_const_val(c) is True for c in conds), list[UOp](), 4//s.dtype.itemsize
   if min(x[0] for x in limits) < 0 or (last:=max(x[1] for x in limits)) > I16.max or not (always or last < tbl.max_numel()): return None
   whole = w if n == 16 and last <= U8.max and _can_vec(w:=_merged(tuple(_in_type(p.src[1].get_idx(), 0, U8.max, U8) for p in ps))) else None
   for i in range(0, n, 8):
@@ -754,17 +809,13 @@ def _isel_lookup(s:UOp) -> UOp|None:
          _pie_ins(P.VZIP8, whole, _pie_ins(P.VZERO, dtype=U8), *[C(1, I32)]*(i//8), dtype=I16)
     if whole is None and not _can_vec(at): return None
     los, his = (_pie_ins(P.VLDX, tbl.index(C(0, I32)), word:=_shr(at, step.bit_length()-1), C(k, I32), dtype=I32) for k in (0, 4))
-    low = _pie_ins(P.VUNZIP16, los, his, word, dtype=I16, lanes=min(n, 8))
+    parts.append(low:=_pie_ins(P.VUNZIP16, los, his, word, dtype=I16, lanes=min(n, 8)))
+    if step == 1: continue
     high = _pie_ins(P.VUNZIP16, *(_pie_ins(P.VSR32, x, _ssai(16), dtype=I32) for x in (los, his)), dtype=I16, lanes=min(n, 8))
     half = at.alu(Ops.AND, C(step//2, I16)).alu(Ops.CMPEQ, C(step//2, I16)).alu(Ops.WHERE, high, low)
-    parts.append(half if step == 2 else at.alu(Ops.AND, C(1, I16)).alu(Ops.CMPEQ, C(1, I16)).alu(Ops.WHERE, _shr(half, 8), half))
-  v = parts[0] if step == 2 else _pie_ins(P.VUNZIP8, parts[0], parts[-1], dtype=dt, lanes=n)
+    parts[-1] = half if step == 2 else at.alu(Ops.AND, C(1, I16)).alu(Ops.CMPEQ, C(1, I16)).alu(Ops.WHERE, _shr(half, 8), half)
+  v = parts[0].cast(dt) if dt.itemsize == 2 else _pie_ins(P.VUNZIP8, parts[0], parts[-1], dtype=dt, lanes=n)
   return v if always else _merged(conds).alu(Ops.WHERE, v, C(0, dt))
-
-def _isel_two_kinds(s:UOp) -> UOp|None:
-  if len(s.src) != 16 or s.dtype not in {I8, U8} or all(_const_val(x) is not None for x in s.src): return None
-  return _pie_ins(P.VUNZIP8, *(_pie_ins(P.VZIP8, _reg(h), _reg(h), dtype=I16) for h in hs), dtype=s.dtype) \
-         if all(map(_can_vec, hs:=[_merged(s.src[:8]), _merged(s.src[8:])])) else None
 
 def _isel_limited_sum(u:UOp) -> UOp|None:
   if (dt:=u.dtype) not in {I8, I16} or not u.shape or (c:=_clamped(u)) is None or c[0].op not in {Ops.ADD, Ops.SUB}: return None
@@ -788,7 +839,7 @@ def _isel_fixed_point(u:UOp) -> UOp|None:
     v = _pie_ins(P.VMUL, *map(_reg, args[0]), _ssai(k), dtype=dt)
     return _limit(_shr(_ins(P.VADDS, v, C(c >> k, dt)), n-k) if c else v, lo, hi)
   dep = (*u.ranges, *(x for pr in args for x in pr))
-  acc = _pie_ins(P.QINIT, *_pack_qinit((), c, dt, itertools.count()), dtype=I64, after=dep) if c else _pie_ins(P.QZERO, dtype=I64, after=dep)
+  acc = _pie_ins(P.QINIT, *_pack_qinit((), c, dt), dtype=I64, after=dep) if c else _pie_ins(P.QZERO, dtype=I64, after=dep)
   for pair in args: acc = _pie_ins(P.QMAC, acc, *map(_reg, pair), dtype=I64)
   return _limit(_pie_ins(P.QREAD, acc, C(n, I32), dtype=dt), lo, hi)
 
@@ -800,22 +851,43 @@ def _isel_halves(u:UOp) -> UOp|None:
     if (c:=_clamped(u)) is None: return None
     x = _in_type(c[0], *c[1:], I16)
   if u.shape == (n,): return _pie_ins(P.VUNZIP8, _reg(x), _reg(x), dtype=dt, lanes=n) if _can_vec(x) else None
-  @functools.cache
-  def sh(v:UOp, k:int) -> UOp:
-    if not v._shape: return v
-    if v.op is Ops.CALL: return v if v.max_numel() <= n else UOp.stack(*(v.index(C(i, I32)) for i in range(k, k+n)))
-    return _merged(v.src[k:k+n]) if v.op is Ops.STACK else v.replace(src=tuple(sh(s, k) for s in v.src))
-  return _pie_ins(P.VUNZIP8 if dt.itemsize == 1 else P.VUNZIP16, *map(_reg, hs), dtype=dt) if all(map(_can_vec, hs:=(sh(x, 0), sh(x, n)))) else None
+  return _pie_ins(P.VUNZIP8 if dt.itemsize == 1 else P.VUNZIP16, *map(_reg, hs), dtype=dt) \
+    if all(map(_can_vec, hs:=(_part(x, 0, n, {}), _part(x, n, n, {})))) else None
+
+def _whole(vs:list[UOp], size:int) -> tuple[list[UOp], int]:
+  """the vectors that these lanes are a part of, and which part of them they are"""
+  alu, to, at = GroupOp.ALU|{Ops.CAST, Ops.BITCAST}, dict[UOp, UOp](), list[int]()
+  for u in dedup(u for v in vs for x in [v.sink(), *_walk(v, lambda x: x.op not in alu)] for u in x.src if u.op not in alu and u._shape):
+    x, c = (y.src[0], _const_val(y.src[1])) if u.op is Ops.STACK and (y:=u.src[0]).op is Ops.INDEX else (u, None)
+    if u.op is Ops.STACK and all(y is u.src[0] for y in u.src): to[u] = UOp.stack(*u.src[:1]*size)
+    elif c is None or not c-c%size+size <= x.max_numel() or u.dtype.itemsize*size > LANES_BYTES or \
+         any(y is not x.index(C(c+i, I32)) for i, y in enumerate(u.src)): return vs, 0
+    else: to[u], at = UOp.stack(*(x.index(C(c-c%size+i, I32)) for i in range(size))), [*at, c%size//len(u.src)]
+  return ([_sub(v, to, {}) for v in vs], at[0]) if len(set(at)) == 1 else (vs, 0)
+
+def _isel_wide(u:UOp) -> UOp|None:
+  """a value or a product in a type of twice the size: its lower and its upper half are calculated and put side by side"""
+  if u.op is Ops.CAST and (x:=u.src[0]).op is Ops.STACK and all(y is x.src[0] for y in x.src): return UOp.stack(*[x.src[0].cast(u.dtype)]*len(x.src))
+  # a product in the type of its factors that is cast is the whole product, as in C
+  value = (m:=_extract_widening_mul(u)) is None or u.op is Ops.CAST and (_const_val(m[1]) == 1 or m[2].itemsize < u.src[0].dtype.itemsize)
+  if not _fits_q(u) or u.max_numel() == 1 or value and u.op is Ops.MUL: return None
+  *xs, dt = (u.src[0], u.src[0].dtype) if m is None or value else m
+  if (size:=dt.itemsize*2) > u.dtype.itemsize: return None
+  if size < u.dtype.itemsize: return functools.reduce(operator.mul, [x.cast(I16 if dt == I8 else U16) for x in xs]).cast(u.dtype)
+  xs, part = _whole(xs, LANES_BYTES//dt.itemsize)
+  if not all(map(_can_vec, xs)): return None
+  lo, hi = [_pie_ins(P.VMUL, *map(_reg, xs), _ssai(k), dtype=dt) for k in (0, size*4)] if len(xs) == 2 else \
+           (_reg(*xs), _ins(P.VCMP_LT, *xs, C(0, dt)) if dt in _INTS else _pie_ins(P.VZERO, dtype=dt))
+  return _pie_ins(P.VZIP8 if size == 2 else P.VZIP16, lo, hi, *[C(1, I32)]*part, dtype=u.dtype)
 
 def _isel_sum(u:UOp) -> UOp|None:
-  (a, b), (c, d) = (_limits(x) for x in u.src)
-  if u.dtype.min <= (a+c if u.op is Ops.ADD else a-d) and (b+d if u.op is Ops.ADD else b-c) <= u.dtype.max:
-    return _ins(P.VADDS if u.op is Ops.ADD else P.VSUBS, *u.src)
-  if u.op is Ops.SUB or u.dtype != I32: return None
+  if _fits_q(u) and _fits(u): return _ins(P.VADDS if u.op is Ops.ADD else P.VSUBS, *u.src)
+  if not _fits_q(u) or u.op is Ops.SUB or u.dtype != I32: return None
   *some, last = sorted(_flatten_add(u), key=lambda t: max(-(x:=_limits(t))[0], x[1]))
-  x, y, top = _reg(functools.reduce(lambda x, y: x.alu(Ops.ADD, y), some)), _reg(last), _consts([I32.min]*4, I32)
-  same = _ins(P.XORQ, _ins(P.ANDQ, _ins(P.XORQ, x, y), top), top)
-  return _ins(P.XORQ, _ins(P.VADDS, _ins(P.XORQ, x, same), y), same)
+  # the instruction saturates. It can not if the signs are different, and then a flipped sign of one of them is the same flip in the result
+  x, top = functools.reduce(lambda x, y: x.alu(Ops.ADD, y), some), C(I32.min, I32)
+  same = x.alu(Ops.XOR, last).alu(Ops.AND, top).alu(Ops.XOR, top)
+  return _ins(P.VADDS, x.alu(Ops.XOR, same), last).alu(Ops.XOR, same)
 
 def _flip(x:UOp) -> UOp:
   dt = {U8: I8, U16: I16, I8: U8, I16: U16}[x.dtype]
@@ -838,61 +910,41 @@ def _isel_sum_call(c:UOp) -> UOp|None:
   if code == ("gather",): return _pie_ins(P.VGATHER, *c.src[1:], dtype=c.dtype)
   if code == ("soon",) and (v:=_loaded(c.src[1])) is not None:
     return _pie_ins(_native(v), *_pie_operands(v), dtype=v.dtype, lanes=v.max_numel(), after=c.src[2:])
-  if code[0] == "vst_raw":
-    ptr, val, *cond = c.src[1:]
-    if _can_vec(v:=_merged(val.src) if val.op is Ops.STACK else val):
-      v = graph_rewrite(v, pm_isel, name="vst_raw_val", bottom_up=True)
-      sz = int(code[1])*v.dtype.itemsize
-      return _pie_ins(((P.VST_U, P.VST) if sz==LANES_BYTES else (P.VST_LU, P.VST_L))[_is_aligned16(ptr.src[1], v.dtype.itemsize, sz)],
-                      *cond, ptr, _reg(v), dtype=VOID)
-    vals = val.src if val.op is Ops.STACK else tuple(val.index(C(i, I32)) for i in range(int(code[1])))
-    nb = int(_const_val(cond[1])) if cond else 0
-    return UOp.group(*(ptr.src[0].index(ptr.src[1] + C(i, I32) if i else ptr.src[1]).store(
-      x, *((cond[0],) if cond and i*x.dtype.itemsize >= nb else ())) for i, x in enumerate(vals)))
   if code[0] == "vst":
     ptr, val, *cond = c.src[1:]
-    sz = int(code[1])*val.dtype.itemsize
-    return _pie_ins(((P.VST_U, P.VST) if sz==LANES_BYTES else (P.VST_LU, P.VST_L))[_is_aligned16(ptr.src[1], val.dtype.itemsize, sz)],
-                    *cond, ptr, _reg(val), dtype=VOID)
+    val = v if _can_vec(v:=_merged(val.src) if val.op is Ops.STACK else val) else _pie_ins(P.VGATHER, *val.src, dtype=val.dtype)
+    size, at, q = int(code[1])*(sz:=val.dtype.itemsize), ptr.src[1], _reg(val)
+    if not cond and size == LANES_BYTES and _is_aligned16(at, sz, 8) and not _is_aligned16(at, sz):
+      return UOp.group(_pie_ins(P.VST_L, ptr, q, dtype=VOID), _pie_ins(P.VST_H, ptr.src[0].index(at+C(8//sz, I32)), q, dtype=VOID))
+    return _pie_ins(((P.VST_U, P.VST) if size == LANES_BYTES else (P.VST_LU, P.VST_L))[_is_aligned16(at, sz, size)], *cond, ptr, q, dtype=VOID)
   if code[0] != "sum": return None
   kind, extra, args = code[1], code[2], _pie_operands(c)
   after = tuple(itertools.dropwhile(lambda u: u.without_after is not NOTHING, c.src[1:]))[1:]
   aft = (*after, *((C(extra, I32),) if isinstance(extra, int) else ()))
-  if kind == 0: return _pie_ins(P.AZERO, dtype=I64, after=aft)
-  if kind == 1: return _pie_ins(P.AMAC, args[0], _reg(args[1]), _reg(args[2]), dtype=I64, after=after)
-  if kind == 2: return _pie_ins(P.AREAD, args[0], dtype=c.dtype, after=after)
-  if kind == 10: return _pie_ins(P.QINIT, *args, dtype=I64, after=aft) if args else _pie_ins(P.QZERO, dtype=I64, after=aft)
-  if kind == 11: return _pie_ins(P.QSMAC if extra else P.QMAC, args[0], *map(_reg, args[1:3]), *args[3:], dtype=I64, after=after)
-  if kind == 12: return _pie_ins(P.QREAD_I32, *args[:4], dtype=VOID, after=after)
+  if kind in {0, 10}: return _pie_ins(P.QINIT if args else P.QZERO if kind else P.AZERO, *args, dtype=I64, after=aft)
+  if kind in {1, 11}:
+    return _pie_ins(P.AMAC if kind == 1 else P.QSMAC if extra else P.QMAC, args[0], *map(_reg, args[1:3]), *args[3:], dtype=I64, after=after)
   if kind == 14: return _pie_ins(P.QSTORE, args[1], args[0], dtype=VOID, after=after)
-  if kind == 13:
-    return _limit(_pie_ins(P.QREAD, args[0], args[1], dtype=c.dtype, lanes=c.max_numel(), after=after),
-                  int(_const_val(args[2])), int(_const_val(args[3])))
-  return None
+  if kind in {2, 12}: return _pie_ins(P.AREAD if kind == 2 else P.QREAD_I32, *args, dtype=c.dtype, after=after)
+  return _limit(_pie_ins(P.QREAD, *args[:2], dtype=c.dtype, lanes=c.max_numel(), after=after), *(int(_const_val(x)) for x in args[2:]))
 
 def _fits_q(u:UOp) -> bool: return bool(u.shape) and u.max_numel() * u.dtype.itemsize <= LANES_BYTES
 _VEC, _INTS, BITS = tuple(SIMD_INTS), (I8, I16, I32), {Ops.AND: P.ANDQ, Ops.OR: P.ORQ, Ops.XOR: P.XORQ}
 _A, _B, _C, _M = UPat.var("a"), UPat.var("b"), UPat.cvar("c").cast(), UPat.var("m", dtypes.bool)
 
 pm_isel = PatternMatcher([
-  (UPat(Ops.INDEX, name="u"), _isel_qdone),
-  (UPat((Ops.AFTER, Ops.SINK), name="u"), _drop_qloop_end),
-  (UPat(Ops.CALL, name="c"), _emit_macs_step),
-  (UPat(Ops.CALL, name="c"), _isel_sum_call),
-  (UPat(Ops.INDEX, name="u"), _spill_qread),
-  (UPat(_NON_ADD_USERS, name="u"), _lower_nonloop_accx),
-  (UPat(Ops.STACK, name="s"), _collapse_idx_stack),
-  (UPat(Ops.STACK, _VEC, name="s"),
-   lambda s: m if _fits_q(s) and s.src[0].op is Ops.CAST and (m:=_same_operation(s)) is not None and _can_vec(m) else None),
+  (UPat(Ops.INDEX, name="u"), _isel_qdone), (UPat((Ops.AFTER, Ops.SINK), name="u"), _drop_qloop_end),
+  (UPat(Ops.CALL, name="c"), _emit_macs_step), (UPat(Ops.CALL, name="c"), _isel_sum_call), (UPat(Ops.INDEX, name="u"), _spill_qread),
+  (UPat(_NON_ADD_USERS, name="u"), _lower_nonloop_accx), (UPat(Ops.CALL, name="s"), _isel_accx), (UPat(Ops.STACK, name="s"), _collapse_idx_stack),
+  (UPat(Ops.STACK, _VEC, name="s"), lambda s: None if not _fits_q(s) or s.src[0].op is not Ops.CAST or s.src[0] is s.src[-1] or
+   (m:=_same_operation(s)) is None or not _can_vec(m) else m),
   (UPat((Ops.WHERE, Ops.MAX, Ops.XOR), _VEC, name="u"), lambda u: None if not _fits_q(u) or (m:=_min_max(u)) is None else
    _ins(m[0], *m[1]) if u.dtype in _INTS else _flip(_ins(m[0], *map(_flip, m[1])))),
-  (UPat(Ops.STACK, name="s"), _isel_all_known), (UPat(Ops.STACK, name="s"), _isel_row),
-  (UPat(Ops.STACK, tuple(SMALL_INTS), name="s"), _isel_lookup), (UPat(Ops.STACK, name="s"), _isel_two_kinds),
-  (UPat(Ops.CAST, (I8, I16), name="u"), _isel_limited_sum), (UPat(Ops.CAST, (I8, I16), name="u"), _isel_fixed_point),
-  (UPat.var("a", _VEC).cast(name="m").cast(_VEC, name="u"), lambda u, m, a:
-   a.cast(u.dtype) if _fits_q(u) and can_lossless_cast(a.dtype, m.dtype) else None),
-  (UPat(Ops.CAST, _VEC, name="u"), lambda u: _isel_halves(u) if _fits_q(u) else None),
-  (UPat((Ops.ADD, Ops.SUB), _INTS, name="u"), lambda u: _isel_sum(u) if _fits_q(u) else None),
+  (UPat(Ops.STACK, name="s"), _isel_all_known), (UPat(Ops.STACK, name="s"), _isel_row), (UPat((Ops.ADD, Ops.SUB), _INTS, name="u"), _isel_sum),
+  (UPat((Ops.STACK, Ops.CAST), tuple(SMALL_INTS), name="s"), _isel_lookup), (UPat(Ops.CAST, (I8, I16), name="u"), _isel_limited_sum),
+  (UPat(Ops.CAST, (I8, I16), name="u"), _isel_fixed_point), (UPat(Ops.CAST, _VEC, name="u"), _isel_halves),
+  (UPat(Ops.CAST, (I16, U16, I32), src=(UPat(dtype=tuple(SMALL_INTS)),), name="u"), _isel_wide),
+  (UPat(Ops.MUL, (I16, U16, I32), name="u"), _isel_wide),
   (UPat(Ops.MUL, tuple(SMALL_INTS), src=(_A, _B), name="u"), lambda u, a, b: _ins(P.VMUL, a, b) if _fits_q(u) else None),
   (UPat((Ops.SHL, Ops.SHR), I32, src=(_A, _C), name="u"), lambda u, a, c:
    _pie_ins(P.VSL32 if u.op is Ops.SHL else P.VSR32, _reg(a), _ssai(c.arg), dtype=I32) if _fits_q(u) and 0 <= c.arg < 32 else None),
@@ -903,8 +955,6 @@ pm_isel = PatternMatcher([
    _ins(P.XORQ, _ins(P.ANDQ, _ins(P.XORQ, a, b), _mask(m, a)), b) if _fits_q(u) else None),
   (UPat((Ops.AND, Ops.OR), src=(_A, _B), name="m").cast(_INTS, name="u"), lambda u, m, a, b:
    _ins(BITS[m.op], _mask(a, u), _mask(b, u)) if _fits_q(u) and a.dtype == dtypes.bool else None),
-  (UPat(Ops.CMPNE, src=(_A, _B)).cast(_INTS, name="u"), lambda u, a, b:
-   _ins(P.XORQ, m:=(a if _const_val(b) is True else a.alu(Ops.CMPEQ, b)).cast(u.dtype), _ins(P.VCMP_EQ, m, m)) if _fits_q(u) else None),
   (UPat((Ops.CMPLT, Ops.CMPEQ), src=(UPat.var("a", (I8, U8)), _B), name="m").cast(I16, name="u"), lambda u, m, a, b:
    _pie_ins(P.VZIP8, x:=_mask(m, a), x, dtype=I16) if _fits_q(u) else None),
   (UPat((Ops.CMPLT, Ops.CMPEQ), src=(UPat.var("a", (I16, U16, I32)), _B), name="m").cast((I8, I16), name="u"), lambda u, m, a, b:
@@ -914,8 +964,6 @@ pm_isel = PatternMatcher([
    if _fits_q(u) and a.dtype in SIMD_INTS and a.dtype.itemsize == u.dtype.itemsize else None),
   (UPat((Ops.CAST, Ops.BITCAST), _VEC, src=(UPat.var("a", _VEC),), name="u"), lambda u, a:
    _ins(P.ORQ, a, a, dtype=u.dtype) if _fits_q(u) and a.dtype.itemsize == u.dtype.itemsize else None),
-  (UPat(Ops.CAST, (I16, U16), src=(UPat.var("a", (I8, U8)),), name="u"), lambda u, a:
-   _pie_ins(P.VZIP8, _reg(a), _ins(P.VCMP_LT, a, C(0, I8)) if a.dtype == I8 else _pie_ins(P.VZERO, dtype=U8), dtype=u.dtype) if _fits_q(u) else None),
 ])
 
 # ***** 4. Register Allocation (Q + QACC + ACCX + SAR), SAR Dedup, Peephole Fusion & Pointer Auto-Inc *****
@@ -939,7 +987,7 @@ def _back_and_forth(uops:list[UOp]) -> dict[tuple, bool]:
       nest.append(u)
   return {r.arg: inner for r, inner in ret}
 
-MOVES = {**dict.fromkeys((P.VLD, P.VLD_U, P.VST), (-2048, 2032, 16)), **dict.fromkeys((P.VLD_L, P.VST_L), (-1024, 1016, 8))}
+MOVES = {**dict.fromkeys((P.VLD, P.VLD_U, P.VST), (-2048, 2032, 16)), **dict.fromkeys((P.VLD_L, P.VST_L, P.VST_H), (-1024, 1016, 8))}
 def _move(u:UOp, by:int) -> int:
   if (op:=_native(u)) is P.VLD_WITH:
     lo, hi, step = (16, 16, 16) if WITH_LOAD[P(int(_const_val(_pie_operands(u)[1])))] else (-512, 496, 16)
@@ -947,11 +995,13 @@ def _move(u:UOp, by:int) -> int:
   lo, hi, step = (0, 127*u.dtype.itemsize, u.dtype.itemsize) if op is P.VLDBC else MOVES.get(op, (0, 0, 1))
   return by if lo <= by <= hi and by % step == 0 else 0
 
+def _load(half:bool, q:str, p:str, by:int) -> list[str]:  # the upper half stays as it was if only the lower one is loaded
+  return [f"ee.zero.q {q}", f"ee.vld.l.64.ip {q}, {p}, {by}"] if half else [f"ee.vld.128.ip {q}, {p}, {by}"]
 def _instruction(u:UOp, p:str, by:int) -> list[str]|None:
   """one vector instruction in assembly, p is the name of its pointer, which it moves by some bytes. None: it needs more than that and registers"""
   op, ops = _native(u), _pie_operands(u)
-  if op in {P.VLD, P.VLD_L} and len(ops) == 1: return [f"ee.vld.{'128' if op is P.VLD else 'l.64'}.ip {_qname(u)}, {p}, {by}"]
-  if op in {P.VST, P.VST_L} and len(ops) == 2: return [f"ee.vst.{'128' if op is P.VST else 'l.64'}.ip {_qname(ops[1])}, {p}, {by}"]
+  if op is P.VLD or op is P.VLD_L and len(ops) == 1: return _load(op is P.VLD_L, _qname(u), p, by)
+  if op in STORES and len(ops) == 2: return [f"ee.vst.{STORES[op]}.ip {_qname(ops[1])}, {p}, {by}"]
   if op is P.VLDBC and _is_pointer(ops[0]): return [f"ee.vldbc.{u.dtype.itemsize*8}.ip {_qname(u)}, {p}, {by}"]
   if op not in ASM and op is not P.VLD_WITH: return None
   fused = op is P.VLD_WITH
@@ -964,7 +1014,8 @@ def _instruction(u:UOp, p:str, by:int) -> list[str]|None:
   lines[-1] = lines[-1].replace(" ", f".ld.incp {_qname(u)}, {p}, " if WITH_LOAD[base] else f".ld.ip {_qname(u)}, {p}, {by}, ", 1)
   return lines
 
-def _is_pointer(u:UOp) -> bool: return u.op is Ops.INDEX and u.dtype != dtypes.bool and u.src[0].addrspace is not AddrSpace.ALU
+def _is_pointer(u:UOp) -> bool:
+  return u.op is Ops.NATIVE or u.op is Ops.INDEX and u.dtype != dtypes.bool and u.src[0].addrspace is not AddrSpace.ALU
 def _c(code:str, *values:UOp) -> UOp: return UOp.native((code,), dtype=VOID, fmt=True).call(*values)  # a line of C, {0} is the first of the values
 
 def _hardware_loop(r:UOp, body:list[UOp], names:Iterator[int], done:set[UOp]) -> list[UOp]|None:
@@ -974,7 +1025,7 @@ def _hardware_loop(r:UOp, body:list[UOp], names:Iterator[int], done:set[UOp]) ->
   if not pies or any(_instruction(u, "", 0) is None if _is_pie(u) else u.op not in GroupOp.ALU | {Ops.INDEX, Ops.CAST, Ops.CONST, Ops.AFTER}
                      for u in body): return None
   def step(t:UOp) -> int|None:  # what one step of the loop adds to a term of an address
-    if r not in t.toposort(): return 0
+    if r not in t.ranges: return 0
     if t is r: return 1
     if t.op not in {Ops.MUL, Ops.SHL} or t.src[0] is not r or (c:=_const_val(t.src[1])) is None: return None
     return int(c) if t.op is Ops.MUL else 1 << int(c)
@@ -1024,8 +1075,7 @@ def _move_pointers(uops:list[UOp], names:Iterator[int]) -> list[UOp]:
         for k, ((j, place), (_, then)) in enumerate(zip(at, at[1:])): moves[j] = (name, own:=_move(uops[j], then-place), then-place-own, k == 0)
         moves[at[-1][0]] = (name, _move(uops[at[-1][0]], 0), 0, False)
       groups.clear()
-    if _native(u) in {*MOVES, P.VLDBC, P.VLD_WITH} and (p:=_pie_operands(u)[0]).op is Ops.INDEX and p.dtype != dtypes.bool and \
-       p.src[0].addrspace is not AddrSpace.ALU:
+    if _native(u) in {*MOVES, P.VLDBC, P.VLD_WITH} and _is_pointer(p:=_pie_operands(u)[0]):
       terms, const = _offset(p.src[1].get_idx())
       groups.setdefault((p.src[0].without_after, terms), []).append((i, const*p.dtype.itemsize))
   ret, new = list[UOp](), dict[UOp, UOp]()
@@ -1115,15 +1165,15 @@ def _virtual_register(ctx:VectorLinearContext, x:UOp):
     assert acc_v is not None
     dst = (UOp.stack(QACC if op in {P.QMAC, P.QSMAC} else ACCX).after(acc_v),)
   elif op is P.QREAD: dst = (vreg(next(ctx.vregs), x.dtype, Q), vreg(next(ctx.vregs), I64, (QACC,)))
-  elif op.name.startswith("VLD") or op in {P.VCONST, P.VGATHER, P.VZIP8, P.VUNZIP8, P.VUNZIP16} or "{x}" in ASM.get(op, ""):
-    dst = tuple(vreg(next(ctx.vregs), x.dtype, Q) for _ in range(1 + (op in {P.VLD_U, P.VLD_GU, P.VLD_LU, P.VZIP8, P.VUNZIP8, P.VUNZIP16})))
+  elif op.name.startswith("VLD") or op in {P.VCONST, P.VGATHER, *ZIPS} or "{x}" in ASM.get(op, ""):
+    dst = tuple(vreg(next(ctx.vregs), x.dtype, Q) for _ in range(1 + (op in {P.VLD_U, P.VLD_GU, P.VLD_LU, *ZIPS})))
   else: return x, [x]
   return (ret:=x.src[1].ins(op, *x.src[2:], dtype=x.dtype, regs=dst)), [ret]
 
 pm_pre_regalloc = PatternMatcher([
   (UPat(Ops.CALL, name="x"), _virtual_register), (UPat(Ops.END, name="x"), lambda x: ((ret:=x.replace(src=(NOTHING, *x.src[1:]))), [ret])),
-  (UPat(Ops.BUFFER, name="x"), lambda x: ((ret:=x.replace(arg=replace(x.arg, addrspace=AddrSpace.LOCAL))), [ret])
-   if x.addrspace is AddrSpace.REG else None)])
+  (UPat(Ops.BUFFER, name="x"), lambda x:
+   ((y:=x.replace(arg=replace(x.arg, addrspace=AddrSpace.LOCAL))), [y]) if x.addrspace is AddrSpace.REG else None)])
 
 # ***** 5. Atomic PIE Inline Assembly Emitter *****
 
@@ -1149,9 +1199,11 @@ def _render_pie(ctx:VectorLinearContext, x:UOp):
     return (st, [st]) if expr else ((st if vdef(x) is None else vdef(x)), [st])
 
   if op in ASM: return finish(_asm(_instruction(x, "", 0) or [], memory=False))
-  if op is P.VLD_WITH:
+  if _instruction(x, "", 0) is not None:
     p, by, moved = pointer(ops[0])
-    if not WITH_LOAD[P(int(_const_val(ops[1])))]: return finish(_asm(_instruction(x, "%0", by) or [], *_loads(p, 16, moved), memory=False))
+    if op in STORES: return finish(_asm(_instruction(x, "%0", by) or [], "" if moved else f'"r"({p})', f'"+r"({p})'*moved))
+    if op is not P.VLD_WITH or not WITH_LOAD[P(int(_const_val(ops[1])))]:
+      return finish(_asm(_instruction(x, "%0", by) or [], *_loads(p, {P.VLDBC: x.dtype.itemsize, P.VLD_L: 8}.get(op, 16), moved), memory=False))
     code = _asm(_instruction(x, "%[p]", by) or [], '"m"(*(const char(*)[16])%s)' % (v:=p if moved else "_p"), f'[p]"+r"({v})', memory=False)
     return finish(code if moved else "{ const void *_p = %s; %s }" % (p, code))
 
@@ -1160,7 +1212,7 @@ def _render_pie(ctx:VectorLinearContext, x:UOp):
     return finish("{ %s%s _c[] __attribute__((aligned(16))) = {%s}; %s }" % ("static const "*(op is P.VCONST), C_TYPES[x.dtype], ls,
                   _asm([f"ee.vld.128.ip {_qname(x)}, %0, 0"], '"r"(_c), "m"(*(const char(*)[16])_c)', memory=False)))
 
-  if op in {P.VLD, P.VLD_U, P.VLD_G, P.VLD_GU, P.VLD_L, P.VLD_LU}:
+  if op in {P.VLD_U, P.VLD_G, P.VLD_GU, P.VLD_L, P.VLD_LU}:
     qd, qt, gated = f"q{regs(x)[0].arg.slot}", f"q{regs(x)[-1].arg.slot}", op in {P.VLD_G, P.VLD_GU} or (op in {P.VLD_L, P.VLD_LU} and len(ops) == 3)
     (p, by, moved), half, zero = pointer(ops[-1] if gated else ops[0]), op in {P.VLD_L, P.VLD_LU}, _asm([f"ee.zero.q {qd}"], memory=False)
     if op in {P.VLD_U, P.VLD_GU, P.VLD_LU}:
@@ -1170,9 +1222,7 @@ def _render_pie(ctx:VectorLinearContext, x:UOp):
       ins = [ei, f"ee.ld.128.usar.ip {qd}, %[p], {by}", f"ee.vld.128.ip {qt}, %[e], 0", f"ee.src.q {qd}, {qd}, {qt}"]
       code = "{ %svoid *_e; %s }" % ("" if moved else f"const void *_p = {p}; ", _asm(ins, in_m, '[e]"=&r"(_e)' + f', [p]"+&r"({p})'*moved, False))
       if half: code += " " + _asm([f"ee.movi.32.q {qd}, %0, {i}" for i in (2, 3)], '"r"(0)', memory=False)
-    else:
-      ld_i = _asm([f"ee.vld.{'l.64' if half else '128'}.ip {qd}, %0, {by}"], *_loads(p, 8 if half else 16, moved), False)
-      code = (zero + " " if half else "") + ld_i
+    else: code = _asm(_load(half, qd, "%0", by), *_loads(p, 8 if half else 16, moved), False)
     if not gated: return finish(code)
     if free:=int(_const_val(ops[1])):
       ld_t = _asm([f"ee.vld.128.ip {qd}, %0, 0"], '"r"(_t), "m"(*(const char(*)[16])_t)', memory=False)
@@ -1181,30 +1231,26 @@ def _render_pie(ctx:VectorLinearContext, x:UOp):
     return finish("if (%s) { %s } else { %s }" % (c_arg(ops[0]), code, zero))
 
   if op is P.VLDBC:
-    bits = x.dtype.itemsize * 8
-    if ops[0].op is Ops.NATIVE or (ops[0].op is Ops.INDEX and ops[0].src[0].addrspace != AddrSpace.ALU):
-      p, by, moved = pointer(ops[0])
-      return finish(_asm([f"ee.vldbc.{bits}.ip {_qname(x)}, %0, {by}"], *_loads(p, bits//8, moved), memory=False))
-    ld_s = _asm([f"ee.vldbc.{bits}.ip {_qname(x)}, %0, 0"], '"r"(&_s), "m"(_s)', memory=False)
+    ld_s = _asm([f"ee.vldbc.{x.dtype.itemsize*8}.ip {_qname(x)}, %0, 0"], '"r"(&_s), "m"(_s)', memory=False)
     return finish("{ %s _s = %s; %s }" % (C_TYPES[x.dtype], c_arg(ops[0]), ld_s))
 
   if op is P.VLDX:
     ins = [f"ee.ldxq.32 {_qname(x)}, {_qname(ops[1])}, %0, {i}, {int(_const_val(ops[2]))+i}" for i in range(4)]
     return finish(_asm(ins, f'"r"({c_arg(ops[0])})'))
-  if op in {P.VZIP8, P.VUNZIP8, P.VUNZIP16}:
+  if op in ZIPS:
     (a, b), (qd, qt) = (_qname(u) for u in ops[:2]), (f"q{r.arg.slot}" for r in regs(x))
-    nm = {P.VZIP8: "ee.vzip.8", P.VUNZIP8: "ee.vunzip.8", P.VUNZIP16: "ee.vunzip.16"}[op]
-    qa, qb = (qt, qd) if op is P.VZIP8 and len(ops) == 3 else (qd, qt)
+    nm = ZIPS[op]
+    qa, qb = (qt, qd) if op in {P.VZIP8, P.VZIP16} and len(ops) == 3 else (qd, qt)
     if qa == b and qb == a != b: return finish(_asm([f"{nm} {qb}, {qa}", f"ee.orq {qd}, {qt}, {qt}"], memory=False))
     mvs = [f"ee.orq {d}, {q}, {q}" for d, q in ([(qb, b), (qa, a)] if qa == b else [(qa, a), (qb, b)]) if d != q]
     return finish(_asm([*mvs, f"{nm} {qa}, {qb}"], memory=False))
 
-  if op in {P.VST, P.VST_U, P.VST_L, P.VST_LU}:
+  if op in {*STORES, P.VST_U, P.VST_LU}:
     (p, by, moved), qv = pointer(ops[-2]), _qname(ops[-1])
     part = "{ unsigned char _t[16] __attribute__((aligned(16))); %s __pie_copy((void*)(%s), _t, %%d); }" % (
       _asm([f"ee.vst.128.ip {qv}, %0, 0"], '"r"(_t)').replace("%", "%%"), p)
     code = part % (16 if op is P.VST_U else 8) if op in {P.VST_U, P.VST_LU} else \
-           _asm([f"ee.vst.{'128' if op is P.VST else 'l.64'}.ip {qv}, %0, {by}"], "" if moved else f'"r"({p})', f'"+r"({p})'*moved)
+           _asm([f"ee.vst.{STORES[op]}.ip {qv}, %0, {by}"], "" if moved else f'"r"({p})', f'"+r"({p})'*moved)
     return finish(code if len(ops) == 2 else "if (%s) { %s }" % (c_arg(ops[0]), code) + (f" else {part % n}" if (n:=int(_const_val(ops[1]))) else ""))
 
   if op in {P.QINIT, P.QSTORE}:
@@ -1252,11 +1298,9 @@ def _qread_helper(bits:int) -> str:
 
 # ***** 6. Extra Matcher & Renderer *****
 
-_X, _HIGH, _INT_F32 = UOp.variable("x", F32.min, F32.max, F32), UPat.cvar("high"), UPat.var("x", dtypes.sints).cast(F32)
+_X, _HIGH = UOp.variable("x", F32.min, F32.max, F32), UPat.cvar("high")
 _LOW = ((_val:=UPat.var("value", F32)) < (_low:=UPat.cvar("low"))).where(_low, _val)
 _ROUNDED = {"floor": _X.floor().simplify(), "round": _X.round().simplify()}
-def _int_clamp(x:UOp, c:UOp, fn):
-  return fn(x, int(c.val)).cast(F32) if float(c.val).is_integer() and max(abs(int(x.vmin)), abs(int(x.vmax)), abs(int(c.val))) <= 1 << 24 else None
 
 def _clamped_int(value, low, high, out):
   (value, add), dtype = value.pop_const(), out.dtype
@@ -1276,13 +1320,6 @@ def _clamped_int(value, low, high, out):
 
 pm_extra = pm_narrow_uint + PatternMatcher([
   (UPat((Ops.ADD, Ops.MUL), I32, name="u"), _narrow_clamps),
-  (UPat.var("cond").where(UPat.var("x", (I8, I16)).cast(I32), UPat.cvar("pad", I32)), lambda cond, x, pad:
-   cond.where(x, x.const_like(pad.val)).cast(I32) if x.dtype.min <= pad.val <= x.dtype.max else None),
-  (UPat.var("cond").where(UPat(Ops.MUL, dtypes.sints, (UPat.var("a"), UPat.var("b"))), UPat.cvar("c")), lambda cond, a, b, c:
-   next((cond.where(x, x.const_like(0))*y for x, y in ((a, b), (b, a)) if c.val == 0 and cond.ranges.keys() <= x.ranges.keys()), None)),
-  (UPat(Ops.MAX, F32, (_INT_F32, UPat.cvar("c"))), lambda x, c: _int_clamp(x, c, UOp.maximum)),
-  ((UPat.cvar("c") < _INT_F32).where(UPat.cvar("c"), _INT_F32), lambda x, c: _int_clamp(x, c, UOp.minimum)),
-  (_INT_F32.cast(tuple(SIMD_INTS | SUMS), name="u"), lambda x, u: x.cast(u.dtype) if max(abs(int(x.vmin)), abs(int(x.vmax))) <= 1 << 24 else None),
   ((_HIGH < _LOW).where(_HIGH, _LOW).cast(tuple(SMALL_INTS), name="out"), _clamped_int)])
 
 class ESP32S3Renderer(ClangRenderer, ISARenderer):

@@ -26,9 +26,8 @@ class ESP32S3Compiler(Compiler):
   def link(self, src:str, flags:str="") -> bytes:
     if (cc:=_xtensa_gcc()) is None: raise CompileError("xtensa-esp32s3-elf-gcc not found")
     with tempfile.TemporaryDirectory() as td:
-      pathlib.Path(f"{td}/k.ld").write_text("ENTRY(__tiny_entry)\nSECTIONS { " + " ".join(
-        f"{n} 0 : {{ {inputs} }}" for n, inputs in _SECTIONS.items()) +
-        " /DISCARD/ : { *(.comment) *(.xtensa.info) *(.xt.*) } }\n")
+      text = " ".join(f"{n} 0 : {{ {inputs} }}" for n, inputs in _SECTIONS.items())
+      pathlib.Path(f"{td}/k.ld").write_text(f"ENTRY(__tiny_entry)\nSECTIONS {{ {text} /DISCARD/ : {{ *(.comment) *(.xtensa.info) *(.xt.*) }} }}\n")
       cmd = (f"{cc} -x c {CFLAGS} -ffreestanding -nostdlib -mlongcalls -T{td}/k.ld "
              f"-Wl,--gc-sections,--emit-relocs,--no-check-sections {flags} - -x none -lgcc -lc -o {td}/k.elf")
       try: system(cmd, input=src.encode())
