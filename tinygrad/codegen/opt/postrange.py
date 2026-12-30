@@ -1,5 +1,5 @@
 from __future__ import annotations
-import itertools
+import functools, itertools
 from dataclasses import replace
 from typing import cast
 from tinygrad.uop.ops import Ops, GroupOp, UOp, KernelInfo, graph_rewrite, AxisType, ssimplify, identity_element, axis_colors, range_start
@@ -179,20 +179,25 @@ class Scheduler:
                                       name=f"swap {rng.axis_id} {altrng.axis_id}", walk=True)
       if of_a_sum: self._merge_loops()
     elif opt.op is OptOps.CUT:
-      # the loop around a store is cut into loops that follow each other, what is known about its steps is different in each of them
-      ends = [u for u in self.ast.backward_slice if u.op is Ops.END and rng in u.src[1:]]
+      # the loop around a store or of sums is cut into loops that follow each other, what is known about its steps is different in each of them
+      ends = [u for u in self.ast.backward_slice if u.op in {Ops.END, Ops.REDUCE} and rng in u.src[1:]]
+      of_a_sum = rng in self.reduce_ranges
       check(rng.axis_type in {AxisType.WEAK, AxisType.LOOP} and rng.src[0].op is Ops.CONST, "only loops with a constant size are cut")
       ats = (0, *cast(tuple, opt.arg), rng.vmax+1)
       check(list(ats) == sorted(set(ats)), f"invalid cuts {opt.arg}")
-      check(len(ends) == 1 and ends[0].src[0].op is Ops.STORE and not any(rng in r.src[0].ranges for r in self.rngs), "only loops of a store are cut")
-      outer, parts = [r for r in ends[0].src[1:] if r.arg < rng.arg], list[UOp]()
-      inner = sorted({r for u in ends[0].toposort() if u.op in range_start for r in u.ended_ranges}-{*outer}, key=lambda r: r.arg)
+      check((of_a_sum or len(ends) == 1 and ends[0].src[0].op is Ops.STORE) and not any(rng in r.src[0].ranges for r in self.rngs),
+            "only loops of a store or of sums are cut")
+      outer, parts = [r for r in ends[0].src[1:] if r.arg < rng.arg and not of_a_sum], {u: list[UOp]() for u in ends}
+      inner = sorted({r for e in ends for u in e.toposort() if u.op in range_start for r in u.ended_ranges}-{*outer}, key=lambda r: r.arg)
       for lo, hi in itertools.pairwise(ats):
         new = {r: r.replace(arg=(r.axis_type, next(self.opt_range), *r.axis_id[1:])) for r in inner}
         part = new[rng] = new[rng].replace(src=(rng.src[0].const_like(hi-lo),))
-        store = ends[0].src[0].substitute({**new, rng: part+lo if hi-lo > 1 else part.const_like(lo)}, extra_pm=pm_flatten_range)
-        parts.append(store.end(*[new[r] for r in ends[0].src[1:] if r not in outer and (r is not rng or hi-lo > 1)]))
-      self.ast = self.ast.substitute({ends[0]: UOp.group(*parts).end(*outer)}, name=f"cut {rng.axis_id} {opt.arg}")
+        for u in ends:
+          body = u.src[0].substitute({**new, rng: part+lo if hi-lo > 1 else part.const_like(lo)}, extra_pm=pm_flatten_range)
+          rngs = [new[r] for r in u.src[1:] if r not in outer and (r is not rng or hi-lo > 1)]
+          parts[u].append(u.replace(src=(body, *rngs)) if rngs else body)
+      self.ast = self.ast.substitute({u: functools.reduce(lambda x, y: x.alu(u.arg[0], y), ps) if of_a_sum else UOp.group(*ps).end(*outer)
+                                      for u, ps in parts.items()}, name=f"cut {rng.axis_id} {opt.arg}")
       self._merge_loops()
     elif opt.op is OptOps.BOUND:
       # a loop of a sum has no steps in which all terms are 0
