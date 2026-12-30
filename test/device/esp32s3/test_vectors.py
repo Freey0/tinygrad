@@ -435,10 +435,12 @@ class TestVectorValues(unittest.TestCase):
     case("lut_words_i16", lambda t, x: lut(t, x.bitcast(u8)), I16(256), I(16, 128))
     case("lut_words_conv", lambda t, x, w: lut(t, rq(x.matmul(w, dtype=i32)).bitcast(u8)), I(256), I(128, 16), I(16, 16, seed=5))
 
-  def test_joined_inputs(self):
+  def joined_inputs(self, sh:int):
     for sizes in ((16, 32), (32, 16), (32, 48, 64), (5, 40), (16, 256, 16)):
       bias, xs = I(32, lo=-9000, hi=9000, dt=np.int32), [I(6, x, seed=x) for x in sizes]
-      for sh in (7, 11): self.same(f"cat_{sizes}_{sh}", joined(sh), I(sum(sizes), 32), bias, *xs)
+      self.same(f"cat_{sizes}_{sh}", joined(sh), I(sum(sizes), 32), bias, *xs)
+  def test_joined_inputs(self): self.joined_inputs(7)
+  def test_joined_inputs_with_a_larger_shift(self): self.joined_inputs(11)
 
   def test_parts_of_a_sum(self):
     """inputs that follow each other: joined with the largest values, or the halves of one"""

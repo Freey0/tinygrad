@@ -319,18 +319,18 @@ class TestRows(ExportTest):
       return c, *Tensor.empty(1, dtype=dtypes.int32).custom_kernel(Tensor.empty(1, dtype=dtypes.int32), c, a, fxn=two)[:2]
     self.used(others, True)
 
-  def test_joined_value_with_a_part_before_the_turns(self):
+  def joined(self, n1:int, n2:int, k:int):
     """two kernels write a value, and only one of them takes turns with its reader: the value stays whole, or the part of the other one is lost"""
-    for n1, n2, k in ((32, 16, 1), (16, 32, 3)):
-      with self.subTest(copied=n1, calculated=n2):
-        ws = [self.w(*s) for s in ((n1, 16, 3, 3), (n2, n1, k, k), (16, n1+n2, 3, 3))]
-        def f(x:Tensor) -> Tensor:
-          a = stored(req(nchw(x.int()).conv2d(ws[0], padding=1), 7))
-          b = stored(req(a.int().conv2d(ws[1], padding=k//2), 6).cat(a, dim=1))
-          return nhwc(req(b.int().conv2d(ws[2], padding=1), 7))
-        kernels = self.check(f, self.image(28, 28, 16))[2]["kernels"]
-        self.assertEqual(len({x["turn"] for x in kernels}), 2)  # some take turns, and some do not
-        self.assertTrue(any(not stores and size == 28*28*(n1+n2) for x in kernels for *_, size, stores in x["bufs"].values()))
+    ws = [self.w(*s) for s in ((n1, 16, 3, 3), (n2, n1, k, k), (16, n1+n2, 3, 3))]
+    def f(x:Tensor) -> Tensor:
+      a = stored(req(nchw(x.int()).conv2d(ws[0], padding=1), 7))
+      b = stored(req(a.int().conv2d(ws[1], padding=k//2), 6).cat(a, dim=1))
+      return nhwc(req(b.int().conv2d(ws[2], padding=1), 7))
+    kernels = self.check(f, self.image(28, 28, 16))[2]["kernels"]
+    self.assertEqual(len({x["turn"] for x in kernels}), 2)  # some take turns, and some do not
+    self.assertTrue(any(not stores and size == 28*28*(n1+n2) for x in kernels for *_, size, stores in x["bufs"].values()))
+  def test_joined_value_with_a_small_part_before_the_turns(self): self.joined(32, 16, 1)
+  def test_joined_value_with_a_large_part_before_the_turns(self): self.joined(16, 32, 3)
 
   def test_kernels_in_chains(self):
     # a value that one kernel reads is read right after it is written, if the output of that kernel is not larger and nothing else has to come first
