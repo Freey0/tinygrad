@@ -279,6 +279,16 @@ class TestVectorCode(unittest.TestCase):
     self.assertIn("ee.st.qacc_l.l.128.ip", src[:first_for])
     self.assertNotIn("static const unsigned int _q[12]", src[first_for:src.index("  }\n  }", first_for)])
 
+  def test_post_reduce_mul_no_accx_spill(self):
+    """a post-reduce product (like PReLU slope along C_out) must not trick the optimizer into upcasting C_out on an AMAC reduction"""
+    x, w, b = Tensor.empty(64, 128, dtype=dtypes.int8), Tensor.empty(128, 128, dtype=dtypes.int8), Tensor.empty(128, dtype=dtypes.int32)
+    s = Tensor.empty(128, dtype=dtypes.int8)
+    y = ((x.matmul(w.T, dtype=dtypes.int32) + b + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
+    src, = _render(_qprelu(y, s, shift=7), "xtensa-lx7-pie,1c")
+    self.assertIn("ee.vmulas.s8.accx", src)
+    self.assertNotIn("wur.accx_0", src)
+    self.assertLess(src.count("rur.accx_0"), 4)
+
   def test_regalloc_keeps_spill_before_conditional_write(self):
     """a write inside Ops.IF may not execute, so a prior write to the same virtual must still spill if a later fill can read it"""
     from tinygrad.codegen.late.regalloc import LinearScanRegallocContext
@@ -770,6 +780,12 @@ class TestVectorValues(unittest.TestCase):
        lambda: ((a:=rng.integers(-64, 64, (16, 64), dtype=np.int8)), (b:=rng.integers(-64, 64, (1, 64), dtype=np.int8)),
                 (Tensor(a).matmul(Tensor(b).T, dtype=dtypes.int32) >> 7).cast(dtypes.int8),
                 ((a.astype(np.int32) @ b.astype(np.int32).T) >> 7).astype(np.int8))),
+      ("i8_k128_prelu",
+       lambda: ((a:=rng.integers(-64, 64, (16, 128), dtype=np.int8)), (b:=rng.integers(-64, 64, (32, 128), dtype=np.int8)),
+                (y:=((Tensor(a).matmul(Tensor(b).T, dtype=dtypes.int32) + 64) >> 7).clip(-128, 127).cast(dtypes.int8),
+                 s:=rng.integers(1, 64, (32,), dtype=np.int8), _qprelu(y, Tensor(s), shift=7))[2],
+                (r:=np.clip((a.astype(np.int32) @ b.astype(np.int32).T + 64) >> 7, -128, 127).astype(np.int8),
+                 np.where(r < 0, np.clip((r.astype(np.int32) * s.astype(np.int32) + 64) >> 7, -128, 127).astype(np.int8), r))[1])),
     ]
     for name, fn in cases:
       with self.subTest(name=name):

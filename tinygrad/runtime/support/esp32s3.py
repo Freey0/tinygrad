@@ -90,7 +90,7 @@ def _products(k) -> list[tuple[set[UOp], set[UOp]]]:
   """for each product of integers the loops in whose steps its factors are in a row in memory"""
   def moving(x:UOp) -> set[UOp]: return {r for b in k.bufs if b.src[0].op is Ops.PARAM and len(b.src) > 1 and b in x.backward_slice_with_self
                                          for r, s in strides(b.src[1]).items() if s == 1}
-  return [(moving(u.src[0]), moving(u.src[1])) for u in k.ast.backward_slice if u.op is Ops.MUL and u.dtype in SIMD_INTS]
+  return [(moving(u.src[0]), moving(u.src[1])) for s in _sums(k) for u in s.backward_slice if u.op is Ops.MUL and u.dtype in SIMD_INTS]
 
 def _dots(k, least:int) -> list[tuple[UOp, int]]:
   """for each sum the loop whose steps are products of two vectors, and how many of them at once"""
@@ -114,7 +114,7 @@ def _vector_loops(k, sums:list[UOp]) -> list[tuple[UOp, int, list[DType]]]:
   for r in [r for r in reversed(k.rngs) if r not in k.reduce_ranges]:
     if not (dts:=stores[r] or (loads[r] if sums else [])) or \
        any(r in u.ranges and any(x[0] in u.ranges for x in ret) for u in _stores(k)): continue
-    small, n = (sm:=[dt for dt in (rloads[r] or loads[r]) if dt in SMALL_INTS]), _lanes(sm if sums and sm else dts)
+    small, n = (sm:=[dt for dt in rloads[r] if dt in SMALL_INTS]), _lanes(sm if sums and sm else dts)
     if small and sums:
       # whole vectors, then half of one, then what is left
       if _size(r) < n: n //= 2
