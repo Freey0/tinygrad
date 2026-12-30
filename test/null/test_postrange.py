@@ -164,13 +164,24 @@ class TestConditionsOfLoops(unittest.TestCase):
     self.assertFalse(any(u.op in {Ops.CMPLT, Ops.WHERE} for u in ends[0].toposort()))
     self.assertEqual([int(r.vmax)+1 for u in ends[0].toposort() if u.op is Ops.REDUCE for r in u.src[1:]], [12])
 
+  def test_cut_a_sum(self):
+    # out[i] = sum of cat(a[i], b[i])[r] * w[r]
+    out, a, b, w = (UOp.param(i, dtypes.int, n) for i, n in enumerate((3, 3*4, 3*8, 12)))
+    i, r = UOp.range(3, 0, AxisType.WEAK), UOp.range(12, 1, AxisType.WEAK)
+    cat = (r < 4).where(a[(i*4 + r).valid(r < 4)], b[(i*8 + r - 4).valid((r < 4).logical_not())])
+    k = Scheduler(out[i].store((cat * w[r]).reduce(r, arg=Ops.ADD)).end(i).sink(arg=KernelInfo()), ClangRenderer(Target("CPU", arch="arm64,generic")))
+    k.apply_opt(Opt(OptOps.CUT, 1, (4,)))
+    self.assertEqual([[int(r.vmax)+1 for r in u.src[1:]] for u in k.reduceops], [[4], [8]])
+    self.assertEqual([len([x for x in u.toposort() if x.op is Ops.INDEX]) for u in k.reduceops], [2, 2])
+    self.assertFalse(any(u.op in {Ops.CMPLT, Ops.WHERE} for u in k.ast.toposort()))
+
   def test_swap_loops_of_a_sum(self):
     k = self.scheduler([Opt(OptOps.SWAP, 1, 2)], pad=0)
     self.assertEqual([int(r.vmax)+1 for u in k.reduceops for r in u.src[1:]], [12])
     with self.assertRaisesRegex(KernelOptError, "swap only"): self.scheduler([Opt(OptOps.SWAP, 0, 1)])
 
   def test_refused(self):
-    for opt, why in ((Opt(OptOps.CUT, 1, (2,)), "loops of a store"), *((Opt(OptOps.CUT, 0, x), "invalid cuts") for x in ((0, 3), (9,), (3, 2))),
+    for opt, why in (*((Opt(OptOps.CUT, 0, x), "invalid cuts") for x in ((0, 3), (9,), (3, 2))),
                      (Opt(OptOps.BOUND, 0), "one sum"), (Opt(OptOps.BOUND, 1), "no condition")):
       with self.subTest(opt=opt), self.assertRaisesRegex(KernelOptError, why): self.scheduler([opt])
 
@@ -179,7 +190,8 @@ class TestConditionsOfLoops(unittest.TestCase):
     for kwargs in ({}, {"stride": 2, "pad": 3}, {"stride": 3, "taps": 5, "pad": 2}, {"size": 3, "taps": 5, "pad": 2}, {"form": "not"},
                    {"form": "index"}):
       want = self.values((), **kwargs)
-      for opts in ((cut,), (bound,), (swap,), (swap, Opt(OptOps.BOUND, 1)), (Opt(OptOps.SPLIT, 1, (2, AxisType.UPCAST)), bound)):
+      for opts in ((cut,), (bound,), (swap,), (swap, Opt(OptOps.BOUND, 1)), (Opt(OptOps.CUT, 1, (1, 3)),), (Opt(OptOps.CUT, 2, (1,)), cut),
+                   (Opt(OptOps.SPLIT, 1, (2, AxisType.UPCAST)), bound)):
         with self.subTest(opts=opts, **kwargs): self.assertEqual(self.values(opts, **kwargs), want)
 
   def test_merge_with_a_size_that_depends_on_a_loop(self):
