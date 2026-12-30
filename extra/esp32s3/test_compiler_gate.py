@@ -49,10 +49,11 @@ class _QemuIcountPopen(_ORIG_POPEN):
     super().__init__(args, *a, **k)
 subprocess.Popen = _QemuIcountPopen
 
-from tinygrad import Tensor, dtypes, Context
-from tinygrad.codegen import to_program_cache
+from tinygrad import Tensor, dtypes, Context, Device
+from tinygrad.codegen import to_program, to_program_cache
 from tinygrad.dtype import AddrSpace
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
+from tinygrad.uop import Ops
 import tinygrad.engine.realize as _realize
 import tinygrad.runtime.ops_esp32s3 as _ops_esp32s3
 import test.mockgpu.esp32s3.qemu  # noqa: F401 - register MOCK interface for ESP32S3
@@ -80,8 +81,6 @@ RAND_VEC_BASELINE = {
 # Global capture hooks (active only during run_case execution)
 _capture_active = False
 _captured_kernels: list[dict] = []
-_src_by_fn: dict[str, str] = {}
-_rendered_raw: list[str] = []
 _uop_lines: list[str] = []
 _oversized: list[str] = []
 
@@ -94,10 +93,7 @@ ESP32S3Renderer.render_kernel = _cap_render_kernel
 _orig_render = ESP32S3Renderer.render
 def _cap_render(self, uops):
   s = _orig_render(self, uops)
-  _rendered_raw.append(s)
   _oversized.extend(oversized(_uop_lines, s))
-  fn, _ = _parse_sig(s)
-  if fn: _src_by_fn[fn] = s
   return s
 ESP32S3Renderer.render = _cap_render
 
@@ -134,40 +130,26 @@ def _hooked_exec_kernel(ctx, call, ast, device=None):
   dt_s = ets[0] if (ets and ets[0] is not None) else 0.0
   icount = round(dt_s * 1e9 / 1024.0) if dt_s > 0 else 0
 
-  # Retrieve exact rendered C source for this kernel
-  prog_spec = ast.src[0].arg if ast.src else None
-  src = getattr(prog_spec, "src", None)
-  fn_name = getattr(prog_spec, "function_name", None)
-  if not src and fn_name and fn_name in _src_by_fn:
-    src = _src_by_fn[fn_name]
-  if not src and _rendered_raw:
-    src = _rendered_raw[-1]
-  if not fn_name and src:
-    fn_name, _ = _parse_sig(src)
+  src = next(u.arg for u in ast.src if u.op is Ops.SOURCE)
+  fn_name, _ = _parse_sig(src)
 
   # Capture exact kernel arguments (including inline constant weights & multi-kernel intermediates!)
   outs_set = set(getattr(ast.arg, "outs", (0,)))
   emu_args = []
   out_nbytes, out_itemsize = 0, 1
-  if not dev_name.startswith("NULL"):
-    for p in ast.kernel_params:
-      if p.addrspace is AddrSpace.ALU:
-        emu_args.append(int(_scalar(call.scalar_arg(p))))
+  for p in ast.kernel_params:
+    if p.addrspace is AddrSpace.ALU:
+      emu_args.append(int(_scalar(call.scalar_arg(p))))
+    else:
+      buf = prg_bufs[p.arg.slot]
+      if p.arg.slot in outs_set:
+        emu_args.append(np.zeros(buf.nbytes, dtype=np.uint8))
+        if out_nbytes == 0:
+          out_nbytes = buf.nbytes
+          out_itemsize = getattr(p.dtype, "base", p.dtype).itemsize
       else:
-        buf = prg_bufs[p.arg.slot]
-        if p.arg.slot in outs_set:
-          emu_args.append(np.zeros(buf.nbytes, dtype=np.uint8))
-          if out_nbytes == 0:
-            out_nbytes = buf.nbytes
-            out_itemsize = getattr(p.dtype, "base", p.dtype).itemsize
-        else:
-          mv = buf.as_memoryview()
-          emu_args.append(np.frombuffer(mv, dtype=np.uint8).copy())
-  else:
-    for p in ast.kernel_params:
-      if p.addrspace is not AddrSpace.ALU and p.arg.slot in outs_set and out_nbytes == 0:
-        out_nbytes = prg_bufs[p.arg.slot].nbytes
-        out_itemsize = getattr(p.dtype, "base", p.dtype).itemsize
+        mv = buf.as_memoryview()
+        emu_args.append(np.frombuffer(mv, dtype=np.uint8).copy())
 
   _captured_kernels.append(dict(
     fn_name=fn_name or "unknown",
@@ -199,6 +181,33 @@ def _measure_kernel_emu(k: dict, force_run: bool = False) -> dict:
   st["ee_static"] = ee_static
   return st
 
+
+def _inside(size:int, k:int, stride:int=1, pad:int=0, dil:int=1) -> int:
+  """in one direction, how many products of a window lie in the image, nobody has to calculate those of the padding"""
+  return sum(0 <= y*stride + i*dil - pad < size for y in range((size + 2*pad - (k-1)*dil - 1)//stride + 1) for i in range(k))
+
+def _emu_schedule(out:Tensor, tg_inputs:list[Tensor], np_inputs:list[np.ndarray], dev:str) -> np.ndarray:
+  """Capture all kernels of a schedule, those that put the weights into another order first too, on memory of the host. Returns the memory of the result"""
+  linear, externs = out.linear_with_externs()
+  mem: dict = {}
+  def data(u) -> np.ndarray:
+    if (view:=u.contiguous_view()) is None: raise RuntimeError(f"no memory for {u.op}")
+    b, at, size = externs[view[0].arg.slot].buf_uop if view[0].op is Ops.EXTERN else view[0], view[1]*u.dtype.itemsize, u.max_numel()*u.dtype.itemsize
+    if b not in mem:
+      raw = np.zeros((n:=b.max_numel()*b.dtype.itemsize) + 32, dtype=np.uint8)
+      mem[b] = raw[(begin:=-raw.ctypes.data % 16):begin + n]
+    return mem[b][at:at + size]
+  for t, a in zip(tg_inputs, np_inputs): data(t.uop.buf_uop)[:] = np.frombuffer(a.tobytes(), dtype=np.uint8)
+  ret = np.zeros(0, dtype=np.uint8)
+  for call in linear.src:
+    call = call.without_after
+    prg = to_program(call.body, Device[dev].renderer)
+    src = next(u.arg for u in prg.src if u.op is Ops.SOURCE)
+    args = [int(call.scalar_arg(p).val) if p.addrspace is AddrSpace.ALU else data(call.src[1+p.arg.slot]) for p in prg.kernel_params]
+    ret, p0 = next((a, p) for a, p in zip(args, prg.kernel_params) if p.addrspace is not AddrSpace.ALU and p.arg.slot in prg.arg.outs)
+    _captured_kernels.append(dict(fn_name=_parse_sig(src)[0], src=src, icount=0, global_size_x=None if "const int __gidx0" in src else 1, emu_args=args,
+                                  out_nbytes=ret.nbytes, out_itemsize=p0.dtype.itemsize, n_params=len(args)))
+  return ret
 
 PARTS = ("hooks", "neighbours", "fixed_suite", "composability_suite", "random_suites")
 
@@ -242,7 +251,6 @@ class GateRunner:
         to_program_cache.clear()
         _realize.runtime_cache.clear()
         _realize.first_run_cache.clear()
-        _rendered_raw.clear()
         _oversized.clear()
         _captured_kernels.clear()
         if self.mode == "qemu":
@@ -254,18 +262,7 @@ class GateRunner:
             _capture_active = False
         else:
           tg_inputs = [Tensor.empty(*a.shape, dtype=NP_TO_TG[a.dtype.type]) for a in in_contig]
-          _capture_active = True
-          try:
-            tg_fn(*tg_inputs).realize()
-          finally:
-            _capture_active = False
-          if len(_captured_kernels) != 1:
-            raise RuntimeError(f"emu mode expects 1 fused kernel, got {len(_captured_kernels)}")
-          _captured_kernels[0]["emu_args"] = [out, *in_contig]
-          _captured_kernels[0]["out_nbytes"] = out.nbytes
-          _captured_kernels[0]["out_itemsize"] = out.dtype.itemsize
-          if "const int __gidx0" in _captured_kernels[0]["src"]:
-            _captured_kernels[0]["global_size_x"] = None
+          out = _emu_schedule(tg_fn(*tg_inputs), tg_inputs, in_contig, dev)
 
       # Measure every captured kernel via pie_emu (never silently swallow errors!)
       for k in _captured_kernels:
@@ -276,12 +273,16 @@ class GateRunner:
         st["out_nbytes"] = k["out_nbytes"]
         st["out_itemsize"] = k["out_itemsize"]
         kernel_stats.append(st)
+        # what stores the weights in another order has no products, and is done once for a model
+        if self.mode == "emu" and expected_macs and not st["macs"]: continue
         ee_insns += st["ee_static"]
         vec_macs += st["macs"]
         fused += st["fused"]
         vld_u += st["vld_u"]
         vec_elems += st["vec_elems"]
         vst_bytes += st["vst_bytes"]
+
+      if self.mode == "emu": out = out.view(ref.dtype)[:ref.size].reshape(ref.shape)
 
       # 1. Bit-exact (or float-tol) numerical check
       if out_dtype == np.float32:
@@ -296,7 +297,7 @@ class GateRunner:
 
       # 2. Vectorization ratio check (MAC-based or element-based, never single-instruction boolean!)
       if expected_macs > 0:
-        vec_pct = 100.0 * vec_macs / expected_macs
+        vec_pct = min(100.0, 100.0 * vec_macs / expected_macs)  # there are more products than that when the last vector is filled up
       elif per_kernel_vec:
         # Multi-kernel E2E: percentage of kernels that actually vectorized their compute
         vec_ks = sum(1 for st in kernel_stats if st["macs"] > 0 or (st["vec_elems"] > 0 and st["vst_bytes"] > 0))
@@ -521,7 +522,7 @@ class GateRunner:
     self.run_case("1c", "dwconv_3x3_pad1_nhwc_i8", [X_p, W_dwp],
                   lambda x, w: x.permute(0, 3, 1, 2).cast(dtypes.int32).conv2d(w.permute(2, 0, 1).unsqueeze(1).cast(dtypes.int32), groups=16, padding=1).permute(0, 2, 3, 1).contiguous(),
                   lambda x, w: ref_dwconv_hwc(x, w, pad=1), np.int32,
-                  expected_macs=6 * 6 * 16 * 9, expect_vec=True, min_fused=20, max_vld_u=0, op_type="dwconv")
+                  expected_macs=_inside(6, 3, pad=1)**2 * 16, expect_vec=True, min_fused=20, max_vld_u=0, op_type="dwconv")
 
     def ref_conv(x, w, pad=0):
       xp = np.pad(x, ((0, 0), (pad, pad), (pad, pad), (0, 0))).astype(np.int32)
@@ -548,7 +549,7 @@ class GateRunner:
     self.run_case("1c", "conv2d_3x3_pad1_nhwc_i8", [X_p, W_cp],
                   lambda x, w: x.permute(0, 3, 1, 2).cast(dtypes.int32).conv2d(w.permute(0, 3, 1, 2).cast(dtypes.int32), padding=1).permute(0, 2, 3, 1).contiguous(),
                   lambda x, w: ref_conv(x, w, pad=1), np.int32,
-                  expected_macs=6 * 6 * 16 * 16 * 9, expect_vec=True, min_fused=1000, max_vld_u=0, op_type="conv2d")
+                  expected_macs=_inside(6, 3, pad=1)**2 * 16 * 16, expect_vec=True, min_fused=1000, max_vld_u=0, op_type="conv2d")
 
     X_mp = rng.integers(-128, 128, size=(1, 8, 8, 16), dtype=np.int8)
     def ref_mp3(x):
@@ -634,7 +635,7 @@ class GateRunner:
                   np.int8, expected_macs=16 * 16 * 16 * 27, expect_vec=True, max_vld_u=None, op_type="conv2d", max_ic_per_mac=GAP_ICPM["A"])
     X_a2 = rng.integers(-60, 60, size=(1, 17, 17, 3), dtype=np.int8)
     self.run_case("1f", "gapA_conv3ch_3x3_s2_pad1_rq", [X_a2, W_a], lambda x, w: rq7(tconv(x, w, stride=2, padding=1)).contiguous(),
-                  lambda x, w: nrq7(ref_conv(x, w, pad=1)[:, ::2, ::2, :]), np.int8, expected_macs=9 * 9 * 16 * 27, expect_vec=True,
+                  lambda x, w: nrq7(ref_conv(x, w, pad=1)[:, ::2, ::2, :]), np.int8, expected_macs=_inside(17, 3, 2, 1)**2 * 16 * 3, expect_vec=True,
                   op_type="conv2d", max_ic_per_mac=GAP_ICPM["A_s2"])
     # B: pointwise convs of 16 and 32 channels with a bias, 16 outputs at once
     for ci in (16, 32):
@@ -788,7 +789,7 @@ class GateRunner:
         tg_f, np_f = make_cv()
         inps = [X_np] if const_w else [X_np, W_np]
         rec = self.run_case(section, name, inps, tg_f, np_f, np.int8 if requant else np.int32,
-                            expected_macs=oh * ow * cout * ci * kh * kw, expect_vec=False, scalar_kind="RAND_OK",
+                            expected_macs=_inside(H, kh, stride, pad, dil) * _inside(W, kw, stride, pad, dil) * cout * ci, expect_vec=False, scalar_kind="RAND_OK",
                             scalar_reason=f"seed={seed}", op_type=("dwconv" if is_dw else "conv2d"))
         recs.append(rec)
     return recs

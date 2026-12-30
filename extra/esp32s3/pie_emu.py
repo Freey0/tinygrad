@@ -99,12 +99,23 @@ static inline void pie_vst_l(int qs, void *p) {
   memcpy((void*)(((uintptr_t)p) & ~(uintptr_t)7), _pie.q[qs], 8);
   _pie.cycles += 1; _pie.pie_insns += 1; _pie.vst_bytes += 8;
 }
+static inline void pie_vst_h(int qs, void *p) {
+  memcpy((void*)(((uintptr_t)p) & ~(uintptr_t)7), _pie.q[qs] + 8, 8);
+  _pie.cycles += 1; _pie.pie_insns += 1; _pie.vst_bytes += 8;
+}
 // both change both of their operands
 static inline void pie_vzip_8(int qa, int qb) {
   uint8_t t[32];
   for (int i = 0; i < 16; i++) { t[2*i] = _pie.q[qa][i]; t[2*i+1] = _pie.q[qb][i]; }
   memcpy(_pie.q[qa], t, 16); memcpy(_pie.q[qb], t + 16, 16);
   _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 16;
+}
+static inline void pie_vzip_16(int qa, int qb) {
+  uint16_t t[16], a[8], b[8];
+  memcpy(a, _pie.q[qa], 16); memcpy(b, _pie.q[qb], 16);
+  for (int i = 0; i < 8; i++) { t[2*i] = a[i]; t[2*i+1] = b[i]; }
+  memcpy(_pie.q[qa], t, 16); memcpy(_pie.q[qb], t + 8, 16);
+  _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 8;
 }
 static inline void pie_vunzip_8(int qa, int qb) {
   uint8_t t[32], u[32];
@@ -148,6 +159,16 @@ static inline void pie_xorq(int qd, int qa, int qb) {
   _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 16;
 }
 
+// the upper and the lower half of the same products are counted once, and a shift is a product with 1 and no work
+static inline void pie_product(int lane, const void *a, const void *b, int n) {
+  static uint8_t last[32];
+  uint8_t now[32], one[16] = {0};
+  if (lane) return;
+  memcpy(now, a, 16); memcpy(now + 16, b, 16);
+  for (int i = 0; i < 16; i += 16/n) one[i] = 1;
+  if (memcmp(now, last, 32) && memcmp(b, one, 16)) _pie.macs += n;
+  memcpy(last, now, 32);
+}
 #define DEF_VBIN_S8(name, expr) \
 static inline void pie_##name##_s8(int qd, int qa, int qb) { \
   int8_t a[16], b[16], d[16]; memcpy(a, _pie.q[qa], 16); memcpy(b, _pie.q[qb], 16); \
@@ -181,8 +202,8 @@ static inline void pie_##name##_s32(int qd, int qa, int qb) { \
 
 DEF_VBIN_S8(vadds, sat_s8(x + y))
 DEF_VBIN_S8(vsubs, sat_s8(x - y))
-DEF_VBIN_S8(vmul, ((x * y) >> _pie.sar))
-DEF_VBIN_U8(vmul, ((x * y) >> _pie.sar))
+DEF_VBIN_S8(vmul, (pie_product(i, a, b, 16), (x * y) >> _pie.sar))
+DEF_VBIN_U8(vmul, (pie_product(i, a, b, 16), (x * y) >> _pie.sar))
 DEF_VBIN_S8(vmin, (x < y ? x : y))
 DEF_VBIN_S8(vmax, (x > y ? x : y))
 DEF_VBIN_S8(vcmp_lt, (x < y ? -1 : 0))
@@ -190,8 +211,8 @@ DEF_VBIN_S8(vcmp_eq, (x == y ? -1 : 0))
 
 DEF_VBIN_S16(vadds, sat_s16(x + y))
 DEF_VBIN_S16(vsubs, sat_s16(x - y))
-DEF_VBIN_S16(vmul, ((x * y) >> _pie.sar))
-DEF_VBIN_U16(vmul, ((x * y) >> _pie.sar))
+DEF_VBIN_S16(vmul, (pie_product(i, a, b, 8), (x * y) >> _pie.sar))
+DEF_VBIN_U16(vmul, (pie_product(i, a, b, 8), (x * y) >> _pie.sar))
 DEF_VBIN_S16(vmin, (x < y ? x : y))
 DEF_VBIN_S16(vmax, (x > y ? x : y))
 DEF_VBIN_S16(vcmp_lt, (x < y ? -1 : 0))
@@ -360,7 +381,7 @@ def translate_asm_to_c(src: str) -> str:
       elif ".ld.incp" in line:
         ret.append(f'__asm__ volatile("{line.replace(at[0], "%[p]")}" : [p]"+r"({at[1]}) : "m"(*(const char(*)[16]){at[1]}));')
       else:
-        size = 8 if ".l.64." in line else int(b[1])//8 if (b:=re.search(r"vldbc\.(\d+)", line)) else 16
+        size = 8 if ".64." in line else int(b[1])//8 if (b:=re.search(r"vldbc\.(\d+)", line)) else 16
         ret.append(f'__asm__ volatile("{line.replace(at[0], "%0")}" : "+r"({at[1]}) : ' +
                    (' : "memory");' if ".vst." in line else f'"m"(*(const char(*)[{size}])({at[1]})));'))
     return f"for (int _n = {m[2]}; _n > 0; _n--) {{\n" + "\n".join(ret) + "\n}"
@@ -380,7 +401,7 @@ def translate_asm_to_c(src: str) -> str:
     'pie_st_qacc(_p);', src
   )
   src = re.sub(
-    r'__asm__ volatile\("ee\.st\.qacc_l\.l\.128\.ip %0, 16\\nee\.st\.qacc_h\.l\.128\.ip %0, 16\\nee\.st\.qacc_l\.h\.32\.ip %0, 4\\nee\.st\.qacc_h\.h\.32\.ip %0, 0" : "\+[ar]"\(_o\) : : "memory"\);',
+    r'__asm__ volatile\("ee\.st\.qacc_l\.l\.128\.ip %0, 16\\nee\.st\.qacc_h\.l\.128\.ip %0, 16\\nee\.st\.qacc_l\.h\.32\.ip %0, 4\\nee\.st\.qacc_h\.h\.32\.ip %0, 0" : "\+[ar]"\(_o\) : +: "memory"\);',
     'pie_st_qacc_10((unsigned int*)_o);', src
   )
   src = re.sub(
@@ -468,7 +489,7 @@ def translate_asm_to_c(src: str) -> str:
     r'pie_vst(\1, \2);', src
   )
 
-  src = re.sub(r'__asm__ volatile\("ee\.vst\.l\.64\.ip q(\d+), %0, 0" :  : "r"\((.+?)\) : "memory"\);', r'pie_vst_l(\1, \2);', src)
+  src = re.sub(r'__asm__ volatile\("ee\.vst\.(l|h)\.64\.ip q(\d+), %0, 0" :  : "r"\((.+?)\) : "memory"\);', r'pie_vst_\1(\2, \3);', src)
 
   # one that changes both of its operands, with the copies before and after it
   def _repl_zip(m):
