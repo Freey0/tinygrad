@@ -432,7 +432,11 @@ class TestVectorValues(unittest.TestCase):
                 *[full(-128 if i % 2 else 127, 6, x) for i, x in enumerate(sizes)])
     self.same("cat_of_split", lambda x, w: rq(Tensor.cat(*x.split(16, dim=1), dim=1).matmul(w, dtype=i32)), I(6, 32), I(32, 32))
     self.same("cat_of_halves", lambda x, w: rq(x[:, :32].cat(x[:, 32:], x[:, 32:], dim=1).matmul(w, dtype=i32)), I(6, 64), I(96, 16))
-    for n in (30, 40, 45, 100): self.same(f"rest_{n}", lambda x, w: rq(x.matmul(w.T, dtype=i32), 8), I(5, n), I(7, n))
+    for n in (30, 40, 45, 100):
+      x, w = I(5, n), I(7, n)
+      # not the values of the CPU backend: clang 20 for x86_64 gets 5 of those with n=30 wrong, without -fno-slp-vectorize
+      want = np.clip((x.astype(np.int32) @ w.T.astype(np.int32) + 128) >> 8, -128, 127)
+      self.same(f"rest_{n}", lambda x, w: rq(x.matmul(w.T, dtype=i32), 8), x, w, want=want)
     self.same("heads", lambda x, y: rq(x.permute(0, 2, 1).matmul(y, dtype=i32), 8), I(2, 32, 50), I(2, 32, 48))
 
   def test_rows_of_a_sum(self):
