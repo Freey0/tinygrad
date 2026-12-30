@@ -8,7 +8,7 @@ from tinygrad.renderer import Renderer
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, pm_narrow_uint
 from tinygrad.renderer.x86 import ISARenderer, LinearContext, vdef, vreg, regs
 from tinygrad.uop import FastEnum, GroupOp, Ops
-from tinygrad.uop.ops import AxisType, PatternMatcher, UOp, UPat, graph_rewrite
+from tinygrad.uop.ops import AxisType, ParamArg, PatternMatcher, UOp, UPat, graph_rewrite
 
 I8, U8, I16, U16, I32, U32, I64, F32, VOID = (getattr(dtypes, x) for x in "int8 uint8 int16 uint16 int32 uint32 int64 float32 void".split())
 SMALL_INTS, SIMD_INTS, SUMS, LANES_BYTES, DCACHE_BYTES = {I8, U8, I16, U16}, {I8, U8, I16, U16, I32}, {I32, I64}, 16, 32768
@@ -251,8 +251,7 @@ def _own_loops(vals:Sequence[UOp], loops:Iterable[UOp]) -> tuple[list[UOp], list
   again = any(r not in own and (not own or r.arg < own[-1].arg) for r in loops)
   return (own, sizes) if again and prod(sizes) <= 80 and all(u.op is not Ops.AFTER for u in parts) else None
 # what a buffer is named after. An export is compiled for another device than the one that runs it, and knows more about the values: same names
-def _content(u:UOp) -> bytes:
-  return u.substitute({p: p.replace(arg=replace(p.arg, device=None, vmin_vmax=None)) for p in u.toposort() if p.op is Ops.PARAM}).key[:6]
+def _content(u:UOp) -> bytes: return u.substitute({p:p.replace(arg=ParamArg(p.arg.slot, p.dtype)) for p in u.toposort() if p.op is Ops.PARAM}).key[:6]
 def _prepared(vals:Sequence[UOp], loops:Iterable[UOp]=()) -> UOp:
   """where these values are in memory. They are there for each step of the loops that they depend on before the first of the other loops begins.
   The number of the buffer is what is in it: other loops that need the same values share it"""
@@ -483,8 +482,7 @@ def _carried(sums:list[Part], outer:tuple[UOp, ...], adds:list[list[UOp]], slots
   t = max(sh, ((_in_all(_together([s[4] for s in sums])) + addend)//I8.max).bit_length())
   if t - sh > 7 or max(s[3] for s in sums) + max(1 << t, addend) > _qacc_bound(I8): return None
   def row(buf:UOp, at:int, n:int) -> UOp: return UOp.stack(*(buf.index(C(at+i, I32)).load() for i in range(n)))
-  def put(buf:UOp, at:int, val:UOp) -> UOp:
-    return UOp.native(("vst", LANES_BYTES//val.dtype.itemsize), dtype=VOID).call(buf.index(C(at, I32)), val)
+  def put(buf:UOp, at:int, val:UOp) -> UOp: return UOp.native(("vst", LANES_BYTES//val.dtype.itemsize), dtype=VOID).call(buf.index(C(at, I32)), val)
   rest, high = (UOp.placeholder((n,), d, next(slots), AddrSpace.LOCAL) for n, d in ((12, I32), (LANES_BYTES, I8)))
   first = _sum_op(10, *_pack_qinit(bias, consts[0], dt, outer), after=(*outer, *prev_rds), extra=next(slots))
   mask = [C(int(_const_val(w)) - ((int(_const_val(w)) >> 31) << 32), I32) for w in _pack_qinit([C((1 << t) - 1, I32)]*LANES_BYTES, 0, dt)]
