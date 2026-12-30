@@ -238,9 +238,10 @@ def _products(body:UOp) -> Iterator[tuple[str, int]]:
   """how many values each sum of a kernel adds up, nearly all are products, and the type that the factors fit in"""
   for u in body.toposort():
     if u.op is not Ops.REDUCE or u.arg[0] is not Ops.ADD: continue
-    x = u.src[0]
-    while x.op is Ops.CAST: x = x.src[0]
-    small = all(-128 <= f.vmin and f.vmax <= 127 for f in (x.src if x.op is Ops.MUL else (x,)))
+    def value(x:UOp) -> UOp: return value(x.src[1]) if x.op is Ops.CALL else x  # what is known about a sum is around its terms
+    x = value(u.src[0])
+    while x.op is Ops.CAST: x = value(x.src[0])
+    small = all(-128 <= f.vmin and f.vmax <= 127 for f in map(value, x.src if x.op is Ops.MUL else (x,)))
     yield "float" if dtypes.is_float(x.dtype) else "int8" if small else "int16", prod(int(r.vmax)+1 for r in (*u.src[1:], *u.ranges))
 
 def _accesses(body:UOp) -> Iterator[tuple[int, int, int, bool]]:

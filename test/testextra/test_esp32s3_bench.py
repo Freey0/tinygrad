@@ -124,6 +124,10 @@ class TestRules(unittest.TestCase):
     self.assertEqual(macs(lambda a, b: a @ b, (8, 16), (16, 32), dtype=dtypes.float32), {"float": 8*16*32})
     self.assertEqual(macs(lambda a: a.sum(1, dtype=dtypes.int32), (8, 16)), {"int8": 8*16})  # as many steps as with a product
     self.assertEqual(macs(lambda a: (a.int()*3 + 1), (8, 16)), {})
+    # an export knows the weights, and how far their sums go
+    w = Tensor(np.random.default_rng(0).integers(-128, 128, (16, 32), dtype=np.int8)).realize()
+    kernels = export_esp32s3(lambda a: mul(a, w), Tensor.ones(8, 16, dtype=dtypes.int8).contiguous().realize(), sram_budget=0, cores=1)[2]["kernels"]
+    self.assertEqual([k["macs"] for k in kernels], [{"int8": 8*16*32, "int16": 0, "float": 0}])
 
   @Context(DEV="CPU")
   def test_what_a_kernel_reads(self):
