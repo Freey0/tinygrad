@@ -9,7 +9,7 @@ from tinygrad.renderer.x86 import ISARenderer
 from tinygrad.renderer.cstyle import ClangRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
 from tinygrad.helpers import Target, Context
-from tinygrad.codegen.late.linearizer import do_split_ends, linearize
+from tinygrad.codegen.late.linearizer import do_split_ends
 from test.helpers import replace_opts, to_uops_list
 
 @unittest.skipIf(isinstance(Device[Device.DEFAULT].renderer, ISARenderer), "isa backends don't preserve the op spec when lowering")
@@ -191,12 +191,11 @@ class TestLinearizerRewrite(unittest.TestCase):
     self.assertEqual([e.src[1] for e in ends], rngs[::-1])
 
   def test_order_of_loops_is_only_in_the_list(self):
-    # two loops that do not depend on each other come one after the other, and no op gets the loop before it as a part
+    # two loops that do not depend on each other come one after the other, and the second one does not have the first one as a part
     bufs, rngs = [UOp.param(i, dtypes.int, 4) for i in range(2)], [UOp.range(4, i) for i in range(2)]
-    sink = UOp.sink(*[b.index(r).store(UOp.const(1, dtypes.int)).end(r) for b, r in zip(bufs, rngs)])
-    uops = linearize(sink)
+    uops = to_uops_list([b.index(r).store(UOp.const(1, dtypes.int)).end(r) for b, r in zip(bufs, rngs)])
     self.assertEqual([u.op for u in uops if u.op in (Ops.RANGE, Ops.STORE, Ops.END)], [Ops.RANGE, Ops.STORE, Ops.END]*2)
-    self.assertLessEqual(set(uops), set(sink.toposort()))
+    self.assertFalse([u for r in uops if r.op is Ops.RANGE for u in r.toposort() if u.op is Ops.END])
 
 if __name__ == '__main__':
   unittest.main()
