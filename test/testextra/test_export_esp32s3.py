@@ -534,6 +534,18 @@ class TestKernels(ExportTest):
       written = {name for k in stats["kernels"] for _, name, *_, stores in k["bufs"].values() if stores}
       self.assertLessEqual({f"output{i}" for i in range(outputs)}, written)  # they are not copied
 
+  def test_the_same_weights_are_one_array(self):
+    # layers with the same scales have the same table, that is another buffer in each of them
+    w, table = self.ints(32, 32), self.ints(256)
+    def layers(same:bool) -> Callable:
+      ws, ts = [Tensor(w + (0 if same else i)).realize() for i in range(3)], [Tensor(np.roll(table, 0 if same else i)).realize() for i in range(3)]
+      def f(x:Tensor) -> Tensor:
+        for m, t in zip(ws, ts): x = lookup(t, req(x.matmul(m, dtype=dtypes.int32), 6).bitcast(dtypes.uint8)).contiguous()
+        return x
+      return f
+    one, three = [self.check(layers(same), self.ints(8, 32), weights=("flash", "psram"))[2]["flash_weight_bytes"] for same in (True, False)]
+    self.assertEqual(one*3, three)
+
   def test_mean(self):
     # the mean of an image adds vectors, from memory or as they are calculated
     w = self.w(16, 32)
