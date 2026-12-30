@@ -83,8 +83,8 @@ def _cut_sums(k):
   """a sum over inputs that are next to each other, like after a concat, is one sum for each of them"""
   conds = {c for u in k.bufs if len(u.src) > 1 for c in u.src[1].get_valid().split_uop(Ops.AND)}
   for r in [r for r in k.rngs if r in k.reduce_ranges and r.axis_type is AxisType.WEAK]:
-    ats = {int(x[1].vmin) for c in conds if (x:=true_steps(c, r)) is not None and x[1].vmin == x[1].vmax}
-    if 0 < len(cuts:=sorted(x for x in ats if 0 < x < _size(r))) <= 3: _apply(k, Opt(OptOps.CUT, k.rngs.index(r), tuple(cuts)))
+    ats = {int(x[1].vmin) for c in conds if (x:=true_steps(c, r)) is not None and 0 < x[1].vmin == x[1].vmax < _size(r)}
+    if 0 < len(ats) <= 3 and _apply(k, Opt(OptOps.CUT, k.rngs.index(r), tuple(sorted(ats)))): return _cut_sums(k)
 
 def _products(k) -> list[tuple[set[UOp], set[UOp]]]:
   """for each product of integers the loops in whose steps its factors are in a row in memory"""

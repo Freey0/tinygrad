@@ -370,6 +370,9 @@ class TestVectorValues(unittest.TestCase):
     for ch in (16, 24, 32, 40):
       for pad in (0, 1):
         case(f"avg_{ch}_{pad}", lambda x, pad=pad: rq(pool(x.int(), 3, pad).sum((-1, -2)), 3), I(1, 6, 5, ch))
+    # two loops of the sum have parts outside of the image
+    def wide(x): return pool(x, 3, 1).pad(((0, 0), (0, 0), (0, 0), (0, 0), (1, 1), (1, 1)))[..., 1:, 1:]
+    case("avg_2d_ends", lambda x: rq(wide(x).sum((-1, -2), dtype=i32), 3), I(1, 3, 3, 16))
     case("avg_i8pad", lambda x: rq(pool(x, 3, 1).sum((-1, -2), dtype=i32), 3, half=False), I(1, 6, 5, 24))
     case("avg_i16", lambda x: rq(pool(x, 3, 1).sum((-1, -2), dtype=i64), 3, i16), I16(1, 6, 5, 20, lim=3000))
 
