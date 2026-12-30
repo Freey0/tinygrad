@@ -5,7 +5,7 @@ from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB,
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
 from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
 from tinygrad.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
-from tinygrad.helpers import MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE
+from tinygrad.helpers import MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE, PRUNE
 from tinygrad.uop.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, rewrite_group, KernelInfo, ProgramInfo, GroupOp, AxisType
 from tinygrad.uop.ops import UOpMetaClass, gate_kernel_sink, identity_element, _broadcast_shape, pm_resolve_params, pm_flatten_linear, StageOpts
 from tinygrad.uop.weak import pm_lower_weak, pm_commit_weak, pm_cast_const
@@ -24,10 +24,10 @@ from tinygrad.codegen.decomp.op import get_late_rewrite_patterns, get_simplifyin
 from tinygrad.codegen.decomp.transcendental import get_transcendental_patterns
 from tinygrad.codegen.opt.postrange import apply_opts
 from tinygrad.codegen.late.gater import pm_move_gates_from_index
-from tinygrad.codegen.simplify import pm_simplify_ranges, pm_flatten_range, pm_split_ranges, pm_load_collapse, pm_reduce_unparented
+from tinygrad.codegen.simplify import pm_one_load, pm_simplify_ranges, pm_flatten_range, pm_split_ranges, pm_load_collapse, pm_reduce_unparented
 from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
-from tinygrad.codegen.late.linearizer import add_control_flow, pm_split_ends, linearize
+from tinygrad.codegen.late.linearizer import add_control_flow, redo_control_flow, pm_split_ends, linearize
 from tinygrad.codegen.late.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
 from tinygrad.codegen.late.coalesce import indexing_simplify, memory_coalescing, pm_simplify_add_image
 from tinygrad.codegen.rangeify import get_kernel_graph, _stack_select
@@ -70,8 +70,25 @@ def expand_wmma(ctx:dict[tuple, int], u:UOp):
   wmma = u.replace(src=(contract_axis(u.src[0], in0), contract_axis(u.src[1], in1), u.src[2]), arg=(*u.arg[:3], None))
   return unroll_axis(wmma, out0, [sz for _,sz in u.arg[3][2]])
 
+def expand_native(ctx:dict[tuple, int], x:UOp) -> UOp|None:
+  # native code for a scalar has a call for every step of the ranges. This sees the ranges, after them a vector could also be an argument
+  if x.shape != () or not (rngs:=sorted([r for r in x.ranges if r.arg in ctx], key=lambda r: ctx[r.arg])): return None
+  steps = itertools.product(*[range(int(r.vmax)+1) for r in rngs])
+  src = [x.substitute({r:r.const_like(i) for r,i in zip(rngs, idx)}) for idx in steps]
+  if x.dtype is dtypes.void: return UOp.group(*src)
+  sizes = {ctx[r.arg]:int(r.vmax)+1 for r in rngs}
+  return UOp.stack(*src).reshape(tuple(sizes.get(i, 1) for i in range(len(ctx))))
+pm_expand_native = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.NATIVE),), allow_any_len=True, name="x"), expand_native)])
+
+def native_scalar_args(x:UOp) -> UOp|None:
+  # a REDUCE inside of an argument has left an axis of 1 for each range that it had
+  if x.shape != (): return None
+  args = tuple(s.reshape(()) if s._shape and s.max_numel() == 1 and s.without_after.base.op not in GroupOp.Defines else s for s in x.src[1:])
+  return x.replace(src=(x.src[0], *args)) if args != x.src[1:] else None
+
 expander = PatternMatcher([
   (UPat(Ops.REDUCE, name="r"), expand_reduce),
+  (UPat(Ops.CALL, src=(UPat(Ops.NATIVE),), allow_any_len=True, name="x"), native_scalar_args),
   (UPat(Ops.RANGE, name="r"),
    lambda ctx, r: UOp.const(tuple(range(r.vmax+1)), r.dtype) \
     .reshape(tuple([r.vmax+1 if i == ctx[r.arg] else 1 for i in range(len(ctx))])) if r.arg in ctx else None),
@@ -280,8 +297,8 @@ pm_implicit_barriers = PatternMatcher([
 
 def simplify_axes(sink:UOp) -> UOp:
   """what is done with the axes and the indices of a kernel before it is optimized"""
-  # collapse loads reduce (indexing by a tensor)
-  sink = graph_rewrite(sink, pm_load_collapse, name="load collapse")
+  # collapse loads reduce (indexing by a tensor), and loads that are next to each other
+  sink = graph_rewrite(sink, pm_load_collapse+pm_one_load, name="load collapse")
 
   # split ranges
   sink = graph_rewrite(sink, pm_split_ranges+pm_flatten_range, init_ctx=dict, name="split ranges")
@@ -314,7 +331,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, sym+pm_move_where_on_load+pm_flatten_range+pm_reduce_unparented, name="postopt symbolic")
 
   # expand
-  sink = graph_rewrite(sink, expander, ctx=build_range_map(sink), name="expander")
+  sink = graph_rewrite(sink, expander, ctx=build_range_map(sink), bpm=pm_expand_native, name="expander")
 
   slots = itertools.count(max([u.arg.slot+1 for u in sink.toposort() if u.op in {Ops.ALLOC, Ops.BUFFER}], default=0))
 
@@ -523,6 +540,7 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
     if isinstance(renderer, ISARenderer):
       slots = itertools.count(min([0]+[u.arg.slot for u in full_sink.toposort() if u.op is Ops.BUFFER])-1, -1)
       full_sink = graph_rewrite(full_sink, renderer.pre_isel_matcher, ctx=slots, name="pre instruction selection", bottom_up=True)
+      full_sink = redo_control_flow(full_sink)
       full_sink = graph_rewrite(full_sink, renderer.isel_matcher, name="instruction selection", bottom_up=True)
     prg = UOp(Ops.PROGRAM, src=(full_sink,), arg=prog_info)
   else: raise RuntimeError(f"can't call to_program on {ast.op}")
@@ -628,7 +646,7 @@ pm_resolve_linear_call = PatternMatcher([
 ])+pm_flatten_linear
 
 schedule_config = (SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, IMAGE, DEFAULT_FLOAT, DEFAULT_INT, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS,
-                   MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE)
+                   MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE, PRUNE)
 # (body hash, schedule config) keys cache schedules; (what compiles, config) keys cache compiled LINEARs.
 schedule_cache: dict[bytes|tuple, UOp] = {}
 def lower_sink_to_linear(call:UOp) -> UOp|None:

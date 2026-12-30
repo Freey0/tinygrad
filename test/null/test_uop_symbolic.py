@@ -5,7 +5,7 @@ import z3
 from tinygrad.dtype import dtypes, ConstType, DType, Invalid
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, graph_rewrite, sym_infer, resolve
 from tinygrad.uop.spec import spec_shared, type_verify
-from tinygrad.uop.symbolic import sym, symbolic, commutative, pm_simplify_valid, pm_move_where_on_load, symbolic_simple
+from tinygrad.uop.symbolic import sym, symbolic, commutative, pm_simplify_valid, pm_move_where_on_load, symbolic_simple, pm_data_invalid
 from tinygrad.uop.validate import uops_to_z3
 
 def check_uop_against_string(self, v:UOp, s:str):
@@ -1534,6 +1534,13 @@ class TestInvalidIndex(unittest.TestCase):
     self.assertIs((10*(ridx<5).where(ridx, UOp.invalid())).simplify(), (ridx<5).where(ridx*10, UOp.invalid()),
       "Invalid should poison either binary operand position")
 
+  def test_gate_moves_out_of_inline_call(self):
+    cond, x = Variable("c", 0, 1) < 1, UOp.variable("x", 0, 10, dtypes.int32)
+    def call(v:UOp, **kwargs) -> UOp: return UOp.native("f(%s)", dtype=v.dtype).call(v, **kwargs)
+    self.assertIs(graph_rewrite(call(gated:=cond.where(x, UOp.invalid()), inline=True), pm_data_invalid),
+                  cond.where(call(x, inline=True), UOp.invalid()))
+    self.assertIs(graph_rewrite(call(gated), pm_data_invalid), call(gated))  # this one is not only an expression
+
   def test_merge_invalid_conditions(self):
     ridx0 = Variable("ridx0", 0, 10)
     ridx1 = Variable("ridx1", 0, 10)
@@ -1824,6 +1831,15 @@ class TestBounds(unittest.TestCase):
     # an infinite bound passes through the cast, the finite one still rounds
     i = cond.where(uconst(-math.inf), uconst(2.7)).cast(dtypes.int)
     self.assertEqual((i.vmin, i.vmax), (dtypes.int.min, 2))
+
+class TestSimplifyOrder(unittest.TestCase):
+  def test_what_runs_before_a_loop_is_no_part_of_its_value(self):
+    # add_control_flow makes the bound of a loop wait for the loop before it. A shape check of an index does not go through that program
+    buf, i, j = UOp.param(0, dtypes.int, (4,)), UOp.range(4, 0), UOp.range(4, 1)
+    first = buf.index(i).store((i*1+0).cast(dtypes.int)).end(i)
+    after_it = j.replace(src=(j.src[0].after(first),))
+    self.assertIs((after_it*1+0).simplify(), after_it)
+    self.assertIs((after_it < 4).simplify(), UOp.const(True, dtypes.bool).simplify())
 
 if __name__ == '__main__':
   unittest.main()

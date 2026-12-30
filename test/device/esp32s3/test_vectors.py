@@ -2,10 +2,10 @@
 import re, unittest
 from unittest.mock import patch
 import numpy as np
-from tinygrad import Context, Device, Tensor, dtypes
-from tinygrad.codegen import to_program, to_program_cache
+from tinygrad import Context, Device, Tensor, TinyJit, dtypes
+from tinygrad.codegen import create_linear, to_program, to_program_cache
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
-from tinygrad.helpers import Target
+from tinygrad.helpers import PRUNE, Target
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 import tinygrad.renderer.esp32s3 as esp32s3
 from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, _xtensa_gcc
@@ -59,7 +59,7 @@ class TestVectorCode(unittest.TestCase):
        ["ee.st.qacc_l.l.128.ip"]),
       ("accx_i8_n30_2c", lambda: (e8(32, 16).matmul(e8(30, 16).T, dtype=dtypes.int32) >> 7).cast(dtypes.int8),
        ["ee.vmulas.s8.accx", "rur.accx_0", "__gidx0"]),
-      ("accx_i16_odd_2c", lambda: (e16(45, 256).matmul(e16(16, 256).T, dtype=dtypes.int32) >> 8).cast(dtypes.int16),
+      ("accx_i16_odd_2c", lambda: (e16(3, 45, 256).matmul(e16(3, 3, 256).transpose(1, 2), dtype=dtypes.int32) >> 8).cast(dtypes.int16),
        ["ee.vmulas.s16.accx", "rur.accx_0", "__gidx0"]),
       ("accx_i32_out_i8", lambda: e8(8, 32).matmul(e8(12, 32).T, dtype=dtypes.int32),
        ["ee.vmulas.s8.accx", "rur.accx_0"]),
@@ -127,6 +127,120 @@ class TestVectorCode(unittest.TestCase):
     self.assertTrue(pairs)
     self.assertEqual([p for p in pairs if p[1] == p[2]], [])
 
+  def test_order_keeps_no_accumulator(self):
+    """an instruction that only has to come after a sum does not read it: the sum of the convolution is not saved for the one of the PReLU"""
+    x, w = Tensor.empty(1, 16, 16, 3, dtype=dtypes.int8), Tensor.empty(3, 3, 3, 16, dtype=dtypes.int8)
+    src, = _render(_qprelu(_qconv2d_nhwc(x, w), Tensor.empty(16, dtype=dtypes.int8), 6), arch="xtensa-lx7-pie,1c")
+    self.assertEqual(src.count("ee.vsmulas.s8.qacc") + src.count("ee.vmulas.s8.qacc"), 27 + 1)  # there are two sums
+    self.assertNotIn(r"ee.st.qacc_l.l.128.ip %0, 16\nee.st.qacc_h.l", src)  # how the register allocator saves it. To read the sum is another order
+
+  def test_clamped_sums_are_read_at_once(self):
+    """the instruction that reads the accumulators also shifts and clamps: a sum is never stored as int32, whatever is done with the result"""
+    def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
+    def fc() -> Tensor: return ((e8(64, 16).int().matmul(e8(16, 32).int(), dtype=dtypes.int32) + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
+    def add(a:Tensor, b:Tensor) -> Tensor: return (a.int() + b.int()).clip(-128, 127).cast(dtypes.int8)
+    forms = {"alone": fc, "relu": lambda: fc().relu(), "prelu": lambda: _qprelu(fc(), e8(32)), "residual": lambda: add(fc(), e8(64, 32)),
+             "residual relu": lambda: add(e8(64, 32), fc()).relu(), "scaled": lambda: add(fc(), (e8(64, 32).int()*3 >> 2).cast(dtypes.int8)),
+             "maximum minimum": lambda: (((e8(64, 16).int() @ e8(16, 32).int()) >> 7).maximum(-128).minimum(127) + e8(64, 32)).cast(dtypes.int8)}
+    for name, f in forms.items():
+      with self.subTest(name):
+        src, = _render(f())
+        self.assertIn("ee.srcmb.s8.qacc", src)
+        self.assertNotIn("__pie_qread_20((", src)
+
+  def test_a_bias_is_prepared_once(self):
+    """before the loop over the rows, for every block of channels. It does not change the order of the loops"""
+    def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
+    def rows(add) -> str:
+      sums = e8(56, 16).int().matmul(e8(16, 64).int(), dtype=dtypes.int32)
+      return _render(((sums + add) >> 7).clip(-128, 127).cast(dtypes.int8), "xtensa-lx7-pie,1c")[-1]  # the one before stores the weights
+    src = rows(Tensor.empty(64, dtype=dtypes.int32) + 64)
+    self.assertEqual(re.findall(r"for \(int \w+ = 0; \w+ < (4|56);", src), ["4", "56", "4"])
+    self.assertIn("1048575", src)
+    self.assertNotIn("1048575", src[src.index("< 56;"):])
+    self.assertEqual(re.findall(r"for \(int \w+ = 0; \w+ < (4|56);", rows(64)), ["56", "4"])
+
+  def test_parts_of_a_sum_share_the_accumulator(self):
+    """a sum over inputs that were joined is not saved between them, whether a part has a loop or not"""
+    def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
+    for sizes in ((16, 32), (32, 16), (16, 24, 8), (16, 16)):
+      with self.subTest(sizes=sizes):
+        x, w = Tensor.cat(*[e8(56, n) for n in sizes], dim=1), e8(sum(sizes), 16)
+        src = _render(((x.int().matmul(w.int(), dtype=dtypes.int32) + 128) >> 8).clip(-128, 127).cast(dtypes.int8), "xtensa-lx7-pie,1c")[-1]
+        self.assertEqual(src.count("ee.srcmb.s8.qacc"), 1)
+        self.assertNotIn("ee.st.qacc", src)
+
+  def test_a_product_does_not_wait_for_its_factor(self):
+    """an instruction that reads the register that the one before it has loaded waits one cycle: every product would take two"""
+    def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
+    src, = _render(((e8(64, 32).int().matmul(e8(32, 16).int(), dtype=dtypes.int32) + 64) >> 7).clip(-128, 127).cast(dtypes.int8), "xtensa-lx7-pie,1c")
+    products = re.findall(r"ee\.vsmulas\.s8\.qacc(?:\.ld\.incp (q\d), %\[\w+\],)? (q\d), (q\d), \d+", src)
+    self.assertEqual(len(products), 16)
+    self.assertGreater(sum(loaded != "" for loaded, *_ in products), 12)
+    self.assertEqual([(a, b) for a, b in zip(products, products[1:]) if a[0] and a[0] in b[1:]], [])
+    # with two loaded factors one is loaded with the product before, the other one before that
+    i16 = dtypes.int16
+    src, = _render(Tensor.empty(6, 24, dtype=i16).matmul(Tensor.empty(10, 24, dtype=i16).T, dtype=dtypes.int32), "xtensa-lx7-pie,1c")
+    self.assertEqual([x.split(".")[-1] for x in re.findall(r'"ee\.(vld|vmulas\.s16\.accx\.ld|vmulas\.s16\.accx)\b', src[src.index("ee.zero.accx"):])],
+                     ["vld", "vld", "vld", "ld", "vld", "ld", "accx"])
+
+  def test_weights_in_the_order_of_the_loops(self):
+    """what a vector of outputs needs is in a row in memory: with a step as large as the number of outputs every load is a miss of the cache"""
+    for co in (16, 24, 40, 64, 256, 1280):  # 24 and 40: the last block is filled up
+      with self.subTest(co=co), Context(DEV="NULL:ESP32S3:xtensa-lx7-pie,1c", PRUNE=1):
+        x, w = Tensor.empty(49, 64, dtype=dtypes.int8), Tensor.empty(64, co, dtype=dtypes.int8)
+        srcs = _render(((x.int().matmul(w.int(), dtype=dtypes.int32) + 128) >> 8).clip(-128, 127).cast(dtypes.int8))
+        src, = [s for s in srcs if "ee.vsmulas.s8.qacc" in s]  # another kernel may store the weights in a new order
+        steps = [int(x) for x in re.findall(r"_p\d+ \+= (-?\d+);", src) + re.findall(r"ee\.vld\.128\.ip q\d, %\S+, (-?\d+)", src)]
+        self.assertIn(16, steps)
+        self.assertEqual([x for x in steps if abs(x) >= 64], [])
+
+  def test_a_part_that_is_copied_has_no_sum(self):
+    """one part of a joined output is a sum, the others are copied: no step of theirs calculates it, and no weights are stored for them"""
+    def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
+    for sizes in ((256, 128), (128, 256), (64, 32), (32, 32)):
+      for first in (False, True):
+        with self.subTest(sizes=sizes, first=first), Context(PRUNE=1):
+          copied, co = sizes
+          y = ((e8(100, 64).int().matmul(e8(co, 64).T, dtype=dtypes.int32) + 128) >> 8).clip(-128, 127).cast(dtypes.int8)
+          srcs = _render(Tensor.cat(*([y, e8(100, copied)] if first else [e8(100, copied), y]), dim=1), "xtensa-lx7-pie,1c")
+          sums, = [s for s in srcs if "ee.vsmulas.s8.qacc" in s]
+          sizes_read = {int(n) for n in re.findall(r"data\d+_(\d+)", sums[:sums.index("{")])}
+          self.assertEqual(sizes_read & {co*64, (copied+co)*64}, {co*64})  # of the weights
+
+  def test_weights_are_stored_again_only_if_that_is_done_once(self):
+    """a jit that is pruned stores the weights in a new order once. Without that each call does, then they have to be read often enough"""
+    def kernels(n:int) -> int:
+      x, w = Tensor.empty(n, 64, dtype=dtypes.int8), Tensor.empty(64, 64, dtype=dtypes.int8)
+      return len(_render(((x.int().matmul(w.int(), dtype=dtypes.int32) + 128) >> 8).clip(-128, 127).cast(dtypes.int8), "xtensa-lx7-pie,1c"))
+    for n, once, want in ((49, 0, 1), (49, 1, 2), (65, 0, 2), (65, 1, 2)):  # rows, pruned, kernels
+      with self.subTest(n=n, once=once), Context(PRUNE=once): self.assertEqual(kernels(n), want)
+    seen = list[int]()
+    def scheduled(fn): return seen.append(PRUNE.value) or create_linear(fn)
+    with Context(DEV="NULL"), patch("tinygrad.engine.jit.create_linear", scheduled):
+      for prune in (False, True):
+        jit = TinyJit(lambda x: (x+1).realize(), prune=prune)
+        for _ in range(2): jit(Tensor.empty(4).realize())
+    self.assertEqual(seen, [0, 1])
+
+  def test_loops_of_the_hardware(self):
+    """an innermost loop of nothing but vector instructions has no branch, and each address is moved by the instruction that reads or writes"""
+    def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
+    def body(src:str) -> list[str]: return re.findall(r'^ *"(\w[^"]*)\\n"$', src, re.M)
+    arch = "xtensa-lx7-pie,1c"
+    src, = _render(e8(64, 64).maximum(e8(64, 64)), arch)
+    self.assertNotIn("for (", src)
+    self.assertIn('[n]"r"(256)', src)
+    self.assertEqual([x.split(" ")[0] for x in body(src)], ["ee.vld.128.ip", "ee.vld.128.ip", "ee.vmax.s8", "ee.vst.128.ip"])
+    self.assertEqual([x.split(", ")[-1] for x in body(src) if ".ip" in x], ["16"]*3)
+    # the pointer goes to the next row by an instruction of its own if that is too far for the one that reads: a sum over rows of 4096 bytes
+    src, = _render(e8(32, 4096).int().sum(0).rshift(5).cast(dtypes.int8), arch)
+    self.assertIn("for (", src)
+    self.assertEqual([x for x in body(src) if x.startswith("add")][-1:], ["addmi %[_p0], %[_p0], 4096"], src)
+    # not with a branch, a table or a division by the loop in it
+    for t in (e8(64, 64).maximum(e8(64, 64)).pad((None, (16, 16))), e8(256)[Tensor.empty(64, dtype=dtypes.int32)]):
+      for src in _render(t.contiguous(), arch): self.assertNotIn("loopgtz %[n]", src)
+
   def test_partial_stores_call_nothing(self):
     """gcc does not know which vector registers are in use, so a function that it calls, like memcpy/memset, could overwrite them"""
     src, = _render((Tensor.empty(3, 37, dtype=dtypes.int8)[:, 8:].int() * 2).clip(-128, 127).cast(dtypes.int8))
@@ -146,6 +260,7 @@ def updown(n, k=16): return np.where(np.arange(n)[:, None] < n // 2, full(100, n
 GATE, U8 = np.array([[True], [False], [True], [False]]), I(256, lo=0, hi=256, dt=np.uint8, seed=9)
 
 def rq(y, s=7, dt=i8, half=True): return ((y + (1 << s-1) if half else y) >> s).clip(dt.min, dt.max).cast(dt)
+def joined(sh:int): return lambda w, b, *xs: rq(Tensor.cat(*xs, dim=1).matmul(w, dtype=i32) + b, sh)
 def nchw(x): return x.permute(0, 3, 1, 2)
 def nhwc(x): return x.permute(0, 2, 3, 1)
 def lut(t, x): return Tensor(t.uop.index(x.uop))
@@ -160,10 +275,9 @@ def qconv(x, w, pad=0, shift=7, val=0, clip=True):  # w: kh kw ci co
 
 # the cases of TestVectorValues that no kernel has vector code for. The list only gets shorter
 SCALAR = """
-add_const_wrap add_i16_wrap add_i8_100 add_i8_wrap and_unfit cast_i32_i8 cast_i32_i8_add clip_wide cmp_unfit float_cast float_to_i64
-i16_mul_wrap i16_pos lut_pad_in neg_i8 or_unfit pad_store prelu_unclipped round_shr_f2 shl_i16_wrap shl_i8_wrap
-shr_nocast softmax sub_i8_wrap u8_add u8i16_add u8i16_add_shr u8i16_mul u8i16_neg u8i16_shl u8i16_sub u8i16_table
-xor_unfit
+add_const_wrap add_i16_wrap add_i8_100 add_i8_wrap cast_i32_i8 cast_i32_i8_add clip_wide float_to_i64 i16_mul_wrap i16_pos lut_pad_in neg_i8
+pad_store round_shr_f2 shl_i16_wrap shl_i8_wrap shr_nocast softmax sub_i8_wrap u8_add u8i16_add u8i16_add_shr u8i16_mul u8i16_neg u8i16_shl
+u8i16_sub u8i16_table
 """.split()
 
 @unittest.skipUnless(Device.DEFAULT == "ESP32S3", "needs DEV=MOCK+ESP32S3 (QEMU) or a board")
@@ -285,6 +399,9 @@ class TestVectorValues(unittest.TestCase):
     for ch in (16, 24, 32, 40):
       for pad in (0, 1):
         case(f"avg_{ch}_{pad}", lambda x, pad=pad: rq(pool(x.int(), 3, pad).sum((-1, -2)), 3), I(1, 6, 5, ch))
+    # two loops of the sum have parts outside of the image
+    def wide(x): return pool(x, 3, 1).pad(((0, 0), (0, 0), (0, 0), (0, 0), (1, 1), (1, 1)))[..., 1:, 1:]
+    case("avg_2d_ends", lambda x: rq(wide(x).sum((-1, -2), dtype=i32), 3), I(1, 3, 3, 16))
     case("avg_i8pad", lambda x: rq(pool(x, 3, 1).sum((-1, -2), dtype=i32), 3, half=False), I(1, 6, 5, 24))
     case("avg_i16", lambda x: rq(pool(x, 3, 1).sum((-1, -2), dtype=i64), 3, i16), I16(1, 6, 5, 20, lim=3000))
 
@@ -312,6 +429,32 @@ class TestVectorValues(unittest.TestCase):
     case("lut_i16_pad", lambda t, x: lut(t, x.int() + 32784 >> 5).reshape(4, 16).pad(((1, 1), (0, 0))), I16(2049),
          np.linspace(-32768, 32767, 64).astype(np.int16))
     case("lut_conv", lambda t, x, w: lut(t, rq(x.matmul(w, dtype=i32)).bitcast(u8)), I(256), I(4, 16), I(16, 16, seed=5))
+    # so many lookups that the table is stored with words of 32 bits
+    case("lut_words", lambda t, x: lut(t, x.bitcast(u8)), I(256), I(16, 128))
+    case("lut_words_u8", lambda t, x: lut(t, x.bitcast(u8)).maximum(3), U8, I(16, 128))
+    case("lut_words_i16", lambda t, x: lut(t, x.bitcast(u8)), I16(256), I(16, 128))
+    case("lut_words_conv", lambda t, x, w: lut(t, rq(x.matmul(w, dtype=i32)).bitcast(u8)), I(256), I(128, 16), I(16, 16, seed=5))
+
+  def joined_inputs(self, sh:int):
+    for sizes in ((16, 32), (32, 16), (32, 48, 64), (5, 40), (16, 256, 16)):
+      bias, xs = I(32, lo=-9000, hi=9000, dt=np.int32), [I(6, x, seed=x) for x in sizes]
+      self.same(f"cat_{sizes}_{sh}", joined(sh), I(sum(sizes), 32), bias, *xs)
+  def test_joined_inputs(self): self.joined_inputs(7)
+  def test_joined_inputs_with_a_larger_shift(self): self.joined_inputs(11)
+
+  def test_parts_of_a_sum(self):
+    """inputs that follow each other: joined with the largest values, or the halves of one"""
+    for sizes in ((16, 32), (32, 16), (32, 48, 64), (5, 40), (16, 256, 16)):
+      self.same(f"cat_extreme_{sizes}", joined(9), full(-128, sum(sizes), 32), full(0, 32, dt=np.int32),
+                *[full(-128 if i % 2 else 127, 6, x) for i, x in enumerate(sizes)])
+    self.same("cat_of_split", lambda x, w: rq(Tensor.cat(*x.split(16, dim=1), dim=1).matmul(w, dtype=i32)), I(6, 32), I(32, 32))
+    self.same("cat_of_halves", lambda x, w: rq(x[:, :32].cat(x[:, 32:], x[:, 32:], dim=1).matmul(w, dtype=i32)), I(6, 64), I(96, 16))
+    for n in (30, 40, 45, 100):
+      x, w = I(5, n), I(7, n)
+      # not the values of the CPU backend: clang 20 for x86_64 gets 5 of those with n=30 wrong, without -fno-slp-vectorize
+      want = np.clip((x.astype(np.int32) @ w.T.astype(np.int32) + 128) >> 8, -128, 127)
+      self.same(f"rest_{n}", lambda x, w: rq(x.matmul(w.T, dtype=i32), 8), x, w, want=want)
+    self.same("heads", lambda x, y: rq(x.permute(0, 2, 1).matmul(y, dtype=i32), 8), I(2, 32, 50), I(2, 32, 48))
 
   def test_rows_of_a_sum(self):
     """sums over rows that start anywhere"""
@@ -360,6 +503,30 @@ class TestVectorValues(unittest.TestCase):
     case("i16_mm_small", lambda a, b: (a.int() @ b.int() >> 12).clip(-32768, 32767).cast(i16), I16(4, 16, lim=3000), I16(16, 16, lim=3000, seed=1))
     case("i16_mul_wrap", lambda a, b, c: (a.int() * b.int() * c.int() >> 12).clip(-32768, 32767).cast(i16), I16(64, lim=3000),
          I16(64, lim=3000, seed=1), I16(64, lim=3000, seed=2))
+
+  def test_half_a_vector_in_a_loop_of_the_hardware(self):
+    """an instruction that loads 8 bytes leaves the upper half of its register as it was: that has to be 0 when a sum takes all of it"""
+    case = self.same
+    case("conv_3x2_c20", lambda x, w: nhwc(nchw(x).int().conv2d(w.int(), stride=2)).contiguous(), I(1, 6, 4, 20), I(12, 20, 3, 2, seed=1))
+
+  def test_products_of_twice_the_size(self):
+    """a product or a value in a type of two or four times the size, without a sum around it"""
+    case, U16 = self.same, I(64, lo=0, hi=65536, dt=np.uint16)
+    case("mul_i8_i32", lambda a, b: a.int() * b.int(), I(64), I(64, seed=1))
+    case("mul_i8_i32_min", lambda a, b: a.int() * b.int(), full(-128, 64), full(-128, 64))
+    case("mul_u8_i32", lambda a, b: a.int() * b.int(), U8[:64], U8[64:128])
+    case("mul_i16_i32", lambda a, b: a.int() * b.int(), I16(64), I16(64, seed=1))
+    case("mul_i8_i16", lambda a, b: a.cast(i16) * b.cast(i16), I(64), I(64, seed=1))
+    case("mul_i8_i32_const", lambda a: a.int() * -77, I(64))
+    case("mul_i8_i32_value", lambda a, b: a.int() * b.int(), I(4, 16), I(4, 1, seed=1))
+    case("mul_u16_i32", lambda a, b: a.int() * b.int(), U16 // 2, U16[::-1] // 2)
+    case("add_i8_i32", lambda a, b, c: a.int() * b.int() + c, I(64), I(64, seed=1), I(64, lo=-2**31, hi=2**31, dt=np.int32, seed=2))
+    # C calculates them with int
+    case("mul_i8_i8_cast", lambda a, b: (a * b).int(), I(64), I(64, seed=1))
+    case("mul_i16_i16_cast", lambda a, b: (a * b).int(), I16(64), I16(64, seed=1))
+    case("cast_i8_i32", lambda a: a.int().contiguous(), I(64))
+    case("cast_u16_i32", lambda a: a.int().contiguous(), U16)
+    case("mm_33", lambda a, b: a.int() @ b.int(), I(4, 33), I(33, 16, seed=1))
 
   def test_small_types_of_a_sum(self):
     """a sum of int16 or int8 wraps around, also if it is cast to int32 before the shift. If it can not, it has vector code"""

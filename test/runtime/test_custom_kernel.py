@@ -565,6 +565,31 @@ class TestCustomKernel(unittest.TestCase):
     out = Tensor.custom_kernel(Tensor.arange(N).clone("CPU"), fxn=kernel)[0]
     self.assertEqual(out.tolist(), [3, 2, 1, 0])
 
+  @unittest.skipUnless(isinstance(Device[Device.DEFAULT].renderer, CStyleLanguage), "custom renders in cstyle")
+  def test_custom_uop_upcast(self):
+    # code for a scalar gets one lane at a time, also below a REDUCE. A vector that is an argument stays one
+    def kernel(x:UOp, out:UOp, total:UOp) -> UOp:
+      ru, iu = UOp.range(4, 1, AxisType.UPCAST), UOp.range(4, 3, AxisType.UPCAST)
+      r, i = (r0:=UOp.range(2, 0))*4 + ru, (i0:=UOp.range(2, 2))*4 + iu
+      twice = UOp.native("({0} + {1})", dtype=x.dtype, fmt=True).call(x[r].load(), x[r].load())
+      last = UOp.native("({0}[3])", dtype=x.dtype, fmt=True).call(UOp.stack(*[x[k].load() for k in range(4)]))
+      every = UOp.native("({0} * {0})", dtype=x.dtype, fmt=True).call(x[i].load())
+      return UOp.group(out[r].store(twice + last).end(r0, ru),
+                       total[0].store(every.reduce(i0, iu, arg=Ops.ADD))).sink(arg=KernelInfo(opts_to_apply=()))
+    x = Tensor.arange(8).clone().realize()
+    _, out, total = Tensor.custom_kernel(x, Tensor.empty(8, dtype=x.dtype), Tensor.empty(1, dtype=x.dtype), fxn=kernel)
+    Tensor.realize(out, total)
+    self.assertEqual((out.tolist(), total.tolist()), ([2*i+3 for i in range(8)], [sum(i*i for i in range(8))]))
+
+  @unittest.skipUnless(isinstance(Device[Device.DEFAULT].renderer, CStyleLanguage), "custom renders in cstyle")
+  def test_custom_uop_upcast_of_a_reduce(self):
+    def kernel(x:UOp, out:UOp) -> UOp:
+      r, i = UOp.range(2, 0, AxisType.UPCAST), UOp.range(4, 1, AxisType.UPCAST)
+      return out[r].store(UOp.native("({0} * 2)", dtype=x.dtype, fmt=True).call(x[r*4 + i].reduce(i, arg=Ops.ADD))).end(r).sink(
+        arg=KernelInfo(opts_to_apply=()))
+    x = Tensor.arange(8).clone().realize()
+    self.assertEqual(Tensor.custom_kernel(x, Tensor.empty(2, dtype=x.dtype), fxn=kernel)[1].tolist(), [2*sum(range(4)), 2*sum(range(4, 8))])
+
   def test_alloc(self, N=1):
     def kernel(out:UOp, inp:UOp):
       i = UOp.range(N, 0, AxisType.LOOP)

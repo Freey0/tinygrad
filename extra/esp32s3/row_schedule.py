@@ -4,7 +4,7 @@ A value between two kernels that is larger than the cache goes over the PSRAM bu
 line is written back, and the next kernel reads it. If every kernel of a group calculates one row of its output at a time, as soon as the
 rows that it needs are there, only a few rows of such a value are used at once. They are kept in a small ring buffer: row y is at y % rows."""
 from __future__ import annotations
-import functools
+import collections, functools
 from dataclasses import dataclass
 from typing import Any, Callable
 import numpy as np
@@ -156,8 +156,8 @@ class Group:
   order: tuple[int, ...]    # the kernel that does its next row
   rings: dict[Key, int]     # the rows of the buffers that are only used in the group
 
-def _group(ks:tuple[RowKernel, ...], uses:dict[Key, int], kept:set[Key]) -> Group|None:
-  """how to do these kernels in turns. uses: how many kernels of the model read a buffer"""
+def _group(ks:tuple[RowKernel, ...], uses:dict[Key, int], written:dict[Key, int], kept:set[Key]) -> Group|None:
+  """how to do these kernels in turns. uses, written: how many kernels of the model read and write a buffer"""
   outs = [_key(k.call.src[1]) for k in ks]
   elems = {_key(a): a.max_numel()*a.dtype.itemsize for k in ks for a in k.call.src[1:]}
   read = [{_key(k.call.src[1+_slot(u)]) for u, _ in k.loads} for k in ks]
@@ -199,7 +199,7 @@ def _group(ks:tuple[RowKernel, ...], uses:dict[Key, int], kept:set[Key]) -> Grou
     done[i] += 1
   if done != count: return None
   rings = {key: live[key] for key in dedup(outs) if key in readers and key not in kept and live[key]*size[key] < elems[key]
-           and uses[key] == len({j for j, _, _ in readers[key]})}
+           and uses[key] == len({j for j, _, _ in readers[key]}) and written[key] == outs.count(key)}
   window = {key: n*size[key] for key, n in live.items()} | {key: size[key] for key in outs if key not in live}
   keep = sum(window.values()) + sum(k.consts for k in ks)
   if keep >= CACHE: return None
@@ -216,9 +216,24 @@ def _in_ring(u:UOp, r:Rows, rows:int, p:UOp) -> UOp:
   idx = (first % rows)*r.size + r.col
   return p.index(idx if (ok:=u.src[1].get_valid()) is UOp.const(True) else idx.valid(ok))
 
-def _one_row(k:RowKernel, rings:dict[Key, int], new:dict[Key, UOp]) -> UOp:
-  """the call for one row, without its last argument: the number of the row"""
-  row = UOp.param(len(k.call.src) - 1, dtypes.int32, None, vmin_vmax=(0, int(k.y.vmax)), name="row", addrspace=AddrSpace.ALU).cast(dtypes.weakint)
+def _inside(k:RowKernel) -> tuple[int, int]|None:
+  """the first and the last of the rows for which no condition depends on the row or on a loop, like all that do not touch the border of an image"""
+  same = np.ones(k.count, dtype=bool)
+  for c in (u for u in k.end.toposort() if u.op is Ops.CMPLT and k.y in u.ranges and not u.op_in_backward_slice_with_self(Ops.PARAM)):
+    others = [r for r in c.ranges if r is not k.y]
+    at = {r: np.arange(int(r.vmax)+1).reshape([-1 if i == j else 1 for j in range(len(others)+1)]) for i, r in enumerate((k.y, *others))}
+    if any(r.src[0].op is not Ops.CONST for r in others) or (ok:=evaluate(c, at)) is None: return None
+    ok = np.broadcast_to(ok, [k.count, *(int(r.vmax)+1 for r in others)]).reshape(k.count, -1)
+    same &= (ok == ok[k.count//2, 0]).all(axis=1)
+  lo = hi = k.count//2
+  if same.all() or not same[lo]: return None
+  while lo > 0 and same[lo-1]: lo -= 1
+  while hi+1 < k.count and same[hi+1]: hi += 1
+  return lo, hi
+
+def _one_row(k:RowKernel, rings:dict[Key, int], new:dict[Key, UOp], rows:tuple[int, int]) -> UOp:
+  """the call for one of these rows, without its last argument: the number of the row"""
+  row = UOp.param(len(k.call.src) - 1, dtypes.int32, None, vmin_vmax=rows, name="row", addrspace=AddrSpace.ALU).cast(dtypes.weakint)
   st, args = k.end.src[0], [new.get(_key(a), a) if a.op is Ops.BUFFER else a for a in k.call.src[1:]]
   moved = {}
   for u, r in ((st.src[0], k.out), *k.loads):
@@ -252,15 +267,14 @@ def interleave_rows(linear:UOp, outputs:list[Buffer], instructions:Callable[[lis
   if any(c.op is not Ops.CALL or c.body.op is not Ops.SINK for c in linear.src): return linear, []
   calls, kept = list(linear.src), set[Key](id(b.base) for b in outputs)
   values = {key for c in calls for key in writes(c)} | {_key(a) for c in calls for a in c.src[1:] if a.op is Ops.PARAM}
-  uses: dict[Key, int] = {}
-  for key in (key for c in calls for key in reads(c)): uses[key] = uses.get(key, 0) + 1
+  uses, written = [collections.Counter(key for c in calls for key in f(c)) for f in (reads, writes)]
   sizes: dict[Key, int] = {}
   kernels: dict[UOp, RowKernel|None] = {}
   for c in calls:
     if (k:=kernels.setdefault(c, _by_rows(c, sizes, values))) is not None: sizes[_key(c.src[1])] = k.out.size
   # most groups are the same in both orders
   @functools.cache
-  def group(*ks:RowKernel) -> Group|None: return _group(ks, uses, kept)
+  def group(*ks:RowKernel) -> Group|None: return _group(ks, uses, written, kept)
   _, ret, parts = max((_interleaved(order, kernels, group, instructions) for order in (calls, in_chains(calls))), key=lambda x: x[0])
   return linear.replace(src=tuple(ret)), parts
 
@@ -275,18 +289,19 @@ def _interleaved(calls:list[UOp], kernels:dict[UOp, RowKernel|None], group:Calla
       for i in reversed(range(max(0, j-MAX_GROUP), j)):
         if ks[i] is None: break
         if i < j-1 and (g:=group(*ks[i:j])) is not None and best[i][0] + g.gain > best[j][0]: best[j] = (best[i][0] + g.gain, i, g)
-    blocks: list[tuple[int, list[UOp], Group|None]] = []  # their first kernel, and the calls for one row
+    blocks: list[tuple[int, list[dict[tuple[int, int], UOp]], Group|None]] = []  # their first kernel, and the calls for one of these rows
     j = len(ks)
     while j > 0:
       _, i, g = best[j]
       members = [k for k in ks[i:j] if k is not None] if g is not None else []
       new = {_key(k.call.src[1]): UOp.new_buffer(k.call.src[1].device, g.rings[key]*k.out.size, k.call.src[1].dtype)
              for k in members if g is not None and (key:=_key(k.call.src[1])) in g.rings}
-      blocks.append((i, [_one_row(k, g.rings, new) for k in members if g is not None], g))
+      blocks.append((i, [{rows: _one_row(k, g.rings, new, rows) for rows in ((0, k.count-1), _inside(k)) if rows is not None}
+                         for k in members if g is not None], g))
       j = i
     # it has to be as good as the kernel for all rows
-    rows = [(i+n, c) for i, cs, _ in blocks for n, c in enumerate(cs)]
-    used = instructions([x for i, c in rows for x in (c.body, calls[i].body)])
+    rows = [(i+n, c) for i, cs, _ in blocks for n, by_rows in enumerate(cs) for c in by_rows.values()]
+    used = [(bool(x), any("mulas" in name for name in x)) for x in instructions([x for i, c in rows for x in (c.body, calls[i].body)])]
     if (bad:=next((i for (i, _), one, whole in zip(rows, used[::2], used[1::2]) if one != whole), None)) is None: break
     ks[bad] = None
   ret, parts = list[UOp](), list[tuple[int, int]]()
@@ -296,6 +311,7 @@ def _interleaved(calls:list[UOp], kernels:dict[UOp, RowKernel|None], group:Calla
       parts.append((len(ret), len(g.order)))
       done = [0]*len(cs)
       for n in g.order:
-        ret.append(cs[n].replace(src=(*cs[n].src, UOp.const(done[n], dtypes.weakint))))
+        c = [c for (lo, hi), c in cs[n].items() if lo <= done[n] <= hi][-1]
+        ret.append(c.replace(src=(*c.src, UOp.const(done[n], dtypes.weakint))))
         done[n] += 1
   return best[-1][0], ret, parts

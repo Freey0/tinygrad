@@ -97,6 +97,9 @@ pm_data_invalid = PatternMatcher([
   (UPat(GroupOp.Binary, src=(UPat.var("y"), invalid_gate), name="alu"), lambda cond,x,y,alu,i: cond.where(y.alu(alu.op,x), i)),
   (UPat(GroupOp.Binary, src=[invalid_pat, UPat()]), lambda i: i),
   (invalid_gate.reduce(allow_any_len=True, name="red"), lift_reduce_gate),
+  # also around the value of a call that is only an expression
+  (UPat(Ops.CALL, name="c"), lambda c: next((g.src[0].where(c.replace(src=(*c.src[:j], g.src[1], *c.src[j+1:])), g.src[2])
+    for j,g in enumerate(c.src) if g.op is Ops.WHERE and g.src[2].is_invalid), None) if c.arg.inline else None),
   # an Invalid condition poisons the whole where; a gated Invalid condition lifts the gate out
   (invalid_pat.where(UPat(), UPat()), lambda i: i),
   (invalid_gate.where(UPat.var("a"), UPat.var("b")), lambda cond,x,i,a,b: cond.where(x.where(a,b), i)),
@@ -251,6 +254,10 @@ def dead_end(e:UOp, a:UOp, n:UOp) -> UOp|None:
   ended, deps = e.src[1:], a.src[1:]
   if any(r in ended for s in deps for r in s.ranges if r is not s): return None
   return n.after(*[s for s in deps if s.op is not Ops.RANGE])
+
+def gate_order(): raise BottomUpGate
+# all that has to run before a loop hangs on its bound after add_control_flow, that is no part of a value
+pm_gate_order = PatternMatcher([(UPat(Ops.RANGE, src=(UPat(Ops.AFTER),)), gate_order)])
 
 symbolic = symbolic_simple+commutative+PatternMatcher([
   # ** boolean algebra **

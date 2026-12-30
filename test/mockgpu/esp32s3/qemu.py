@@ -93,7 +93,8 @@ def firmware() -> str:
 def start_qemu():
   if (exe:=qemu()) is None: raise RuntimeError("MOCK+ESP32S3 needs Espressif's qemu-system-xtensa: idf_tools.py install qemu-xtensa")
   sock, uart = socket.socketpair()
-  sock.settimeout(Compiled.wait_timeout_ms / 1000)
+  # the limit is one for a chip. An emulator that shares a slow machine with others needs more for the same kernel
+  sock.settimeout(4 * Compiled.wait_timeout_ms / 1000)
   err = tempfile.TemporaryFile()  # not a pipe: nobody reads it while QEMU runs, and QEMU waits when a pipe is full
   with uart:
     proc = subprocess.Popen([exe, "-M", "esp32s3", "-m", f"{PSRAM_MB}M", "-display", "none", "-monitor", "none", "-semihosting",

@@ -1,10 +1,12 @@
 import unittest
+from unittest.mock import patch
 from tinygrad import Tensor, UOp, dtypes
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.renderer.cstyle import ClangRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
 from tinygrad.helpers import Target
+from tinygrad.runtime.ops_python import PythonRenderer
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 
 class TestReductionAxes(unittest.TestCase):
@@ -116,6 +118,85 @@ class TestLoopsWithoutLocals(unittest.TestCase):
         if lanes: k.apply_opt(opt)
         else:
           with self.assertRaisesRegex(KernelOptError, "all lanes have the same loops"): k.apply_opt(opt)
+
+class TestConditionsOfLoops(unittest.TestCase):
+  """a sum over a padded input: out[i] = sum of x[c + 4*(i*stride + k - pad)] * w[k*4 + c], where x is 0 outside of its size"""
+  def kernel(self, opts, size=9, taps=3, stride=1, pad=1, form="where"):
+    n = (size + 2*pad - taps)//stride + 1
+    def f(out, x, w):
+      i, c, k = UOp.range(n, 0, AxisType.WEAK), UOp.range(4, 1, AxisType.WEAK), UOp.range(taps, 2, AxisType.WEAK)
+      at = i*stride + k - pad
+      inside = (at >= 0) & (at < size)
+      val = x[(at*4 + c).valid(inside)].cast(dtypes.int)
+      if form == "where": val = inside.where(val, 0)
+      if form == "not": val = inside.logical_not().where(0, val)
+      return out[i].store((val * w[k*4 + c]).reduce(c, k, arg=Ops.ADD)).end(i).sink(arg=KernelInfo(opts_to_apply=opts))
+    return n, f
+
+  def scheduler(self, opts=(), **kwargs) -> Scheduler:
+    size, taps = kwargs.get("size", 9), kwargs.get("taps", 3)
+    n, f = self.kernel((), **kwargs)
+    k = Scheduler(f(UOp.param(0, dtypes.int, n), UOp.param(1, dtypes.char, size*4), UOp.param(2, dtypes.int, taps*4)),
+                  ClangRenderer(Target("CPU", arch="arm64,generic")))
+    for o in opts: k.apply_opt(o)
+    return k
+
+  def values(self, opts, **kwargs) -> list[int]:
+    size, taps = kwargs.get("size", 9), kwargs.get("taps", 3)
+    n, f = self.kernel(opts, **kwargs)
+    x = Tensor([(v*37 + 11) % 256 - 128 for v in range(size*4)], dtype=dtypes.char, device="PYTHON").contiguous().realize()
+    w = Tensor([(v*29 + 5) % 23 - 11 for v in range(taps*4)], dtype=dtypes.int, device="PYTHON").contiguous().realize()
+    with patch.object(PythonRenderer, "has_local", False):
+      return Tensor.empty(n, dtype=dtypes.int, device="PYTHON").custom_kernel(x, w, fxn=f)[0].tolist()
+
+  def test_bound(self):
+    # the last taps of the first step and the first ones of the last step
+    k = self.scheduler([Opt(OptOps.BOUND, 2)])
+    self.assertEqual([r.src[0].op is Ops.CONST for r in k.rngs], [True, True, False])
+    self.assertFalse(any(u.op is Ops.CMPLT and any(r in k.reduce_ranges for r in u.ranges) for u in k.reduceops[0].src[0].toposort()))
+    with self.assertRaisesRegex(KernelOptError, "no condition"): k.apply_opt(Opt(OptOps.BOUND, 1))
+
+  def test_cut(self):
+    k = self.scheduler([Opt(OptOps.CUT, 0, (1, 8))])
+    ends = [u for u in k.ast.toposort() if u.op is Ops.END]
+    self.assertEqual([int(r.vmax)+1 for u in ends for r in u.src[1:]], [7])  # the first and the last step are no loops
+    # the part in the middle has no condition, there the taps and the channels are one loop
+    self.assertFalse(any(u.op in {Ops.CMPLT, Ops.WHERE} for u in ends[0].toposort()))
+    self.assertEqual([int(r.vmax)+1 for u in ends[0].toposort() if u.op is Ops.REDUCE for r in u.src[1:]], [12])
+
+  def test_cut_a_sum(self):
+    # out[i] = sum of cat(a[i], b[i])[r] * w[r]
+    out, a, b, w = (UOp.param(i, dtypes.int, n) for i, n in enumerate((3, 3*4, 3*8, 12)))
+    i, r = UOp.range(3, 0, AxisType.WEAK), UOp.range(12, 1, AxisType.WEAK)
+    cat = (r < 4).where(a[(i*4 + r).valid(r < 4)], b[(i*8 + r - 4).valid((r < 4).logical_not())])
+    k = Scheduler(out[i].store((cat * w[r]).reduce(r, arg=Ops.ADD)).end(i).sink(arg=KernelInfo()), ClangRenderer(Target("CPU", arch="arm64,generic")))
+    k.apply_opt(Opt(OptOps.CUT, 1, (4,)))
+    self.assertEqual([[int(r.vmax)+1 for r in u.src[1:]] for u in k.reduceops], [[4], [8]])
+    self.assertEqual([len([x for x in u.toposort() if x.op is Ops.INDEX]) for u in k.reduceops], [2, 2])
+    self.assertFalse(any(u.op in {Ops.CMPLT, Ops.WHERE} for u in k.ast.toposort()))
+
+  def test_swap_loops_of_a_sum(self):
+    k = self.scheduler([Opt(OptOps.SWAP, 1, 2)], pad=0)
+    self.assertEqual([int(r.vmax)+1 for u in k.reduceops for r in u.src[1:]], [12])
+    with self.assertRaisesRegex(KernelOptError, "swap only"): self.scheduler([Opt(OptOps.SWAP, 0, 1)])
+
+  def test_refused(self):
+    for opt, why in (*((Opt(OptOps.CUT, 0, x), "invalid cuts") for x in ((0, 3), (9,), (3, 2))),
+                     (Opt(OptOps.BOUND, 0), "one sum"), (Opt(OptOps.BOUND, 1), "no condition")):
+      with self.subTest(opt=opt), self.assertRaisesRegex(KernelOptError, why): self.scheduler([opt])
+
+  def test_values(self):
+    cut, bound, swap = Opt(OptOps.CUT, 0, (1, 2)), Opt(OptOps.BOUND, 2), Opt(OptOps.SWAP, 1, 2)
+    for kwargs in ({}, {"stride": 2, "pad": 3}, {"stride": 3, "taps": 5, "pad": 2}, {"size": 3, "taps": 5, "pad": 2}, {"form": "not"},
+                   {"form": "index"}):
+      want = self.values((), **kwargs)
+      for opts in ((cut,), (bound,), (swap,), (swap, Opt(OptOps.BOUND, 1)), (Opt(OptOps.CUT, 1, (1, 3)),), (Opt(OptOps.CUT, 2, (1,)), cut),
+                   (Opt(OptOps.SPLIT, 1, (2, AxisType.UPCAST)), bound)):
+        with self.subTest(opts=opts, **kwargs): self.assertEqual(self.values(opts, **kwargs), want)
+
+  def test_merge_with_a_size_that_depends_on_a_loop(self):
+    # the loop around the sum is not one of the loops that the sum ends
+    self.assertEqual(self.values((Opt(OptOps.BOUND, 2),), pad=2), self.values((), pad=2))
 
 if __name__ == '__main__':
   unittest.main()

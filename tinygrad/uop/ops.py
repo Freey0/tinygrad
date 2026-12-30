@@ -477,9 +477,9 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op is Ops.CONST: return self
     if self.op is Ops.SINK and all(s.op is Ops.CONST or (s.op is Ops.STACK and all(x.op is Ops.CONST for x in s.src)) for s in self.src): return self
     # late import!
-    from tinygrad.uop.symbolic import symbolic
+    from tinygrad.uop.symbolic import symbolic, pm_gate_order
     with Context(TRACK_MATCH_STATS=0):
-      return graph_rewrite(self, symbolic, name="simplify")
+      return graph_rewrite(self, symbolic, bpm=pm_gate_order, name="simplify")
   def ssimplify(self) -> UOp|ConstType:
     if (ret := self.simplify()).op is Ops.CAST and ret.src[0].op is Ops.CONST: return ret.dtype.const(ret.src[0].val)
     return ret.val if ret.op is Ops.CONST else ret
@@ -1113,9 +1113,10 @@ class UOp(Mixin, metaclass=UOpMetaClass):
         return (s0_vmin == s0_vmax == s1_vmin == s1_vmax and not dtypes.is_float(dt), not ((s0_vmax < s1_vmin) or (s1_vmax < s0_vmin)))
       if self.op is Ops.AND and self.dtype == dtypes.bool: return s0_vmin and s1_vmin, s0_vmax and s1_vmax
     if self.op is Ops.WHERE:
-      # int (a<b).where(a,b) is min(a,b)
-      if dtypes.is_int(self.dtype) and self.src[0].op is Ops.CMPLT and self.src[0].src == self.src[1:]:
-        return min(self.src[1].vmin, self.src[2].vmin), min(self.src[1].vmax, self.src[2].vmax)
+      # int (a<b).where(a,b) is min(a,b), and (a<b).where(b,a) is max(a,b)
+      if dtypes.is_int(self.dtype) and self.src[0].op is Ops.CMPLT and self.src[0].src in {self.src[1:], self.src[:0:-1]}:
+        pick = min if self.src[0].src == self.src[1:] else max
+        return pick(self.src[1].vmin, self.src[2].vmin), pick(self.src[1].vmax, self.src[2].vmax)
       return rounded(self.dtype, min(self.src[1].vmin, self.src[2].vmin), max(self.src[1].vmax, self.src[2].vmax))
     if self.op in GroupOp.Defines and self.arg.vmin_vmax is not None: return self.arg.vmin_vmax
     if self.op in (Ops.RANGE, Ops.SPECIAL) and self.dtype is not dtypes.void: return 0, (self.src[0]-1).vmax

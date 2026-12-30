@@ -266,7 +266,7 @@ class TestRows(ExportTest):
     # the weights are read once for every row: they are copied to PSRAM, the flash is slower
     stats = self.check(self.residual(), self.image(80, 80, 16), cores=cores, **kwargs)[2]
     taking_turns = [k for k in stats["kernels"] if k["turn"] is not None]
-    self.assertEqual({k["calls"] for k in taking_turns}, {80})
+    self.assertEqual({k["calls"] for k in taking_turns}, {80, 78, 2})  # the rows that do not touch the border have a kernel of their own
     self.assertGreater(len(taking_turns), 3)
     self.assertTrue(any(k["copied"] for k in taking_turns))
     # of a value between two of them is less in memory than one of 80x80x16
@@ -290,7 +290,8 @@ class TestRows(ExportTest):
     """the range of its bias is one value: an export has that in the code, and the kernel does not read the buffer"""
     ws, bias = [self.w(*s) for s in ((32, 16, 3, 3), (1, 32, 1, 1))], self.w(1, lo=100, hi=500, dt=np.int32)
     def f(x:Tensor) -> Tensor: return nhwc(req(stored(req(nchw(x.int()).conv2d(ws[0], padding=1), 7)).int().conv2d(ws[1], bias), 6))
-    self.assertEqual([k["turn"] for k in self.check(f, self.image(64, 64, 16), scalar=1)[2]["kernels"]], [0]*2)
+    # the first one is two kernels: the rows that do not touch the border have one without conditions
+    self.assertEqual([(k["turn"], k["calls"]) for k in self.check(f, self.image(64, 64, 16), scalar=1)[2]["kernels"]], [(0, 2), (0, 64), (0, 62)])
 
   def test_small_values(self):
     stats = self.check(self.residual(), self.image(12, 10, 16), scalar=1)[2]  # the one that reads the concat
@@ -317,6 +318,19 @@ class TestRows(ExportTest):
     def others(a:Tensor, c:Tensor) -> tuple[Tensor, ...]:
       return c, *Tensor.empty(1, dtype=dtypes.int32).custom_kernel(Tensor.empty(1, dtype=dtypes.int32), c, a, fxn=two)[:2]
     self.used(others, True)
+
+  def joined(self, n1:int, n2:int, k:int):
+    """two kernels write a value, and only one of them takes turns with its reader: the value stays whole, or the part of the other one is lost"""
+    ws = [self.w(*s) for s in ((n1, 16, 3, 3), (n2, n1, k, k), (16, n1+n2, 3, 3))]
+    def f(x:Tensor) -> Tensor:
+      a = stored(req(nchw(x.int()).conv2d(ws[0], padding=1), 7))
+      b = stored(req(a.int().conv2d(ws[1], padding=k//2), 6).cat(a, dim=1))
+      return nhwc(req(b.int().conv2d(ws[2], padding=1), 7))
+    kernels = self.check(f, self.image(28, 28, 16))[2]["kernels"]
+    self.assertEqual(len({x["turn"] for x in kernels}), 2)  # some take turns, and some do not
+    self.assertTrue(any(not stores and size == 28*28*(n1+n2) for x in kernels for *_, size, stores in x["bufs"].values()))
+  def test_joined_value_with_a_small_part_before_the_turns(self): self.joined(32, 16, 1)
+  def test_joined_value_with_a_large_part_before_the_turns(self): self.joined(16, 32, 3)
 
   def test_kernels_in_chains(self):
     # a value that one kernel reads is read right after it is written, if the output of that kernel is not larger and nothing else has to come first
@@ -532,6 +546,18 @@ class TestKernels(ExportTest):
       self.assertEqual(stats["num_kernels"], kernels)
       written = {name for k in stats["kernels"] for _, name, *_, stores in k["bufs"].values() if stores}
       self.assertLessEqual({f"output{i}" for i in range(outputs)}, written)  # they are not copied
+
+  def test_the_same_weights_are_one_array(self):
+    # layers with the same scales have the same table, that is another buffer in each of them
+    w, table = self.ints(32, 32), self.ints(256)
+    def layers(same:bool) -> Callable:
+      ws, ts = [Tensor(w + (0 if same else i)).realize() for i in range(3)], [Tensor(np.roll(table, 0 if same else i)).realize() for i in range(3)]
+      def f(x:Tensor) -> Tensor:
+        for m, t in zip(ws, ts): x = lookup(t, req(x.matmul(m, dtype=dtypes.int32), 6).bitcast(dtypes.uint8)).contiguous()
+        return x
+      return f
+    one, three = [self.check(layers(same), self.ints(8, 32), weights=("flash", "psram"))[2]["flash_weight_bytes"] for same in (True, False)]
+    self.assertEqual(one*3, three)
 
   def test_mean(self):
     # the mean of an image adds vectors, from memory or as they are calculated

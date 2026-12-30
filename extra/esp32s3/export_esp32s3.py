@@ -1,9 +1,10 @@
 """Export a tinygrad model as a standalone ESP32-S3 C/H component (ESP-IDF / Arduino / PlatformIO)."""
 from __future__ import annotations
-import itertools, pathlib, re, sys
+import pathlib, re, sys
 from collections import Counter
 from dataclasses import replace
 from typing import Any, Callable, Iterable, Iterator
+import numpy as np
 from tinygrad import Context, Device, Tensor, dtypes
 from tinygrad.codegen import create_linear, simplify_axes, to_program
 from tinygrad.codegen.compile import compile_linear, lower_and_compile
@@ -19,6 +20,7 @@ from tinygrad.runtime.support.compiler_esp32s3 import CFLAGS
 from tinygrad.tensor import all_tensors
 from tinygrad.uop.ops import Ops, UOp
 from extra.esp32s3.row_schedule import CACHE, interleave_rows, writes
+from extra.esp32s3.sum_ranges import with_sum_ranges
 from extra.export_model import compile_net, iter_kernel_calls
 
 def _move(u:UOp, old:str, new:str) -> UOp:
@@ -43,7 +45,7 @@ class Capture:
   def add_export(self, fn:UOp, externs:tuple[UOp, ...]):
     host = Device.DEFAULT
     # the schedule depends on the device: a kernel for the ESP32-S3 never gets a part of a buffer, which could be unaligned.
-    with Context(DEV=self.chip, NO_MEMORY_PLANNER=1): linear = _move(create_linear(_move(fn, host, "ESP32S3")), "ESP32S3", host)
+    with Context(DEV=self.chip, NO_MEMORY_PLANNER=1, PRUNE=1): linear = _move(create_linear(_move(fn, host, "ESP32S3")), "ESP32S3", host)
     self.exports.append((linear, {x.as_extern(i): x for i, x in enumerate(externs)}))
 
 Exports = list[tuple[UOp, dict[UOp, UOp]]]
@@ -114,7 +116,10 @@ def _state_bounds(kept:list[UOp], inputs:set[UOp]) -> list[UOp]:
       else:
         for x in _collect_bufs(a):
           if x.op is Ops.BUFFER: bad.add(x.buffer); bounds.pop(x.buffer, None)  # noqa: E702
-    out.append(si.replace(src=(si.body.substitute(known), *si.src[1:])) if known else si)
+    def constant(p:UOp) -> np.ndarray|None:
+      if (a:=si.src[1+p.arg.slot]).op is not Ops.BUFFER or (b:=a.buffer) in in_bufs|wr or not b.is_allocated() or b.device.startswith("NULL"): return None
+      return np.asarray(b.as_memoryview().cast(a.dtype.fmt)) if a.dtype in dtypes.ints and a.dtype.fmt else None
+    out.append(si.replace(src=(with_sum_ranges(si.body.substitute(known) if known else si.body, constant), *si.src[1:])))
   return out
 
 @disable_gc()
@@ -217,25 +222,29 @@ static void _tg_copy(void *o, const void *a, int n) {
 # the cycle counter of the core: esp_timer needs ESP-IDF, and a microsecond is long for a kernel that does one row
 _CYCLES_HELPER = "static inline uint32_t _tg_cycles(void) { uint32_t r; __asm__ volatile(\"rsr.ccount %0\" : \"=a\"(r)); return r; }"
 
-def _in_turns(calls:list[tuple[str, list[str]]], call:Callable[[str, list[str]], str]) -> str:
-  """kernels that take turns to do one row each. Every kernel counts its own rows: that is its last argument, if it needs the number"""
-  buffers = [(fn, *[x for x in args if not x.isdigit()]) for fn, args in calls]
-  order = [(kernels:=dedup(buffers)).index(x) for x in buffers]
-  assert all(args[-1] == str(order[:i].count(order[i])) for i, (_, args) in enumerate(calls) if args[-1].isdigit())
-  numbered = {order[i] for i, (_, args) in enumerate(calls) if args[-1].isdigit()}
-  cases = "".join(f"      case {i}: {call(fn, [*args, *([f'row[{i}]++'] if i in numbered else [])])} break;\n"
-                  for i, (fn, *args) in enumerate(kernels))
+def _in_turns(calls:list[tuple[str, list[str], int]], call:Callable[[str, list[str], int], str]) -> str:
+  """kernels that take turns to do one row each. The number of the row is their last argument, if they need it. A case counts rows that follow
+  each other, there may be another kernel for some of them"""
+  turns, order = list[tuple[tuple[str, list[str], int], int, int]](), list[int]()  # the call, the first row and the one after the last
+  for fn, args, n in calls:
+    one, row = ((fn, args[:-1], n), int(args[-1])) if args[-1].isdigit() else ((fn, args, n), -1)
+    i = next((i for i, x in enumerate(turns) if x[0] == one and x[2] == row), len(turns))
+    turns[i:i+1] = [(one, turns[i][1] if i < len(turns) else row, row + (row >= 0))]
+    order.append(i)
+  cases = "".join(f"      case {i}: {call(fn, [*args, *([f'row[{i}]++'] if first >= 0 else [])], n)} break;\n"
+                  for i, ((fn, args, n), first, _) in enumerate(turns))
   return (f"  {{\n    static const unsigned char order[{len(order)}] = {{{','.join(map(str, order))}}};\n"
-          + (f"    int row[{len(kernels)}] = {{0}};\n" if numbered else "")
+          + (f"    int row[{len(turns)}] = {{{','.join(str(x[1]) for x in turns)}}};\n" if any(x[1] >= 0 for x in turns) else "")
           + f"    for (int i = 0; i < {len(order)}; i++) switch (order[i]) {{\n{cases}    }}\n  }}\n")
 
 def _products(body:UOp) -> Iterator[tuple[str, int]]:
   """how many values each sum of a kernel adds up, nearly all are products, and the type that the factors fit in"""
   for u in body.toposort():
     if u.op is not Ops.REDUCE or u.arg[0] is not Ops.ADD: continue
-    x = u.src[0]
-    while x.op is Ops.CAST: x = x.src[0]
-    small = all(-128 <= f.vmin and f.vmax <= 127 for f in (x.src if x.op is Ops.MUL else (x,)))
+    def value(x:UOp) -> UOp: return value(x.src[1]) if x.op is Ops.CALL else x  # what is known about a sum is around its terms
+    x = value(u.src[0])
+    while x.op is Ops.CAST: x = value(x.src[0])
+    small = all(-128 <= f.vmin and f.vmax <= 127 for f in map(value, x.src if x.op is Ops.MUL else (x,)))
     yield "float" if dtypes.is_float(x.dtype) else "int8" if small else "int16", prod(int(r.vmax)+1 for r in (*u.src[1:], *u.ranges))
 
 def _accesses(body:UOp) -> Iterator[tuple[int, int, int, bool]]:
@@ -292,6 +301,11 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
   kept = {k: state[key[0]] for k, (_, _, key) in bufs.items() if key[0] in state}
   made = {key for c in linked.src for key in writes(c)}
   weights = {k: b for k, b in weights.items() if id(b.base) not in made}
+  # weights with the same bytes are one array, like the tables of layers with the same scales
+  first = dict[bytes, str]()
+  one = {k: first.setdefault(bytes(b.as_memoryview()), k) for k, b in weights.items()}
+  statements = [(fn, [one.get(a, a) for a in args], *dims) for fn, args, *dims in statements]
+  weights = {k: weights[k] for k in first.values()}
   inter = [k for k in bufs if k not in {*weights, *ins, *outs_n}]
   life: dict[str, list[int]] = {}
   for step, (_, args, _, _) in enumerate(statements):
@@ -329,14 +343,15 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
     if a in placed: return (tier:=placed[a][0]), tier, placed[a][1]
     return "weights" if a in weights else "psram", a, 0
   kernels: dict[tuple, dict[str, Any]] = {}
-  narrow: set[str] = set()
+  narrow, number = set[str](), list[int]()  # the place in kernels of each call
   turn = {step: at for at, n in turns for step in range(at, at + n)}
   for step, ((kfn, kargs, _, _), k) in enumerate(zip(statements, iter_kernel_calls(linked))):
-    rec = kernels.setdefault((kfn, turn.get(step, -1 - step), *(arg(a) for a in kargs if a in bufs)), {
+    rec = kernels.setdefault(key:=(kfn, turn.get(step, -1 - step), *(arg(a) for a in kargs if a in bufs)), {
       "name": kfn, "calls": 0, "macs": {"int8": 0, "int16": 0, "float": 0}, "bufs": {}, "turn": turn.get(step),
       "swings": "const int __turn" in functions[kfn],
       "copied": [(a, placed[a][1], bufs[a][0]) for a, at in copies.items() if at == step]})
     rec["calls"] += 1
+    number.append(list(kernels).index(key))
     names = {p.arg.slot: a for a, p in zip(kargs, to_program(k.body, ren).kernel_params) if a in bufs}
     # a program does not read everything that its kernel does: what is multiplied with weights that are all 0 is not needed
     narrow |= {names[u.arg.slot] for u in k.body.toposort() if u.op is Ops.PARAM and u.arg.slot in names and u.dtype in dtypes.int8s+dtypes.int16s}
@@ -363,22 +378,23 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
                for k in ins + outs_n)
   swings = {kfn for kfn, src in functions.items() if "const int __turn" in src}
   wrappers: dict[str, str] = {}  # of the kernels for two cores
-  def call(fn:str, args:list[str]) -> str:
+  def call(fn:str, args:list[str], n:int) -> str:
     if fn in swings: args = [*args, "__turn ^= 1"]
     ret = f"{fn}({', '.join(args)});" if fn not in wrappers else \
           f"_tg_run2(_tg_w_{fn}, (const uintptr_t[]){{{', '.join(f'(uintptr_t)({a})' for a in args)}}});"
-    return f"{{ uint32_t t = _tg_cycles(); {ret} kernel_cycles[@] += _tg_cycles() - t; }}" if profile_kernels else ret
+    return f"{{ uint32_t t = _tg_cycles(); {ret} kernel_cycles[{n}] += _tg_cycles() - t; }}" if profile_kernels else ret
   calls: list[str] = []
-  for kfn, kargs, gs, _ in statements:
+  for (kfn, kargs, gs, _), n in zip(statements, number):
     if gs[0] > 1:
       uargs = ", ".join([*(f"(void*)a[{i}]" if a in bufs else f"({ctype(syms[a]) if a in syms else 'int'})a[{i}]" for i, a in enumerate(kargs)),
                          *([f"(int)a[{len(kargs)}]"] if kfn in swings else []), "g"])
       wrappers[kfn] = f"static void _tg_w_{kfn}(const uintptr_t *a, int g) {{ {kfn}({uargs}); }}"
-    calls.append(f"  {call(kfn, [arg(a) for a in kargs])}\n")
+    calls.append(f"  {call(kfn, [arg(a) for a in kargs], n)}\n")
   def copy(step:int) -> str: return "".join(f"  _tg_copy({arg(a)}, {a}_flash, {bufs[a][0]});\n" for a, at in copies.items() if at == step)
   calls = [copy(i) + c for i, c in enumerate(calls)]
   for at, n in reversed(turns):
-    calls[at:at+n] = [copy(at) + _in_turns([(kfn, [arg(a) for a in kargs]) for kfn, kargs, _, _ in statements[at:at+n]], call)]
+    calls[at:at+n] = [copy(at) + _in_turns([(kfn, [arg(a) for a in kargs], i) for (kfn, kargs, _, _), i in
+                                            zip(statements[at:at+n], number[at:at+n])], call)]
   calls += [f"  __builtin_memcpy({k}, {k}_flash, {len(v)});\n" for k, v in same.items()]
   if values:
     first = "".join(f"    __builtin_mem{f'cpy({arg(k)}, {k}_flash' if k in flash else f'set({arg(k)}, 0'}, {len(v)});\n" for k, v in values.items())
@@ -387,10 +403,7 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
   for n in ins:
     if n not in bufs and all(n not in c for c in calls): calls.insert(0, f"  (void){n};\n")
   body = "".join(calls)
-  if profile_kernels:  # the kernels are written in the order of stats["kernels"]
-    number = itertools.count()
-    body = f"  for (int i = 0; i < {len(kernels)}; i++) kernel_cycles[i] = 0;\n" + re.sub("@", lambda _: str(next(number)), body)
-    assert next(number) == len(kernels)
+  if profile_kernels: body = f"  for (int i = 0; i < {len(kernels)}; i++) kernel_cycles[i] = 0;\n" + body
   smp_note = "/* Not thread-safe / non-reentrant (uses static dual-core worker state) */\n" if wrappers else ""
   header = (f"#ifndef {pfx}_ESP32S3_H\n#define {pfx}_ESP32S3_H\n#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n"
             f"#define {pfx}_FLASH_WEIGHT_BYTES {flash_bytes}u\n#define {pfx}_SRAM_ARENA_BYTES {sram_bytes}u\n"
