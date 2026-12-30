@@ -1,12 +1,13 @@
 from __future__ import annotations
-import itertools
+import functools, itertools
 from dataclasses import replace
 from typing import cast
-from tinygrad.uop.ops import Ops, GroupOp, UOp, KernelInfo, graph_rewrite, AxisType, ssimplify, identity_element, axis_colors
+from tinygrad.uop.ops import Ops, GroupOp, UOp, KernelInfo, graph_rewrite, AxisType, ssimplify, identity_element, axis_colors, range_start
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import ceildiv, colored, fromimport, getenv, DEBUG, NOOPT, round_up, prod, get_single_element, ALLOW_TF32, count, Context
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError, check
-from tinygrad.codegen.simplify import pm_flatten_range
+from tinygrad.codegen.simplify import pm_flatten_range, pm_simplify_ranges, true_steps, zero_unless
+from tinygrad.uop.symbolic import sym
 from tinygrad.renderer import Renderer
 
 split_targets = {AxisType.UPCAST: (AxisType.GLOBAL, AxisType.LOCAL, AxisType.WEAK),
@@ -73,6 +74,11 @@ class Scheduler:
     sub_axis = (new_rng * old_sz + replaced_rng) if top else (replaced_rng * amount + new_rng)
     self.ast = self.ast.substitute({rng:sub_axis}, extra_pm=pm_flatten_range, name=f"shift {rng.axis_id} {amount} {new_type.name.lower()}")
     return replaced_rng, new_rng
+
+  def _merge_loops(self) -> None:
+    # without a condition two loops can be one
+    self.ast = graph_rewrite(self.ast, sym+pm_flatten_range, name="after cut")
+    self.ast = graph_rewrite(self.ast, pm_flatten_range+pm_simplify_ranges, init_ctx=dict, name="merge loops")
 
   def axes_of(self, *axis_type:AxisType, reduce:bool|None=None) -> list[int]:
     red = self.reduce_ranges
@@ -159,7 +165,10 @@ class Scheduler:
     elif opt.op is OptOps.SWAP:
       check(type(opt.arg) is int and 0 <= opt.arg < self.shape_len, f"invalid swap axis on {opt.arg=} {self.shape_len=}")
       altrng:UOp = self.rngs[opt.arg]
-      if self.ren.has_local: check(rng.axis_type == AxisType.GLOBAL and altrng.axis_type == AxisType.GLOBAL, "swap only for globals")
+      if of_a_sum:=rng in self.reduce_ranges:
+        check(all((rng in u.src[1:]) == (altrng in u.src[1:]) for u in self.reduceops) and rng.axis_type is altrng.axis_type is AxisType.WEAK
+              and altrng not in rng.ranges and rng not in altrng.ranges, "swap only for loops of the same reduces")
+      elif self.ren.has_local: check(rng.axis_type == AxisType.GLOBAL and altrng.axis_type == AxisType.GLOBAL, "swap only for globals")
       else:
         # both are loops around all stores, and the size of a loop does not depend on another
         check(all(r.axis_type is AxisType.WEAK and all(s.op is Ops.END and r in s.src[1:] for s in self.ast.src) for r in (rng, altrng))
@@ -168,6 +177,45 @@ class Scheduler:
       self.ast = self.ast.substitute({rng:rng.replace(arg=(rng.axis_type, *altrng.axis_id)),
                                       altrng:altrng.replace(arg=(altrng.axis_type, *rng.axis_id))},
                                       name=f"swap {rng.axis_id} {altrng.axis_id}", walk=True)
+      if of_a_sum: self._merge_loops()
+    elif opt.op is OptOps.CUT:
+      # the loop around a store or of sums is cut into loops that follow each other, what is known about its steps is different in each of them
+      ends = [u for u in self.ast.backward_slice if u.op in {Ops.END, Ops.REDUCE} and rng in u.src[1:]]
+      of_a_sum = rng in self.reduce_ranges
+      check(rng.axis_type in {AxisType.WEAK, AxisType.LOOP} and rng.src[0].op is Ops.CONST, "only loops with a constant size are cut")
+      check(isinstance(opt.arg, tuple) and len(opt.arg) > 0 and all(type(x) is int for x in opt.arg), f"invalid cuts {opt.arg}")
+      ats = (0, *cast(tuple, opt.arg), rng.vmax+1)
+      check(list(ats) == sorted(set(ats)), f"invalid cuts {opt.arg}")
+      check((of_a_sum or len(ends) == 1 and ends[0].src[0].op is Ops.STORE) and not any(rng in r.src[0].ranges for r in self.rngs),
+            "only loops of a store or of sums are cut")
+      outer, parts = [r for r in ends[0].src[1:] if r.arg < rng.arg and not of_a_sum], {u: list[UOp]() for u in ends}
+      inner = sorted({r for e in ends for u in e.toposort() if u.op in range_start for r in u.ended_ranges}-{*outer}, key=lambda r: r.arg)
+      for lo, hi in itertools.pairwise(ats):
+        new = {r: r.replace(arg=(r.axis_type, next(self.opt_range), *r.axis_id[1:])) for r in inner}
+        part = new[rng] = new[rng].replace(src=(rng.src[0].const_like(hi-lo),))
+        for u in ends:
+          body = u.src[0].substitute({**new, rng: part+lo if hi-lo > 1 else part.const_like(lo)}, extra_pm=pm_flatten_range)
+          rngs = [new[r] for r in u.src[1:] if r not in outer and (r is not rng or hi-lo > 1)]
+          parts[u].append(u.replace(src=(body, *rngs)) if rngs else body)
+      self.ast = self.ast.substitute({u: functools.reduce(lambda x, y: x.alu(u.arg[0], y), ps) if of_a_sum else UOp.group(*ps).end(*outer)
+                                      for u, ps in parts.items()}, name=f"cut {rng.axis_id} {opt.arg}")
+      self._merge_loops()
+    elif opt.op is OptOps.BOUND:
+      # a loop of a sum has no steps in which all terms are 0
+      reds = [u for u in self.reduceops if rng in u.src[1:]]
+      check(rng.axis_type is AxisType.WEAK and len(reds) == 1 and reds[0].arg == (Ops.ADD, 0), "only a loop of one sum has bounds")
+      red = reds[0]
+      steps = {c: at for c in zero_unless(red.src[0]) if (at:=true_steps(c, rng)) is not None and
+               not any(r in red.src[1:] or r.axis_type is AxisType.UPCAST for r in at[1].ranges)}
+      check(len(steps) > 0, "the terms have no condition")
+      start, stop = rng.const_like(0).usum(), rng.src[0]
+      for is_stop, limit in steps.values(): start, stop = (start, stop.minimum(limit)) if is_stop else (start.maximum(limit), stop)
+      ret = rng.replace(src=((stop-start).maximum(0).simplify(),))
+      # a condition and its opposite are both known
+      known = {c: c.const_like(True) for c in steps} | {c.src[0]: c.const_like(False) for c in steps if c is c.src[0].logical_not()}
+      term = red.src[0].substitute({**known, rng: ret+start.simplify()})
+      self.ast = self.ast.substitute({red: red.replace(src=(term, *(ret if r is rng else r for r in red.src[1:])))}, name=f"bound {rng.axis_id}")
+      self._merge_loops()
     else:
       raise KernelOptError(f"unsupported opt {opt.op}")
 

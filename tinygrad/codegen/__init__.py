@@ -24,10 +24,10 @@ from tinygrad.codegen.decomp.op import get_late_rewrite_patterns, get_simplifyin
 from tinygrad.codegen.decomp.transcendental import get_transcendental_patterns
 from tinygrad.codegen.opt.postrange import apply_opts
 from tinygrad.codegen.late.gater import pm_move_gates_from_index
-from tinygrad.codegen.simplify import pm_simplify_ranges, pm_flatten_range, pm_split_ranges, pm_load_collapse, pm_reduce_unparented
+from tinygrad.codegen.simplify import pm_one_load, pm_simplify_ranges, pm_flatten_range, pm_split_ranges, pm_load_collapse, pm_reduce_unparented
 from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
-from tinygrad.codegen.late.linearizer import add_control_flow, pm_split_ends, linearize
+from tinygrad.codegen.late.linearizer import add_control_flow, redo_control_flow, pm_split_ends, linearize
 from tinygrad.codegen.late.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
 from tinygrad.codegen.late.coalesce import indexing_simplify, memory_coalescing, pm_simplify_add_image
 from tinygrad.codegen.rangeify import get_kernel_graph, _stack_select
@@ -280,8 +280,8 @@ pm_implicit_barriers = PatternMatcher([
 
 def simplify_axes(sink:UOp) -> UOp:
   """what is done with the axes and the indices of a kernel before it is optimized"""
-  # collapse loads reduce (indexing by a tensor)
-  sink = graph_rewrite(sink, pm_load_collapse, name="load collapse")
+  # collapse loads reduce (indexing by a tensor), and loads that are next to each other
+  sink = graph_rewrite(sink, pm_load_collapse+pm_one_load, name="load collapse")
 
   # split ranges
   sink = graph_rewrite(sink, pm_split_ranges+pm_flatten_range, init_ctx=dict, name="split ranges")
@@ -522,7 +522,8 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
     # instruction selection
     if isinstance(renderer, ISARenderer):
       slots = itertools.count(min([0]+[u.arg.slot for u in full_sink.toposort() if u.op is Ops.BUFFER])-1, -1)
-      full_sink = graph_rewrite(full_sink, renderer.pre_isel_matcher, ctx=slots, name="pre instruction selection", bottom_up=True)
+      if (pre:=graph_rewrite(full_sink, renderer.pre_isel_matcher, ctx=slots, name="pre instruction selection", bottom_up=True)) is not full_sink:
+        full_sink = redo_control_flow(pre)
       full_sink = graph_rewrite(full_sink, renderer.isel_matcher, name="instruction selection", bottom_up=True)
     prg = UOp(Ops.PROGRAM, src=(full_sink,), arg=prog_info)
   else: raise RuntimeError(f"can't call to_program on {ast.op}")

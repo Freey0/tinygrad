@@ -132,6 +132,11 @@ class TestVminVmaxProperties(unittest.TestCase):
     self.assertEqual(uop.vmin, 5)
     self.assertEqual(uop.vmax, 8)
 
+  def test_vmin_vmax_where_is_min_or_max(self):
+    x, y = UOp.variable('x', 0, 10), UOp.variable('y', 4, 7)
+    for val, want in (((x<y).where(x, y), (0, 7)), ((x<y).where(y, x), (4, 10)), ((x<y).where(x, y+1), (0, 10))):
+      self.assertEqual((val.vmin, val.vmax), want)
+
   def test_vmin_vmax_where(self):
     x = UOp.variable('x', 0, 10)
     y = UOp.variable('y', 1, 11)

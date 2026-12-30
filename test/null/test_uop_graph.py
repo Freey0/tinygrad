@@ -3,7 +3,7 @@ from tinygrad import dtypes, Variable
 from tinygrad.dtype import AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, graph_rewrite, AxisType, broadcast_axes, KernelInfo
 from tinygrad.uop.symbolic import sym
-from tinygrad.codegen.simplify import pm_reduce_collapse
+from tinygrad.codegen.simplify import pm_one_load, pm_reduce_collapse
 from test.helpers import full_rewrite, to_uops_list
 
 simple_pm = PatternMatcher([
@@ -563,6 +563,40 @@ class TestUOpBroadcast(unittest.TestCase):
     self.assertEqual(broadcast_axes((t, 8), (t, 8)), ())
     self.assertEqual(broadcast_axes((1, 8), (t, 8)), (0,))
     with self.assertRaises(RuntimeError): broadcast_axes((4, 8), (8,))
+
+class TestOneLoad(unittest.TestCase):
+  def merged(self, a, b, n=8):
+    buf, w, x = UOp.param(0, dtypes.int, 64), UOp.param(1, dtypes.int, 64), UOp.range(n, 0)
+    a, b = a(buf, w, x), b(buf, w, x)
+    cond = (x < 4).where(a, b)
+    return x, a, b, graph_rewrite(cond, pm_one_load).simplify()
+
+  def test_parts_of_a_split(self):
+    x, _, _, ret = self.merged(lambda buf, w, x: buf[x*2], lambda buf, w, x: buf[x*2 + 16])
+    self.assertIs(ret.op, Ops.INDEX)
+    at = ret.src[1].get_idx()
+    self.assertEqual([at.substitute({x: x.const_like(i)}).simplify().val for i in range(8)], [2*i + 16*(i >= 4) for i in range(8)])
+
+  def test_below_the_same_operations(self):
+    _, _, _, ret = self.merged(lambda buf, w, x: buf[x]*w[x] + 1, lambda buf, w, x: buf[x + 8]*w[x] + 1)
+    self.assertEqual(len([u for u in ret.toposort() if u.op is Ops.INDEX]), 2)
+    self.assertNotIn(Ops.WHERE, [u.op for u in ret.toposort()])
+
+  def test_dag_memoization(self):
+    def chain(buf, w, x, off):
+      v = buf[x + off]
+      for _ in range(25): v = v + v
+      return v
+    _, _, _, ret = self.merged(lambda buf, w, x: chain(buf, w, x, 0), lambda buf, w, x: chain(buf, w, x, 8))
+    self.assertNotIn(Ops.WHERE, [u.op for u in ret.toposort()])
+
+  def test_stays(self):
+    for name, a, b, n in (("another buffer", lambda buf, w, x: buf[x], lambda buf, w, x: w[x], 8),
+                          ("another operation", lambda buf, w, x: buf[x] + 1, lambda buf, w, x: buf[x]*2, 8),
+                          ("no constant distance", lambda buf, w, x: buf[x], lambda buf, w, x: buf[x*2], 8),
+                          ("another gate", lambda buf, w, x: buf[x.valid(x < 2)], lambda buf, w, x: buf[(x + 8).valid(x < 6)], 8),
+                          ("more than two parts", lambda buf, w, x: buf[x], lambda buf, w, x: buf[x + 8], 12)):
+      with self.subTest(name): self.assertIs(self.merged(a, b, n)[3].op, Ops.WHERE)
 
 if __name__ == '__main__':
   unittest.main(verbosity=2)

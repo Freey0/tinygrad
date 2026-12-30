@@ -1,7 +1,7 @@
 import itertools
 from typing import Callable
 from tinygrad.uop.ops import UOp, PatternMatcher, UPat, Ops, GroupOp, graph_rewrite, _substitute, range_start, AxisType, identity_element
-from tinygrad.uop.symbolic import symbolic
+from tinygrad.uop.symbolic import symbolic, parse_valid
 from tinygrad.helpers import partition, dedup
 from tinygrad.dtype import dtypes
 
@@ -16,18 +16,21 @@ pm_flatten_range = PatternMatcher([
 ])
 
 # TODO: something in GroupOp
-pure_ops = GroupOp.Elementwise|GroupOp.Irreducible|{Ops.INDEX, Ops.LOAD, Ops.STACK}
+pure_ops = GroupOp.Elementwise|GroupOp.Irreducible|{Ops.INDEX, Ops.LOAD, Ops.STACK, Ops.NATIVE}
+# an inline call is an expression, that is rendered where its value is used
+def is_pure(u:UOp) -> bool: return u.op in pure_ops or (u.op is Ops.CALL and u.arg.inline)
 
 def mergeable_pairs(x:UOp) -> list[tuple[UOp, UOp]]:
   # an END or a REDUCE with effects runs its ranges as loops nested by axis id, so only neighbors merge
-  if x.op is Ops.REDUCE and all(y.op in pure_ops|{Ops.REDUCE} for y in x.backward_slice): return list(itertools.permutations(x.ended_ranges, 2))
+  if x.op is Ops.REDUCE and all(is_pure(y) or y.op is Ops.REDUCE for y in x.backward_slice): return list(itertools.permutations(x.ended_ranges, 2))
   return list(itertools.pairwise(sorted(x.ended_ranges, key=lambda r: r.arg))) if x.op in {Ops.END, Ops.REDUCE} else []
 
 def merge_ranges(u:UOp) -> UOp|None:
   enders = {x:mergeable_pairs(x) for x in u.backward_slice if x.op in range_start}
-  impure = [x for x in u.backward_slice if x.op not in pure_ops]
+  impure = [x for x in u.backward_slice if not is_pure(x)]
   for r0, r1 in dedup(p for pairs in enders.values() for p in pairs):
-    if r0.axis_type is not r1.axis_type or r0 in r1.ranges or r1 in r0.ranges: continue
+    # flatten_range can not tell a loop from the loops its size depends on
+    if r0.axis_type is not r1.axis_type or r0._ranges or r1._ranges: continue
     # every op that ends r0 or r1 must merge them, and an op that isn't pure must run as often as before
     if any((r0, r1) not in pairs for x, pairs in enders.items() if {r0, r1} & set(x.ended_ranges)): continue
     if any((r0 in x.ranges) != (r1 in x.ranges) for x in impure): continue
@@ -39,6 +42,7 @@ def merge_ranges(u:UOp) -> UOp|None:
   return None
 
 def mark_gated(ctx, u:UOp):
+  if is_pure(u): return
   # a STORE is the only effect with an index of its own
   if u.op is Ops.STORE and (idx:=u.src[0]).op is Ops.INDEX and len(idx.src) > 1 and idx.src[1].op is Ops.WHERE:
     cond = idx.src[1].get_valid()
@@ -75,6 +79,47 @@ pm_split_ranges = PatternMatcher([
   (UPat(Ops.SINK, name="x"), lambda ctx, x: do_substitute(ctx, x,
     lambda k,v: k.replace(src=(k.src[0]//v,), arg=k.arg+(0,))*v + k.replace(src=(v,), arg=k.arg+(1,)))),
 ])
+
+# **** loads of the same buffer ****
+
+def one_load(x:UOp, h:UOp, a:UOp, b:UOp) -> UOp|None:
+  """what is read at i in the first half of the steps of x and at i+n in the second half, like the parts of a split, is one load"""
+  if x.dtype != dtypes.weakint or not (0 <= x.vmin and x.vmax < 2*h.val): return None
+  memo: dict[tuple[UOp, UOp], UOp|None] = {}
+  def merge(a:UOp, b:UOp) -> UOp|None:
+    if a is b: return a
+    if (key:=(a, b)) in memo: return memo[key]
+    if (a.op, a.arg, a.dtype, len(a.src)) != (b.op, b.arg, b.dtype, len(b.src)) or a.op is Ops.REDUCE: ret: UOp|None = None
+    elif a.op is Ops.INDEX and len(a.src) == 2 and a.src[0] is b.src[0] and (gate:=a.src[1].get_valid()) is b.src[1].get_valid():
+      n = (b.src[1].get_idx() - (i:=a.src[1].get_idx())).simplify()
+      ret = a.replace(src=(a.src[0], (i + x//h*n).simplify().valid(gate))) if n.op is Ops.CONST else None
+    else:
+      src = [merge(s, t) for s, t in zip(a.src, b.src)]
+      ret = None if any(s is None for s in src) else a.replace(src=tuple(s for s in src if s is not None))
+    memo[key] = ret
+    return ret
+  return merge(a, b) if a is not b else None
+
+pm_one_load = PatternMatcher([((UPat.var("x") < UPat.cvar("h")).where(UPat.var("a"), UPat.var("b")), one_load)])
+
+# **** conditions of loops ****
+
+def zero_unless(u:UOp) -> list[UOp]:
+  """conditions without which an integer is 0. An invalid lane of a load reads 0"""
+  if u.op is Ops.WHERE and u.src[1] is u.src[1].const_like(0): return [u.src[0].logical_not(), *zero_unless(u.src[2])]
+  if u.op is Ops.WHERE: return [*u.src[0].split_uop(Ops.AND), *zero_unless(u.src[1])] if u.src[2] is u.src[2].const_like(0) else []
+  if u.op is Ops.INDEX: return list(u.src[1].get_valid().split_uop(Ops.AND))
+  if u.op is Ops.REDUCE: return [c for c in zero_unless(u.src[0]) if u.arg[0] is Ops.ADD and not any(r in c.ranges for r in u.src[1:])]
+  return [c for s in u.src for c in zero_unless(s)] if u.op in {Ops.CAST, Ops.LOAD, Ops.MUL} and dtypes.is_int(u.dtype) else []
+
+def true_steps(cond:UOp, r:UOp) -> tuple[bool, UOp]|None:
+  """(True, stop) or (False, start) if a condition is the same as r < stop or start <= r"""
+  if r not in cond.ranges or (v:=parse_valid(cond)) is None: return None
+  if not any(s.op is Ops.CONST for s in (cond if cond.op is Ops.CMPLT else cond.src[0]).src): return None
+  parts = [u.pop_const(Ops.MUL) for u in v[0].split_uop(Ops.ADD)]
+  by, rest = sum(n for u, n in parts if u is r), v[0].const_like(0).usum(*[u*n for u, n in parts if u is not r])
+  if by <= 0 or r in rest.ranges: return None
+  return v[1], ((v[2]-rest)//by + 1 if v[1] else (v[2]-rest+by-1)//by).simplify()
 
 # **** reduce simplification ****
 

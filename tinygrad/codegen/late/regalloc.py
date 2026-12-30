@@ -8,7 +8,13 @@ REGALLOC_OPS = {Ops.CALL, Ops.BUFFER, Ops.RANGE, Ops.END, Ops.BACKEDGE}
 
 class LinearScanRegallocContext:
   def __init__(self, ctx:LinearContext, uops:list[UOp], ren:ISARenderer):
-    self.uops = uops = [u for u in uops if u.op in REGALLOC_OPS]
+    self.uops, cond_writes, depth = list[UOp](), set[int](), 0
+    for u in uops:
+      if u.op in {Ops.IF, Ops.ENDIF}: depth += 1 if u.op is Ops.IF else -1
+      elif u.op in REGALLOC_OPS:
+        if depth > 0: cond_writes.add(len(self.uops))
+        self.uops.append(u)
+    uops = self.uops
     self.ren = ren
     self.idx = itertools.count()
 
@@ -94,6 +100,21 @@ class LinearScanRegallocContext:
         for v in list(live.keys()):
           if v in self.spills and v not in live_in: live.pop(v)
 
+    # a value goes to the stack where a fill can read it before the virtual has its next value
+    fills = {v: [i for i,vs in self.insert_before.items() if any(x is v for x,_ in vs)] for v in self.spills}
+    writes = {v: [i for i,ds in enumerate(self.defs) if v in ds] for v in self.spills}
+    def is_read(v:UOp, i:int) -> bool:
+      todo, seen = [i+1], set[int]()
+      while todo:
+        if (p:=todo.pop()) in seen: continue
+        seen.add(p)
+        # a write in a conditional branch or a loop that is entered later may never happen
+        end = next((w for w in writes[v] if w >= p and w not in cond_writes and all(s < p for s,e in loops.items() if s < w <= e)), len(uops))
+        if any(p <= f <= end for f in fills[v]): return True
+        todo += [s+1 for s,e in loops.items() if s < p <= e < end]
+      return False
+    self.stored = {(i,v) for v,ws in writes.items() for i in ws if is_read(v, i)}
+
 def regalloc_rewrite(ctx:LinearScanRegallocContext, x:UOp):
   i = next(ctx.idx)
   nsrc = []
@@ -107,7 +128,7 @@ def regalloc_rewrite(ctx:LinearScanRegallocContext, x:UOp):
     nx = get_single_element(r).cast(nx.dtype) if nx.op is Ops.BUFFER else src[0].ins(nx.body.arg.code, *src[1:], dtype=nx.dtype, regs=r)
 
   before = [ctx.ren.fill(ctx.spills[v], ctx.uops[ctx.live_range[v][0]], r) for v,r in ctx.insert_before.get(i, [])]
-  after = [ctx.ren.spill(ctx.spills[v], nx) for v in defs if v in ctx.spills]
+  after = [ctx.ren.spill(ctx.spills[v], nx) for v in defs if (i,v) in ctx.stored]
 
   return nx, before + [nx] + after
 
