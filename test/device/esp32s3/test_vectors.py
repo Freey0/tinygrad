@@ -247,6 +247,7 @@ def updown(n, k=16): return np.where(np.arange(n)[:, None] < n // 2, full(100, n
 GATE, U8 = np.array([[True], [False], [True], [False]]), I(256, lo=0, hi=256, dt=np.uint8, seed=9)
 
 def rq(y, s=7, dt=i8, half=True): return ((y + (1 << s-1) if half else y) >> s).clip(dt.min, dt.max).cast(dt)
+def joined(sh:int): return lambda w, b, *xs: rq(Tensor.cat(*xs, dim=1).matmul(w, dtype=i32) + b, sh)
 def nchw(x): return x.permute(0, 3, 1, 2)
 def nhwc(x): return x.permute(0, 2, 3, 1)
 def lut(t, x): return Tensor(t.uop.index(x.uop))
@@ -421,14 +422,15 @@ class TestVectorValues(unittest.TestCase):
     case("lut_words_i16", lambda t, x: lut(t, x.bitcast(u8)), I16(256), I(16, 128))
     case("lut_words_conv", lambda t, x, w: lut(t, rq(x.matmul(w, dtype=i32)).bitcast(u8)), I(256), I(128, 16), I(16, 16, seed=5))
 
-  def test_parts_of_a_sum(self):
-    """inputs that follow each other: joined, or the halves of one"""
-    def joined(sh:int): return lambda w, b, *xs: rq(Tensor.cat(*xs, dim=1).matmul(w, dtype=i32) + b, sh)
+  def test_joined_inputs(self):
     for sizes in ((16, 32), (32, 16), (32, 48, 64), (5, 40), (16, 256, 16)):
-      n = sum(sizes)
       bias, xs = I(32, lo=-9000, hi=9000, dt=np.int32), [I(6, x, seed=x) for x in sizes]
-      for sh in (7, 11): self.same(f"cat_{sizes}_{sh}", joined(sh), I(n, 32), bias, *xs)
-      self.same(f"cat_extreme_{sizes}", joined(9), full(-128, n, 32), full(0, 32, dt=np.int32),
+      for sh in (7, 11): self.same(f"cat_{sizes}_{sh}", joined(sh), I(sum(sizes), 32), bias, *xs)
+
+  def test_parts_of_a_sum(self):
+    """inputs that follow each other: joined with the largest values, or the halves of one"""
+    for sizes in ((16, 32), (32, 16), (32, 48, 64), (5, 40), (16, 256, 16)):
+      self.same(f"cat_extreme_{sizes}", joined(9), full(-128, sum(sizes), 32), full(0, 32, dt=np.int32),
                 *[full(-128 if i % 2 else 127, 6, x) for i, x in enumerate(sizes)])
     self.same("cat_of_split", lambda x, w: rq(Tensor.cat(*x.split(16, dim=1), dim=1).matmul(w, dtype=i32)), I(6, 32), I(32, 32))
     self.same("cat_of_halves", lambda x, w: rq(x[:, :32].cat(x[:, 32:], x[:, 32:], dim=1).matmul(w, dtype=i32)), I(6, 64), I(96, 16))
