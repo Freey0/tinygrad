@@ -7,7 +7,7 @@ from tinygrad.uop.spec import type_verify, spec_kernel_graph
 from tinygrad.codegen.simplify import pm_reduce_simplify
 from tinygrad.device import Device
 from tinygrad.dtype import DType, can_lossless_cast, dtypes
-from tinygrad.helpers import dedup, prod, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
+from tinygrad.helpers import dedup, prod, VIZ, SPEC, MAX_KERNEL_BUFFERS, PRUNE, to_tuple
 from tinygrad.codegen.prepare import pm_views
 from tinygrad.codegen.indexing import apply_movement_op
 
@@ -173,7 +173,7 @@ def _layout_reduce(red:UOp, out_dt:DType, out_s:dict[UOp, int]) -> UOp:
     if mul.op is not Ops.MUL or not isinstance(mul.device, str) or not (width:=Device.vector_bytes(mul.device)): continue
     sizes = {r: r.vmax+1 for r in mul.ranges}
     for other, one in itertools.permutations(mul.src):
-      if len(lds:=_loads(one)) != 1 or (ld:=lds[0]) in subs or prod(n for r,n in sizes.items() if r not in ld.ranges) < 4: continue
+      if len(lds:=_loads(one)) != 1 or (ld:=lds[0]) in subs or (reuse:=prod(n for r,n in sizes.items() if r not in ld.ranges)) < 4: continue
       olds = _loads(other)
       if any(len(u.src) != 2 for u in [ld, *olds]): continue
       wider = (dt:=_stored_type(other)).itemsize*2 <= width//4 and one.op is Ops.CAST and one.src[0] is ld and can_lossless_cast(ld.dtype, dt)
@@ -189,7 +189,9 @@ def _layout_reduce(red:UOp, out_dt:DType, out_s:dict[UOp, int]) -> UOp:
         sizes[out_u] > lanes and (min(gaps) >= 4*lanes or any(s % lanes for s in gaps))
       if out_u is not None and (have.get(out_u, 0) != 1 or far) and not any(r not in red.src[1:] for r in want) and (not want or
          # one step for a vector of sums takes as long as one for a vector of products, but then there is only one vector to read, not every sum
-         (out_s.get(out_u, 0) == 1 and out_dt.itemsize in (1, 2) and dt.itemsize in (1, 2) and sizes[out_u] % (lanes//2) == 0)):
+         (out_s.get(out_u, 0) == 1 and out_dt.itemsize in (1, 2) and dt.itemsize in (1, 2) and sizes[out_u] % (lanes//2) == 0 and
+          # a copy that is made in each call has to be read often
+          (PRUNE or reuse > prod(sizes[r] for r in red.src[1:] if r in sizes)))):
         subs[one if wider else ld] = _reordered(ld, out_u, dt, other_s, lanes).cast(one.dtype if wider else dt); break  # noqa: E702
       if (u:=next(iter(want), None)) is None or have.get(u, 1) == 1: continue
       if any(s == 1 and r not in other.ranges and sizes[r] % lanes == 0 for r,s in have.items()): continue

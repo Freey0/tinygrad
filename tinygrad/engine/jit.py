@@ -96,7 +96,7 @@ class _TinyJit(Generic[ReturnType]):
     return _uop_to_ret(ret.substitute(ret_vars, walk=True))
 
   def add_export(self, fn:UOp, externs:tuple[UOp, ...]):
-    with Context(NO_MEMORY_PLANNER=1): used = (linear:=create_linear(fn)).toposort()
+    with Context(NO_MEMORY_PLANNER=1, PRUNE=self.prune): used = (linear:=create_linear(fn)).toposort()
     self._exports.append((linear, {x.as_extern(i): x for i,x in enumerate(externs) if x.is_variable or x.as_extern(i) in used}))
 
   def reset(self):

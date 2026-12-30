@@ -45,7 +45,7 @@ class Capture:
   def add_export(self, fn:UOp, externs:tuple[UOp, ...]):
     host = Device.DEFAULT
     # the schedule depends on the device: a kernel for the ESP32-S3 never gets a part of a buffer, which could be unaligned.
-    with Context(DEV=self.chip, NO_MEMORY_PLANNER=1): linear = _move(create_linear(_move(fn, host, "ESP32S3")), "ESP32S3", host)
+    with Context(DEV=self.chip, NO_MEMORY_PLANNER=1, PRUNE=1): linear = _move(create_linear(_move(fn, host, "ESP32S3")), "ESP32S3", host)
     self.exports.append((linear, {x.as_extern(i): x for i, x in enumerate(externs)}))
 
 Exports = list[tuple[UOp, dict[UOp, UOp]]]

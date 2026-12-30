@@ -2,10 +2,10 @@
 import re, unittest
 from unittest.mock import patch
 import numpy as np
-from tinygrad import Context, Device, Tensor, dtypes
-from tinygrad.codegen import to_program, to_program_cache
+from tinygrad import Context, Device, Tensor, TinyJit, dtypes
+from tinygrad.codegen import create_linear, to_program, to_program_cache
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
-from tinygrad.helpers import Target
+from tinygrad.helpers import PRUNE, Target
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 import tinygrad.renderer.esp32s3 as esp32s3
 from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, _xtensa_gcc
@@ -187,13 +187,28 @@ class TestVectorCode(unittest.TestCase):
   def test_weights_in_the_order_of_the_loops(self):
     """what a vector of outputs needs is in a row in memory: with a step as large as the number of outputs every load is a miss of the cache"""
     for co in (16, 24, 40, 64, 256, 1280):  # 24 and 40: the last block is filled up
-      with self.subTest(co=co), Context(DEV="NULL:ESP32S3:xtensa-lx7-pie,1c"):
+      with self.subTest(co=co), Context(DEV="NULL:ESP32S3:xtensa-lx7-pie,1c", PRUNE=1):
         x, w = Tensor.empty(49, 64, dtype=dtypes.int8), Tensor.empty(64, co, dtype=dtypes.int8)
         srcs = _render(((x.int().matmul(w.int(), dtype=dtypes.int32) + 128) >> 8).clip(-128, 127).cast(dtypes.int8))
         src, = [s for s in srcs if "ee.vsmulas.s8.qacc" in s]  # another kernel may store the weights in a new order
         steps = [int(x) for x in re.findall(r"_p\d+ \+= (-?\d+);", src) + re.findall(r"ee\.vld\.128\.ip q\d, %\S+, (-?\d+)", src)]
         self.assertIn(16, steps)
         self.assertEqual([x for x in steps if abs(x) >= 64], [])
+
+  def test_weights_are_stored_again_only_if_that_is_done_once(self):
+    """a jit that is pruned stores the weights in a new order once. Without that each call does, then they have to be read often enough"""
+    def kernels(n:int) -> int:
+      x, w = Tensor.empty(n, 64, dtype=dtypes.int8), Tensor.empty(64, 64, dtype=dtypes.int8)
+      return len(_render(((x.int().matmul(w.int(), dtype=dtypes.int32) + 128) >> 8).clip(-128, 127).cast(dtypes.int8), "xtensa-lx7-pie,1c"))
+    for n, once, want in ((49, 0, 1), (49, 1, 2), (65, 0, 2), (65, 1, 2)):  # rows, pruned, kernels
+      with self.subTest(n=n, once=once), Context(PRUNE=once): self.assertEqual(kernels(n), want)
+    seen = list[int]()
+    def scheduled(fn): return seen.append(PRUNE.value) or create_linear(fn)
+    with Context(DEV="NULL"), patch("tinygrad.engine.jit.create_linear", scheduled):
+      for prune in (False, True):
+        jit = TinyJit(lambda x: (x+1).realize(), prune=prune)
+        for _ in range(2): jit(Tensor.empty(4).realize())
+    self.assertEqual(seen, [0, 1])
 
   def test_loops_of_the_hardware(self):
     """an innermost loop of nothing but vector instructions has no branch, and each address is moved by the instruction that reads or writes"""
