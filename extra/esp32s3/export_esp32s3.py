@@ -292,6 +292,11 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
   kept = {k: state[key[0]] for k, (_, _, key) in bufs.items() if key[0] in state}
   made = {key for c in linked.src for key in writes(c)}
   weights = {k: b for k, b in weights.items() if id(b.base) not in made}
+  # weights with the same bytes are one array, like the tables of layers with the same scales
+  first = dict[bytes, str]()
+  one = {k: first.setdefault(bytes(b.as_memoryview()), k) for k, b in weights.items()}
+  statements = [(fn, [one.get(a, a) for a in args], *dims) for fn, args, *dims in statements]
+  weights = {k: weights[k] for k in first.values()}
   inter = [k for k in bufs if k not in {*weights, *ins, *outs_n}]
   life: dict[str, list[int]] = {}
   for step, (_, args, _, _) in enumerate(statements):
