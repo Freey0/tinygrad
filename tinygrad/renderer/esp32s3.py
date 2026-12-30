@@ -47,7 +47,7 @@ def _is_aligned16(off:UOp, itemsize:int, nbytes:int=16) -> bool:
     if u.op is Ops.ADD: return math.gcd(*(f(x) for x in u.src))
     return f(u.src[0])*f(u.src[1]) if u.op is Ops.MUL else f(u.src[0])<<int(_const_val(u.src[1]) or 0) if u.op is Ops.SHL else \
            f(u.src[0]) if u.op is Ops.CAST else 1
-  return f(off.get_idx().simplify()) % (nbytes // itemsize) == 0
+  return f(off.get_idx()) % (nbytes // itemsize) == 0
 
 def _pie_ins(op:PIEOps, *operands:UOp, dtype:DType=VOID, after:tuple[UOp, ...]=(), lanes:int|None=None) -> UOp:
   sh: Any = () if op in {P.AREAD, P.QREAD_I32, P.SSAI, P.AZERO, P.AMAC, P.ALOAD, P.QZERO, P.QINIT, P.QMAC, P.QSMAC} or dtype not in SIMD_INTS else \
