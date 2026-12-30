@@ -266,7 +266,7 @@ class TestRows(ExportTest):
     # the weights are read once for every row: they are copied to PSRAM, the flash is slower
     stats = self.check(self.residual(), self.image(80, 80, 16), cores=cores, **kwargs)[2]
     taking_turns = [k for k in stats["kernels"] if k["turn"] is not None]
-    self.assertEqual({k["calls"] for k in taking_turns}, {80})
+    self.assertEqual({k["calls"] for k in taking_turns}, {80, 78, 2})  # the rows that do not touch the border have a kernel of their own
     self.assertGreater(len(taking_turns), 3)
     self.assertTrue(any(k["copied"] for k in taking_turns))
     # of a value between two of them is less in memory than one of 80x80x16
@@ -290,7 +290,8 @@ class TestRows(ExportTest):
     """the range of its bias is one value: an export has that in the code, and the kernel does not read the buffer"""
     ws, bias = [self.w(*s) for s in ((32, 16, 3, 3), (1, 32, 1, 1))], self.w(1, lo=100, hi=500, dt=np.int32)
     def f(x:Tensor) -> Tensor: return nhwc(req(stored(req(nchw(x.int()).conv2d(ws[0], padding=1), 7)).int().conv2d(ws[1], bias), 6))
-    self.assertEqual([k["turn"] for k in self.check(f, self.image(64, 64, 16), scalar=1)[2]["kernels"]], [0]*2)
+    # the first one is two kernels: the rows that do not touch the border have one without conditions
+    self.assertEqual([(k["turn"], k["calls"]) for k in self.check(f, self.image(64, 64, 16), scalar=1)[2]["kernels"]], [(0, 2), (0, 64), (0, 62)])
 
   def test_small_values(self):
     stats = self.check(self.residual(), self.image(12, 10, 16), scalar=1)[2]  # the one that reads the concat
