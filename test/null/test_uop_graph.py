@@ -582,6 +582,14 @@ class TestOneLoad(unittest.TestCase):
     self.assertEqual(len([u for u in ret.toposort() if u.op is Ops.INDEX]), 2)
     self.assertNotIn(Ops.WHERE, [u.op for u in ret.toposort()])
 
+  def test_dag_memoization(self):
+    def chain(buf, w, x, off):
+      v = buf[x + off]
+      for _ in range(25): v = v + v
+      return v
+    _, _, _, ret = self.merged(lambda buf, w, x: chain(buf, w, x, 0), lambda buf, w, x: chain(buf, w, x, 8))
+    self.assertNotIn(Ops.WHERE, [u.op for u in ret.toposort()])
+
   def test_stays(self):
     for name, a, b, n in (("another buffer", lambda buf, w, x: buf[x], lambda buf, w, x: w[x], 8),
                           ("another operation", lambda buf, w, x: buf[x] + 1, lambda buf, w, x: buf[x]*2, 8),

@@ -183,6 +183,7 @@ class Scheduler:
       ends = [u for u in self.ast.backward_slice if u.op in {Ops.END, Ops.REDUCE} and rng in u.src[1:]]
       of_a_sum = rng in self.reduce_ranges
       check(rng.axis_type in {AxisType.WEAK, AxisType.LOOP} and rng.src[0].op is Ops.CONST, "only loops with a constant size are cut")
+      check(isinstance(opt.arg, tuple) and len(opt.arg) > 0 and all(type(x) is int for x in opt.arg), f"invalid cuts {opt.arg}")
       ats = (0, *cast(tuple, opt.arg), rng.vmax+1)
       check(list(ats) == sorted(set(ats)), f"invalid cuts {opt.arg}")
       check((of_a_sum or len(ends) == 1 and ends[0].src[0].op is Ops.STORE) and not any(rng in r.src[0].ranges for r in self.rngs),

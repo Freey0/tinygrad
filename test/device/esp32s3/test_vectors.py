@@ -193,6 +193,37 @@ class TestVectorCode(unittest.TestCase):
     # not with a branch, a table or a division by the loop in it
     for t in (e8(64, 64).maximum(e8(64, 64)).pad((None, (16, 16))), e8(256)[Tensor.empty(64, dtype=dtypes.int32)]):
       for src in _render(t.contiguous(), arch): self.assertNotIn("loopgtz %[n]", src)
+    # a loop body larger than Xtensa's 255-byte loopgtz immediate stays a C loop
+    def big_loop(out, a, b):
+      from tinygrad.uop.ops import AxisType, KernelInfo, Ops, UOp
+      o, k_out, k_in, c = (UOp.range(n, i, t) for i, (n, t) in enumerate([(4, AxisType.WEAK), (4, AxisType.WEAK),
+                                                                          (48, AxisType.UPCAST), (16, AxisType.UPCAST)]))
+      s = (a[o*(4*48*16) + k_out*(48*16) + k_in*16 + c].cast(dtypes.int32) *
+           b[k_out*(48*16) + k_in*16 + c].cast(dtypes.int32)).reduce(k_out, k_in, c, arg=Ops.ADD)
+      return out[o].store(s).end(o).sink(arg=KernelInfo(opts_to_apply=()))
+    with Context(DEV=f"NULL:ESP32S3:{arch}"):
+      out = Tensor.empty(4, dtype=dtypes.int32).custom_kernel(e8(4*4*48*16), e8(4*48*16), fxn=big_loop)[0]
+      src = next(u.arg for u in to_program(out.schedule_linear().src[0].body, ESP32S3Renderer()).src if u.op is Ops.SOURCE)
+      self.assertNotIn("loopgtz %[n]", src)
+
+  def test_regalloc_keeps_spill_before_conditional_write(self):
+    """a write inside Ops.IF may not execute, so a prior write to the same virtual must still spill if a later fill can read it"""
+    from tinygrad.codegen.late.regalloc import LinearScanRegallocContext
+    from tinygrad.renderer.x86 import vreg, vdef
+    from tinygrad.uop.ops import Ops, UOp
+    ren, c0 = ESP32S3Renderer(), UOp.const(0, dtypes.int32)
+    v1, v2 = vreg(-1, dtypes.int64, (esp32s3.QACC,)), vreg(-2, dtypes.int64, (esp32s3.QACC,))
+    vq0, vq1, vq2, vq3 = (vreg(-3-j, dtypes.int8, esp32s3.Q) for j in range(4))
+    u_q0, u_q1 = esp32s3.NOTHING.ins(esp32s3.P.VZERO, dtype=dtypes.int8, regs=(vq0,)), esp32s3.NOTHING.ins(esp32s3.P.VZERO, dtype=dtypes.int8, regs=(vq1,))
+    u_z1 = esp32s3.NOTHING.ins(esp32s3.P.QZERO, dtype=dtypes.int64, regs=(v1,))
+    u_if = UOp(Ops.IF, dtypes.void, (UOp.param(0, dtypes.bool, 1).index(c0).load(),))
+    u_m1 = u_z1.ins(esp32s3.P.QMAC, u_q0, u_q1, dtype=dtypes.int64, regs=(UOp.stack(esp32s3.QACC).after(vdef(u_z1)),))
+    u_z2 = esp32s3.NOTHING.ins(esp32s3.P.QZERO, dtype=dtypes.int64, regs=(v2,))
+    u_r2 = u_z2.ins(esp32s3.P.QREAD, c0, dtype=dtypes.int8, regs=(vq2, vreg(-7, dtypes.int64, (esp32s3.QACC,))))
+    u_r1 = u_m1.ins(esp32s3.P.QREAD, c0, dtype=dtypes.int8, regs=(vq3, vreg(-8, dtypes.int64, (esp32s3.QACC,))))
+    uops = [u_q0, u_q1, u_z1, u_if, u_m1, UOp(Ops.ENDIF, dtypes.void, (u_if,)), u_z2, u_r2, u_r1]
+    ra = LinearScanRegallocContext(esp32s3.VectorLinearContext(ren, uops), uops, ren)
+    self.assertIn((ra.uops.index(u_z1), vdef(u_z1)), ra.stored)
 
   def test_partial_stores_call_nothing(self):
     """gcc does not know which vector registers are in use, so a function that it calls, like memcpy/memset, could overwrite them"""

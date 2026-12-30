@@ -222,7 +222,8 @@ def _inside(k:RowKernel) -> tuple[int, int]|None:
   for c in (u for u in k.end.toposort() if u.op is Ops.CMPLT and k.y in u.ranges and not u.op_in_backward_slice_with_self(Ops.PARAM)):
     others = [r for r in c.ranges if r is not k.y]
     at = {r: np.arange(int(r.vmax)+1).reshape([-1 if i == j else 1 for j in range(len(others)+1)]) for i, r in enumerate((k.y, *others))}
-    if any(r.src[0].op is not Ops.CONST for r in others) or (ok:=evaluate(c, at)) is None: return None
+    if any(r.src[0].op is not Ops.CONST for r in others) or prod([k.count, *(int(r.vmax)+1 for r in others)]) > 1 << 20 or \
+       (ok:=evaluate(c, at)) is None: return None
     ok = np.broadcast_to(ok, [k.count, *(int(r.vmax)+1 for r in others)]).reshape(k.count, -1)
     same &= (ok == ok[k.count//2, 0]).all(axis=1)
   lo = hi = k.count//2

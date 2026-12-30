@@ -867,14 +867,14 @@ def _instruction(u:UOp, p:str, by:int) -> list[str]|None:
 def _is_pointer(u:UOp) -> bool: return u.op is Ops.INDEX and u.dtype != dtypes.bool and u.src[0].addrspace is not AddrSpace.ALU
 def _c(code:str, *values:UOp) -> UOp: return UOp.native((code,), dtype=VOID, fmt=True).call(*values)  # a line of C, {0} is the first of the values
 
-def _hardware_loop(r:UOp, body:list[UOp], names:Iterator[int], done:set[UOp]) -> list[UOp]|None:
+def _hardware_loop(r:UOp, body:list[UOp], names:Iterator[int], done:set[UOp], used_after:set[UOp]) -> list[UOp]|None:
   """A loop that the hardware counts, without a branch: if there is nothing but vector instructions in it, and an address moves by the same number of
   bytes with every step. gcc never does this around assembly. Each instruction stays a line of its own, together they are one statement for gcc"""
   pies = [u for u in body if _is_pie(u)]
   if not pies or any(_instruction(u, "", 0) is None if _is_pie(u) else u.op not in GroupOp.ALU | {Ops.INDEX, Ops.CAST, Ops.CONST, Ops.AFTER}
                      for u in body): return None
   def step(t:UOp) -> int|None:  # what one step of the loop adds to a term of an address
-    if r not in t.toposort(): return 0
+    if r not in t.ranges: return 0
     if t is r: return 1
     if t.op not in {Ops.MUL, Ops.SHL} or t.src[0] is not r or (c:=_const_val(t.src[1])) is None: return None
     return int(c) if t.op is Ops.MUL else 1 << int(c)
@@ -891,6 +891,10 @@ def _hardware_loop(r:UOp, body:list[UOp], names:Iterator[int], done:set[UOp]) ->
   def before(u:UOp) -> UOp:
     if u not in done: [before(x) for x in u.src]; done.add(u); ret.append(u)  # noqa: E702
     return u
+  for u in body:
+    if not _is_pie(u) and u in used_after:
+      if r in u.ranges: return None
+      before(u)
   for (buf, fixed, by), at in pointers.items():
     itemsize, first = at[0][2], at[0][1]
     place = before(buf.index(functools.reduce(operator.add, [*sorted(fixed, key=lambda t: t.key), C(first, I32)])))
@@ -902,14 +906,18 @@ def _hardware_loop(r:UOp, body:list[UOp], names:Iterator[int], done:set[UOp]) ->
       low = (rest + 128) % 256 - 128
       lines[i] = [*(_instruction(pies[i], f"%[{name}]", own) or []), *[f"addmi %[{name}], %[{name}], {rest-low}"]*(rest != low),
                   *[f"addi %[{name}], %[{name}], {low}"]*(low != 0)]
+  # Xtensa loopgtz encodes an 8-bit unsigned byte offset (<= 255B); each instruction is at most 3B
+  if sum(len(ls) for ls in lines) > 75: return None
   return [*ret, _c('__asm__ volatile("loopgtz %[n], 1f\\n"'), *(_c(f'  "{line}\\n"') for ls in lines for line in ls),
           _c('  "1:" : %s : [n]"r"({0}) : "memory");' % ", ".join(outputs), before(r.src[0]))]
 
 def _hardware_loops(uops:list[UOp], names:Iterator[int]) -> list[UOp]:
+  last_use = {s: idx for idx, u in enumerate(uops) for s in u.src}
   ret, done, start = list[UOp](), set[UOp](), 0  # start: the last RANGE, if no loop has ended since then
-  for u in uops:
+  for idx, u in enumerate(uops):
     body = ret[start:] if u.op is Ops.END and start and len(u.src) == 2 else []
-    if body and (loop:=_hardware_loop(ret[start-1], body, names, done.difference(body))) is not None: ret[start-1:] = loop
+    if body and (loop:=_hardware_loop(ret[start-1], body, names, done.difference(body), {x for x in body if last_use.get(x, -1) > idx})) is not None:
+      ret[start-1:] = loop
     else: ret.append(u)
     start = len(ret) if u.op is Ops.RANGE else 0 if u.op in {Ops.END, Ops.IF, Ops.ENDIF, Ops.BARRIER} else start
     done.add(u)

@@ -181,7 +181,7 @@ class TestConditionsOfLoops(unittest.TestCase):
     with self.assertRaisesRegex(KernelOptError, "swap only"): self.scheduler([Opt(OptOps.SWAP, 0, 1)])
 
   def test_refused(self):
-    for opt, why in (*((Opt(OptOps.CUT, 0, x), "invalid cuts") for x in ((0, 3), (9,), (3, 2))),
+    for opt, why in (*((Opt(OptOps.CUT, 0, x), "invalid cuts") for x in ((0, 3), (9,), (3, 2), (), 2)),
                      (Opt(OptOps.BOUND, 0), "one sum"), (Opt(OptOps.BOUND, 1), "no condition")):
       with self.subTest(opt=opt), self.assertRaisesRegex(KernelOptError, why): self.scheduler([opt])
 
