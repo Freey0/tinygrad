@@ -151,16 +151,17 @@ def split_concat(a:UOp) -> UOp|None:
   if len(a.src) != 2 or (end:=a.src[1]).op is not Ops.END or (st:=end.src[0]).op is not Ops.STORE or st.src[0].op is not Ops.INDEX: return None
   if st.src[0].dtype.itemsize not in (1, 2) or not isinstance(d:=st.device, str) or not (w:=Device.vector_bytes(d)): return None
   nodes, lanes, out_s = st.src[1].toposort(gate=lambda u: not kernel_boundary(u)), w // st.src[0].dtype.itemsize, strides(st.src[0].src[1])
-  reduces = sum(u.op is Ops.REDUCE for u in nodes)
+  sums = {u for u in nodes if u.op is Ops.REDUCE}
   for o in end.src[1:]:
     if o.op is not Ops.RANGE or not isinstance(o.vmax, int): continue
-    lt = {int(u.src[1].arg) for u in nodes if u.op is Ops.CMPLT and u.src[0] is o and u.src[1].op is Ops.CONST}
+    lt = {u: int(u.src[1].arg) for u in nodes if u.op is Ops.CMPLT and u.src[0] is o and u.src[1].op is Ops.CONST}
     gt = {int(u.src[0].arg)+1 for u in nodes if u.op is Ops.CMPLT and u.src[1] is o and u.src[0].op is Ops.CONST}
-    wlt = {int(u.src[0].src[1].arg) for u in nodes if u.op is Ops.WHERE and u.src[0].op is Ops.CMPLT and u.src[0].src[0] is o and
-           u.src[0].src[1].op is Ops.CONST and not (u.src[2].op is Ops.CONST and u.src[2].arg == 0)}
+    parts = [(lt[c], a, b) for c, a, b in (u.src for u in nodes if u.op is Ops.WHERE) if c in lt and not (b.op is Ops.CONST and b.arg == 0)]
+    # a part that is only copied does not calculate the sum of another one, and the weights of that one are not stored for it
+    copied = {at for at, *ab in parts if len({sums.isdisjoint(x.toposort()) for x in ab}) > 1}
     cuts = [0]
-    for at in sorted(x for x in ((lt & gt) | wlt) if 0 < x <= o.vmax):
-      if reduces > 1 or (out_s.get(o, 0) == 1 and (at - cuts[-1]) % lanes != 0): cuts.append(at)
+    for at in sorted(x for x in ({*lt.values()} & gt) | {p[0] for p in parts} if 0 < x <= o.vmax):
+      if len(sums) > 1 or at in copied or (out_s.get(o, 0) == 1 and (at - cuts[-1]) % lanes != 0): cuts.append(at)
     if 1 < len(cuts) <= 16:
       return a.replace(src=(a.src[0], *(graph_rewrite(st.substitute({o: (no:=o.replace(src=(o.src[0].const_like(hi-lo),))) + lo}), symbolic,
         bpm=pm_gate_boundary, name="split concat").end(*(no if r is o else r for r in end.src[1:]))

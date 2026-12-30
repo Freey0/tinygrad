@@ -195,6 +195,19 @@ class TestVectorCode(unittest.TestCase):
         self.assertIn(16, steps)
         self.assertEqual([x for x in steps if abs(x) >= 64], [])
 
+  def test_a_part_that_is_copied_has_no_sum(self):
+    """one part of a joined output is a sum, the others are copied: no step of theirs calculates it, and no weights are stored for them"""
+    def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
+    for sizes in ((256, 128), (128, 256), (64, 32), (32, 32)):
+      for first in (False, True):
+        with self.subTest(sizes=sizes, first=first), Context(PRUNE=1):
+          copied, co = sizes
+          y = ((e8(100, 64).int().matmul(e8(co, 64).T, dtype=dtypes.int32) + 128) >> 8).clip(-128, 127).cast(dtypes.int8)
+          srcs = _render(Tensor.cat(*([y, e8(100, copied)] if first else [e8(100, copied), y]), dim=1), "xtensa-lx7-pie,1c")
+          sums, = [s for s in srcs if "ee.vsmulas.s8.qacc" in s]
+          sizes_read = {int(n) for n in re.findall(r"data\d+_(\d+)", sums[:sums.index("{")])}
+          self.assertEqual(sizes_read & {co*64, (copied+co)*64}, {co*64})  # of the weights
+
   def test_weights_are_stored_again_only_if_that_is_done_once(self):
     """a jit that is pruned stores the weights in a new order once. Without that each call does, then they have to be read often enough"""
     def kernels(n:int) -> int:
