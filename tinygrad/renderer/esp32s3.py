@@ -204,7 +204,6 @@ def _extract_widening_mul(u:UOp) -> tuple[UOp, UOp, DType]|None:
   return None if dt is None else (C(int(c), dt) if (c:=_const_val(a)) is not None else a.cast(dt),
                                   C(int(c), dt) if (c:=_const_val(b)) is not None else b.cast(dt), dt)
 
-def is_product_of_int8(u:UOp) -> bool: return (m:=_extract_widening_mul(u)) is not None and m[2] == I8
 def _bound(a:UOp, b:UOp) -> int: return prod(max(abs(x) for x in _limits(u)) for u in (a, b))
 # QACC lane widths (20-bit signed for int8, 40-bit signed for int16); worst product is dt.min**2 (2^14 / 2^30):
 #   31 = (2^19-1)//2^14 (exact i32), 63 = (2*(2^19-1)-127)//2^14 (narrow_out saturating), 511 = (2^39-1)//2^30 (int16)
@@ -232,19 +231,6 @@ def _narrow_clamps(u:UOp) -> UOp|None:
 def _shifted(x:UOp) -> tuple[UOp, int]:
   return (x.src[0], int(by)) if x.op is Ops.SHR and (by:=_const_val(x.src[1])) is not None else (x, 0)
 
-def sum_fits(s:UOp, nodes:Iterable[UOp]) -> bool:
-  """the accumulator holds all products of two int8, up to where they are read"""
-  part, size = (min(x, prod(r.vmax+1 for r in s.src[1:])*max(abs(x) for x in _limits(s.src[0]))) for x in _most(s.src[:1])[:2])
-  if part <= _qacc_bound(I8): return True
-  for u in nodes:
-    if (c:=_clamped(u)) is not None: (y, sh), lo, hi = _shifted(c[0]), *c[1:]
-    elif u.op is Ops.MUL and u.src[0].op is Ops.CAST and isinstance(f:=_const_val(u.src[1]), float) and f > 0 and (n:=-math.log2(f)).is_integer():
-      y, sh, lo, hi = u.src[0].src[0], int(n), int(I8.min), int(I8.max)
-    else: continue
-    if s in (ts:=_flatten_add(y)):
-      addend = sum(max(abs(x) for x in _limits(t)) for t in ts if t is not s)
-      return size + addend <= _stays_bound(I8, sh, lo, hi, s.dtype, addend)
-  return False
 def qacc_limit(dt:DType) -> int:
   """how many products a lane of QACC takes, if one instruction reads, shifts and clamps their sum"""
   return _stays_bound(dt, 0, int(dt.min), int(dt.max), I64, 0) // int(dt.min)**2

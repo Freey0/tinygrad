@@ -1,11 +1,12 @@
 """How far the sums of a kernel can go, from the values of the constants that it reads. An accumulator with few bits holds more products if that is known"""
 from __future__ import annotations
-import itertools
-from typing import Callable, Iterator
+import itertools, math
+from typing import Callable, Iterable, Iterator
 import numpy as np
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import prod
-from tinygrad.renderer.esp32s3 import LANES_BYTES, is_product_of_int8, partial_sums, sum_fits
+from tinygrad.renderer import esp32s3 as pie
+from tinygrad.renderer.esp32s3 import LANES_BYTES, partial_sums
 from tinygrad.uop.ops import AxisType, Ops, UOp
 
 Range = tuple[np.ndarray, np.ndarray]  # the smallest and the largest value, for each step of some loops
@@ -103,12 +104,27 @@ def _tagged(body:UOp, constant:Constant) -> tuple[UOp, dict[UOp, UOp]]:
   new = {r: r.replace(src=(partial_sums(terms[r], i, *x, *outer[r]), *r.src[1:])) for i, (r, x) in enumerate(known.items())}
   return body.substitute(new, walk=True), new
 
+def _is_product_of_int8(u:UOp) -> bool: return (m:=pie._extract_widening_mul(u)) is not None and m[2] == dtypes.int8
+def _fits_accumulator(s:UOp, nodes:Iterable[UOp]) -> bool:
+  """the accumulator holds all products of two int8, up to where they are read"""
+  part, size = (min(x, prod(r.vmax+1 for r in s.src[1:])*max(abs(x) for x in pie._limits(s.src[0]))) for x in pie._most(s.src[:1])[:2])
+  if part <= pie._qacc_bound(dtypes.int8): return True
+  for u in nodes:
+    if (c:=pie._clamped(u)) is not None: (y, sh), lo, hi = pie._shifted(c[0]), *c[1:]
+    elif u.op is Ops.MUL and u.src[0].op is Ops.CAST and isinstance(f:=pie._const_val(u.src[1]), float) and f > 0 and (n:=-math.log2(f)).is_integer():
+      y, sh, lo, hi = u.src[0].src[0], int(n), int(dtypes.int8.min), int(dtypes.int8.max)
+    else: continue
+    if s in (ts:=pie._flatten_add(y)):
+      addend = sum(max(abs(x) for x in pie._limits(t)) for t in ts if t is not s)
+      return size + addend <= pie._stays_bound(dtypes.int8, sh, lo, hi, s.dtype, addend)
+  return False
+
 def with_sum_ranges(body:UOp, constant:Constant) -> UOp:
   """The kernel, where the terms of its sums say how far any part of them goes, see partial_sums. A sum of products of int8 that is too large for the
   accumulator becomes a sum of sums that are not"""
   ret, tagged = _tagged(body, constant)
   names, nodes = itertools.count(1 + max((u.axis_id[0] for u in body.toposort() if u.op is Ops.RANGE), default=0)), list(ret.toposort())
   # the rest of the sums before takes some of the bits
-  parts = {r: x for r, t in tagged.items() if is_product_of_int8(r.src[0]) and not sum_fits(t, nodes) and
+  parts = {r: x for r, t in tagged.items() if _is_product_of_int8(r.src[0]) and not _fits_accumulator(t, nodes) and
            (x:=_in_parts(r, constant, 7 << 16, names)) is not r}
   return _tagged(body.substitute(parts, walk=True), constant)[0] if parts else ret
