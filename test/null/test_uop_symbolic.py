@@ -1832,5 +1832,14 @@ class TestBounds(unittest.TestCase):
     i = cond.where(uconst(-math.inf), uconst(2.7)).cast(dtypes.int)
     self.assertEqual((i.vmin, i.vmax), (dtypes.int.min, 2))
 
+class TestSimplifyOrder(unittest.TestCase):
+  def test_what_runs_before_a_loop_is_no_part_of_its_value(self):
+    # add_control_flow makes the bound of a loop wait for the loop before it. A shape check of an index does not go through that program
+    buf, i, j = UOp.param(0, dtypes.int, (4,)), UOp.range(4, 0), UOp.range(4, 1)
+    first = buf.index(i).store((i*1+0).cast(dtypes.int)).end(i)
+    after_it = j.replace(src=(j.src[0].after(first),))
+    self.assertIs((after_it*1+0).simplify(), after_it)
+    self.assertIs((after_it < 4).simplify(), UOp.const(True, dtypes.bool).simplify())
+
 if __name__ == '__main__':
   unittest.main()

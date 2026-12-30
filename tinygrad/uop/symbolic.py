@@ -255,6 +255,10 @@ def dead_end(e:UOp, a:UOp, n:UOp) -> UOp|None:
   if any(r in ended for s in deps for r in s.ranges if r is not s): return None
   return n.after(*[s for s in deps if s.op is not Ops.RANGE])
 
+def gate_order(): raise BottomUpGate
+# all that has to run before a loop hangs on its bound after add_control_flow, that is no part of a value
+pm_gate_order = PatternMatcher([(UPat(Ops.RANGE, src=(UPat(Ops.AFTER),)), gate_order)])
+
 symbolic = symbolic_simple+commutative+PatternMatcher([
   # ** boolean algebra **
   # (!x|y)&x -> y&x
