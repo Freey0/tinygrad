@@ -186,7 +186,7 @@ class TestVectorCode(unittest.TestCase):
 
   def test_weights_in_the_order_of_the_loops(self):
     """what a vector of outputs needs is in a row in memory: with a step as large as the number of outputs every load is a miss of the cache"""
-    for co in (16, 64, 256, 1280):
+    for co in (16, 24, 40, 64, 256, 1280):  # 24 and 40: the last block is filled up
       with self.subTest(co=co), Context(DEV="NULL:ESP32S3:xtensa-lx7-pie,1c"):
         x, w = Tensor.empty(49, 64, dtype=dtypes.int8), Tensor.empty(64, co, dtype=dtypes.int8)
         srcs = _render(((x.int().matmul(w.int(), dtype=dtypes.int32) + 128) >> 8).clip(-128, 127).cast(dtypes.int8))

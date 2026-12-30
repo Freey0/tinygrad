@@ -6,7 +6,7 @@ from tinygrad.uop.symbolic import symbolic, invalid_pat
 from tinygrad.uop.spec import type_verify, spec_kernel_graph
 from tinygrad.codegen.simplify import pm_reduce_simplify
 from tinygrad.device import Device
-from tinygrad.dtype import DType, can_lossless_cast
+from tinygrad.dtype import DType, can_lossless_cast, dtypes
 from tinygrad.helpers import dedup, prod, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
 from tinygrad.codegen.prepare import pm_views
 from tinygrad.codegen.indexing import apply_movement_op
@@ -129,10 +129,12 @@ def _stored_type(x:UOp) -> DType:
 def _reordered(ld:UOp, u:UOp, dt:DType, by:dict[UOp, int]|None=None, block:int=0) -> UOp:
   """the load from a copy with u innermost, or with blocks of u: all that is read for one block is in a row, however large u is"""
   order = sorted(have:=strides(ld.src[1]), key=lambda r: (r is u, -(by or {}).get(r, 0), -have[r]))
-  if not block or (n:=int(u.vmax)+1) <= block or n % block:
+  if not block or (n:=int(u.vmax)+1) <= block:
     rngs = new_ranges(tuple(r.src[0] for r in order))
     return ld.cast(dt).substitute(dict(zip(order, rngs))).stage(*rngs, arg=StageOpts(ld.device)).index(*order)
-  b, *others, lane = new_ranges((n//block, *(r.src[0] for r in order[:-1]), block))
+  # the last block is filled up with 0
+  b, *others, lane = new_ranges((-(-n//block), *(r.src[0] for r in order[:-1]), block))
+  if n % block: ld = ld.replace(src=(ld.src[0], ld.src[1].get_idx().valid(ld.src[1].get_valid() & (u < n))))
   return ld.cast(dt).substitute({**dict(zip(order, others)), u: b*block+lane}).stage(b, *others, lane, arg=StageOpts(ld.device)).index(
     u//block, *order[:-1], u%block)
 
@@ -179,10 +181,12 @@ def _layout_reduce(red:UOp, out_dt:DType, out_s:dict[UOp, int]) -> UOp:
       have, lanes, other_s = strides(ld.src[1]), width//dt.itemsize, {r: s for o in olds for r, s in strides(o.src[1]).items()}
       if set(have) != set(ld.ranges): continue
       want = [r for r, s in other_s.items() if s == 1 and sizes[r]*2 >= lanes]
-      out_u = max((r for r in have if r not in other.ranges and r not in red.src[1:] and sizes[r]*2 >= lanes),
+      # the other factor is the same for a vector of outputs, also if it is another one for each head
+      out_u = max((r for r in have if (r not in other.ranges or other_s.get(r) == 0) and r not in red.src[1:] and sizes[r]*2 >= lanes),
                   key=lambda r: (sizes[r] % lanes == 0, sizes[r]), default=None)
-      # in a row, but the next vector for the same outputs is a cache line away or more
-      far = out_u is not None and sizes[out_u] % lanes == 0 and min((s for r, s in have.items() if r is not out_u), default=0) >= 4*lanes
+      # in a row, but the next vector for the same outputs is a cache line away or more, or does not start where a vector does
+      far = out_u is not None and (gaps:=[s for r, s in have.items() if r is not out_u]) and sizes[out_u] % (lanes//2) == 0 and \
+        sizes[out_u] > lanes and (min(gaps) >= 4*lanes or any(s % lanes for s in gaps))
       if out_u is not None and (have.get(out_u, 0) != 1 or far) and not any(r not in red.src[1:] for r in want) and (not want or
          # one step for a vector of sums takes as long as one for a vector of products, but then there is only one vector to read, not every sum
          (out_s.get(out_u, 0) == 1 and out_dt.itemsize in (1, 2) and dt.itemsize in (1, 2) and sizes[out_u] % (lanes//2) == 0)):
@@ -201,10 +205,20 @@ def _layout_reduce(red:UOp, out_dt:DType, out_s:dict[UOp, int]) -> UOp:
         subs |= {ld: _reordered(ld, both[0], ld.dtype), other: _transposed(other, both[0], step[both[0]])}; break  # noqa: E702
   return red.replace(src=(x.substitute(subs), *red.src[1:])) if subs else red
 
+def _layout_table(ld:UOp, tables:dict[UOp, UOp]) -> UOp|None:
+  """the lookup in a copy with words of 32 bits, a vector instruction loads no smaller ones from places that are not in a row"""
+  if len(ld.src) != 2 or ld.dtype.itemsize >= 4 or not dtypes.is_int(ld.dtype) or _loads(ld) in ([], [ld]) or not isinstance(d:=ld.device, str) or \
+     not Device.vector_bytes(d) or (n:=ld.src[0].max_numel()) > 1024 or prod(r.vmax+1 for r in ld.ranges) < 4*n: return None
+  if (tbl:=ld.src[0]) not in tables: tables[tbl] = tbl.index(i:=new_ranges((n,))[0]).cast(dtypes.int32).stage(i, arg=StageOpts(d))
+  return tables[tbl].index(ld.src[1]).cast(ld.dtype)
+
 def layout_store(st:UOp) -> UOp|None:
-  out_s = strides(st.src[0].src[1]) if st.src[0].op is Ops.INDEX else {}
-  reds = {u: nu for u in st.src[1].toposort() if u.op is Ops.REDUCE and (nu:=_layout_reduce(u, st.src[0].dtype, out_s)) is not u}
-  return st.replace(src=(st.src[0], st.src[1].substitute(reds), *st.src[2:])) if reds else None
+  out_s, tables = strides(st.src[0].src[1]) if st.src[0].op is Ops.INDEX else {}, dict[UOp, UOp]()
+  new = {u: nu for u in st.src[1].toposort() if u.op is Ops.REDUCE and (nu:=_layout_reduce(u, st.src[0].dtype, out_s)) is not u}
+  val = st.src[1].substitute(new)
+  # not the factor of a product, that is one of small integers
+  words = {ld: w for ld in val.toposort(gate=lambda x: x.op is not Ops.REDUCE) if ld.op is Ops.INDEX and (w:=_layout_table(ld, tables)) is not None}
+  return st.replace(src=(st.src[0], val.substitute(words), *st.src[2:])) if new or words else None
 
 pm_split_concat, pm_layout = PatternMatcher([(UPat(Ops.AFTER, name="a"), split_concat)]), PatternMatcher([(UPat(Ops.STORE, name="st"), layout_store)])
 
