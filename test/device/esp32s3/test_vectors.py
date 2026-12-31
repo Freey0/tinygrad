@@ -296,22 +296,12 @@ class TestVectorCode(unittest.TestCase):
     self.assertNotIn("wur.accx_0", src)
     self.assertLess(src.count("rur.accx_0"), 4)
 
-  def test_dead_stores_of_spilled_values(self):
-    """regalloc stores after every write: only what a fill can read stays, also over the end of a loop and past a condition"""
-    from tinygrad.uop.ops import UOp
-    ren, c0 = ESP32S3Renderer(), UOp.const(0, dtypes.int32)
-    slot = (ctx:=esp32s3.VectorLinearContext(ren, [])).assign_spill_slot(esp32s3.QACC)
-    a, b = (esp32s3.NOTHING.ins(esp32s3.P.QZERO, UOp.const(n, dtypes.int32), dtype=dtypes.int64, regs=(esp32s3.QACC,)) for n in range(2))
-    sa, sb = ren.spill(slot, a), ren.spill(slot, b)
-    fill = ren.fill(slot, esp32s3.QACC.cast(dtypes.int64))
-    loop, cond = UOp.range(4, 0), UOp(Ops.IF, src=(UOp.param(0, dtypes.bool, 1).index(c0).load(),))
-    end, endif = UOp(Ops.END, src=(esp32s3.NOTHING, loop)), UOp(Ops.ENDIF, src=(cond,))
-    self.assertIsNot(sa, sb)
-    for name, uops, dead in (("overwritten", [a, sa, b, sb, fill], [sa]), ("never read", [a, sa, fill, b, sb], [sb]),
-                             ("condition", [a, sa, cond, b, sb, endif, fill], []), ("next step", [a, sa, loop, fill, b, sb, end], []),
-                             ("read after the loop", [loop, a, sa, b, sb, end, fill], [sa]),
-                             ("loop without a step", [a, sa, loop, b, sb, end, fill], [])):
-      with self.subTest(name): self.assertEqual(esp32s3._without_dead_stores(uops, ctx.slots), [u for u in uops if u not in dead])
+  def test_accumulator_is_read_after_its_sum(self):
+    """there is only one: two sums follow each other, and one of them in a step of the other one is the only reason to store it, once"""
+    x, w, k = Tensor.empty(63, 32, dtype=i8).int(), Tensor.empty(32, 24, dtype=i8).int(), Tensor.empty(32, dtype=i8).int()
+    def stores(t:Tensor) -> int: return _render(t)[-1].count("ee.st.qacc_l.l.128.ip %[")
+    self.assertEqual(stores(rq(x.matmul(w))), 0)
+    self.assertEqual(stores(rq(rq(x*k).int().matmul(w[:, :16]))), 2)  # what it starts with, and what it has after a step
 
   def test_partial_stores_call_nothing(self):
     """gcc does not know which vector registers are in use, so a function that it calls, like memcpy/memset, could overwrite them"""

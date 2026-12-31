@@ -679,36 +679,25 @@ def entry_args(params:Iterable[tuple[AddrSpace|None, DType, str]]) -> Iterator[s
     yield f"*(const {ctype}*)&a[{at}]" if space is AddrSpace.ALU else f"(void*)a[{at}]"
     at += 2 if space is AddrSpace.ALU and dt.itemsize == 8 else 1
 
-def _without_dead_stores(uops:list[UOp], slots:list[UOp]) -> list[UOp]:
-  """regalloc stores a spilled value after every write, an accumulator in each step of its loop. A store that no fill can read is left out"""
-  at = [next((s for s in u.src if s in known), None) for known in [set(slots)] for u in uops]
-  writes = [_native(u) in {P.QSTORE, P.ASTORE, P.VST} for u in uops]
-  jumps, opened, live = dict[int, int](), list[int](), [frozenset[UOp]()]*(len(uops)+1)
-  for i, u in enumerate(uops):  # a loop or a condition can be skipped, and the end of a loop goes back to its first step
-    if u.op in {Ops.RANGE, Ops.IF}: opened.append(i)
-    elif u.op in {Ops.END, Ops.BACKEDGE, Ops.ENDIF}:
-      jumps[start:=opened.pop()] = i+1
-      if u.op is not Ops.ENDIF: jumps[i] = start+1
-  while True:  # the slots that are read later, before each instruction
-    now = live.copy()
-    for i in reversed(range(len(uops))):
-      now[i] = now[i+1] | now[jumps.get(i, i+1)]
-      if (s:=at[i]) is not None: now[i] = now[i] - {s} if writes[i] else now[i] | {s}
-    if now == live: return [u for i, u in enumerate(uops) if not writes[i] or (s:=at[i]) is None or s in live[i+1]]
-    live = now
-
 _LOADS = {P.VLD, P.VLD_L, P.VLD_U, P.VLDBC}
-_EFFECTS = {P.VST, P.VST_L, P.VST_H, P.AZERO, P.AMAC, P.QZERO, P.QINIT, P.QMAC, P.QSMAC, P.QREAD}
+_SUMS = {P.AZERO, P.AMAC, P.QZERO, P.QINIT, P.QMAC, P.QSMAC}
+_EFFECTS = {P.VST, P.VST_L, P.VST_H, P.QREAD, *_SUMS}
 def _in_time(uops:list[UOp]) -> list[UOp]:
-  """There are 8 registers: a vector is calculated right before the first instruction that reads it, one that is loaded an instruction earlier"""
-  ret, block = list[UOp](), dict[UOp, None]()
+  """There are 8 registers: a vector is calculated right before the first instruction that reads it, one that is loaded an instruction earlier.
+  There is one accumulator: it is read right after its sum"""
+  ret, block, at = list[UOp](), dict[UOp, None](), {u: i for i, u in enumerate(uops)}
+  for u in uops:
+    if _native(u) in _SUMS or not any(_native(s.without_after) in _SUMS for s in u.src): continue
+    srcs = [s for s in u.toposort() if s in at]
+    last = max(at[s] for s in srcs if s is not u and s.op in {Ops.CALL, Ops.RANGE, Ops.END, Ops.LOAD})
+    at.update({s: last for s in srcs if at[s] > last})
   def emit(u:UOp):
     if u not in block: return
     del block[u]
     for s in u.src: emit(s)
     ret.append(u)
     if len(ret) > 1 and _native(u) in _LOADS and _is_pie(p:=ret[-2]) and _native(p) not in _LOADS and p not in u.toposort(): ret[-2:] = [u, p]
-  for u in uops:
+  for u in sorted(uops, key=at.__getitem__):
     block[u] = None
     if u.op in {Ops.RANGE, Ops.END, Ops.BACKEDGE, Ops.IF, Ops.ENDIF, Ops.BARRIER, Ops.SINK}:
       for x in [x for x in block if x is not u and (not _is_pie(x) or _native(x) in _EFFECTS)] + list(block): emit(x)
@@ -782,8 +771,12 @@ class VectorLinearContext(LinearContext):
     ret, block = [_c(f"char _spilled[{self.spilled}] __attribute__((aligned(16)));")]*(self.spilled > 0), list[UOp]()
     loop: UOp|None = None
     ret += [x for s in self.slots for x in (s.src[0], s.src[1].src[0], s.src[1], s)]
-    for u in _without_dead_stores(uops, self.slots):
-      if _is_pie(u): block.append(u)
+    for u in uops:
+      if _is_pie(u):
+        # regalloc stores a spilled accumulator after every instruction that adds to it: only the last one of these stores counts
+        last = next((x for x in reversed(block) if u.src[1] in x.src), None) if _native(u) in {P.QSTORE, P.ASTORE} else None
+        if last is not None and _native(last) is _native(u): block.remove(last)
+        block.append(u)
       elif u.op in {Ops.RANGE, Ops.END, Ops.BACKEDGE, Ops.IF, Ops.ENDIF, Ops.BARRIER, Ops.STORE, Ops.SINK} or \
            u.op is Ops.CALL and not u.arg.inline or \
            u.op is Ops.LOAD and any(_native(x) in {P.VST, P.VST_L, P.VST_H, P.QSTORE, P.ASTORE} for x in block):
