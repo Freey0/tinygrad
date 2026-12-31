@@ -259,9 +259,12 @@ class TestVectorCode(unittest.TestCase):
     src, = _render(e8(32, 4096).int().sum(0).rshift(5).cast(dtypes.int8), arch)
     self.assertIn("for (", src)
     self.assertEqual([x for x in body(src) if x.startswith("add")][-1:], ["addmi %[_p0], %[_p0], 4096"], src)
-    # not with a branch, a table or a division by the loop in it
-    for t in (e8(64, 64).maximum(e8(64, 64)).pad((None, (16, 16))), e8(256)[Tensor.empty(64, dtype=dtypes.int32)]):
-      for src in _render(t.contiguous(), arch): self.assertNotIn("loopgtz %[n]", src)
+    # what is padded are loops of their own, so there is no branch
+    src, = _render(e8(64, 64).maximum(e8(64, 64)).pad((None, (16, 16))).contiguous(), arch)
+    self.assertIn("ee.vmax.s8", src)
+    self.assertNotIn("beqz", src)
+    # not with a table or a division by the loop in it
+    for src in _render(e8(256)[Tensor.empty(64, dtype=dtypes.int32)].contiguous(), arch): self.assertNotIn("loopgtz %[n]", src)
     # a loop body larger than Xtensa's 255-byte loopgtz immediate stays a C loop
     def big_loop(out, a, b):
       from tinygrad.uop.ops import AxisType, KernelInfo, Ops, UOp
@@ -347,7 +350,7 @@ def qconv(x, w, pad=0, shift=7, val=0, clip=True):  # w: kh kw ci co
 # the cases of TestVectorValues that no kernel has vector code for. A case that had it only gets here if the hardware is the reason:
 # cat3, store_cat_short: no row is stored at a multiple of 8 bytes. dot_mod, dot_shr: no instruction for a factor. dot_halves_8: 4 bytes of a register
 SCALAR = """
-cat3 dot_halves_8 dot_mod_8 dot_mod_24 dot_mod_40 dot_shr_8 dot_shr_24 dot_shr_40 float_to_i64 i16_mul_wrap lut_pad_in pad_store round_shr_f2
+cat3 dot_halves_8 dot_mod_8 dot_mod_24 dot_mod_40 dot_shr_8 dot_shr_24 dot_shr_40 float_to_i64 i16_mul_wrap pad_store round_shr_f2
 softmax store_cat_short u8i16_neg u8i16_shl u8i16_sub
 """.split()
 

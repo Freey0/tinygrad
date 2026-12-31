@@ -79,42 +79,30 @@ def _without_conditions(k, of_sums:bool):
     _order_loops(k)
   return k
 
-def _products(k) -> list[tuple[set[UOp], set[UOp]]]:
-  """for each product of integers the loops in whose steps its factors are in a row in memory"""
-  def moving(x:UOp) -> set[UOp]: return {r for b in k.bufs if b.src[0].op is Ops.PARAM and len(b.src) > 1 and b in x.backward_slice_with_self
-                                         for r, s in strides(b.src[1]).items() if s == 1}
-  return [(moving(u.src[0]), moving(u.src[1])) for s in _sums(k) for u in s.backward_slice if u.op is Ops.MUL and u.dtype in SIMD_INTS]
-
-def _dots(k, least:int) -> list[tuple[UOp, int]]:
-  """for each sum the loop whose steps are products of two vectors, and how many of them at once"""
-  loads, both, ret = _contiguous(k)[0], {r for a, b in _products(k) for r in a & b}, list[tuple[UOp, int]]()
-  for s in _sums(k):
-    for kind, r in itertools.product((2,) if least == 2 else (2, 1), s.src[1:]):
-      if r.axis_type is not AxisType.WEAK or not (small:=[dt for dt in loads[r] if dt in SMALL_INTS]) or (kind == 2 and r not in both): continue
-      if _size(r) < (n:=_lanes(small)//(2 if _size(r) < _lanes(small) else 1)): continue
-      if _cut_rest(k, r, n): return _dots(k, least)
-      if _size(r) % n: continue
-      if r not in [x[0] for x in ret]: ret.append((r, n))
-      break
-  return ret
-
 def _sums(k) -> list[UOp]: return [u for u in k.reduceops if not u.src[0].op_in_backward_slice_with_self(Ops.REDUCE)]
 
-def _vector_loops(k, sums:list[UOp]) -> list[tuple[UOp, int, list[DType]]]:
-  """for each store the loop that is calculated in vectors, how many of its steps at once, and what the sums read"""
-  (loads, stores), ret = _contiguous(k), list[tuple[UOp, int, list[DType]]]()
+def _vector_loops(k, of_sums:bool) -> list[tuple[UOp, int, bool]]:
+  """for each store, or each sum, the loop whose steps are the lanes of vectors, how many at once, and if there are factors of a sum among them"""
+  (loads, stores), sums, ret = _contiguous(k), _sums(k), list[tuple[UOp, int, bool]]()
   rloads = _contiguous(k, sums)[0] if sums else loads
-  for r in [r for r in reversed(k.rngs) if r not in k.reduce_ranges]:
-    if not (stores[r] or (sums and loads[r])) or \
-       any(r in u.ranges and any(x[0] in u.ranges for x in ret) for u in _stores(k)): continue
-    small = [dt for dt in rloads[r] if dt in SMALL_INTS]
-    # what is read or stored at once fills a register, lanes of a larger type are in several
-    n = _lanes(small) if sums and small else LANES_BYTES // min(dt.itemsize for dt in stores[r] + loads[r])
-    if small or not sums:
-      # whole vectors, then half of one, then what is left
-      if small and _size(r) < n: n //= 2
-      if _cut_rest(k, r, n): return _vector_loops(k, _sums(k))
-    if _size(r) >= n and _size(r) % n == 0: ret.append((r, n, small))
+  # the factors of a product have one type
+  factors = [b.dtype for b in k.bufs if b.dtype in SMALL_INTS and any(b in s.backward_slice for s in sums)]
+  def moving(x:UOp) -> set[UOp]: return {r for b in k.bufs if b.src[0].op is Ops.PARAM and len(b.src) > 1 and b in x.backward_slice_with_self
+                                         for r, s in strides(b.src[1]).items() if s == 1}
+  terms = [x for s in sums for x in [u.src for u in s.backward_slice if u.op is Ops.MUL and u.dtype in SIMD_INTS] or [s.src[:1]]]
+  whole = {r for x in terms for r in set.intersection(*map(moving, x))}
+  for own in [u.src[1:] for u in sums] if of_sums else [tuple(u.ranges) for u in _stores(k)]:
+    # best are the loops of a sum in whose steps all factors are vectors
+    for r in sorted((r for r in reversed(k.rngs) if r in own), key=lambda r: of_sums and r not in whole):
+      if any(x[0] in own for x in ret): break
+      if not (small:=any(dt in SMALL_INTS for dt in rloads[r]) and bool(sums)) and (of_sums or not (stores[r] or sums and loads[r])): continue
+      # what is read or stored at once fills a register, lanes of a larger type are in several
+      n = _lanes(factors) if small else LANES_BYTES // min(dt.itemsize for dt in stores[r] + loads[r])
+      # whole vectors, then half of one, then what is left. Half a vector of factors that are used one by one is less than a loop unrolled
+      if small or not sums:
+        if _size(r) < n and (not of_sums or r in whole): n //= 2
+        if _cut_rest(k, r, n): return _vector_loops(k, of_sums)
+      if _size(r) >= n and _size(r) % n == 0: ret.append((r, n, small))
   return ret
 
 def optimize_esp32s3(k):
@@ -122,25 +110,18 @@ def optimize_esp32s3(k):
   _share(k)
   if not _sums(k): _order_loops(k)
   _without_conditions(k, True)
-  outs, (loads, _) = _vector_loops(k, _sums(k)), _contiguous(k)
-  if not k.reduce_ranges:
-    for r, n, _ in outs: _unroll(k, r, n)
-    return _tile_dcache(k)
-  # the lanes of a vector are steps of the output, or if there is no such loop those of a sum of products of two vectors
-  small = outs[0][2] if outs else []
-  dots = [] if small and any(outs[0][0] in a | b for a, b in _products(k)) else _dots(k, 2 if small else 1)
-  for r, n in dots:
-    if not (_size(r) % (n*2) == 0 and _unroll(k, r, n*2)): _unroll(k, r, n)
+  # the lanes of a vector are steps of the output, or if there is no such loop those of a sum
+  outs = _vector_loops(k, False)
+  dots = not (small:=any(x[2] for x in outs[:1])) and len(_vector_loops(k, True)) > 0
   for r, n, _ in outs if not dots else []: _unroll(k, r, n)
   # without conditions more loops are one, those of a border are other ones
   k = _without_conditions(_tile_dcache(k), False)
-  if not dots and not small: return k
-  def wide(loops:tuple[UOp, ...]) -> list[UOp]:  # one load has the factors of a vector of steps
-    return [x for x in reversed(loops) if x.axis_type is AxisType.WEAK and _size(x) >= _lanes(small) and any(dt in SMALL_INTS for dt in loads[x])][:1]
-  while not dots and (loads:=_contiguous(k)[0]) and any(_cut_rest(k, x, _lanes(small)) for u in _sums(k) for x in wide(u.src[1:])): pass
-  for loops in dedup(u.src[1:] for u in _sums(k)):
-    # the hardware counts the innermost loop only: loops of a few steps in it are none
+  # one load has the factors of a vector of steps
+  for r, n, _ in _vector_loops(k, True):
+    if not (dots and _size(r) % (n*2) == 0 and _unroll(k, r, n*2)): _unroll(k, r, n)
+  # the hardware counts the innermost loop of vector instructions only: loops of a few steps in it are none
+  for loops in dedup(u.src[1:] for u in _sums(k) if dots or small and all(r.axis_type is not AxisType.UPCAST for r in u.src[1:])):
     few = [r for r in reversed(loops) if r.axis_type is AxisType.WEAK and r.src[0].op is Ops.CONST]
-    for x in (ws:=[] if dots else wide(loops)) or [x for i, x in enumerate(few) if prod(map(_size, few[:i+1])) <= 64 and _size(x) < LANES_BYTES]:
-      if x in k.rngs: _unroll(k, x, _lanes(small) if ws else _size(x))
+    for r in [r for i, r in enumerate(few) if prod(map(_size, few[:i+1])) <= 64 and _size(r) < LANES_BYTES]:
+      if r in k.rngs: _unroll(k, r, _size(r))
   return k
