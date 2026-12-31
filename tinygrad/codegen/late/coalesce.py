@@ -146,21 +146,19 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
       # one vector register, or half of one
       lengths = [n for n in dsp_lanes(buf.dtype) if n*buf.dtype.itemsize <= 128] or [128//buf.dtype.itemsize]
     elif is_esp32s3 and buf.dtype in dtypes.ints:
-      lengths = [n for n in (16, 8, 4) if buf.addrspace is AddrSpace.REG or n*buf.dtype.itemsize in (16, 8)]
+      lengths = [16, 8, 4]
     elif buf.dtype in (dtypes.float, dtypes.half, dtypes.int, dtypes.uint, *dtypes.fp8s) and ctx.supports_float4:
       # TODO: a better way to get this than ctx
       lengths = [8,4,2] if buf.dtype == dtypes.half and getenv("ALLOW_HALF8") else [4,2]
     else: lengths = []
-    # ESP32S3 loads from any address, and stores halves of a vector
-    half = 1 if is_dsp or op is Ops.LOAD else 8//buf.dtype.itemsize
+    unaligned = is_dsp or is_esp32s3
     # do the grouping
     for _,group in itertools.groupby(enumerate(sorted(offsets.keys())), lambda x: x[1]-x[0]):
       full_grp = [offsets[x] for _,x in group]
       while len(full_grp):
         # the group starts at its first access's index, valid included
         offset = full_grp[0][0].src[0].src[1]
-        fits = lambda l: offset.get_idx().divides(min(l, half) if is_dsp or is_esp32s3 else l) is not None  # noqa: E731
-        length = next((l for l in lengths if l <= len(full_grp) and fits(l)), 1)
+        length = next((l for l in lengths if l <= len(full_grp) and (unaligned or offset.get_idx().divides(l) is not None)), 1)
         grp, full_grp = full_grp[:length], full_grp[length:]
         assert op is not Ops.STORE or all(len(g) == 1 for g in grp), "attempting multiple stores"
         if length == 1: continue

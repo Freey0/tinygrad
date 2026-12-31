@@ -188,14 +188,14 @@ class TestCodegen(unittest.TestCase):
 
   def test_padded_conv(self):
     """No loop goes over the channels one by one. Border columns are cut out so interior steps have no padding conditions; when the sum fits in QACC
-    (e.g. 3 input channels) weights are blocked for QSMAC, while larger sums stay on 40-bit AMAC without carry overhead"""
+    (e.g. 3 input channels) each value of the image is multiplied with a register of weights, larger sums stay on 40-bit AMAC, without a carry"""
     def layer(x:Tensor, co:int) -> Tensor:  # the cast to int32 comes before the pad, as in conv(x.int(), padding=1)
       return conv(x.int(), E(co, 3, 3, x.shape[3]).permute(0, 3, 1, 2), 0).rshift(8).clamp(-128, 127).cast(dtypes.int8)
     def one() -> Tensor: return layer(E(1, 10, 10, 32), 16)
     for name, prgs, copies, want, mac in (
       ("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [], [[5, 10, 8, 3, 3]], [{"AMAC"}]),
       ("cast and pad", programs(one()), [], [first:=[5, 16, 3, 8, 16, 3, 16, 3]], [{"AMAC"}]),
-      ("3ch pad", programs(layer(E(1, 10, 10, 3), 16)), [[27]], [[5, 8]], [{"QSMAC"}]),
+      ("3ch pad", programs(layer(E(1, 10, 10, 3), 16)), [[27]], [[5, 8]], [{"QMAC", "QSMAC"}]),
       ("two", programs(layer(one(), 32)), [], [first, [10, 16, 8, 16, 16]], [{"AMAC"}, {"AMAC"}])):
       with self.subTest(name):
         self.assertEqual([loops(p) for p in prgs], copies + want)
@@ -333,14 +333,13 @@ class TestCodegen(unittest.TestCase):
       self.assertTrue(all(len(u.src) == 1 for u in prg.src[1].src if u.op is Ops.RANGE))
       self.assertNotIn("static int __turn", code(prg))
 
-  def test_vldx_memory_clobber_and_loopgtz_tail(self):
-    """VLDX has a memory barrier; VLD_G and VST tails copy via hardware loopgtz with no memcpy/memset"""
+  def test_vldx_memory_clobber_and_tail(self):
+    """VLDX has a memory barrier; rows that end or begin between two registers are loaded and stored with no memcpy/memset"""
     lut_src = code(program(lookup(E(256), E(4, 16).bitcast(dtypes.uint8))))
     self.assertTrue(tables:=[operands for lines, operands in statements(lut_src) if "ee.ldxq.32" in lines])
     for operands in tables: self.assertTrue(operands.endswith(': "memory"'), operands)
     tail_src = code(program((E(3, 37)[:, 8:].int() * 2).clip(-128, 127).cast(dtypes.int8)))
-    self.assertIn("__pie_copy(", tail_src)
-    self.assertIn("loopgtz", tail_src)
+    self.assertIn("ee.src.q", tail_src)
     self.assertNotRegex(tail_src, r"for \(int _k=0;")
     vldg_src = code(program((E(3, 20).int() + E(3, 20).int()).clip(-128, 127).cast(dtypes.int8)))
     self.assertNotRegex(vldg_src, r"for \(int _k=0;")

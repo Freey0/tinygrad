@@ -102,8 +102,8 @@ class TestVectorCode(unittest.TestCase):
         src, = _render(y, arch="xtensa-lx7-pie,1c")
       self.assertIn("ee.vst.128.ip", src)
       return limits.call_count + merged.call_count
-    few = steps(4)  # first, the long chain has the short one in it
-    self.assertLess(steps(7), 6*few)
+    few = steps(7)  # first, the long chain has the short one in it
+    self.assertLess(steps(14), 3*few)
 
   def test_values_that_are_used_twice(self):
     """they are lowered once: a chain of n of them takes n steps, not 2**n"""
@@ -113,7 +113,8 @@ class TestVectorCode(unittest.TestCase):
       with patch.object(esp32s3, "_pie_ins", wraps=esp32s3._pie_ins) as ins: src, = _render(y)
       self.assertIn("ee.vmax.s8", src)
       return ins.call_count
-    self.assertLess(steps(10), 3*steps(5))
+    few = steps(5)  # first: what is lowered twice is remembered
+    self.assertLess(steps(10), 3*few)
 
   @unittest.skipIf(_xtensa_gcc() is None, "needs the compiler for the chip")
   def test_two_results_of_one_instruction(self):
@@ -264,13 +265,17 @@ class TestVectorCode(unittest.TestCase):
       src = next(u.arg for u in to_program(out.schedule_linear().src[0].body, ESP32S3Renderer()).src if u.op is Ops.SOURCE)
       self.assertNotIn("loopgtz %[n]", src)
 
-  def test_qdone_ranges_and_whole_slice(self):
-    # partial i8->i16 slices (4 lanes out of 16) must not mis-index VZIP halves in _whole
-    from tinygrad.uop.ops import UOp
-    v16 = UOp.param(0, dtypes.int8, 16)
-    s4 = UOp.stack(*(v16.index(UOp.const(12 + i, dtypes.int32)) for i in range(4)))
-    self.assertEqual(esp32s3._whole([s4]), ([s4], 0))
-    # nested QACC (clamped depthwise conv fused into average pool): outer QINIT must stay before the pool loop
+  def test_lanes_and_parts(self):
+    """lanes in a row are a part of their vector, wherever they begin, and a part of a part is one of the vector"""
+    from tinygrad.uop.ops import Ops, UOp
+    v16 = UOp(Ops.SHRINK, src=(UOp.param(0, dtypes.int8, 64), UOp.const(0, dtypes.int32), UOp.const(16, dtypes.int32))).load()
+    v16 = v16.alu(Ops.ADD, v16)
+    s4 = esp32s3._stacked(UOp.stack(*(v16.index(UOp.const(12 + i, dtypes.int32)) for i in range(4))))
+    self.assertEqual((s4.op, s4.src[0], *(x.arg for x in s4.src[1:])), (Ops.SHRINK, v16, 12, 4))
+    self.assertIs(esp32s3._part(s4, 2, 2), esp32s3._part(v16, 14, 2))
+
+  def test_qdone_ranges(self):
+    """nested QACC (clamped depthwise conv fused into average pool): outer QINIT must stay before the pool loop"""
     x = Tensor.empty(1, 4, 4, 48, dtype=dtypes.int8)
     w = Tensor.empty(7, 7, 48, dtype=dtypes.int8)
     b = Tensor.empty(48, dtype=dtypes.int32)
@@ -339,10 +344,11 @@ def qconv(x, w, pad=0, shift=7, val=0, clip=True):  # w: kh kw ci co
   y = cols.matmul(w.reshape(kh*kw*ci, co), dtype=i32).reshape(n, h+2*pad-kh+1, wd+2*pad-kw+1, co)
   return rq(y, shift) if clip else (y >> shift).cast(i8)
 
-# the cases of TestVectorValues that no kernel has vector code for. The list only gets shorter
+# the cases of TestVectorValues that no kernel has vector code for. A case that had it only gets here if the hardware is the reason:
+# cat3, store_cat_short: no row is stored at a multiple of 8 bytes. dot_mod, dot_shr: no instruction for a factor. dot_halves_8: 4 bytes of a register
 SCALAR = """
-float_to_i64 i16_mul_wrap lut_pad_in pad_store round_shr_f2 shl_i16_wrap shl_i8_wrap softmax u8_add u8i16_add u8i16_add_shr u8i16_mul u8i16_neg
-u8i16_shl u8i16_sub u8i16_table
+cat3 dot_halves_8 dot_mod_8 dot_mod_24 dot_mod_40 dot_shr_8 dot_shr_24 dot_shr_40 float_to_i64 i16_mul_wrap lut_pad_in pad_store round_shr_f2
+softmax store_cat_short u8i16_neg u8i16_shl u8i16_sub
 """.split()
 
 @unittest.skipUnless(Device.DEFAULT == "ESP32S3", "needs DEV=MOCK+ESP32S3 (QEMU) or a board")
@@ -414,6 +420,17 @@ class TestVectorValues(unittest.TestCase):
     case("bool_gate_matmul", lambda c, a, w: rq(c.where(a, 0).matmul(w, dtype=i32)), GATE, I(4, 32), I(32, 16, seed=1))
     case("bool_gate_exact", lambda c, a, w: c.where(a, 0).matmul(w.T, dtype=i32), GATE, I(4, 32), I(8, 32, seed=1))
 
+  def test_bool_to_int(self):
+    """True is 1, a mask of the instructions is -1"""
+    a, b, x = I(64, lo=-5, hi=5), I(64, lo=-5, hi=5, seed=1), I16(64)
+    for dt in ("int8", "uint8", "int16", "int32"):
+      self.same(f"lt_const_{dt}", lambda a, dt=dt: (a < 3).cast(dt), a)
+      self.same(f"lt_{dt}", lambda a, b, dt=dt: (a < b).cast(dt), a, b)
+      self.same(f"ne_{dt}", lambda a, dt=dt: (a != 3).cast(dt), a)
+      self.same(f"and_{dt}", lambda a, x, dt=dt: ((a < 3) & (x < 5)).cast(dt), a, x)
+    self.same("lt_add", lambda a, b: (a < b).cast(i8) + b, a, b)
+    self.same("lt_sum", lambda a, b: (a < b).cast(i8).sum(dtype=i32), a, b)
+
   def test_bias(self):
     """a bias that does not fit in a lane, or only with the sum"""
     case = self.same
@@ -426,7 +443,7 @@ class TestVectorValues(unittest.TestCase):
          I(16, lo=-10 ** 8, hi=10 ** 8, dt=np.int32))
 
   def test_any_bias(self):
-    """nobody knows its values: they may not fit in a lane, or the sum wraps around. One instruction reads and clamps the sums if a lane has room"""
+    """nobody knows its values: they may not fit in a lane, or the sum wraps around. It is added to what the accumulator has"""
     lo, hi = -2**31, 2**31-1
     for n in (24, 48):
       x, w, most = I(12, n), I(n, 16, seed=1), n << 14
@@ -438,7 +455,22 @@ class TestVectorValues(unittest.TestCase):
           def model(x:Tensor, w:Tensor, b:Tensor, f=f) -> Tensor: return f(x.matmul(w, dtype=i32) + b)
           xs = (x, w, b.clip(lo, hi).astype(np.int32))
           self.same(f"{name}_{kind}_{n}", model, *xs)
-          if n == 24: self.assertIn("ee.srcmb.s8.qacc", "".join(_render(model(*map(Tensor, xs)))))
+          self.assertRegex("".join(_render(model(*map(Tensor, xs)))), "ee.vs?mulas.s8.qacc")
+
+  def test_dot_of_calculated_factors(self):
+    """the accumulator adds up all lanes of the registers: half a register that is calculated, not loaded, has something in the other half"""
+    for n in (8, 24, 40):
+      a, b, p, q = I(3, n), I(3, n, seed=1), I16(3, n), I16(3, n, seed=1)
+      def case(name, f, *xs, n=n): self.same(f"{name}_{n}", lambda *ts: f(*ts).sum(1, dtype=i32), *xs)
+      case("dot_clip", lambda a, b: (a.int() + 1).clip(-128, 127) * (b.int() + 1).clip(-128, 127), a, b)
+      case("dot_clip_load", lambda a, b: (a.int() + 1).clip(-128, 127) * b.int(), a, b)
+      case("dot_xor", lambda a, b: (a ^ 5).int() * (b ^ 9).int(), a, b)
+      case("sum_xor", lambda a: (a ^ 5).int(), a)
+      case("dot_halves", lambda a, n=n: (a[:, :n//2].int() + 1) * (a[:, n//2:].int() + 1), a)
+      case("dot_i16", lambda p, q: (p >> 1).int() * (q >> 1).int(), p >> 4, q >> 4)
+      # there is no instruction for one of the factors
+      case("dot_mod", lambda a, b: (a.int() % 3) * b.int(), a, b)
+      case("dot_shr", lambda a, b, c: (a.bitcast(dtypes.uint8) >> c.bitcast(dtypes.uint8)).int() * b.int(), a, b, I(3, n, lo=0, hi=8, seed=2))
 
   def test_values_in_between(self):
     """a value that does not fit is not cut before it is used"""

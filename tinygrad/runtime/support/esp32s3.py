@@ -1,11 +1,11 @@
 import itertools
-from tinygrad.uop.ops import Ops, UOp, AxisType, graph_rewrite
+from tinygrad.uop.ops import Ops, UOp, AxisType
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.rangeify import strides
 from tinygrad.codegen.simplify import true_steps, zero_unless
 from tinygrad.dtype import DType
 from tinygrad.helpers import dedup, prod
-from tinygrad.renderer.esp32s3 import DCACHE_BYTES, I16, LANES_BYTES, SIMD_INTS, SMALL_INTS, pm_fixed_point, qacc_limit
+from tinygrad.renderer.esp32s3 import DCACHE_BYTES, I16, LANES_BYTES, SIMD_INTS, SMALL_INTS, qacc_limit
 
 def _stores(k) -> list[UOp]: return [u for u in k.ast.backward_slice if u.op is Ops.STORE]
 def _contiguous(k, sums:list[UOp]|None=None) -> tuple[dict[UOp, list[DType]], dict[UOp, list[DType]]]:
@@ -112,9 +112,11 @@ def _vector_loops(k, sums:list[UOp]) -> list[tuple[UOp, int, list[DType]]]:
   (loads, stores), ret = _contiguous(k), list[tuple[UOp, int, list[DType]]]()
   rloads = _contiguous(k, sums)[0] if sums else loads
   for r in [r for r in reversed(k.rngs) if r not in k.reduce_ranges]:
-    if not (dts:=stores[r] or (loads[r] if sums else [])) or \
+    if not (stores[r] or (sums and loads[r])) or \
        any(r in u.ranges and any(x[0] in u.ranges for x in ret) for u in _stores(k)): continue
-    small, n = (sm:=[dt for dt in rloads[r] if dt in SMALL_INTS]), _lanes(sm if sums and sm else dts)
+    small = [dt for dt in rloads[r] if dt in SMALL_INTS]
+    # what is read or stored at once fills a register, lanes of a larger type are in several
+    n = _lanes(small) if sums and small else LANES_BYTES // min(dt.itemsize for dt in stores[r] + loads[r])
     if small or not sums:
       # whole vectors, then half of one, then what is left
       if small and _size(r) < n: n //= 2
@@ -124,7 +126,6 @@ def _vector_loops(k, sums:list[UOp]) -> list[tuple[UOp, int, list[DType]]]:
 
 def optimize_esp32s3(k):
   k = k.copy()
-  k.ast = graph_rewrite(k.ast, pm_fixed_point, name="fixed point")
   _share(k)
   if not _sums(k): _order_loops(k)
   _cut_sums(k)
