@@ -50,21 +50,15 @@ def _order_loops(k):
   return k
 
 def _tile_dcache(k):
-  loops, core = [k.rngs[i] for i in k.axes_of(AxisType.WEAK, reduce=False)], next((r for r in k.rngs if r.axis_type is AxisType.GLOBAL), None)
+  """what is read again in each step of an outer loop is read in parts that the data cache keeps: the loop over the parts is the outer one then"""
+  loops = [k.rngs[i] for i in k.axes_of(AxisType.WEAK, reduce=False)]
   # a kernel for one row does not read all of a buffer
-  bufs = [(min(x.src[0].base.max_numel(), prod(int(r.vmax)+1 for r in x.src[1].ranges))*x.dtype.itemsize, x.src[1].ranges)
-          for x in k.bufs if len(x.src) > 1]
-  first = [(next((i for i, r in enumerate(loops) if r in ranges), 0), size) for size, ranges in bufs]
-  most, at = max(((sum(size for j, size in first if j == i), i) for i in range(1, len(loops))), default=(0, 0))
+  size = {x: min(x.src[0].base.max_numel(), prod(map(_size, x.src[1].ranges)))*x.dtype.itemsize for x in k.bufs if len(x.src) > 1}
+  first = [(next((i for i, r in enumerate(loops) if r in x.src[1].ranges), 0), n) for x, n in size.items()]
+  most, at = max(((sum(n for j, n in first if j == i), i) for i in range(1, len(loops))), default=(0, 0))
   if most <= DCACHE_BYTES or not all(sizes:=[_size(r) for r in loops]): return k
-  divs, is_small = [[d for d in range(1, n+1) if n % d == 0] for n in sizes], most <= 40960
-  passed = [(size, ranges) for size, ranges in bufs if loops[0] in ranges and (is_small or loops[at] not in ranges)]
-  is_large = sum(size for size, ranges in passed if loops[at] not in ranges) > 131072
-  blocks = [b for b in itertools.product(*divs[:at]) if is_large and (most if is_small else 65536) >=
-            sum(size*prod(n/_size(r) for n, r in zip((1, *b), (core, *loops)) if r in ranges) for size, ranges in passed)]
-  block = max(blocks, key=lambda b: (prod(b), b[-1]), default=sizes[:at])
-  part = max(d for d in divs[at] if d == 1 or most*d <= DCACHE_BYTES*sizes[at])
-  tiles, ret = (*zip(loops, block), *zip(loops[at+1:], sizes[at+1:]), (loops[at], part)), k.copy()
+  part = max(d for d in range(1, sizes[at]+1) if sizes[at] % d == 0 and (d == 1 or most*d <= DCACHE_BYTES*sizes[at]))
+  tiles, ret = [*zip(loops[:at], sizes), *zip(loops[at+1:], sizes[at+1:]), (loops[at], part)], k.copy()
   return ret if all(_apply(ret, Opt(OptOps.SPLIT, ret.rngs.index(r), (n, AxisType.LOOP))) for r, n in tiles if n > 1) else k
 
 def _without_conditions(k, of_sums:bool):
