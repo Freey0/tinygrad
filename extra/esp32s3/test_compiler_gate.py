@@ -56,6 +56,7 @@ from tinygrad.renderer.esp32s3 import ASM, ESP32S3Renderer, VectorLinearContext,
 from tinygrad.uop import Ops
 import tinygrad.engine.realize as _realize
 import tinygrad.runtime.ops_esp32s3 as _ops_esp32s3
+from tinygrad.runtime.support.compiler_esp32s3 import ESP32S3Compiler
 import test.mockgpu.esp32s3.qemu  # noqa: F401 - register MOCK interface for ESP32S3
 from extra.esp32s3.pie_emu import compile_and_run_kernel_v2
 from extra.esp32s3.special_cases import KNOWN_HOOKS, KNOWN_SLOW, architecture, assembly, compare, groups, oversized, private_hooks
@@ -127,6 +128,7 @@ def _hooked_exec_kernel(ctx, call, ast, device=None):
 
   dev_name = device or _realize.to_tuple(_realize.get_call_arg_uops(call)[0].device)[0]
   prg_bufs = {i: _realize._buffer(call.src[1+i], ctx.input_uops).ensure_allocated() for i in ast.arg.globals}
+  src = next(u.arg for u in ast.src if u.op is Ops.SOURCE)
   global_sz, _ = (tuple(_realize.sym_infer(x, ctx.var_vals) for x in dims) for dims in ast.arg.launch_dims(call))
   def _scalar(a): return ctx.var_vals[a.expr] if a.is_variable else _realize._resolve(a, ctx.input_uops).val
 
@@ -134,14 +136,16 @@ def _hooked_exec_kernel(ctx, call, ast, device=None):
   prev_wait = ctx.wait
   ctx.wait = True
   try:
-    ets = _orig_exec_kernel(ctx, call, ast, device=device)
+    # QEMU_FIXES has up to 100 instructions for one of the chip: they are counted without them, the values are those of the second run
+    plain = ast.replace(src=tuple(u.replace(arg=ESP32S3Compiler().compile_cached(src)) if u.op is Ops.BINARY else u for u in ast.src))
+    ets = _orig_exec_kernel(ctx, call, plain, device=device)
+    _orig_exec_kernel(ctx, call, ast, device=device)
   finally:
     ctx.wait = prev_wait
 
   dt_s = ets[0] if (ets and ets[0] is not None) else 0.0
   icount = round(dt_s * 1e9 / 1024.0) if dt_s > 0 else 0
 
-  src = next(u.arg for u in ast.src if u.op is Ops.SOURCE)
   fn_name, _ = _parse_sig(src)
 
   # Capture exact kernel arguments (including inline constant weights & multi-kernel intermediates!)
