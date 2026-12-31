@@ -457,6 +457,13 @@ class TestVectorValues(unittest.TestCase):
           self.same(f"{name}_{kind}_{n}", model, *xs)
           self.assertRegex("".join(_render(model(*map(Tensor, xs)))), "ee.vs?mulas.s8.qacc")
 
+  def test_a_loop_that_is_too_long(self):
+    """a lane has no room for the products of all steps of the one loop there is: some of its steps are a loop of their own"""
+    for n in (96, 150, 192):  # by columns: the steps are not next to each other in memory
+      model, xs = lambda a, b: rq(a.permute(1, 0).matmul(b, dtype=i32), 11), (I(n, 16), I(n, 32, seed=1))
+      self.same(f"columns_{n}", model, *xs)
+      self.assertIn("ee.vmulas.s8.qacc", "".join(_render(model(*map(Tensor, xs)))))
+
   def test_dot_of_calculated_factors(self):
     """the accumulator adds up all lanes of the registers: half a register that is calculated, not loaded, has something in the other half"""
     for n in (8, 24, 40):

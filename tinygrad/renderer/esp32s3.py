@@ -416,17 +416,25 @@ def _isel_products(u:UOp) -> UOp|None:
   return _added([*rest, UOp(Ops.SHRINK, src=(buf.after(rd), C(0, I32), C(n))).load()], u.dtype)
 
 def _nested(u:UOp, kind:DType) -> UOp|None:
-  """the accumulator takes as many of the inner loops as it has room for, the loops around them add up what it has"""
-  if (a:=_after_loop(u)) is None: return None
-  loops, n, most = sorted(a[0], key=lambda r: r.arg), u.max_numel(), sum(_most(t, kind, u.dtype) for t in _terms(a[1]))
-  if (k:=next((i for i in range(1, len(loops)) if most*_steps(loops[i:]) <= _room(kind)), 0)) == 0: return None
-  def added(buf:UOp, init:UOp, rs:Sequence[UOp], x:UOp, *outer:UOp) -> UOp:
+  """the accumulator takes as many of the inner steps as it has room for, the loops around them add up what it has"""
+  if (a:=_after_loop(u)) is None or not 0 < (most:=sum(_most(t, kind, u.dtype) for t in _terms(a[1]))) <= _room(kind): return None
+  outer, inner, room, n, x = sorted(a[0], key=lambda r: r.arg), list[UOp](), _room(kind)//int(most), u.max_numel(), _added(a[1], u.dtype)
+  while outer and (size:=_steps(outer[-1:])) <= room: inner, room = [outer.pop(), *inner], room//size
+  # some steps of a loop that is too long are a loop of their own
+  if outer and (size:=_const_val((end:=(r:=outer[-1]).src[0]).without_after)) is not None and \
+     (steps:=next((d for d in range(room, 1, -1) if size % d == 0), 0)):
+    r0, r1 = (r.replace(src=(end.substitute({end.without_after: C(k, end.dtype)}),), arg=(*r.arg, i)) for i, k in enumerate((size//steps, steps)))
+    by = {t: k for t in x.toposort() if r in (t, *t.src[:1]) and (k:=_step(t, r)) is not None}
+    x = x.substitute({t: r0*C(steps*k, t.dtype) + r1*C(k, t.dtype) for t, k in by.items()})
+    outer, inner = [*outer[:-1], r0], [r1, *inner]
+  if not outer or not inner: return None
+  def added(buf:UOp, init:UOp, rs:Sequence[UOp], x:UOp, *before:UOp) -> UOp:
     def at(b:UOp) -> UOp: return UOp(Ops.SHRINK, src=(b, C(0, I32), C(n))) if u.shape else b.index(C(0, I32))
-    acc = at(buf.after(at(buf.after(*outer) if outer else buf).store(init), *rs))
+    acc = at(buf.after(at(buf.after(*before) if before else buf).store(init), *rs))
     return at(buf.after(_wrap_ends(acc.store(acc.load()+x), rs))).load()
-  inner, outer = (UOp.placeholder((n,), u.dtype, -10000 - _content(u)*8 - i, AddrSpace.REG) for i in (1, 2))
+  few, whole = (UOp.placeholder((n,), u.dtype, -10000 - _content(u)*8 - i, AddrSpace.REG) for i in (1, 2))
   zero = UOp.stack(*[C(0, u.dtype)]*n) if u.shape else C(0, u.dtype)
-  return added(outer, a[2], loops[:k], added(inner, zero, loops[k:], _added(a[1], u.dtype), *loops[:k]), *u.ranges)
+  return added(whole, a[2], outer, added(few, zero, inner, x, *outer), *u.ranges)
 
 def _isel_clamped(u:UOp) -> UOp|None:
   """a sum of products that is shifted and clamped: one instruction reads it"""
