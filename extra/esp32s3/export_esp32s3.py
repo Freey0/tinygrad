@@ -286,6 +286,10 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
     linked, turns = interleave_rows(linked, [*out_bufs, *state.values()], instructions)
     compiled(c.body for c in linked.src)  # compile_net finds them in the cache
     functions, statements, bufs, weights = compile_net(linked, out_bufs, renderer=ren)
+  # the size of a buffer is only in its name: functions that differ in nothing else are one, gcc would keep the name of one of them
+  first_name = dict[str, str]()
+  same = {n: first_name.setdefault(re.sub(r"\b(data\d+)_\d+", r"\1", src.replace(f" {n}(", "(", 1)), n) for n, src in functions.items()}
+  functions, statements = {n: functions[n] for n in first_name.values()}, [(same[n], *rest) for n, *rest in statements]
   ins, outs_n, syms = [f"input{i}" for i in range(len(in_ts))], [f"output{i}" for i in range(len(out_bufs))], {}
   io_info = {**{f"input{i}": (t.nbytes(), t.dtype) for i, t in enumerate(in_ts)},
              **{f"output{i}": (o.nbytes(), o.dtype) for i, o in enumerate(outs)}}

@@ -75,6 +75,13 @@ class TestModels(ExportTest):
       return x
     stats = self.check(model, self.ints(4, 32, lo=-128, hi=128))[2]
     self.assertEqual(len({k["name"] for k in stats["kernels"]}), 1)
+    # the second one stores a part of a larger output
+    ws = [self.w(16, 16, lo=-127, hi=127) for _ in range(2)]
+    def joined(x:Tensor) -> tuple[Tensor, Tensor]:
+      y, z = [req(x.matmul(w, dtype=dtypes.int32), 7) for w in ws]
+      return y.contiguous(), z.cat(x + 1).contiguous()
+    stats = self.check(joined, self.ints(8, 16, lo=-128, hi=128), scalar=1)[2]
+    self.assertEqual(len({k["name"] for k in stats["kernels"] if k["name"].startswith("r_")}), 1)
 
   def test_floats(self):
     """with the values between the layers in both kinds of memory"""
