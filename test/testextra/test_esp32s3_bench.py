@@ -73,8 +73,8 @@ class TestRules(unittest.TestCase):
 
   def test_traffic(self):
     signature = (("input0", None, dtypes.int8, (4096,)), ("output0", None, dtypes.int8, (4096,)))
-    def kernel(*bufs:tuple, turn:int|None=None, copied:tuple=(), swings:bool=False) -> dict:
-      return {"bufs": dict(enumerate(bufs)), "turn": turn, "copied": copied, "swings": swings}
+    def kernel(*bufs:tuple, turn:int|None=None, copied:tuple=()) -> dict:
+      return {"bufs": dict(enumerate(bufs)), "turn": turn, "copied": copied}
     def moved(*kernels:dict, weights:str="psram") -> list[tuple[int, ...]]:
       return [tuple(x[m] for m in ("sram", "psram", "back", "flash")) for x in traffic(list(kernels), weights, signature)]
     big, small = 128 << 10, 4096
@@ -89,8 +89,6 @@ class TestRules(unittest.TestCase):
     # and what it has pushed out does not count for a kernel
     self.assertEqual(moved({**write, "turn": 0}, {**read, "turn": 0}), [(0, big, big - small, 0), (0, 0, 0, 0)])
     self.assertEqual(moved({**write, "turn": 0}, {**read, "turn": 1})[1], (0, big, big//2, 0))
-    # two kernels that go through the same data, one forward and one back: half of it is still there each time, but for what the input has pushed out
-    self.assertEqual(moved(*[kernel(("weights", "w", 0, big, False), swings=True)]*2), [(0, big//2 + small, 0, 0), (0, big//2, 0, 0)])
     # weights in flash are loaded from there, or copied first
     far = kernel(("weights", "w", 0, big, False))
     self.assertEqual([moved(far, weights=w) for w in ("psram", "flash")], [[(0, big, 0, 0)], [(0, 0, 0, big)]])

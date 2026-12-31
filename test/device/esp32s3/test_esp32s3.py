@@ -320,7 +320,7 @@ class TestCodegen(unittest.TestCase):
         self.assertEqual((y.reshape(8, 1) * Tensor.empty(8, 32, dtype=dtypes.int32)).sum(1).schedule_linear().src[0].src[1].dtype, dtypes.int32)
 
   def test_optimizer_replay_and_single_src_range(self):
-    """optimize_esp32s3 replays cleanly via applied_opts without mutating dtypes; swinging loops keep single-src RANGE and no global __turn"""
+    """optimize_esp32s3 replays cleanly via applied_opts without mutating dtypes, and a loop has one size"""
     for t in (E(4, 64).matmul(E(64, 16), dtype=dtypes.int16), E(5, 16).sum(0, dtype=dtypes.int8)):
       body = t.schedule_linear().src[-1].body
       k = optimized(body)
@@ -331,7 +331,6 @@ class TestCodegen(unittest.TestCase):
       y = (E(pixels, 256).reshape(-1, 1, 256, 1).int() * E(9, 256, 16).reshape(1, 9, 256, 16)).sum(2)
       prg = program(((y + 256) >> 9).clip(-128, 127).cast(dtypes.int8))
       self.assertTrue(all(len(u.src) == 1 for u in prg.src[1].src if u.op is Ops.RANGE))
-      self.assertNotIn("static int __turn", code(prg))
 
   def test_vldx_memory_clobber_and_tail(self):
     """VLDX has a memory barrier; rows that end or begin between two registers are loaded and stored with no memcpy/memset"""
@@ -609,25 +608,20 @@ class TestValues(unittest.TestCase):
     self.assertIn("ee.vst.128", code(program(twice())))
     np.testing.assert_array_equal(twice().numpy(), x)
 
-  def test_loop_goes_backwards(self):
-    """the weights have 3 parts of 12 KB, and every part reads the input again: for 50 pixels that is more than the cache keeps, so the pixels go
-    back and forth. For 2 pixels only the loop over the parts can use what is still in the cache. 800 pixels go in blocks that stay there, with the
-    weights"""
+  def test_more_than_the_cache_keeps(self):
+    """the weights have 3 parts of 12 KB, and every part reads the input again. 800 pixels go in blocks that stay in the cache, with the weights"""
     def conv(x:Tensor, w:Tensor) -> Tensor:  # w: blocks of 16 output channels
       y = (x.reshape(-1, 1, w.shape[1], 1).int() * w.reshape(1, *w.shape)).sum(2)
       return ((y + 256) >> 9).clip(-128, 127).cast(dtypes.int8)
     rng = np.random.default_rng(0)
-    for pixels, turns in ((100, [50]), (4, [3]), (800, [3, 80])):  # two cores
+    for pixels in (100, 4, 800):
       x, w = rng.integers(-128, 128, (pixels, 256), dtype=np.int8), rng.integers(-128, 128, (9, 256, 16), dtype=np.int8)
       with self.subTest(pixels=pixels):
-        with Context(DEV="NULL:ESP32S3"): src = code(program(conv(E(*x.shape), E(*w.shape))))
-        self.assertNotIn("static int __turn", src)
-        self.assertEqual([int(n) for n in re.findall(r"_by = (?:\(_turn\d+ \^= 1\)|__turn) \? 1 : -1, .*; \(unsigned\)\w+ < (\d+)", src)], turns)
         want = ((np.einsum("pi,bio->pbo", x.astype(np.int32), w.astype(np.int32)) + 256) >> 9).clip(-128, 127)
-        for _ in range(2): np.testing.assert_array_equal(conv(Tensor(x), Tensor(w)).numpy(), want)  # forward and back
+        np.testing.assert_array_equal(conv(Tensor(x), Tensor(w)).numpy(), want)
 
   def test_loops_that_keep_their_order(self):
-    """they read more than the cache keeps too, but every step needs the one before, or the sum is another one in the other direction"""
+    """every step needs the one before, or the sum is another one in another order"""
     def horner(o:UOp, x:UOp) -> UOp:
       i, r, zero = UOp.range(3, 0), UOp.range(4000, 1), UOp.const(0, dtypes.weakint)
       acc = UOp.placeholder((1,), dtypes.int32, 5, AddrSpace.REG)

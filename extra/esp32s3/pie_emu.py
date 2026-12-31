@@ -437,9 +437,6 @@ def compile_and_run_kernel_v2(c_src: str, fn_name: str, args: list, global_size_
         call_vals.append(int(a))
       else:
         raise TypeError(f"unsupported kernel arg type: {type(a)}")
-    if "const int __turn" in c_src:
-      argtypes.append(ctypes.c_int)
-      call_vals.append(0)
     m_gidx = re.search(r"int gidx0 = __gidx0; /\* (\d+) \*/", c_src)
     if "const int __gidx0" in c_src:
       g_sz = global_size_x if global_size_x is not None else (int(m_gidx.group(1)) if m_gidx else 2)

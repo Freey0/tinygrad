@@ -650,25 +650,6 @@ pm_isel = pm_lanes + PatternMatcher([
 # ***** 6. Register Allocation (Q + QACC + ACCX + SAR), SAR Dedup, Peephole Fusion & Pointer Auto-Inc *****
 
 _LOOP_DONE = "{0} = {1};"  # the hardware has done all steps of this loop
-def _back_and_forth(uops:list[UOp], in_order:set[UOp]) -> dict[UOp, bool]:
-  if any(u.op is Ops.PARAM and u.addrspace is AddrSpace.ALU or u.op is Ops.BACKEDGE for u in uops): return {}
-  nest, ret, uses = list[UOp](), list[tuple[UOp, bool]](), dict[UOp, set[UOp]]()
-  in_order = in_order | {u.src[1] for u in uops if _native(u) == _LOOP_DONE}
-  for u in uops:
-    if u.op is Ops.INDEX and (buf:=u.src[0].buf_uop).op is Ops.PARAM:
-      uses.setdefault(buf, set()).update(s for c in _walk(u.src[1], lambda x: x.op in {Ops.RANGE, Ops.LOAD}) for s in c.src if s.op is Ops.RANGE)
-  for u in uops:
-    if u.op is Ops.END:
-      for _ in u.src[1:]:
-        if nest: nest.pop()
-    elif u.op is Ops.RANGE:
-      sizes = [buf.max_numel()*buf.dtype.itemsize // prod(r.vmax+1 for r in nest if r in rs) for buf, rs in uses.items() if rs & {u, *nest}]
-      if u.vmax < 4096 and u not in in_order and all(r.src[0].vmin == r.src[0].vmax for r in (u, *nest)) and sum(sizes) > DCACHE_BYTES and \
-         any(u in rs and rs.isdisjoint(nest[-1:]) for rs in uses.values()):
-        ret = [(r, inner) for r, inner in ret if r not in nest[:1]] + [(u, bool(nest))]
-      nest.append(u)
-  return dict(ret)
-
 def _is_pointer(u:UOp) -> bool:
   if (u:=u.without_after).op is Ops.CALL: return u.arg.inline
   return u.op is Ops.INDEX and u.dtype != dtypes.bool and u.src[0].addrspace is not AddrSpace.ALU
@@ -738,8 +719,6 @@ class VectorLinearContext(LinearContext):
   def __init__(self, ren, uops):
     uops[:] = _in_time(uops)
     super().__init__(ren, uops)
-    # the loops of a sum in C
-    self.in_order = {r.arg for u in uops if u.op is Ops.AFTER and any(x.op is Ops.STORE for x in u.src) for r in u.src[1:] if r.op is Ops.RANGE}
     self.slots, self.spilled = list[UOp](), 0
   def assign_spill_slot(self, r):  # all are in one array: one pointer can move from one to the next
     self.slots.append(slot:=_c("_spilled", dtype=I8, inline=True).index(C(self.spilled, I32)))
@@ -812,10 +791,7 @@ class VectorLinearContext(LinearContext):
         ret += [*(code or (self.assembly(block) if block else None) or []), u]
         block, loop = [], u if u.op is Ops.RANGE else None
       else: ret.append(u)
-    # the first of the loops that go back and forth is for the caller to turn, each of the others turns every time
-    turned = _back_and_forth(ret, {u for u in ret if u.op is Ops.RANGE and u.arg in self.in_order})
-    self.turns = {r: i*inner for i, (r, inner) in enumerate(turned.items(), 1)}
-    return [_c(f"int _turn{i} = 0;") for i in self.turns.values() if i] + ret
+    return ret
 
 def _virtual_registers(ctx:VectorLinearContext, x:UOp):
   if not _is_pie(x):  # two reads of an accumulator are not the same
@@ -834,9 +810,6 @@ pm_pre_regalloc = PatternMatcher([
   (UPat(Ops.END, name="x"), lambda x: ((ret:=x.replace(src=(NOTHING, *x.src[1:]))), [ret])),
   (UPat(Ops.BUFFER, name="x"), lambda x:
    ((y:=x.replace(arg=replace(x.arg, addrspace=AddrSpace.LOCAL))), [y]) if x.addrspace is AddrSpace.REG else None)])
-
-pm_turns = PatternMatcher([
-  (UPat(Ops.RANGE, name="x"), lambda ctx, x: ((ret:=x.replace(arg=(*x.arg, -1-i))), [ret]) if (i:=ctx.turns.get(x)) is not None else None)])
 
 def _qread_helper(bits:int) -> str:
   sz, n, T = (20 if bits == 20 else 40), 160//(20 if bits == 20 else 40), "long long" if bits == 64 else "int"
@@ -898,9 +871,6 @@ class ESP32S3Renderer(ClangRenderer, ISARenderer):
     f"({{ float _x = {x}; __builtin_fabsf(_x) < 8388608.0f ? __builtin_copysignf((float)(int)_x, _x) : _x; }})"}
   type_map = {**ClangRenderer.type_map, dtypes.int64: "long long", dtypes.uint64: "unsigned long long"}
   string_rewrite = PatternMatcher([
-    (UPat(Ops.RANGE, name="x"), lambda ctx, x: None if (turn:=-1-x.axis_id[-1]) < 0 else
-     f"for (int {(i:=ctx[x])}_by = {f'(_turn{turn} ^= 1)' if turn else '__turn'} ? 1 : -1, "
-     f"{i} = {i}_by > 0 ? 0 : {x.vmax}; (unsigned){i} < {x.vmax+1}; {i} += {i}_by) {{"),
     (UPat.cvar("c").cast(dtypes.int64), lambda ctx, c: f"({c.val+1}ll-1)" if c.val == dtypes.int64.min else f"{c.val}ll"),
     (UPat.cvar("c").cast(dtypes.uint64), lambda ctx, c: f"{c.val % 2**64}ull"),
     # an accumulator that is read has no name
@@ -908,7 +878,7 @@ class ESP32S3Renderer(ClangRenderer, ISARenderer):
      f.arg.code.format(*[ctx.r.get(s, "") for s in x.src[1:]]) if f.arg.fmt else None),
   ]) + TCCRenderer.string_rewrite
   opt_heuristic, linear_ctx_type, extra_matcher = ("tinygrad.runtime.support.esp32s3", "optimize_esp32s3"), VectorLinearContext, pm_extra
-  pre_isel_matcher, isel_matcher, pre_regalloc_matcher, post_regalloc_matcher = pm_normal, pm_isel, pm_pre_regalloc, pm_turns
+  pre_isel_matcher, isel_matcher, pre_regalloc_matcher, post_regalloc_matcher = pm_normal, pm_isel, pm_pre_regalloc, PatternMatcher([])
 
   def __init__(self, target=Target("NULL", "ESP32S3", "xtensa-lx7-pie,1c")):  # pylint: disable=super-init-not-called
     from tinygrad.runtime.support.compiler_esp32s3 import ESP32S3Compiler
@@ -928,13 +898,12 @@ class ESP32S3Renderer(ClangRenderer, ISARenderer):
     return super().render_buffer(x)[:-1] + " __attribute__((aligned(16)));" if (sz:=x.max_numel()*x.dtype.itemsize) < 1024 else \
            f"{self._render_dtype(x.dtype)} *{self[x]} = __builtin_alloca_with_align({sz}, 128);"
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None):
-    for nm, cond in (("__turn", any(" __turn " in k for k in kernel)), ("__gidx0", any(u.op is Ops.SPECIAL for u in uops))):
-      if cond: bufs = [*bufs, (nm, (UOp.param(len(bufs), I32, addrspace=AddrSpace.ALU), False))]
+    if any(u.op is Ops.SPECIAL for u in uops): bufs = [*bufs, ("__gidx0", (UOp.param(len(bufs), I32, addrspace=AddrSpace.ALU), False))]
     pre = [*(prefix or []), *(f"#ifndef {n.upper()}\n#define {n.upper()}\n{_qread_helper(b)}\n#endif" for b in (20, 40, 64)
                               if any((n:=f"__pie_qread_{b}") in k for k in kernel))]
     return super().render_kernel(function_name, kernel, bufs, uops, pre or None) + self._render_entry(function_name, bufs)
   def _render_entry(self, kernel, bufs):
     if self.target.device == "NULL": return ""
     words = entry_args((u.addrspace, u.dtype, self.render_dtype(u.dtype)) for _, (u, _) in bufs)
-    args = ["gidx0" if n in {"__gidx0", "__turn"} else w for (n, _), w in zip(bufs, words)]
+    args = ["gidx0" if n == "__gidx0" else w for (n, _), w in zip(bufs, words)]
     return f'__attribute__((section(".text.entry"), used)) void __tiny_entry(const unsigned int *a, int gidx0) {{ {kernel}({", ".join(args)}); }}'

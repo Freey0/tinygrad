@@ -103,7 +103,7 @@ def _parse_sig(src: str):
     m = re.search(r"(?m)^void (?!__pie_)(\w+)\(([^)]*)\)", src)
   if not m: return None, []
   fn_name = m.group(1)
-  params = [p.strip() for p in m.group(2).split(",") if p.strip() and "__gidx0" not in p and "__turn" not in p]
+  params = [p.strip() for p in m.group(2).split(",") if p.strip() and "__gidx0" not in p]
   return fn_name, params
 
 def _strip_entry(src: str) -> str:

@@ -188,9 +188,7 @@ class TestModels(ExportTest):
       # one value for all: of a constant it is known, the other one is loaded
       a = req(req(a * scale.int(), 6).int() * y[0, :1].int(), 6).contiguous()
       return req(a.permute(1, 0).int().matmul(y.int()), 7)
-    _, src, stats = self.check(f, self.image(16, 12, 16), cores=1)
-    self.assertLanes(src)
-    self.assertGreater(sum(k["swings"] for k in stats["kernels"]), 1)
+    self.assertLanes(self.check(f, self.image(16, 12, 16), cores=1)[1])
 
   def test_int16(self):
     """8 lanes of 40 bits, with int64 sums and int32 biases, a table between two convs, int8 weights and an int8 output, 20 channels"""
@@ -271,7 +269,6 @@ class TestRows(ExportTest):
     self.assertTrue(any(k["copied"] for k in taking_turns))
     # of a value between two of them is less in memory than one of 80x80x16
     self.assertTrue(any(stores and size < 80*80*16 for k in taking_turns for *_, size, stores in k["bufs"].values()))
-    self.assertTrue(any(k["swings"] for k in stats["kernels"]))
   def test_residual(self): self.in_turns(1, weights=("flash", "psram"))
   @unittest.skipIf(Device.DEFAULT == "ESP32S3" and DEV.arch.endswith(",1c"), "needs both cores")
   def test_residual_on_two_cores(self): self.in_turns(2)
