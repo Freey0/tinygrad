@@ -47,7 +47,7 @@ def _is_aligned16(off:UOp, itemsize:int, nbytes:int=16) -> bool:
     if u.op is Ops.ADD: return math.gcd(*(f(x) for x in u.src))
     return f(u.src[0])*f(u.src[1]) if u.op is Ops.MUL else f(u.src[0])<<int(_const_val(u.src[1]) or 0) if u.op is Ops.SHL else \
            f(u.src[0]) if u.op is Ops.CAST else 1
-  return f(off.get_idx().simplify()) % (nbytes // itemsize) == 0
+  return f(off.get_idx()) % (nbytes // itemsize) == 0
 
 def _pie_ins(op:PIEOps, *operands:UOp, dtype:DType=VOID, after:tuple[UOp, ...]=(), lanes:int|None=None) -> UOp:
   sh: Any = () if op in {P.AREAD, P.QREAD_I32, P.SSAI, P.AZERO, P.AMAC, P.ALOAD, P.QZERO, P.QINIT, P.QMAC, P.QSMAC} or dtype not in SIMD_INTS else \
@@ -391,7 +391,7 @@ def _make_read(kind:int, dt:DType, bound:int, out:DType, n_lanes:int, acc:UOp, s
   buf = UOp.placeholder((LANES_BYTES//dt.itemsize,), at:=I64 if dt == I16 and out == I64 else I32, slot, AddrSpace.LOCAL)
   rd = _sum_op(12, acc, buf.index(C(0, I32)), C(20 if dt == I8 else 40 if at == I32 else 64, I32), C(min(int(bound*times), I64.max), I64), dtype=VOID)
   return [buf.after(rd).index(C(lane, I32)).load().cast(out) for lane in range(n_lanes)]
-def _wrap_ends(b:UOp, rs:Sequence[UOp]): return functools.reduce(lambda x, r: UOp(Ops.END, src=(x, r)), sorted(rs, key=lambda r: -len(r.ranges)), b)
+def _wrap_ends(b:UOp, rs:Sequence[UOp]): return functools.reduce(lambda x, r: x.end(r), sorted(rs, key=lambda r: r.arg, reverse=True), b)
 def _run_qloop(kind:int, outer_r:tuple[UOp, ...], inner_r:tuple[UOp, ...], macs, init_args:tuple[UOp, ...]=(), slot:int|None=None,
                prev_rds:Sequence[UOp]=(), acc:UOp|None=None) -> UOp:
   iu = acc if acc is not None else _sum_op(kind, *init_args, after=(*outer_r, *prev_rds), extra=slot)

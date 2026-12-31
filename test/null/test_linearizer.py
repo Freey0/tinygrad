@@ -190,5 +190,12 @@ class TestLinearizerRewrite(unittest.TestCase):
     rngs, ends = [u for u in uops if u.op is Ops.RANGE], [u for u in uops if u.op is Ops.END]
     self.assertEqual([e.src[1] for e in ends], rngs[::-1])
 
+  def test_order_of_loops_is_only_in_the_list(self):
+    # two loops that do not depend on each other come one after the other, and the second one does not have the first one as a part
+    bufs, rngs = [UOp.param(i, dtypes.int, 4) for i in range(2)], [UOp.range(4, i) for i in range(2)]
+    uops = to_uops_list([b.index(r).store(UOp.const(1, dtypes.int)).end(r) for b, r in zip(bufs, rngs)])
+    self.assertEqual([u.op for u in uops if u.op in (Ops.RANGE, Ops.STORE, Ops.END)], [Ops.RANGE, Ops.STORE, Ops.END]*2)
+    self.assertFalse([u for r in uops if r.op is Ops.RANGE for u in r.toposort() if u.op is Ops.END])
+
 if __name__ == '__main__':
   unittest.main()
