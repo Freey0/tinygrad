@@ -3,10 +3,10 @@ from dataclasses import replace
 import collections, functools, itertools, math, operator, re
 from typing import Any, Iterable, Iterator, Sequence
 from tinygrad.dtype import AddrSpace, DType, can_lossless_cast, dtypes
-from tinygrad.helpers import Target, dedup, prod, round_up
+from tinygrad.helpers import Target, dedup, prod, round_up, unwrap
 from tinygrad.renderer import Renderer
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, pm_narrow_uint
-from tinygrad.renderer.x86 import ISARenderer, LinearContext, vdef, vreg, regs
+from tinygrad.renderer.x86 import ISARenderer, LinearContext, rdef, regs, vdef, vreg
 from tinygrad.uop import FastEnum, GroupOp, Ops
 from tinygrad.uop.ops import AxisType, ParamArg, PatternMatcher, UOp, UPat, graph_rewrite
 
@@ -16,24 +16,37 @@ C_TYPES = {I8: "signed char", U8: "unsigned char", I16: "short", U16: "unsigned 
 SUFFIXES = {I8: "s8", U8: "u8", I16: "s16", U16: "u16", I32: "s32"}
 NOTHING, C = UOp(Ops.NOOP), UOp.const
 Q = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG) for i in range(8))
-QACC, ACCX, SAR = (UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG) for i in (8, 9, 10))
-HW_STATE = {QACC, ACCX, SAR}
+QACC, ACCX = (UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG) for i in (8, 9))
 
 class PIEOps(FastEnum):
-  VLD, VLD_U, VLD_G, VLD_GU, VLD_L, VLD_LU, VCONST, VGATHER, VLDBC, VST, VST_U, VZERO, VADDS, VSUBS, VMUL, VMIN, VMAX, \
-  VCMP_LT, VCMP_EQ, ANDQ, ORQ, XORQ, VSL32, VSR32, SSAI, AZERO, AMAC, AREAD, ASTORE, ALOAD, QZERO, QINIT, QSTORE, QMAC, \
-  QSMAC, QREAD, QREAD_I32, VLD_WITH, VST_L, VST_LU, VST_H, VZIP8, VZIP16, VUNZIP8, VUNZIP16, VLDX = range(46)
+  VLD, VLD_U, VLD_L, VLD_LU, VLDBC, VLDX, VST, VST_L, VST_H, VZERO, VADDS, VSUBS, VMUL, VMIN, VMAX, VCMP_LT, VCMP_EQ, ANDQ, ORQ, XORQ, VSL32, VSR32, \
+  VZIP8, VZIP16, VUNZIP8, VUNZIP16, AZERO, ALOAD, ASTORE, AMAC, QZERO, QINIT, QSTORE, QMAC, QSMAC, QREAD = range(36)
 P = PIEOps
 
-STORES, ASM = {P.VST: "128", P.VST_L: "l.64", P.VST_H: "h.64"}, {
-  P.VZERO: "ee.zero.q {x}", P.AZERO: "ee.zero.accx", P.QZERO: "ee.zero.qacc", P.SSAI: "ssai {0}", P.VMUL: "ee.vmul.{t} {x}, {0}, {1}",
-  P.VADDS: "ee.vadds.{t} {x}, {0}, {1}", P.VSUBS: "ee.vsubs.{t} {x}, {0}, {1}", P.VMIN: "ee.vmin.{t} {x}, {0}, {1}",
-  P.VMAX: "ee.vmax.{t} {x}, {0}, {1}", P.VSL32: "ee.vsl.32 {x}, {0}", P.VSR32: "ee.vsr.32 {x}, {0}", P.VCMP_LT: "ee.vcmp.lt.{t} {x}, {0}, {1}",
-  P.VCMP_EQ: "ee.vcmp.eq.{t} {x}, {0}, {1}", P.ANDQ: "ee.andq {x}, {0}, {1}", P.ORQ: "ee.orq {x}, {0}, {1}", P.XORQ: "ee.xorq {x}, {0}, {1}",
-  P.AMAC: "ee.vmulas.{t}.accx {0}, {1}", P.QMAC: "ee.vmulas.{t}.qacc {0}, {1}", P.QSMAC: "ee.vsmulas.{t}.qacc {0}, {1}, {2}"}
-ZIPS = {P.VZIP8: "ee.vzip.8", P.VZIP16: "ee.vzip.16", P.VUNZIP8: "ee.vunzip.8", P.VUNZIP16: "ee.vunzip.16"}
-WITH_LOAD = {**dict.fromkeys((P.VADDS, P.VSUBS, P.VMUL, P.VMIN, P.VMAX, P.QSMAC), True), P.AMAC: False, P.QMAC: False}
-SAME_LANES, ACC_IN_OPS, SAR_OPS = {op for op, a in ASM.items() if "{x}, {0}" in a}, {P.AMAC, P.QMAC, P.QSMAC}, {P.VMUL, P.VSL32, P.VSR32}
+# {x} and {y} are the vectors that an instruction writes, {0} {1} {2} its operands, {t} their type. {p} is its first operand if that is a pointer,
+# which it moves by some bytes. %[e] is any register, %[r0] one with this number in it
+_UNALIGNED = "addi %[e], {p}, {0}\nee.ld.128.usar.ip {x}, {p}, {by}\nee.vld.128.ip {y}, %[e], 0\nee.src.q {x}, {x}, {y}"
+_QACC_PARTS = "\n".join(f"ee.%s.qacc_{part}.ip {{p}}, {by}" for part, by in (("l.l.128", 16), ("h.l.128", 16), ("l.h.32", 4), ("h.h.32", -36)))
+ASM = {
+  P.VLD: "ee.vld.128.ip {x}, {p}, {by}", P.VLD_L: "ee.zero.q {x}\nee.vld.l.64.ip {x}, {p}, {by}", P.VLD_U: _UNALIGNED,
+  P.VLD_LU: _UNALIGNED + "\nee.movi.32.q {x}, %[r0], 2\nee.movi.32.q {x}, %[r0], 3", P.VLDBC: "ee.vldbc.{bits}.ip {x}, {p}, {by}",
+  P.VLDX: "\n".join(f"ee.ldxq.32 {{x}}, {{0}}, {{p}}, {i}, {{1}}+{i}" for i in range(4)), P.VST: "ee.vst.128.ip {0}, {p}, {by}",
+  P.VST_L: "ee.vst.l.64.ip {0}, {p}, {by}", P.VST_H: "ee.vst.h.64.ip {0}, {p}, {by}", P.VZERO: "ee.zero.q {x}",
+  P.VMUL: "ssai {2}\nee.vmul.{t} {x}, {0}, {1}",
+  **{op: f"ee.{name}.{{t}} {{x}}, {{0}}, {{1}}" for op, name in ((P.VADDS, "vadds"), (P.VSUBS, "vsubs"), (P.VMIN, "vmin"), (P.VMAX, "vmax"),
+                                                                (P.VCMP_LT, "vcmp.lt"), (P.VCMP_EQ, "vcmp.eq"))},
+  P.ANDQ: "ee.andq {x}, {0}, {1}", P.ORQ: "ee.orq {x}, {0}, {1}", P.XORQ: "ee.xorq {x}, {0}, {1}", P.VSL32: "ssai {1}\nee.vsl.32 {x}, {0}",
+  P.VSR32: "ssai {1}\nee.vsr.32 {x}, {0}", P.VZIP8: "ee.vzip.8 {x}, {y}", P.VZIP16: "ee.vzip.16 {x}, {y}", P.VUNZIP8: "ee.vunzip.8 {x}, {y}",
+  P.VUNZIP16: "ee.vunzip.16 {x}, {y}", P.AZERO: "ee.zero.accx", P.ALOAD: "l32i %[e], {p}, 0\nwur.accx_0 %[e]\nl32i %[e], {p}, 4\nwur.accx_1 %[e]",
+  P.ASTORE: "rur.accx_0 %[e]\ns32i %[e], {p}, 0\nrur.accx_1 %[e]\ns32i %[e], {p}, 4", P.AMAC: "ee.vmulas.{t}.accx {0}, {1}", P.QZERO: "ee.zero.qacc",
+  P.QINIT: _QACC_PARTS.replace("%s", "ld"), P.QSTORE: _QACC_PARTS.replace("%s", "st"), P.QMAC: "ee.vmulas.{t}.qacc {0}, {1}",
+  P.QSMAC: "ee.vsmulas.{t}.qacc {0}, {1}, {2}", P.QREAD: "ee.srcmb.{t}.qacc {x}, %[r{0}], 0"}
+# how far an instruction can move its pointer. VLDBC: up to 127 times what it loads
+MOVES = {**dict.fromkeys((P.VLD, P.VLD_U, P.VST), range(-2048, 2033, 16)), **dict.fromkeys((P.VLD_L, P.VST_L, P.VST_H), range(-1024, 1017, 8)),
+         P.VLDBC: range(17)}
+ZIPS = {P.VZIP8, P.VZIP16, P.VUNZIP8, P.VUNZIP16}
+# these can also load the 16 bytes at a pointer, and move it by
+WITH_LOAD = {**dict.fromkeys((P.VADDS, P.VSUBS, P.VMUL, P.VMIN, P.VMAX, P.QSMAC), (16,)), **dict.fromkeys((P.AMAC, P.QMAC), range(-512, 497, 16))}
 
 def _native(u:UOp): return u.body.arg.code if u.op is Ops.CALL and u.body.op is Ops.NATIVE else None
 def _is_pie(u:UOp) -> bool: return isinstance(_native(u), P)
@@ -50,16 +63,16 @@ def _is_aligned16(off:UOp, itemsize:int, nbytes:int=16) -> bool:
   return f(off.get_idx()) % (nbytes // itemsize) == 0
 
 def _pie_ins(op:PIEOps, *operands:UOp, dtype:DType=VOID, after:tuple[UOp, ...]=(), lanes:int|None=None) -> UOp:
-  sh: Any = () if op in {P.AREAD, P.QREAD_I32, P.SSAI, P.AZERO, P.AMAC, P.ALOAD, P.QZERO, P.QINIT, P.QMAC, P.QSMAC} or dtype not in SIMD_INTS else \
-            (lanes,) if lanes is not None else (1,) if op in {P.VLDBC, P.VZERO} else \
-            (max((x.max_numel() for x in operands if x.shape), default=LANES_BYTES//dtype.itemsize),) if op in SAME_LANES else \
-            (LANES_BYTES // dtype.itemsize,)
-  return UOp.native(op, dtype=dtype, shape=sh).call(*(operands or (NOTHING,)), *((NOTHING,) if operands else ()), *after)
-
-def _pie_operands(x:UOp) -> list[UOp]: return list(itertools.takewhile(lambda u: u.without_after is not NOTHING, x.src[1:]))
-def _ssai(n:int) -> UOp: return _pie_ins(P.SSAI, C(n, I32), dtype=I32)
+  first, *others = operands or (NOTHING,)
+  sh = (lanes or min([LANES_BYTES//dtype.itemsize, *(x.max_numel() for x in operands if x.shape)]),) if dtype in SIMD_INTS else ()
+  return UOp.native(op, dtype=dtype, shape=sh).call(first.after(*after) if after else first, *others)
+def _pie_operands(x:UOp) -> list[UOp]: return [u for u in x.src[1:] if u.without_after is not NOTHING]
+def _c(code:str, *values:UOp, dtype:DType=VOID, inline:bool=False) -> UOp:
+  """a statement or a value in C, {0} is the first of the values"""
+  return UOp.native(code, dtype=dtype, fmt=True).call(*values, inline=inline)
 def _sum_op(kind:int, *args:UOp, after:tuple[UOp, ...]=(), dtype:DType=I64, shape:tuple[int, ...]=(), extra:Any=None) -> UOp:
-  return UOp.native(("sum", kind, extra), dtype=dtype, shape=shape).call(*(args or (NOTHING,)), *((NOTHING,) if args else ()), *after)
+  first, *others = args or (NOTHING,)
+  return UOp.native(("sum", kind, extra), dtype=dtype, shape=shape).call(first.after(*after) if after else first, *others)
 def _is_zero(u:UOp) -> bool: return _const_val(u) == 0 or (u.op is Ops.STACK and all(_const_val(x) == 0 for x in u.src))
 
 Place = tuple[tuple[UOp, frozenset[UOp], UOp], int, UOp]
@@ -129,7 +142,7 @@ def _limits(u:UOp) -> tuple[int, int]:
   if u.op is Ops.STACK and u.dtype in SIMD_INTS: return min((ls:=[_limits(x) for x in u.src]))[0], max(x[1] for x in ls)
   if u.op is Ops.LOAD and (p:=u.src[0]).op in {Ops.INDEX, Ops.SHRINK}:
     if p.op is Ops.INDEX and p.src[0].op is Ops.AFTER:
-      if _native(rd:=p.src[0].src[1]) is P.QREAD_I32: return -(bnd:=int(_const_val(_pie_operands(rd)[-1]))), bnd
+      if str(_native(rd:=p.src[0].src[1])).startswith("__pie_qread_"): return -(bnd:=int(_const_val(rd.src[-1]))), bnd
       if isinstance(c:=_native(rd), tuple) and c[:2] == ("sum", 12): return -(bnd:=int(_const_val(rd.src[4]))), bnd
     if p.buf_uop.op is Ops.PARAM and (vv:=p.buf_uop.arg.vmin_vmax) is not None:
       lo, hi = int(vv[0]), int(vv[1])
@@ -722,13 +735,16 @@ pm_pre_isel = PatternMatcher([
 def _reg(x:UOp) -> UOp:
   return x if (c:=_const_val(x)) is None else _pie_ins(P.VLDBC, C(int(c), x.dtype), dtype=x.dtype) if c else _pie_ins(P.VZERO, dtype=x.dtype)
 def _ins(op:PIEOps, *xs:UOp, dtype:DType|None=None) -> UOp:
-  return _pie_ins(op, *map(_reg, xs), *((_ssai(0),) if op is P.VMUL else ()), dtype=dtype or xs[0].dtype)
-def _shr(x:UOp, by:int) -> UOp: return _pie_ins(P.VMUL, x, _reg(C(1, x.dtype)), _ssai(by), dtype=x.dtype) if by else x
+  return _pie_ins(op, *map(_reg, xs), *((C(0, I32),) if op is P.VMUL else ()), dtype=dtype or xs[0].dtype)
+def _shr(x:UOp, by:int) -> UOp: return _pie_ins(P.VMUL, x, _reg(C(1, x.dtype)), C(by, I32), dtype=x.dtype) if by else x
 def _limit(v:UOp, lo:int, hi:int) -> UOp:
   w = _ins(P.VMAX, v, C(lo, v.dtype)) if lo != v.dtype.min else v
   return _ins(P.VMIN, w, C(hi, v.dtype)) if hi != v.dtype.max else w
 def _consts(vals:Sequence[int], dt:DType) -> UOp:
-  return _pie_ins(P.VCONST, *(C(c, dt) for c in (*vals, *[0]*(LANES_BYTES//dt.itemsize - len(vals)))), dtype=dt, lanes=len(vals))
+  return _pie_ins(P.VLD, *(C(c, dt) for c in (*vals, *[0]*(LANES_BYTES//dt.itemsize - len(vals)))), dtype=dt, lanes=len(vals))
+def _temporary(what:UOp) -> UOp:
+  slot = -10000 - int.from_bytes(_content(what), "little")
+  return UOp.placeholder((LANES_BYTES//what.dtype.itemsize,), what.dtype, slot, AddrSpace.LOCAL).index(C(0, I32))
 
 def _isel_row(s:UOp) -> UOp|None:
   if (n:=len(s.src)) < 4 or (dt:=s.src[0].dtype) not in SIMD_INTS or n*dt.itemsize > LANES_BYTES: return None
@@ -736,12 +752,12 @@ def _isel_row(s:UOp) -> UOp|None:
     if count > n or any(_const_val(u) != 0 for u in s.src[count:]): continue
     if len(at:=[a for u in s.src[:count] if (a:=_address(u)) is not None]) != count or (row:=_in_a_row(at)) is None: continue
     nb, ptr = count*dt.itemsize, at[0][0][0].index(at[0][2])
-    al = nb in {LANES_BYTES, LANES_BYTES//2} and _is_aligned16(at[0][2], dt.itemsize, nb)
-    if _const_val(row[0]) is True:
-      return _pie_ins(P.VLD if nb == LANES_BYTES else P.VLD_L, ptr, dtype=dt, lanes=n) if al else \
-             _pie_ins(P.VLD_LU if nb == LANES_BYTES//2 and n > count else P.VLD_U, ptr, C(nb-1, I32), dtype=dt, lanes=n)
-    op = (P.VLD_LU, P.VLD_L)[al] if nb == LANES_BYTES//2 else (P.VLD_GU, P.VLD_G)[al]
-    return _pie_ins(op, row[0], C(row[1]*dt.itemsize, I32), *([C(nb-1, I32)] if op is P.VLD_GU else []), ptr, dtype=dt, lanes=n)
+    # without the condition there are the first bytes only, if any, and zeros
+    if (free:=row[1]*dt.itemsize): ptr = _c(f"__pie_part({{0}}, {{1}}, {free}, {{2}})", row[0], ptr, _temporary(ptr), dtype=dt, inline=True)
+    cond = () if free or _const_val(row[0]) is True else row[:1]
+    if nb in {LANES_BYTES, LANES_BYTES//2} and _is_aligned16(at[0][2], dt.itemsize, nb):
+      return _pie_ins(P.VLD if nb == LANES_BYTES else P.VLD_L, ptr, *cond, dtype=dt, lanes=n)
+    return _pie_ins(P.VLD_LU if nb == LANES_BYTES//2 and n > count else P.VLD_U, ptr, C(nb-1, I32), *cond, dtype=dt, lanes=n)
   return None
 
 def _isel_all_known(s:UOp) -> UOp|None:
@@ -749,7 +765,7 @@ def _isel_all_known(s:UOp) -> UOp|None:
   if len(vals:=[int(c) for u in s.src if (c:=_const_val(u)) is not None]) == len(s.src): return _consts(vals, dt) if len(set(vals)) > 1 else None
   if any(u is not x for u in s.src): return None
   return _pie_ins(P.VLDBC, x.src[0] if x.op is Ops.LOAD and len(x.src) == 1 and x.src[0].op is Ops.INDEX and
-                  _const_val(x.src[0].src[1].get_valid()) is True else x, dtype=dt)
+                  _const_val(x.src[0].src[1].get_valid()) is True else x, dtype=dt, lanes=1)
 
 def _isel_lookup(s:UOp) -> UOp|None:
   (n, dt), ps = (len(s.src), s.src[0].dtype), [u.src[0] for u in s.src if u.op is Ops.LOAD and (len(u.src) == 1 or _is_zero(u.src[1]))]
@@ -764,7 +780,7 @@ def _isel_lookup(s:UOp) -> UOp|None:
     if whole is None and not _can_vec(at): return None
     los, his = (_pie_ins(P.VLDX, tbl.index(C(0, I32)), word:=_shr(at, step.bit_length()-1), C(k, I32), dtype=I32) for k in (0, 4))
     low = _pie_ins(P.VUNZIP16, los, his, word, dtype=I16, lanes=min(n, 8))
-    high = _pie_ins(P.VUNZIP16, *(_pie_ins(P.VSR32, x, _ssai(16), dtype=I32) for x in (los, his)), dtype=I16, lanes=min(n, 8))
+    high = _pie_ins(P.VUNZIP16, *(_pie_ins(P.VSR32, x, C(16, I32), dtype=I32) for x in (los, his)), dtype=I16, lanes=min(n, 8))
     half = at.alu(Ops.AND, C(step//2, I16)).alu(Ops.CMPEQ, C(step//2, I16)).alu(Ops.WHERE, high, low)
     parts.append(half if step == 2 else at.alu(Ops.AND, C(1, I16)).alu(Ops.CMPEQ, C(1, I16)).alu(Ops.WHERE, _shr(half, 8), half))
   v = parts[0] if step == 2 else _pie_ins(P.VUNZIP8, parts[0], parts[-1], dtype=dt, lanes=n)
@@ -789,7 +805,7 @@ def _isel_fixed_point(u:UOp) -> UOp|None:
   if not all(_can_vec(x) for pr in args for x in pr): return None
   k = n if c == 0 else min(n, (c & -c).bit_length()-1)
   if len(args) == 1 and (bound - abs(c) >> k) + 1 + abs(c >> k) <= dt.max:
-    v = _pie_ins(P.VMUL, *map(_reg, args[0]), _ssai(k), dtype=dt)
+    v = _pie_ins(P.VMUL, *map(_reg, args[0]), C(k, I32), dtype=dt)
     return _limit(_shr(_ins(P.VADDS, v, C(c >> k, dt)), n-k) if c else v, lo, hi)
   dep = (*u.ranges, *(x for pr in args for x in pr))
   acc = _pie_ins(P.QINIT, *_pack_qinit((), c, dt), dtype=I64, after=dep) if c else _pie_ins(P.QZERO, dtype=I64, after=dep)
@@ -804,7 +820,7 @@ def _isel_halves(u:UOp) -> UOp|None:
     if (c:=_clamped(u)) is None: return None
     x = _in_type(c[0], *c[1:], I16)
   if u.shape == (n,): return _pie_ins(P.VUNZIP8, _reg(x), _reg(x), dtype=dt, lanes=n) if _can_vec(x) else None
-  return _pie_ins(P.VUNZIP8 if dt.itemsize == 1 else P.VUNZIP16, *map(_reg, hs), dtype=dt) \
+  return _pie_ins(P.VUNZIP8 if dt.itemsize == 1 else P.VUNZIP16, *map(_reg, hs), dtype=dt, lanes=n*2) \
     if all(map(_can_vec, hs:=(_part(x, 0, n, {}), _part(x, n, n, {})))) else None
 
 def _whole(vs:list[UOp], size:int) -> tuple[list[UOp], int]:
@@ -829,7 +845,7 @@ def _isel_wide(u:UOp) -> UOp|None:
   if size < u.dtype.itemsize: return functools.reduce(operator.mul, [x.cast(I16 if dt == I8 else U16) for x in xs]).cast(u.dtype)
   xs, part = _whole(xs, LANES_BYTES//dt.itemsize)
   if not all(map(_can_vec, xs)): return None
-  lo, hi = [_pie_ins(P.VMUL, *map(_reg, xs), _ssai(k), dtype=dt) for k in (0, size*4)] if len(xs) == 2 else \
+  lo, hi = [_pie_ins(P.VMUL, *map(_reg, xs), C(k, I32), dtype=dt) for k in (0, size*4)] if len(xs) == 2 else \
            (_reg(*xs), _ins(P.VCMP_LT, *xs, C(0, dt)) if dt in _INTS else _pie_ins(P.VZERO, dtype=dt))
   return _pie_ins(P.VZIP8 if size == 2 else P.VZIP16, lo, hi, *[C(1, I32)]*part, dtype=u.dtype)
 
@@ -857,30 +873,36 @@ def _mask(m:UOp, x:UOp) -> UOp:
 def _loaded(u:UOp) -> UOp|None:
   """the instruction for a vector that is loaded, not calculated"""
   if u.op is not Ops.STACK or (v:=_isel_row(u) if _isel_row(u) is not None else _isel_all_known(u)) is None: return None
-  return v if _native(v) in {P.VLD, P.VLD_U, P.VLD_G, P.VLD_GU, P.VLD_L, P.VLD_LU, P.VLDBC} else None
+  return v if _is_pointer(_pie_operands(v)[0]) else None
 def _isel_sum_call(c:UOp) -> UOp|None:
   if not isinstance(code:=_native(c), tuple): return None
-  if code == ("gather",): return _pie_ins(P.VGATHER, *c.src[1:], dtype=c.dtype)
+  if code == ("gather",): return _pie_ins(P.VLD, *c.src[1:], dtype=c.dtype, lanes=len(c.src)-1)
   if code == ("soon",) and (v:=_loaded(c.src[1])) is not None:
     return _pie_ins(_native(v), *_pie_operands(v), dtype=v.dtype, lanes=v.max_numel(), after=c.src[2:])
   if code[0] == "vst":
     ptr, val, *cond = c.src[1:]
-    val = v if _can_vec(v:=_merged(val.src) if val.op is Ops.STACK else val) else _pie_ins(P.VGATHER, *val.src, dtype=val.dtype)
+    val = v if _can_vec(v:=_merged(val.src) if val.op is Ops.STACK else val) else _pie_ins(P.VLD, *val.src, dtype=val.dtype, lanes=len(val.src))
     size, at, q = int(code[1])*(sz:=val.dtype.itemsize), ptr.src[1], _reg(val)
     if not cond and size == LANES_BYTES and _is_aligned16(at, sz, 8) and not _is_aligned16(at, sz):
-      return UOp.group(_pie_ins(P.VST_L, ptr, q, dtype=VOID), _pie_ins(P.VST_H, ptr.src[0].index(at+C(8//sz, I32)), q, dtype=VOID))
-    return _pie_ins(((P.VST_U, P.VST) if size == LANES_BYTES else (P.VST_LU, P.VST_L))[_is_aligned16(at, sz, size)], *cond, ptr, q, dtype=VOID)
+      return UOp.group(_pie_ins(P.VST_L, ptr, q), _pie_ins(P.VST_H, ptr.src[0].index(at+C(8//sz, I32)), q))
+    st, tmp, free = P.VST if size == LANES_BYTES else P.VST_L, _temporary(ptr), int(_const_val(cond[1])) if cond else 0
+    if _is_aligned16(at, sz, size):
+      if not free: return _pie_ins(st, ptr, q, *cond[:1])
+      done = _pie_ins(st, _c("({0}?{1}:{2})", cond[0], ptr, tmp, dtype=ptr.dtype, inline=True), q)
+      return _c(f"if (!{{2}}) __pie_copy({{0}}, {{1}}, {free});", ptr, tmp.after(done), cond[0])
+    return _c(f"__pie_copy({{0}}, {{1}}, {f'{{2}}?{size}:{free}' if cond else size});", ptr, tmp.after(_pie_ins(st, tmp, q)), *cond[:1])
   if code[0] != "sum": return None
-  kind, extra, args = code[1], code[2], _pie_operands(c)
-  after = tuple(itertools.dropwhile(lambda u: u.without_after is not NOTHING, c.src[1:]))[1:]
-  aft = (*after, *((C(extra, I32),) if isinstance(extra, int) else ()))
-  if kind in {0, 10}: return _pie_ins(P.QINIT if args else P.QZERO if kind else P.AZERO, *args, dtype=I64, after=aft)
-  if kind in {1, 11}:
-    return _pie_ins(P.AMAC if kind == 1 else P.QSMAC if extra else P.QMAC, args[0], *map(_reg, args[1:3]), *args[3:], dtype=I64, after=after)
-  if kind == 14: return _pie_ins(P.QSTORE, args[1], args[0], dtype=VOID, after=after)
-  if kind in {2, 12}: return _pie_ins(P.AREAD if kind == 2 else P.QREAD_I32, *args, dtype=c.dtype, after=after)
-  return _limit(_pie_ins(P.QREAD, *args[:2], dtype=c.dtype, lanes=c.max_numel(), after=after), *(int(_const_val(x)) for x in args[2:]))
+  (_, kind, extra), (acc, *args) = code, c.src[1:]
+  if isinstance(extra, int): acc = acc.after(C(extra, I32))
+  if kind in {0, 10}: return _pie_ins(P.QINIT if acc.without_after is not NOTHING else P.QZERO if kind else P.AZERO, acc, *args, dtype=I64)
+  if kind in {1, 11}: return _pie_ins(P.AMAC if kind == 1 else P.QSMAC if extra else P.QMAC, acc, *map(_reg, args[:2]), *args[2:], dtype=I64)
+  if kind == 14: return _pie_ins(P.QSTORE, args[0], acc)
+  if kind == 2: return _c(_READ_ACCX[c.dtype], acc, dtype=c.dtype)
+  if kind == 12: return _c(f"__pie_qread_{_const_val(args[1])}({{0}});", args[0], acc, args[2])
+  return _limit(_pie_ins(P.QREAD, acc, args[0], dtype=c.dtype, lanes=c.max_numel()), *(int(_const_val(x)) for x in args[1:]))
 
+_READ_ACCX = {I32: '({{ int _v; __asm__ volatile("rur.accx_0 %0" : "=r"(_v)); _v; }})', I64: '({{ unsigned int _v; int _h; '
+              '__asm__ volatile("rur.accx_0 %0\\nrur.accx_1 %1" : "=r"(_v), "=r"(_h)); (long long)(signed char)_h << 32 | _v; }})'}
 def _fits_q(u:UOp) -> bool: return bool(u.shape) and u.max_numel() * u.dtype.itemsize <= LANES_BYTES
 _VEC, _INTS, BITS = tuple(SIMD_INTS), (I8, I16, I32), {Ops.AND: P.ANDQ, Ops.OR: P.ORQ, Ops.XOR: P.XORQ}
 _A, _B, _C, _M = UPat.var("a"), UPat.var("b"), UPat.cvar("c").cast(), UPat.var("m", dtypes.bool)
@@ -900,7 +922,7 @@ pm_isel = PatternMatcher([
   (UPat(Ops.MUL, (I16, U16, I32), name="u"), _isel_wide),
   (UPat(Ops.MUL, tuple(SMALL_INTS), src=(_A, _B), name="u"), lambda u, a, b: _ins(P.VMUL, a, b) if _fits_q(u) else None),
   (UPat((Ops.SHL, Ops.SHR), I32, src=(_A, _C), name="u"), lambda u, a, c:
-   _pie_ins(P.VSL32 if u.op is Ops.SHL else P.VSR32, _reg(a), _ssai(c.arg), dtype=I32) if _fits_q(u) and 0 <= c.arg < 32 else None),
+   _pie_ins(P.VSL32 if u.op is Ops.SHL else P.VSR32, _reg(a), C(c.arg, I32), dtype=I32) if _fits_q(u) and 0 <= c.arg < 32 else None),
   (UPat(tuple(BITS), _VEC, src=(_A, _B), name="u"), lambda u, a, b: _ins(BITS[u.op], a, b) if _fits_q(u) else None),
   (UPat(Ops.WHERE, _VEC, src=(_M, _A, UPat(Ops.CONST, arg=0).cast()), name="u"), lambda u, m, a:
    None if not _fits_q(u) else _mask(m, a) if _const_val(a) == -1 else _ins(P.ANDQ, a, _mask(m, a))),
@@ -921,10 +943,11 @@ pm_isel = PatternMatcher([
 
 # ***** 4. Register Allocation (Q + QACC + ACCX + SAR), SAR Dedup, Peephole Fusion & Pointer Auto-Inc *****
 
-def _back_and_forth(uops:list[UOp]) -> dict[tuple, bool]:
+_LOOP_DONE = "{0} = {1};"  # the hardware has done all steps of this loop
+def _back_and_forth(uops:list[UOp], in_order:set[UOp]) -> dict[UOp, bool]:
   if any(u.op is Ops.PARAM and u.addrspace is AddrSpace.ALU or u.op is Ops.BACKEDGE for u in uops): return {}
-  in_order = {r for u in uops if u.op is Ops.AFTER and any(x.op is Ops.STORE for x in u.src) for r in u.src[1:]}
   nest, ret, uses = list[UOp](), list[tuple[UOp, bool]](), dict[UOp, set[UOp]]()
+  in_order = in_order | {u.src[1] for u in uops if _native(u) == _LOOP_DONE}
   for u in uops:
     if u.op is Ops.INDEX and (buf:=u.src[0].buf_uop).op is Ops.PARAM:
       uses.setdefault(buf, set()).update(s for c in _walk(u.src[1], lambda x: x.op in {Ops.RANGE, Ops.LOAD}) for s in c.src if s.op is Ops.RANGE)
@@ -938,151 +961,29 @@ def _back_and_forth(uops:list[UOp]) -> dict[tuple, bool]:
          any(u in rs and rs.isdisjoint(nest[-1:]) for rs in uses.values()):
         ret = [(r, inner) for r, inner in ret if r not in nest[:1]] + [(u, bool(nest))]
       nest.append(u)
-  return {r.arg: inner for r, inner in ret}
-
-MOVES = {**dict.fromkeys((P.VLD, P.VLD_U, P.VST), (-2048, 2032, 16)), **dict.fromkeys((P.VLD_L, P.VST_L, P.VST_H), (-1024, 1016, 8))}
-def _move(u:UOp, by:int) -> int:
-  if (op:=_native(u)) is P.VLD_WITH:
-    lo, hi, step = (16, 16, 16) if WITH_LOAD[P(int(_const_val(_pie_operands(u)[1])))] else (-512, 496, 16)
-    return 16 if lo == 16 else by if lo <= by <= hi and by % step == 0 else 0
-  lo, hi, step = (0, 127*u.dtype.itemsize, u.dtype.itemsize) if op is P.VLDBC else MOVES.get(op, (0, 0, 1))
-  return by if lo <= by <= hi and by % step == 0 else 0
-
-def _load(half:bool, q:str, p:str, by:int) -> list[str]:  # the upper half stays as it was if only the lower one is loaded
-  return [f"ee.zero.q {q}", f"ee.vld.l.64.ip {q}, {p}, {by}"] if half else [f"ee.vld.128.ip {q}, {p}, {by}"]
-def _instruction(u:UOp, p:str, by:int) -> list[str]|None:
-  """one vector instruction in assembly, p is the name of its pointer, which it moves by some bytes. None: it needs more than that and registers"""
-  op, ops = _native(u), _pie_operands(u)
-  if op is P.VLD or op is P.VLD_L and len(ops) == 1: return _load(op is P.VLD_L, _qname(u), p, by)
-  if op in STORES and len(ops) == 2: return [f"ee.vst.{STORES[op]}.ip {_qname(ops[1])}, {p}, {by}"]
-  if op is P.VLDBC and _is_pointer(ops[0]): return [f"ee.vldbc.{u.dtype.itemsize*8}.ip {_qname(u)}, {p}, {by}"]
-  if op not in ASM and op is not P.VLD_WITH: return None
-  fused = op is P.VLD_WITH
-  base, args = P(int(_const_val(ops[1]))) if fused else op, [x for x in ops[2*fused:] if vdef(x) not in HW_STATE]
-  names = [_qname(x) if (c:=_const_val(x)) is None else str(int(c)) for x in args]
-  t = SUFFIXES.get(next((x.dtype for x in args[fused and "{x}" in ASM[base]:] if _const_val(x) is None), VOID), "")
-  if base in {P.VCMP_LT, P.VCMP_EQ}: t = t.replace("u", "s")
-  if not fused: return ASM[base].format(*names, x=_qname(u) if "{x}" in ASM[base] else "", t=t).split("\n")
-  lines = ASM[base].format(*names["{x}" in ASM[base]:], x=names[0], t=t).split("\n")
-  lines[-1] = lines[-1].replace(" ", f".ld.incp {_qname(u)}, {p}, " if WITH_LOAD[base] else f".ld.ip {_qname(u)}, {p}, {by}, ", 1)
-  return lines
+  return dict(ret)
 
 def _is_pointer(u:UOp) -> bool:
-  return u.op is Ops.NATIVE or u.op is Ops.INDEX and u.dtype != dtypes.bool and u.src[0].addrspace is not AddrSpace.ALU
-def _c(code:str, *values:UOp) -> UOp: return UOp.native((code,), dtype=VOID, fmt=True).call(*values)  # a line of C, {0} is the first of the values
-
-def _hardware_loop(r:UOp, body:list[UOp], names:Iterator[int], done:set[UOp], used_after:set[UOp]) -> list[UOp]|None:
-  """A loop that the hardware counts, without a branch: if there is nothing but vector instructions in it, and an address moves by the same number of
-  bytes with every step. gcc never does this around assembly. Each instruction stays a line of its own, together they are one statement for gcc"""
-  pies = [u for u in body if _is_pie(u)]
-  if not pies or any(_instruction(u, "", 0) is None if _is_pie(u) else u.op not in GroupOp.ALU | {Ops.INDEX, Ops.CAST, Ops.CONST, Ops.AFTER}
-                     for u in body): return None
-  def step(t:UOp) -> int|None:  # what one step of the loop adds to a term of an address
-    if r not in t.ranges: return 0
-    if t is r: return 1
-    if t.op not in {Ops.MUL, Ops.SHL} or t.src[0] is not r or (c:=_const_val(t.src[1])) is None: return None
-    return int(c) if t.op is Ops.MUL else 1 << int(c)
-  pointers = dict[tuple[UOp, frozenset[UOp], int], list[tuple[int, int, int]]]()
-  for i, u in enumerate(pies):
-    for x in (x for x in _pie_operands(u) if vdef(x) is None and _const_val(x) is None):
-      if not _is_pointer(x): return None
-      terms, const = _offset(x.src[1].get_idx())
-      if None in (steps:={t: step(t) for t in terms}).values(): return None
-      key = (x.src[0].without_after, frozenset(t for t in terms if steps[t] == 0), sum(n or 0 for n in steps.values()))
-      pointers.setdefault(key, []).append((i, const, x.dtype.itemsize))
-  if len(pointers) > 6: return None
-  ret, lines, outputs = list[UOp](), [_instruction(u, "", 0) or [] for u in pies], list[str]()
-  def before(u:UOp) -> UOp:
-    if u not in done: [before(x) for x in u.src]; done.add(u); ret.append(u)  # noqa: E702
-    return u
-  for u in body:
-    if not _is_pie(u) and u in used_after:
-      if r in u.ranges: return None
-      before(u)
-  for (buf, fixed, by), at in pointers.items():
-    itemsize, first = at[0][2], at[0][1]
-    place = before(buf.index(functools.reduce(operator.add, [*sorted(fixed, key=_content), C(first, I32)])))
-    ret.append(_c(f"const char *{(name:=f'_p{next(names)}')} = (const char*)({{0}});", place))
-    outputs.append(f'[{name}]"+r"({name})')
-    for (i, here, _), (_, then, _) in zip(at, [*at[1:], (0, first + by, 0)]):
-      rest = (then-here)*itemsize - (own:=_move(pies[i], (then-here)*itemsize))
-      if not -32768 <= rest < 32512: return None
-      low = (rest + 128) % 256 - 128
-      lines[i] = [*(_instruction(pies[i], f"%[{name}]", own) or []), *[f"addmi %[{name}], %[{name}], {rest-low}"]*(rest != low),
-                  *[f"addi %[{name}], %[{name}], {low}"]*(low != 0)]
-  # Xtensa loopgtz encodes an 8-bit unsigned byte offset (<= 255B); each instruction is at most 3B
-  if sum(len(ls) for ls in lines) > 75: return None
-  return [*ret, _c('__asm__ volatile("loopgtz %[n], 1f\\n"'), *(_c(f'  "{line}\\n"') for ls in lines for line in ls),
-          _c('  "1:" : %s : [n]"r"({0}) : "memory");' % ", ".join(outputs), before(r.src[0]))]
-
-def _hardware_loops(uops:list[UOp], names:Iterator[int]) -> list[UOp]:
-  last_use = {s: idx for idx, u in enumerate(uops) for s in u.src}
-  ret, done, start = list[UOp](), set[UOp](), 0  # start: the last RANGE, if no loop has ended since then
-  for idx, u in enumerate(uops):
-    body = ret[start:] if u.op is Ops.END and start and len(u.src) == 2 else []
-    if body and (loop:=_hardware_loop(ret[start-1], body, names, done.difference(body), {x for x in body if last_use.get(x, -1) > idx})) is not None:
-      ret[start-1:] = loop
-    else: ret.append(u)
-    start = len(ret) if u.op is Ops.RANGE else 0 if u.op in {Ops.END, Ops.IF, Ops.ENDIF, Ops.BARRIER} else start
-    done.add(u)
-  return ret
-
-def _move_pointers(uops:list[UOp], names:Iterator[int]) -> list[UOp]:
-  groups, moves = dict[Any, list[tuple[int, int]]](), dict[int, tuple[str, int, int, bool]]()
-  for i, u in enumerate([*uops, NOTHING]):
-    if u is NOTHING or u.op in {Ops.RANGE, Ops.END, Ops.IF, Ops.ENDIF, Ops.BARRIER}:
-      for at in sorted((g for g in groups.values() if len(g) > 1), key=len)[-6:]:
-        name = f"_p{next(names)}"
-        for k, ((j, place), (_, then)) in enumerate(zip(at, at[1:])): moves[j] = (name, own:=_move(uops[j], then-place), then-place-own, k == 0)
-        moves[at[-1][0]] = (name, _move(uops[at[-1][0]], 0), 0, False)
-      groups.clear()
-    if _native(u) in {*MOVES, P.VLDBC, P.VLD_WITH} and _is_pointer(p:=_pie_operands(u)[0]):
-      terms, const = _offset(p.src[1].get_idx())
-      groups.setdefault((p.src[0].without_after, terms), []).append((i, const*p.dtype.itemsize))
-  ret, new = list[UOp](), dict[UOp, UOp]()
-  for i, u in enumerate(uops):
-    if u.op is Ops.AFTER:
-      x, deps = new.get(u.src[0], u.src[0]), [new[s] for s in u.src[1:] if s in new and not _is_pie(s)]
-      if deps and not _is_pie(x): ret.append(x:=u.replace(src=(x, *deps)))
-      new[u] = x; continue  # noqa: E702
-    x, rest = u.replace(src=tuple(new.get(s, s) for s in u.src)), 0
-    if i in moves:
-      (name, own, rest, first), p = moves[i], _pie_operands(x)[0]
-      if first: ret.append(UOp.native((f"const char *{name} = (const char*)({{0}});",), dtype=VOID, fmt=True).call(p))
-      x = x.replace(src=tuple(UOp.native((name, own), dtype=VOID) if s is p else s for s in x.src))
-    new[u] = x; ret += [x] if not rest else [x, UOp.native((f"{name} += {rest};",), dtype=VOID, fmt=True).call()]  # noqa: E702
-  return ret
-
-def _clobbers_sar(u:UOp) -> bool:
-  if _is_pie(u): return _native(u) is P.QREAD_I32
-  if u.op in {Ops.CALL, Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD, Ops.FDIV, Ops.RECIP, Ops.SQRT, Ops.SIN, Ops.EXP2, Ops.LOG2, Ops.POW}:
-    return True
-  if u.op in {Ops.SHL, Ops.SHR}:
-    return not (isinstance(c:=_const_val(u.src[1]), int) and 0 <= c < 32 and u.dtype.itemsize <= 4)
-  return u.op in GroupOp.ALU | {Ops.CAST, Ops.BITCAST} and any(
-    x.dtype.itemsize > 4 or x.dtype in (dtypes.half, dtypes.bfloat16) for x in (u, *u.src))
-
-def _dedup_sar(uops:list[UOp]) -> list[UOp]:
-  dirty, st, clob, res, logical, hw = set[UOp](), list[UOp](), set[UOp](), list[UOp](), None, None
-  for u in uops:
-    if u.op is Ops.RANGE: st.append(u)
-    elif u.op is Ops.END:
-      for _ in u.src[1:]:
-        if st: st.pop()
-    else:
-      c = _clobbers_sar(u) or (u.op not in {Ops.IF, Ops.ENDIF, Ops.AFTER, Ops.BARRIER} and any(s in clob for s in u.src))
-      if c and not _is_pie(u) and u.op is not Ops.STORE: clob.add(u)
-      if c or _native(u) in {*SAR_OPS, P.SSAI}: dirty.update(st)
-  for u in uops:
-    if u is NOTHING: continue
-    if (op:=_native(u)) is P.SSAI: logical = int(_const_val(_pie_operands(u)[0])); continue  # noqa: E702
-    if op in SAR_OPS and logical is not None and hw != logical:
-      res.append(C(logical, I32).ins(P.SSAI, NOTHING, dtype=I32, regs=(SAR,))); hw = logical  # noqa: E702
-    res.append(u)
-    if _clobbers_sar(u) or (u.op not in {Ops.END, Ops.IF, Ops.ENDIF, Ops.AFTER, Ops.BARRIER} and any(s in clob for s in u.src)) or \
-       u.op in {Ops.IF, Ops.ENDIF, Ops.BARRIER} or (u.op is Ops.RANGE and u in dirty) or (u.op is Ops.END and any(r in dirty for r in u.src[1:])):
-      hw = None
-  return res
+  if (u:=u.without_after).op is Ops.CALL: return u.arg.inline
+  return u.op is Ops.INDEX and u.dtype != dtypes.bool and u.src[0].addrspace is not AddrSpace.ALU
+def _step(t:UOp, r:UOp|None) -> int|None:
+  """what one step of the loop adds to a term of an address"""
+  if r is None or r not in t.ranges or t is r: return int(t is r)
+  if t.op not in {Ops.MUL, Ops.SHL} or t.src[0] is not r or (c:=_const_val(t.src[1])) is None: return None
+  return int(c) if t.op is Ops.MUL else 1 << int(c)
+def _memory(u:UOp, r:UOp|None) -> tuple[tuple, int]|None:
+  """where an instruction reads or writes: what is the same in all steps of the loop and the bytes that a step adds, the bytes after that"""
+  if (p:=(ops:=_pie_operands(u))[0]).op is not Ops.INDEX or not _is_pointer(p):
+    return None if r is not None and any(r in x.ranges for x in ops) else ((tuple(ops[:1] if _is_pointer(p) else ops), u.dtype, 0), 0)
+  terms, const = _offset(p.src[1].get_idx())
+  if None in (steps:={t: _step(t, r) for t in terms}).values(): return None
+  size = p.dtype.itemsize
+  return (p.src[0], (frozenset(t for t in terms if not steps[t]), const*size >> 15), sum(n or 0 for n in steps.values())*size), const*size
+def _zipped(name:str, x:str, y:str, a:str, b:str, high:str="") -> str:
+  """both operands change to one half of the result each, x is the lower one or the upper one"""
+  lo, hi = (y, x) if high else (x, y)
+  if (a, b) == (hi, lo): return f"{name} {a}, {b}\nee.orq {x}, {y}, {y}"
+  return "\n".join([*(f"ee.orq {to}, {q}, {q}" for to, q in sorted(((lo, a), (hi, b)), key=lambda m: m[0] == b) if to != q), f"{name} {lo}, {hi}"])
 
 def entry_args(params:Iterable[tuple[AddrSpace|None, DType, str]]) -> Iterator[str]:
   """the arguments of a program in C, from the words that the device gets: a value of 64 bits is in two, everything else in one"""
@@ -1110,157 +1011,121 @@ def _without_dead_stores(uops:list[UOp], slots:list[UOp]) -> list[UOp]:
     live = now
 
 class VectorLinearContext(LinearContext):
+  ren: "ESP32S3Renderer"
   def __init__(self, ren, uops):
     super().__init__(ren, uops)
-    self.first_slot, self.slots = max((u.arg.slot for u in uops if u.op in {Ops.BUFFER, Ops.PARAM}), default=-1) + 1, list[UOp]()
-  def assign_spill_slot(self, r):
-    if r is SAR: return []  # the amount of the shift, a fill sets it again
-    cnt, dt = (12, U32) if r is QACC else (2, U32) if r is ACCX else (LANES_BYTES, I8)
-    self.slots.append(slot:=UOp._buffer(cnt, dt, self.first_slot + len(self.slots), AddrSpace.LOCAL).index(C(0, I32)))
+    # the loops of a sum in C
+    self.in_order = {r.arg for u in uops if u.op is Ops.AFTER and any(x.op is Ops.STORE for x in u.src) for r in u.src[1:] if r.op is Ops.RANGE}
+    self.slots, self.spilled = list[UOp](), 0
+  def assign_spill_slot(self, r):  # all are in one array: one pointer can move from one to the next
+    self.slots.append(slot:=_c("_spilled", dtype=I8, inline=True).index(C(self.spilled, I32)))
+    self.spilled += 48 if r is QACC else 16
     return slot
+  def assembly(self, block:list[UOp], r:UOp|None=None) -> list[UOp]|None:
+    """These instructions as one statement. What they load and store near each other has one pointer, that they move along.
+    With r they are all that is in this loop, and the hardware counts it without a branch: if a step moves an address by the same number of bytes"""
+    ret, uses, moves, lines, known = [_c("{{")], dict[tuple, list[tuple[int, int]]](), dict[int, tuple[str, int]](), list[str](), ""
+    # without its condition an instruction is skipped, and a vector that it loads is 0
+    conds = [next((x for x in _pie_operands(u) if x.dtype == dtypes.bool), None) for u in block]
+    tests = dedup(c for c in conds if c is not None)
+    if r is not None and any(r in c.ranges for c in tests): return None
+    for i, u in enumerate(block):
+      if "{p}" not in ASM[_native(u)]: continue
+      if (at:=_memory(u, r)) is None: return None
+      # an address that is only used under one condition can be anything without it
+      uses.setdefault((*at[0], conds[i]), []).append((i, at[1]))
+      if len(uses) > 6: return None if r is not None else [*(self.assembly(block[:i]) or []), *(self.assembly(block[i:]) or [])]
+    for k, ((_, _, step, _), places) in enumerate(uses.items()):
+      ops, name = _pie_operands(block[places[0][0]]), f"_p{k}"
+      if _is_pointer(ops[0]): ret.append(_c(f"const char *{name} = (const char*)({{0}});", ops[0]))
+      else:  # values, they are written to memory first
+        vals = ", ".join(f"{{{i}}}" if (c:=_const_val(x)) is None else str(int(c)) for i, x in enumerate(ops))
+        ctype = "static const "*("{" not in vals) + self.ren.render_dtype(ops[0].dtype)
+        ret.append(_c(f"{ctype} {name}_{'[] __attribute__((aligned(16)))'*(len(ops) > 1)} = {{{{{vals}}}}}; "
+                      f"const char *{name} = (const char*)&{name}_;", *ops))
+      end = places[0][1] + step if r is not None else places[-1][1] + 16*(len(places) > 1 and _native(block[places[-1][0]]) in MOVES)
+      for (i, here), then in zip(places, [*(at for _, at in places[1:]), end]): moves[i] = (name, then-here)
+    for i, u in enumerate(block):
+      op, ops, (name, by) = P(_native(u)), _pie_operands(u), moves.get(i, ("", 0))
+      x, y = [*(f"q{q.arg.slot}" for q in regs(u) if q in Q), "", ""][:2]
+      args = [q for q in (ops if not name else ops[1:] if _is_pointer(ops[0]) else []) if vdef(q) not in {QACC, ACCX} and q.dtype != dtypes.bool]
+      names = [str(int(c)) if (c:=_const_val(q)) is not None else f"q{rdef(q).arg.slot}" for q in args]
+      size, t, p = u.dtype.itemsize, SUFFIXES.get(args[0].dtype if args and op is not P.QREAD else u.dtype, ""), f"%[{name}]"
+      (what, _, rest), last = lines[-1].partition(" ") if lines else ("", "", ""), P(_native(block[i-1]) if i else P.VZERO)
+      own, with_load = by if by in (range(0, 128*size, size) if op is P.VLDBC else MOVES.get(op, ())) else 0, WITH_LOAD.get(last, ())
+      if op is P.VLD and with_load and conds[i] is None and not ("{x}" in ASM[last] and rest.startswith(x)) and (own != by or by in with_load):
+        own = by if by in with_load else 16 if len(with_load) == 1 else 0
+        lines[-1] = f"{what}.ld.{f'incp {x}, {p}' if len(with_load) == 1 else f'ip {x}, {p}, {own}'}, {rest}"
+      else:
+        text = ASM[op].format(*names, x=x, y=y, p=p, by=own, t=t, bits=size*8)
+        if op in ZIPS: text = _zipped(text.split(" ")[0], x, y, *names[:3 if "vzip" in text else 2])
+        if conds[i] is not None: text = (zero:=f"ee.zero.q {x}\n"*(x != "")) + f"beqz %[c{tests.index(conds[i])}], 2f\n{text.removeprefix(zero)}\n2:"
+        lines += [line for line in text.split("\n") if line != known]
+        known = next((line for line in reversed(lines) if line.startswith("ssai")), "")
+      low = (by - own + 128) % 256 - 128
+      lines += [f"addmi {p}, {p}, {by-own-low}"]*(by-own != low) + [f"addi {p}, {p}, {low}"]*(low != 0)
+    if r is not None and (len(lines) > 75 or any(not -32768 <= by < 32512 for _, by in moves.values())): return None
+    if r is not None: lines = ["loopgtz %[n], 1f", *lines, *["nop"]*(lines[-1] == "2:"), "1:"]  # a branch to the end would leave the loop
+    text, moved = '\\n"\n  "'.join(lines), dedup(name for name, by in moves.values() if by)
+    # a: not the stack pointer, that some instructions would move, if only to come back
+    outs = [f'[{name}]"+&a"({name})' for name in moved] + ['[e]"=&r"(_e)']*(any_e:="%[e]" in text)
+    ins = [f'[{name}]"a"({name})' for name in dedup(name for name, _ in moves.values()) if name not in moved]
+    ins += [f'[r{n}]"r"({n})' for n in dedup(re.findall(r"%\[r(\d+)\]", text))] + [f'[c{i}]"r"({{{i}}})' for i in range(len(tests))]
+    if r is not None: ins.append(f'[n]"r"({{{len(tests)}}})')
+    ret.append(_c(f'{"int _e; "*any_e}__asm__ volatile(\n  "{text}" : {", ".join(outs)} : {", ".join(ins)} : "memory");',
+                  *tests, *([] if r is None else r.src)))
+    return [*ret, _c("}}"), *([_c(_LOOP_DONE, r, r.src[0])] if r is not None else [])]
   def insert_linearized(self, uops:list[UOp]) -> list[UOp]:
-    uops, res, i = _dedup_sar(_without_dead_stores(uops, self.slots)), list[UOp](), 0
-    while i < len(uops):
-      u, op, j = uops[i], _native(uops[i]), i + 1 if _native(uops[i]) in WITH_LOAD else len(uops)
-      while j < len(uops) and uops[j].op not in {Ops.RANGE, Ops.END, Ops.STORE, Ops.IF, Ops.ENDIF, Ops.BARRIER} and not _is_pie(uops[j]): j += 1
-      if j < len(uops) and _native(ld:=uops[j]) is P.VLD and (q:=vdef(ld)) is not None and q is not (d:=vdef(u)):
-        res += [*uops[i+1:j], _pie_operands(ld)[0].ins(P.VLD_WITH, C(op.value, I32), *(() if d not in Q else (d,)), *_pie_operands(u),
-                                                       NOTHING, dtype=ld.dtype, regs=(q,))]
-        i = j
-      else: res.append(u)
-      i += 1
-    return [*dedup(x for s in self.slots for x in (s.src[0], s.src[1], s)), *_move_pointers(_hardware_loops(res, names:=itertools.count()), names)]
+    ret, block = [_c(f"char _spilled[{self.spilled}] __attribute__((aligned(16)));")]*(self.spilled > 0), list[UOp]()
+    loop: UOp|None = None
+    ret += [x for s in self.slots for x in (s.src[0], s.src[1].src[0], s.src[1], s)]
+    for u in _without_dead_stores(uops, self.slots):
+      if _is_pie(u): block.append(u)
+      elif u.op in {Ops.RANGE, Ops.END, Ops.BACKEDGE, Ops.IF, Ops.ENDIF, Ops.BARRIER, Ops.STORE, Ops.SINK} or \
+           u.op is Ops.CALL and not u.arg.inline or \
+           u.op is Ops.LOAD and any(_native(x) in {P.VST, P.VST_L, P.VST_H, P.QSTORE, P.ASTORE} for x in block):
+        code = self.assembly(block, loop) if u.op is Ops.END and loop is not None and block and len(u.src) == 2 else None
+        ret += [*(code or (self.assembly(block) if block else None) or []), u]
+        block, loop = [], u if u.op is Ops.RANGE else None
+      else: ret.append(u)
+    # the first of the loops that go back and forth is for the caller to turn, each of the others turns every time
+    turned = _back_and_forth(ret, {u for u in ret if u.op is Ops.RANGE and u.arg in self.in_order})
+    self.turns = {r: i*inner for i, (r, inner) in enumerate(turned.items(), 1)}
+    return [_c(f"int _turn{i} = 0;") for i in self.turns.values() if i] + ret
 
-def _virtual_register(ctx:VectorLinearContext, x:UOp):
-  if not _is_pie(x): return None
-  # the instructions are in order now: what only had to come before is no value that this one reads, it would be kept in a register until here
-  op, x = _native(x), x.replace(src=(x.src[0], *(_pie_operands(x) or x.src[1:2]), NOTHING))
-  if op is P.AREAD: return (ret:=x.replace(src=(*x.src, C(next(ctx.vregs), I32)))), [ret]
-  if op in {P.SSAI, P.QZERO, P.QINIT, P.AZERO, P.ALOAD}:
-    reg, dt = (SAR, I32) if op is P.SSAI else (QACC if op in {P.QZERO, P.QINIT} else ACCX, I64)
-    dst: tuple[UOp, ...] = (vreg(next(ctx.vregs), dt, (reg,)),)
-  elif op in ACC_IN_OPS:
-    acc_v = vdef(x.src[1])
-    assert acc_v is not None
-    dst = (UOp.stack(QACC if op in {P.QMAC, P.QSMAC} else ACCX).after(acc_v),)
-  elif op is P.QREAD: dst = (vreg(next(ctx.vregs), x.dtype, Q), vreg(next(ctx.vregs), I64, (QACC,)))
-  elif op.name.startswith("VLD") or op in {P.VCONST, P.VGATHER, *ZIPS} or "{x}" in ASM.get(op, ""):
-    dst = tuple(vreg(next(ctx.vregs), x.dtype, Q) for _ in range(1 + (op in {P.VLD_U, P.VLD_GU, P.VLD_LU, *ZIPS})))
-  else: return x, [x]
-  return (ret:=x.src[1].ins(op, *x.src[2:], dtype=x.dtype, regs=dst)), [ret]
+def _virtual_registers(ctx:VectorLinearContext, x:UOp):
+  if not _is_pie(x):  # two reads of an accumulator are not the same
+    return ((ret:=x.replace(src=(*x.src, C(next(ctx.vregs), I32)))), [ret]) if any(vdef(s) is not None for s in x.src[1:]) else None
+  op, acc = _native(x), QACC if _native(x).name[0] == "Q" else ACCX
+  if op in {P.QMAC, P.QSMAC, P.AMAC}: dst = [UOp.stack(acc).after(unwrap(vdef(x.src[1])))]
+  else:
+    dst = [vreg(next(ctx.vregs), x.dtype, Q) for name in ("{x}", "{y}") if name in ASM[op]]
+    if op in {P.QZERO, P.QINIT, P.QREAD, P.AZERO, P.ALOAD}: dst.append(vreg(next(ctx.vregs), I64, (acc,)))
+  return (ret:=x.src[1].ins(op, *x.src[2:], dtype=x.dtype, regs=tuple(dst)) if dst else x), [ret]
 
+# the instructions are in order now: what only had to come before is no value that an instruction reads, it would be kept in a register until there
 pm_pre_regalloc = PatternMatcher([
-  (UPat(Ops.CALL, name="x"), _virtual_register), (UPat(Ops.END, name="x"), lambda x: ((ret:=x.replace(src=(NOTHING, *x.src[1:]))), [ret])),
+  (UPat(Ops.CALL, name="x"), _virtual_registers), (UPat(Ops.AFTER, name="x"), lambda x: (x.src[0], [])),
+  (UPat((Ops.STACK, Ops.SINK), dtypes.void, name="x"), lambda x: ((ret:=x.replace(src=())), [ret])),
+  (UPat(Ops.END, name="x"), lambda x: ((ret:=x.replace(src=(NOTHING, *x.src[1:]))), [ret])),
   (UPat(Ops.BUFFER, name="x"), lambda x:
    ((y:=x.replace(arg=replace(x.arg, addrspace=AddrSpace.LOCAL))), [y]) if x.addrspace is AddrSpace.REG else None)])
 
-# ***** 5. Atomic PIE Inline Assembly Emitter *****
+pm_turns = PatternMatcher([
+  (UPat(Ops.RANGE, name="x"), lambda ctx, x: ((ret:=x.replace(arg=(*x.arg, -1-i))), [ret]) if (i:=ctx.turns.get(x)) is not None else None)])
 
-def _asm(lines:list[str], inputs="", outputs="", memory=True) -> str:
-  return '__asm__ volatile("%s" : %s : %s%s);' % (r"\n".join(lines), outputs, inputs, ' : "memory"' if memory else "")
-def _qname(u:UOp) -> str:
-  r = vdef(u)
-  assert r is not None and r in Q, f"expected Q reg, got {u}"
-  return f"q{r.arg.slot}"
-def _loads(p:str, sz:int, moved:bool) -> tuple[str, str]:
-  at = f'"m"(*(const char(*)[{sz}])({p}))'
-  return (at, f'"+r"({p})') if moved else (f'"r"({p}), {at}', "")
-
-def _render_pie(ctx:VectorLinearContext, x:UOp):
-  if not _is_pie(x): return None
-  op, ops, values = _native(x), _pie_operands(x), list[UOp]()
-  def c_arg(u:UOp) -> str: values.append(u); return f"@{len(values)-1}@"  # noqa: E702
-  def pointer(u:UOp) -> tuple[str, int, bool]: return (*u.arg.code, True) if u.op is Ops.NATIVE else (c_arg(u), 0, False)
-  def finish(code:str, expr:bool=False):
-    fmt = re.sub(r"@(\d+)@", r"{\1}", code.replace("{", "{{").replace("}", "}}"))
-    st = UOp.native((fmt,), dtype=x.dtype if expr else VOID, fmt=True).call(*values)
-    return (st, [st]) if expr else ((st if vdef(x) is None else vdef(x)), [st])
-
-  if op in ASM: return finish(_asm(_instruction(x, "", 0) or [], memory=False))
-  if _instruction(x, "", 0) is not None:
-    p, by, moved = pointer(ops[0])
-    if op in STORES: return finish(_asm(_instruction(x, "%0", by) or [], "" if moved else f'"r"({p})', f'"+r"({p})'*moved))
-    if op is not P.VLD_WITH or not WITH_LOAD[P(int(_const_val(ops[1])))]:
-      return finish(_asm(_instruction(x, "%0", by) or [], *_loads(p, {P.VLDBC: x.dtype.itemsize, P.VLD_L: 8}.get(op, 16), moved), memory=False))
-    code = _asm(_instruction(x, "%[p]", by) or [], '"m"(*(const char(*)[16])%s)' % (v:=p if moved else "_p"), f'[p]"+r"({v})', memory=False)
-    return finish(code if moved else "{ const void *_p = %s; %s }" % (p, code))
-
-  if op in {P.VCONST, P.VGATHER}:
-    ls = ",".join(str(c) if (c:=_const_val(u)) is not None else c_arg(u) for u in ops)
-    return finish("{ %s%s _c[] __attribute__((aligned(16))) = {%s}; %s }" % ("static const "*(op is P.VCONST), C_TYPES[x.dtype], ls,
-                  _asm([f"ee.vld.128.ip {_qname(x)}, %0, 0"], '"r"(_c), "m"(*(const char(*)[16])_c)', memory=False)))
-
-  if op in {P.VLD_U, P.VLD_G, P.VLD_GU, P.VLD_L, P.VLD_LU}:
-    qd, qt, gated = f"q{regs(x)[0].arg.slot}", f"q{regs(x)[-1].arg.slot}", op in {P.VLD_G, P.VLD_GU} or (op in {P.VLD_L, P.VLD_LU} and len(ops) == 3)
-    (p, by, moved), half, zero = pointer(ops[-1] if gated else ops[0]), op in {P.VLD_L, P.VLD_LU}, _asm([f"ee.zero.q {qd}"], memory=False)
-    if op in {P.VLD_U, P.VLD_GU, P.VLD_LU}:
-      lu = C(7, I32) if half else ops[2 if gated else 1] if len(ops) > (3 if gated else 1) else C(15, I32)
-      ei, ex = (f"addi %[e], %[p], {int(lc)}", "") if (lc:=_const_val(lu)) is not None else ("add %[e], %[p], %[last]", f', [last]"r"({c_arg(lu)})')
-      in_m = (f'"m"(*(const char(*)[16]){p})' if moved else '[p]"r"(_p), "m"(*(const char(*)[16])_p)') + ex
-      ins = [ei, f"ee.ld.128.usar.ip {qd}, %[p], {by}", f"ee.vld.128.ip {qt}, %[e], 0", f"ee.src.q {qd}, {qd}, {qt}"]
-      code = "{ %svoid *_e; %s }" % ("" if moved else f"const void *_p = {p}; ", _asm(ins, in_m, '[e]"=&r"(_e)' + f', [p]"+&r"({p})'*moved, False))
-      if half: code += " " + _asm([f"ee.movi.32.q {qd}, %0, {i}" for i in (2, 3)], '"r"(0)', memory=False)
-    else: code = _asm(_load(half, qd, "%0", by), *_loads(p, 8 if half else 16, moved), False)
-    if not gated: return finish(code)
-    if free:=int(_const_val(ops[1])):
-      ld_t = _asm([f"ee.vld.128.ip {qd}, %0, 0"], '"r"(_t), "m"(*(const char(*)[16])_t)', memory=False)
-      zero = "unsigned char _t[16] __attribute__((aligned(16))); %s %s __pie_copy(_t, (const void*)(%s), %d); %s" % (
-        zero, _asm([f"ee.vst.128.ip {qd}, %0, 0"], '"r"(_t)'), p, free, ld_t)
-    return finish("if (%s) { %s } else { %s }" % (c_arg(ops[0]), code, zero))
-
-  if op is P.VLDBC:
-    ld_s = _asm([f"ee.vldbc.{x.dtype.itemsize*8}.ip {_qname(x)}, %0, 0"], '"r"(&_s), "m"(_s)', memory=False)
-    return finish("{ %s _s = %s; %s }" % (C_TYPES[x.dtype], c_arg(ops[0]), ld_s))
-
-  if op is P.VLDX:
-    ins = [f"ee.ldxq.32 {_qname(x)}, {_qname(ops[1])}, %0, {i}, {int(_const_val(ops[2]))+i}" for i in range(4)]
-    return finish(_asm(ins, f'"r"({c_arg(ops[0])})'))
-  if op in ZIPS:
-    (a, b), (qd, qt) = (_qname(u) for u in ops[:2]), (f"q{r.arg.slot}" for r in regs(x))
-    nm = ZIPS[op]
-    qa, qb = (qt, qd) if op in {P.VZIP8, P.VZIP16} and len(ops) == 3 else (qd, qt)
-    if qa == b and qb == a != b: return finish(_asm([f"{nm} {qb}, {qa}", f"ee.orq {qd}, {qt}, {qt}"], memory=False))
-    mvs = [f"ee.orq {d}, {q}, {q}" for d, q in ([(qb, b), (qa, a)] if qa == b else [(qa, a), (qb, b)]) if d != q]
-    return finish(_asm([*mvs, f"{nm} {qa}, {qb}"], memory=False))
-
-  if op in {*STORES, P.VST_U, P.VST_LU}:
-    (p, by, moved), qv = pointer(ops[-2]), _qname(ops[-1])
-    part = "{ unsigned char _t[16] __attribute__((aligned(16))); %s __pie_copy((void*)(%s), _t, %%d); }" % (
-      _asm([f"ee.vst.128.ip {qv}, %0, 0"], '"r"(_t)').replace("%", "%%"), p)
-    code = part % (16 if op is P.VST_U else 8) if op in {P.VST_U, P.VST_LU} else \
-           _asm([f"ee.vst.{STORES[op]}.ip {qv}, %0, {by}"], "" if moved else f'"r"({p})', f'"+r"({p})'*moved)
-    return finish(code if len(ops) == 2 else "if (%s) { %s }" % (c_arg(ops[0]), code) + (f" else {part % n}" if (n:=int(_const_val(ops[1]))) else ""))
-
-  if op in {P.QINIT, P.QSTORE}:
-    ls_q = [f"ee.{'ld' if op is P.QINIT else 'st'}.qacc_{h}.{w}.ip %0, {o}"
-            for h, w, o in (("l", "l.128", 16), ("h", "l.128", 16), ("l", "h.32", 4), ("h", "h.32", -36*(op is P.QINIT)))]
-    if op is P.QSTORE: return finish("{ void *_o = %s; %s }" % (c_arg(ops[0]), _asm(ls_q, "", '"+a"(_o)')))
-    if len(ops) == 10:
-      return finish("{ static const unsigned int _q[12] __attribute__((aligned(16))) = {%s,0u,0u}; %s }" % (
-        ",".join(f"{int(_const_val(w))}u" for w in ops), _asm(ls_q, '"a"(_q), "m"(*(const unsigned int(*)[10])_q)', memory=False)))
-    p = c_arg(ops[0])
-    return finish(_asm(ls_q, f'"a"({p}), "m"(*(const unsigned int(*)[10])({p}))', memory=False))
-  if op in {P.ASTORE, P.ALOAD}:
-    p = c_arg(ops[0])
-    if op is P.ASTORE: return finish('{ unsigned int _l; int _h; %s ((unsigned int*)(%s))[0] = _l; ((int*)(%s))[1] = _h; }' % (
-      _asm(["rur.accx_0 %0", "rur.accx_1 %1"], "", '"=r"(_l), "=r"(_h)', False), p, p))
-    return finish('{ unsigned int _l = ((const unsigned int*)(%s))[0]; int _h = ((const int*)(%s))[1]; %s }' % (
-      p, p, _asm(["wur.accx_0 %0", "wur.accx_1 %1"], '"r"(_l), "r"(_h)', memory=False)))
-  if op is P.AREAD:
-    tag = f"/*a{int(_const_val(x.src[-1]))}*/"
-    return finish(f'({{ {tag} unsigned int _v; int _h; __asm__ volatile("rur.accx_0 %0" : "=r"(_v)); '
-                  '__asm__ volatile("rur.accx_1 %0" : "=r"(_h)); (long long)(signed char)_h << 32 | _v; })' if x.dtype == I64 else
-                  f'({{ {tag} int _v; __asm__ volatile("rur.accx_0 %0" : "=r"(_v)); _v; }})', True)
-  if op is P.QREAD: return finish(_asm([f"ee.srcmb.{SUFFIXES[x.dtype]}.qacc {_qname(x)}, %0, 0"], f'"r"({c_arg(ops[-1])})', memory=False))
-  if op is P.QREAD_I32:
-    rest = [u for u in ops if vdef(u) not in HW_STATE]
-    return finish(f"__pie_qread_{int(_const_val(rest[1]))}({c_arg(rest[0])});")
-  raise RuntimeError(f"unhandled PIEOp: {op}")
-
-pm_post_regalloc = PatternMatcher([(UPat(Ops.CALL, name="x"), _render_pie)])
-_COPY_HELPER = ("#ifndef PIE_COPY\n#define PIE_COPY\nstatic inline __attribute__((always_inline)) void __pie_copy(void *d, const void *s, int n) {\n"
-  "  int _v; " + _asm(["loopgtz %3, 1f", "l8ui %2, %0, 0", "addi %0, %0, 1", "s8i %2, %1, 0", "addi %1, %1, 1", "1:"],
-                      '"r"(n)', '"+r"(s), "+r"(d), "=&r"(_v)') + "\n}\n#endif")
+_HELPERS = {"__pie_copy": """
+static inline __attribute__((always_inline)) void __pie_copy(void *d, const void *s, int n) {
+  int _v;
+  __asm__ volatile("loopgtz %3, 1f\\nl8ui %2, %0, 0\\naddi %0, %0, 1\\ns8i %2, %1, 0\\naddi %1, %1, 1\\n1:"
+                   : "+r"(s), "+r"(d), "=&r"(_v) : "r"(n) : "memory");
+}""", "__pie_part": """
+static inline __attribute__((always_inline)) const void *__pie_part(int all, const void *p, int n, void *t) {
+  if (all) return p;
+  ((int*)t)[0] = ((int*)t)[1] = ((int*)t)[2] = ((int*)t)[3] = 0;
+  __pie_copy(t, p, n);
+  return t;
+}"""}
 def _qread_helper(bits:int) -> str:
   sz, n, T = (20 if bits == 20 else 40), 160//(20 if bits == 20 else 40), "long long" if bits == 64 else "int"
   def lane(h:int, k:int) -> str:
@@ -1268,11 +1133,11 @@ def _qread_helper(bits:int) -> str:
     lo = f"_q[{w}]" if b == 0 else f"_q[{w}]>>{b}" if b + min(sz, 32) <= 32 else f"(_q[{w}]>>{b})|(_q[{w+1}]<<{32-b})"
     if bits == 20: return f"((int)(({lo})<<12))>>12"
     return f"(int)({lo})" if bits == 40 else f"(long long)(signed char)(_q[{w+1}]>>{b})<<32|(unsigned int)({lo})"
-  return (f"#ifndef PIE_QREAD_{bits}\n#define PIE_QREAD_{bits}\nstatic inline void __pie_qread_{bits}({T} *out) {{\n"
+  return (f"static inline void __pie_qread_{bits}({T} *out) {{\n"
     '  unsigned int _q[16] __attribute__((aligned(16))), *_p = _q;\n'
     '  __asm__ volatile("ee.st.qacc_l.l.128.ip %0, 16\\nee.st.qacc_l.h.32.ip %0, 16\\nee.st.qacc_h.l.128.ip %0, 16\\n'
     'ee.st.qacc_h.h.32.ip %0, 0" : "+r"(_p) : : "memory");\n  '
-    + " ".join(f"out[{h*n+k}] = {lane(h, k)};" for h in range(2) for k in range(n)) + "\n}\n#endif")
+    + " ".join(f"out[{h*n+k}] = {lane(h, k)};" for h in range(2) for k in range(n)) + "\n}")
 
 # ***** 6. Extra Matcher & Renderer *****
 
@@ -1292,7 +1157,7 @@ def _clamped_int(value, low, high, out):
       return (((v.src[0].cast(I32) + (1 << n-1)) >> n).maximum(lo).minimum(hi) + int(add)).cast(dtype)
     cl = {(-128, 127): '__asm__("clamps %0, %0, 7" : "+r"(_r));', (-32768, 32767): '__asm__("clamps %0, %0, 15" : "+r"(_r));'}.get(
       (lo, hi), f"if (_r < {lo}) _r = {lo}; if (_r > {hi}) _r = {hi};")
-    ret = UOp.native(('({{ int _r; __asm__("%s.s %%0, %%1, 0" : "=r"(_r) : "f"({0})); %s _r; }})' % (name, cl),), dtype=I32, fmt=True).call(x)
+    ret = _c('({{ int _r; __asm__("%s.s %%0, %%1, 0" : "=r"(_r) : "f"({0})); %s _r; }})' % (name, cl), x, dtype=I32)
     return (ret + int(add) if add else ret).cast(dtype)
   return None
 
@@ -1308,16 +1173,17 @@ class ESP32S3Renderer(ClangRenderer, ISARenderer):
     f"({{ float _x = {x}; __builtin_fabsf(_x) < 8388608.0f ? __builtin_copysignf((float)(int)_x, _x) : _x; }})"}
   type_map = {**ClangRenderer.type_map, dtypes.int64: "long long", dtypes.uint64: "unsigned long long"}
   string_rewrite = PatternMatcher([
-    (UPat(Ops.RANGE, name="x"), lambda ctx, x: None if (inner:=ctx._turns.get(x.arg)) is None else
-     f"for (int {(i:=ctx[x])}_by = {f'({i}_turn ^= 1)' if inner else '__turn'} ? 1 : -1, "
+    (UPat(Ops.RANGE, name="x"), lambda ctx, x: None if (turn:=-1-x.axis_id[-1]) < 0 else
+     f"for (int {(i:=ctx[x])}_by = {f'(_turn{turn} ^= 1)' if turn else '__turn'} ? 1 : -1, "
      f"{i} = {i}_by > 0 ? 0 : {x.vmax}; (unsigned){i} < {x.vmax+1}; {i} += {i}_by) {{"),
     (UPat.cvar("c").cast(dtypes.int64), lambda ctx, c: f"({c.val+1}ll-1)" if c.val == dtypes.int64.min else f"{c.val}ll"),
     (UPat.cvar("c").cast(dtypes.uint64), lambda ctx, c: f"{c.val % 2**64}ull"),
+    # an accumulator that is read has no name
     (UPat(Ops.CALL, None, (UPat(Ops.NATIVE, name="f"),), allow_any_len=True, name="x"), lambda ctx, x, f:
-     f.arg.code[0].format(*[ctx[s] for s in x.src[1:]]) if isinstance(f.arg.code, tuple) else None),
+     f.arg.code.format(*[ctx.r.get(s, "") for s in x.src[1:]]) if f.arg.fmt else None),
   ]) + TCCRenderer.string_rewrite
   opt_heuristic, linear_ctx_type, extra_matcher = ("tinygrad.runtime.support.esp32s3", "optimize_esp32s3"), VectorLinearContext, pm_extra
-  pre_isel_matcher, isel_matcher, pre_regalloc_matcher, post_regalloc_matcher = pm_pre_isel, pm_isel, pm_pre_regalloc, pm_post_regalloc
+  pre_isel_matcher, isel_matcher, pre_regalloc_matcher, post_regalloc_matcher = pm_pre_isel, pm_isel, pm_pre_regalloc, pm_turns
 
   def __init__(self, target=Target("NULL", "ESP32S3", "xtensa-lx7-pie,1c")):  # pylint: disable=super-init-not-called
     from tinygrad.runtime.support.compiler_esp32s3 import ESP32S3Compiler
@@ -1330,26 +1196,18 @@ class ESP32S3Renderer(ClangRenderer, ISARenderer):
   def render_vector_prefix(self, dt:DType, count:int) -> str:
     n, al = dt.itemsize*count, 1 << ((dt.itemsize*count).bit_length()-1) if not dtypes.is_bool(dt) else 1
     return f"typedef {self.render_dtype(dt)} {self._render_dtype(dt, count, AddrSpace.REG)} __attribute__((aligned({al}),vector_size({n})));"
-  def spill(self, slot, x):
-    if (r:=vdef(x)) is SAR: slot[:] = [x.src[1]]
-    return NOTHING if r is SAR else _pie_ins(P.QSTORE if r is QACC else P.ASTORE if r is ACCX else P.VST, slot, x, dtype=VOID)
+  def spill(self, slot, x): return _pie_ins(P.QSTORE if (r:=vdef(x)) is QACC else P.ASTORE if r is ACCX else P.VST, slot, x)
   def fill(self, slot, x):
-    return slot[0].ins(P.SSAI, NOTHING, dtype=I32, regs=(SAR,)) if (reg:=x.src[0]) is SAR else slot.ins(
-      P.QINIT if reg is QACC else P.ALOAD if reg is ACCX else P.VLD, NOTHING, dtype=I64 if reg in {QACC, ACCX} else x.dtype, regs=(reg,))
+    return slot.ins(P.QINIT if (r:=x.src[0]) is QACC else P.ALOAD if r is ACCX else P.VLD, dtype=I64 if r in {QACC, ACCX} else x.dtype, regs=(r,))
   def render_buffer(self, x):
     return super().render_buffer(x)[:-1] + " __attribute__((aligned(16)));" if (sz:=x.max_numel()*x.dtype.itemsize) < 1024 else \
            f"{self._render_dtype(x.dtype)} *{self[x]} = __builtin_alloca_with_align({sz}, 128);"
-  def _render(self, uops):
-    self._turns = _back_and_forth(uops)
-    try: name, kernel, bufs = super()._render(uops)
-    finally: del self._turns
-    return name, [f"  int {m.group(1)}_turn = 0;" for k in kernel if (m:=re.search(r"\((\w+)_turn \^= 1\)", k))] + kernel, bufs
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None):
     for nm, cond in (("__turn", any(" __turn " in k for k in kernel)), ("__gidx0", any(u.op is Ops.SPECIAL for u in uops))):
       if cond: bufs = [*bufs, (nm, (UOp.param(len(bufs), I32, addrspace=AddrSpace.ALU), False))]
-    helpers = {"__pie_copy(": _COPY_HELPER, **{f"__pie_qread_{b}(": _qread_helper(b) for b in (20, 40, 64)}}
-    pre = [*(prefix or []), *(c for n, c in helpers.items() if any(n in k for k in kernel))]
-    uops = [u for u in uops if u.op is not Ops.NATIVE or type(u.arg.code) is str]
+    used, helpers = "\n".join(kernel), {**{f"__pie_qread_{b}": _qread_helper(b) for b in (20, 40, 64)}, **_HELPERS}
+    pre = [*(prefix or []), *(f"#ifndef {n.upper()}\n#define {n.upper()}\n{c}\n#endif" for n, c in helpers.items()
+                              if n in used or n == "__pie_copy" and "__pie_part" in used)]
     return super().render_kernel(function_name, kernel, bufs, uops, pre or None) + self._render_entry(function_name, bufs)
   def _render_entry(self, kernel, bufs):
     if self.target.device == "NULL": return ""

@@ -102,8 +102,13 @@ def programs(t:Tensor) -> list[UOp]:  # t counts as calculated after this
   return [to_program(c.body, ren) for c in t.schedule_linear().src]
 def program(t:Tensor) -> UOp: return programs(t)[-1]
 def code(prg:UOp) -> str: return prg.src[2].arg
-# a branch is a loop with one step or none
-def loops(prg:UOp) -> list[int]: return [int(u.vmax)+1 for u in prg.src[1].src if u.op is Ops.RANGE and u.vmax > 0]
+# the assembly in it, each statement as one string
+def statements(src:str) -> list[tuple[str, str]]:
+  return re.findall(r'__asm__\s*(?:volatile)?\s*\(\s*"((?:[^"\\]|\\.)*)"([^;]*)\);', re.sub(r'"\s*\n\s*"', "", src))
+# a branch is a loop with one step or none, and a loop of the hardware has no branch
+def loops(prg:UOp) -> list[int]:
+  no_branch = {u.src[1] for u in prg.src[1].src if _native(u) == esp32s3._LOOP_DONE}
+  return [int(u.vmax)+1 for u in prg.src[1].src if u.op is Ops.RANGE and u.vmax > 0 and u not in no_branch]
 def instructions(prg:UOp) -> set[str]:  # its vector instructions, and if it has a clamp
   return {x.name if isinstance(x, PIEOps) else "clamp" for u in prg.src[0].toposort() if (x:=_native(u)) is not None}
 def macs(prg:UOp) -> set[str]: return {x.removesuffix("_ROW") for x in instructions(prg)} & {"AMAC", "QMAC", "QSMAC"}
@@ -190,8 +195,8 @@ class TestCodegen(unittest.TestCase):
     for name, prgs, copies, want, mac in (
       ("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [], [[5, 10, 8, 3, 3]], [{"AMAC"}]),
       ("cast and pad", programs(one()), [], [first:=[5, 16, 3, 8, 16, 3, 16, 3]], [{"AMAC"}]),
-      ("3ch pad", programs(layer(E(1, 10, 10, 3), 16)), [[27]], [[5, 3, 8, 3, 3]], [{"QSMAC"}]),
-      ("two", programs(layer(one(), 32)), [], [first, [10, 16, 2, 8, 16, 3, 16, 2]], [{"AMAC"}, {"AMAC"}])):
+      ("3ch pad", programs(layer(E(1, 10, 10, 3), 16)), [[27]], [[5, 8]], [{"QSMAC"}]),
+      ("two", programs(layer(one(), 32)), [], [first, [10, 16, 8, 16, 16]], [{"AMAC"}, {"AMAC"}])):
       with self.subTest(name):
         self.assertEqual([loops(p) for p in prgs], copies + want)
         self.assertEqual([macs(p) for p in prgs], [set()]*len(copies) + mac)
@@ -253,9 +258,9 @@ class TestCodegen(unittest.TestCase):
                E(4, 128)[:, 3:67].matmul(E(64, 16), dtype=dtypes.int32).rshift(8).clip(-128, 127).cast(dtypes.int8),
                (E(8, 16).matmul(E(16, 32), dtype=dtypes.int32) + 128).rshift(8).clip(-128, 127).cast(dtypes.int8)]
     srcs, found, blocks = [code(p) for t in kernels for p in programs(t)], 0, 0
-    self.assertTrue(any("ee.st.qacc_l.l.128.ip %0" in src for src in srcs))  # qacc readback helper uses stack pointer safely
+    self.assertTrue(any("ee.st.qacc_l.l.128.ip %0" in src for src in srcs))  # the helper that reads qacc moves a pointer
     for src in dict.fromkeys(srcs):
-      asm = re.findall(r'__asm__\s*(?:volatile)?\s*\("((?:[^"\\]|\\.)*)"([^;]*)\);', src)
+      asm = statements(src)
       self.assertEqual(len(asm), src.count("__asm__"), "an asm block that this test does not see")
       blocks += len(asm)
       for lines, operands in asm:
@@ -331,7 +336,8 @@ class TestCodegen(unittest.TestCase):
   def test_vldx_memory_clobber_and_loopgtz_tail(self):
     """VLDX has a memory barrier; VLD_G and VST tails copy via hardware loopgtz with no memcpy/memset"""
     lut_src = code(program(lookup(E(256), E(4, 16).bitcast(dtypes.uint8))))
-    self.assertRegex(lut_src, r'__asm__ volatile\("ee\.ldxq\.32[^"]*" :  : "r"\([^;]+\) : "memory"\);')
+    self.assertTrue(tables:=[operands for lines, operands in statements(lut_src) if "ee.ldxq.32" in lines])
+    for operands in tables: self.assertTrue(operands.endswith(': "memory"'), operands)
     tail_src = code(program((E(3, 37)[:, 8:].int() * 2).clip(-128, 127).cast(dtypes.int8)))
     self.assertIn("__pie_copy(", tail_src)
     self.assertIn("loopgtz", tail_src)
@@ -617,7 +623,7 @@ class TestValues(unittest.TestCase):
       with self.subTest(pixels=pixels):
         with Context(DEV="NULL:ESP32S3"): src = code(program(conv(E(*x.shape), E(*w.shape))))
         self.assertNotIn("static int __turn", src)
-        self.assertEqual([int(n) for n in re.findall(r"_by = (?:\(\w+_turn \^= 1\)|__turn) \? 1 : -1, .*; \(unsigned\)\w+ < (\d+)", src)], turns)
+        self.assertEqual([int(n) for n in re.findall(r"_by = (?:\(_turn\d+ \^= 1\)|__turn) \? 1 : -1, .*; \(unsigned\)\w+ < (\d+)", src)], turns)
         want = ((np.einsum("pi,bio->pbo", x.astype(np.int32), w.astype(np.int32)) + 256) >> 9).clip(-128, 127)
         for _ in range(2): np.testing.assert_array_equal(conv(Tensor(x), Tensor(w)).numpy(), want)  # forward and back
 

@@ -10,8 +10,8 @@ from extra.esp32s3.espdl_bench.bench import L1, MODELS, OUT, Setup
 R_FUNC_RE = re.compile(r"^static __attribute__\(\(noinline\)\) void (r_\w+)\([^\n]*\n.*?\n\}", re.M | re.S)
 QACC_RE = re.compile(r"ee\.vs?mulas\.[^;]*\.qacc")
 ACCX_RE = re.compile(r"ee\.vs?mulas\.[^;]*\.accx")
-ST_QACC_RE = re.compile(r'void \*_o = ([^;]+);\s*__asm__ volatile\("ee\.st\.qacc_l\.l\.128\.ip')
-LD_QACC_RE = re.compile(r'__asm__ volatile\("ee\.ld\.qacc_l\.l\.128\.ip[^\n]*"a"\((.+?)\), "m"\(')
+POINTER_RE = re.compile(r"(static const )?.*const char \*(_p\d+) = (.*);$")
+MOVE_QACC_RE = re.compile(r"ee\.(ld|st)\.qacc_l\.l\.128\.ip %\[(_p\d+)\]")
 QREAD_CALL_RE = re.compile(r"__pie_qread_\d+\(")
 
 class ModelMetrics(NamedTuple):
@@ -32,12 +32,13 @@ def parse_model_c(src:str) -> ModelMetrics:
     r_kernels += 1
     qacc_kernels += int(QACC_RE.search(body) is not None)
     accx_kernels += int(ACCX_RE.search(body) is not None)
-    st_ops = ST_QACC_RE.findall(body)
-    spilled_slots = set(st_ops)
-    qacc_spills += len(st_ops)
-    for op in LD_QACC_RE.findall(body):
-      if op == "_q": const_inits += 1
-      elif op in spilled_slots: spill_reloads += 1
+    pointers: dict[str, str] = {}
+    for line in body.split("\n"):
+      if (p:=POINTER_RE.match(line.strip())) is not None: pointers[p[2]] = "const" if p[1] else p[3]
+      if (q:=MOVE_QACC_RE.search(line)) is None: continue
+      if q[1] == "st": qacc_spills += 1
+      elif pointers[q[2]] == "const": const_inits += 1
+      elif "_spilled" in pointers[q[2]]: spill_reloads += 1
       else: dyn_inits += 1
     qread_calls += len(QREAD_CALL_RE.findall(body))
   return ModelMetrics(r_kernels, qacc_kernels, accx_kernels, qacc_spills, const_inits, dyn_inits, spill_reloads, qread_calls)

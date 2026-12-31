@@ -177,7 +177,8 @@ class TestVectorCode(unittest.TestCase):
         x, w = Tensor.empty(49, 64, dtype=dtypes.int8), Tensor.empty(64, co, dtype=dtypes.int8)
         srcs = _render(((x.int().matmul(w.int(), dtype=dtypes.int32) + 128) >> 8).clip(-128, 127).cast(dtypes.int8))
         src, = [s for s in srcs if "ee.vsmulas.s8.qacc" in s]  # another kernel may store the weights in a new order
-        steps = [int(x) for x in re.findall(r"_p\d+ \+= (-?\d+);", src) + re.findall(r"ee\.vld\.128\.ip q\d, %\S+, (-?\d+)", src)]
+        steps = [int(x) for block in src.split("{\n") for p in re.findall(r"(_p\d+) = \(const char\*\)\(\(data2_", block)
+                 for x in re.findall(rf"%\[{p}\], (-?\d+)", block)]
         self.assertIn(16, steps)
         self.assertEqual([x for x in steps if abs(x) >= 64], [])
 
@@ -234,10 +235,10 @@ class TestVectorCode(unittest.TestCase):
   def test_loops_of_the_hardware(self):
     """an innermost loop of nothing but vector instructions has no branch, and each address is moved by the instruction that reads or writes"""
     def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
-    def body(src:str) -> list[str]: return re.findall(r'^ *"(\w[^"]*)\\n"$', src, re.M)
+    def body(src:str) -> list[str]: return re.findall(r'^ *"(\w[^"]*)\\n"$', src[src.index("loopgtz"):], re.M)
     arch = "xtensa-lx7-pie,1c"
     src, = _render(e8(64, 64).maximum(e8(64, 64)), arch)
-    self.assertNotIn("for (", src)
+    self.assertRegex(src, r"for \(int (\w+) = 0;.*{\n(    int .*\n)*    {\n[^{}]*loopgtz[^{}]*}\n    \1 = 256;\n  }")  # it ends after one step
     self.assertIn('[n]"r"(256)', src)
     self.assertEqual([x.split(" ")[0] for x in body(src)], ["ee.vld.128.ip", "ee.vld.128.ip", "ee.vmax.s8", "ee.vst.128.ip"])
     self.assertEqual([x.split(", ")[-1] for x in body(src) if ".ip" in x], ["16"]*3)
@@ -275,9 +276,8 @@ class TestVectorCode(unittest.TestCase):
     out = ((y.sum((1, 2), dtype=dtypes.int32) + 8) >> 4).clip(-128, 127).cast(dtypes.int8)
     src, = _render(out, "xtensa-lx7-pie")
     first_for = src.index("for (")
-    self.assertIn("static const unsigned int _q[12]", src[:first_for])
+    self.assertIn("ee.ld.qacc_l.l.128.ip", src[:first_for])
     self.assertIn("ee.st.qacc_l.l.128.ip", src[:first_for])
-    self.assertNotIn("static const unsigned int _q[12]", src[first_for:src.index("  }\n  }", first_for)])
 
   def test_post_reduce_mul_no_accx_spill(self):
     """a post-reduce product (like PReLU slope along C_out) must not trick the optimizer into upcasting C_out on an AMAC reduction"""
