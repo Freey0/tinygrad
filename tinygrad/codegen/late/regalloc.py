@@ -13,13 +13,14 @@ class LinearScanRegallocContext:
     self.idx = itertools.count()
 
     # compute live ranges
-    lr: dict[UOp, list[int]] = {}
+    lr: dict[UOp, list[float]] = {} # an instruction reads its sources at idx, then it writes all of its results at idx+0.5
     self.defs = [register_choices(u) for u in uops]
     choices = {p:rs for defs in self.defs for p,rs in defs.items()}
     loops: dict[int, int] = {} # the interval of each loop, from its RANGE to the last uop that reads that RANGE
     for idx,u in reversed(list(enumerate(uops))):
       defs = tuple(self.defs[idx])
-      for v in defs + tuple(vdef(s) for s in dedup(u.src)):
+      for d in defs: lr.setdefault(d, []).insert(0, idx+0.5)
+      for v in (vdef(s) for s in dedup(u.src)):
         if v is not None: lr.setdefault(v, []).insert(0, idx)
       for v in defs:
         if (n:=max((e for s,e in loops.items() if s <= lr[v][-1] < e), default=None)): lr[v].append(n)
@@ -32,7 +33,7 @@ class LinearScanRegallocContext:
     live: dict[UOp, UOp] = {} # mapping from virtual to real that's currently assigned to it
     live_ins: list[dict[UOp, UOp]] = [] # mapping from virtual to real at loop entry
 
-    def alloc(cons:tuple[UOp, ...], i:int) -> UOp:
+    def alloc(cons:tuple[UOp, ...], i:float) -> UOp:
       live_inv = {v:k for k,v in live.items()}
       # allocate the best register. Registers not in live or not used again are free and have priority,
       # otherwise pick the one with the furthest next use. Regs that appear first in cons have priority in case of a tie
@@ -56,9 +57,8 @@ class LinearScanRegallocContext:
       for v in use_vregs: self.reals.setdefault(i, {})[v] = live[v]
 
       # allocate defs
-      for j,v in enumerate(self.defs[i]):
-        # what the instruction has already defined is not free, even when it is used last
-        if v not in live: live[v] = alloc(tuple(r for r in choices[v] if all(r is not live[d] for d in tuple(self.defs[i])[:j])), i+1)
+      for v in self.defs[i]:
+        if v not in live: live[v] = alloc(choices[v], i+0.5)
         self.reals.setdefault(i, {})[v] = live[v]
 
       # loop prologue, avoid loading inside the loop
