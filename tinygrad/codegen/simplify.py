@@ -80,28 +80,6 @@ pm_split_ranges = PatternMatcher([
     lambda k,v: k.replace(src=(k.src[0]//v,), arg=k.arg+(0,))*v + k.replace(src=(v,), arg=k.arg+(1,)))),
 ])
 
-# **** loads of the same buffer ****
-
-def one_load(x:UOp, h:UOp, a:UOp, b:UOp) -> UOp|None:
-  """what is read at i in the first half of the steps of x and at i+n in the second half, like the parts of a split, is one load"""
-  if x.dtype != dtypes.weakint or not (0 <= x.vmin and x.vmax < 2*h.val): return None
-  memo: dict[tuple[UOp, UOp], UOp|None] = {}
-  def merge(a:UOp, b:UOp) -> UOp|None:
-    if a is b: return a
-    if (key:=(a, b)) in memo: return memo[key]
-    if (a.op, a.arg, a.dtype, len(a.src)) != (b.op, b.arg, b.dtype, len(b.src)) or a.op is Ops.REDUCE: ret: UOp|None = None
-    elif a.op is Ops.INDEX and len(a.src) == 2 and a.src[0] is b.src[0] and (gate:=a.src[1].get_valid()) is b.src[1].get_valid():
-      n = (b.src[1].get_idx() - (i:=a.src[1].get_idx())).simplify()
-      ret = a.replace(src=(a.src[0], (i + x//h*n).simplify().valid(gate))) if n.op is Ops.CONST else None
-    else:
-      src = [merge(s, t) for s, t in zip(a.src, b.src)]
-      ret = None if any(s is None for s in src) else a.replace(src=tuple(s for s in src if s is not None))
-    memo[key] = ret
-    return ret
-  return merge(a, b) if a is not b else None
-
-pm_one_load = PatternMatcher([((UPat.var("x") < UPat.cvar("h")).where(UPat.var("a"), UPat.var("b")), one_load)])
-
 # **** conditions of loops ****
 
 def zero_unless(u:UOp) -> list[UOp]:

@@ -24,7 +24,7 @@ from tinygrad.codegen.decomp.op import get_late_rewrite_patterns, get_simplifyin
 from tinygrad.codegen.decomp.transcendental import get_transcendental_patterns
 from tinygrad.codegen.opt.postrange import apply_opts
 from tinygrad.codegen.late.gater import pm_move_gates_from_index
-from tinygrad.codegen.simplify import pm_one_load, pm_simplify_ranges, pm_flatten_range, pm_split_ranges, pm_load_collapse, pm_reduce_unparented
+from tinygrad.codegen.simplify import pm_simplify_ranges, pm_flatten_range, pm_split_ranges, pm_load_collapse, pm_reduce_unparented
 from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
 from tinygrad.codegen.late.linearizer import pm_split_ends, linearize
@@ -285,8 +285,8 @@ pm_prepare_alu = PatternMatcher([
 
 def simplify_axes(sink:UOp) -> UOp:
   """what is done with the axes and the indices of a kernel before it is optimized"""
-  # collapse loads reduce (indexing by a tensor), and loads that are next to each other
-  sink = graph_rewrite(sink, pm_load_collapse+pm_one_load, name="load collapse")
+  # collapse loads reduce (indexing by a tensor)
+  sink = graph_rewrite(sink, pm_load_collapse, name="load collapse")
 
   # split ranges
   sink = graph_rewrite(sink, pm_split_ranges+pm_flatten_range, init_ctx=dict, name="split ranges")
