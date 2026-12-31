@@ -1,5 +1,5 @@
 import ast, pathlib, subprocess, unittest
-from extra.esp32s3.special_cases import KNOWN_HOOKS, compare, oversized, private_hooks
+from extra.esp32s3.special_cases import KNOWN_HOOKS, assembly, compare, oversized, private_hooks
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 RENDERER, MODEL, RUNTIME, COMPILER = (
@@ -101,6 +101,12 @@ class TestSpecialCases(unittest.TestCase):
     self.assertEqual(wrong(f"for (int i = 0; i < 9; i++) {{ t[i] = x[i]; }} {one}"), 0)
     self.assertEqual([wrong(f"for (int i = 0; i < 9; i++) {x}") for x in (one, f"{{ {one} }}", f"{{ if (i) {{ a(); }} {one} }}")], [1, 1, 1])
     self.assertEqual(wrong(r'__asm__ volatile("loopnez %0, 1f\nee.zero.q q0\n1:" :  : );'), 1)
+    # what was merged counts for each UOp in it
+    def merged(x:str, parts:list[str], loop:bool=False) -> int: return len(oversized([x], x, {assembly(x): (parts, loop)}))
+    many, (a, b) = r'__asm__ volatile("ee.a\nee.b\nee.c\nee.d\nee.e\nee.f" : "=r"(x) : );', ("ee.a\nee.b\nee.c", "ee.d\nee.e\nee.f")
+    self.assertEqual([wrong(many), merged(many, [a, b]), merged(many, [f"{a}\n{b}"]), merged(many, ["ee.a"])], [1, 0, 1, 1])
+    loop = r'__asm__ volatile("loopgtz %[n], 1f\nee.a\n1:" :  : [n]"r"(9));'
+    self.assertEqual([merged(loop, ["ee.a"], True), merged(loop, ["ee.a"]), merged(loop, ["loopgtz %[n], 1f\nee.a\n1:"], True)], [0, 1, 1])
     self.assertEqual(wrong(one, front=f"static void f(void) {{\n{five}\n}}\n"), 0)
     self.assertEqual(wrong(one, front=f"static void f(void) {{\n{five}\n{one}\n}}\n"), 1)
 

@@ -121,10 +121,22 @@ def _vector_loop(code:str) -> bool:
   assembly = "\n".join(re.findall(r'"([^"]*)"', code)).replace("\\n", "\n")
   return _vector_instructions(assembly) > 0 and re.search(r"^\s*(loop\w*|j|b[a-z]+)\s", assembly, re.M) is not None
 
-def oversized(lines:list[str], src:str) -> list[str]:
-  """lines: the C of a kernel, one entry for each UOp. src: all of it, with the functions in front"""
+def assembly(code:str) -> str:
+  """what a statement tells the assembler, without its operands"""
+  return "".join(re.findall(r'"([^"]*)"', code[:code.find('" :')+1]))
+
+def oversized(lines:list[str], src:str, merged:dict[str, tuple[list[str], bool]]|None=None) -> list[str]:
+  """lines: the C of a kernel, one entry for each UOp. src: all of it, with the functions in front.
+  merged: the instructions of some UOps in a row are one statement. For its assembly those of each UOp, and if they are all that is in a loop"""
   ret = []
   for x in lines:
+    if (found:=(merged or {}).get(assembly(x))) is not None:
+      # to move a value to another register, or to set a vector to 0 that is loaded under a condition, are instructions too
+      if (n:=_vector_instructions(x)) > (most:=sum(_vector_instructions(p) + 2 for p in found[0])):
+        ret.append(f"{len(found[0])} UOps are {n} vector instructions, more than {most}: {x.strip()[:90]}")
+      if (loops:=len(re.findall(r"\bloop\w*", assembly(x)))) > found[1]: ret.append(f"{loops} loops for {int(found[1])}: {x.strip()[:90]}")
+      ret += oversized(parts:=[f'"{p}"' for p in found[0]], "\n".join(parts))
+      continue
     # of the two sides of a condition only one is used
     if (n:=max(_vector_instructions(way) for way in x.split(" else "))) > MOST_INSTRUCTIONS:
       ret.append(f"one UOp is {n} vector instructions, more than {MOST_INSTRUCTIONS}: {x.strip()[:90]}")

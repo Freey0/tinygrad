@@ -52,13 +52,13 @@ subprocess.Popen = _QemuIcountPopen
 from tinygrad import Tensor, dtypes, Context, Device
 from tinygrad.codegen import to_program, to_program_cache
 from tinygrad.dtype import AddrSpace
-from tinygrad.renderer.esp32s3 import ESP32S3Renderer
+from tinygrad.renderer.esp32s3 import ASM, ESP32S3Renderer, VectorLinearContext, _native
 from tinygrad.uop import Ops
 import tinygrad.engine.realize as _realize
 import tinygrad.runtime.ops_esp32s3 as _ops_esp32s3
 import test.mockgpu.esp32s3.qemu  # noqa: F401 - register MOCK interface for ESP32S3
 from extra.esp32s3.pie_emu import compile_and_run_kernel_v2
-from extra.esp32s3.special_cases import KNOWN_HOOKS, KNOWN_SLOW, architecture, compare, groups, oversized, private_hooks
+from extra.esp32s3.special_cases import KNOWN_HOOKS, KNOWN_SLOW, architecture, assembly, compare, groups, oversized, private_hooks
 
 NP_TO_TG = {
   np.int8: dtypes.int8, np.uint8: dtypes.uint8,
@@ -83,6 +83,16 @@ _capture_active = False
 _captured_kernels: list[dict] = []
 _uop_lines: list[str] = []
 _oversized: list[str] = []
+_merged: dict[str, tuple[list[str], bool]] = {}
+
+_orig_assembly = VectorLinearContext.assembly
+def _cap_assembly(self, block, r=None):
+  ret = _orig_assembly(self, block, r)
+  # it is called for each part if there are too many pointers for one statement
+  codes = [c for x in ret or [] if isinstance(c:=_native(x), str) and "__asm__" in c]
+  if len(codes) == 1: _merged[assembly(codes[0])] = [ASM[_native(u)] for u in block], r is not None
+  return ret
+VectorLinearContext.assembly = _cap_assembly
 
 _orig_render_kernel = ESP32S3Renderer.render_kernel
 def _cap_render_kernel(self, function_name, kernel, bufs, uops, prefix=None):
@@ -93,7 +103,8 @@ ESP32S3Renderer.render_kernel = _cap_render_kernel
 _orig_render = ESP32S3Renderer.render
 def _cap_render(self, uops):
   s = _orig_render(self, uops)
-  _oversized.extend(oversized(_uop_lines, s))
+  _oversized.extend(oversized(_uop_lines, s, _merged))
+  _merged.clear()
   return s
 ESP32S3Renderer.render = _cap_render
 
