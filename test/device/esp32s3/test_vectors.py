@@ -98,7 +98,7 @@ class TestVectorCode(unittest.TestCase):
     def steps(n:int) -> int:
       y = Tensor.empty(64, dtype=dtypes.int8)
       for i in range(n): y = (y.int() + ((y.int() * (3 + i)) >> 3)).clip(-128, 127).cast(dtypes.int8)
-      with (patch.object(esp32s3, "_min_max", wraps=esp32s3._min_max) as limits, patch.object(esp32s3, "_merged", wraps=esp32s3._merged) as merged):
+      with (patch.object(esp32s3, "_min_max", wraps=esp32s3._min_max) as limits, patch.object(esp32s3, "_limits", wraps=esp32s3._limits) as merged):
         src, = _render(y, arch="xtensa-lx7-pie,1c")
       self.assertIn("ee.vst.128.ip", src)
       return limits.call_count + merged.call_count
@@ -149,12 +149,12 @@ class TestVectorCode(unittest.TestCase):
         self.assertNotIn("__pie_qread_20((", src)
 
   def test_a_bias_is_prepared_once(self):
-    """before the loop over the rows, for every block of channels. It does not change the order of the loops"""
+    """before the loop over the rows, for every block of channels, if it is known that no sum wraps. It does not change the order of the loops"""
     def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
     def rows(add) -> str:
       sums = e8(56, 16).int().matmul(e8(16, 64).int(), dtype=dtypes.int32)
       return _render(((sums + add) >> 7).clip(-128, 127).cast(dtypes.int8), "xtensa-lx7-pie,1c")[-1]  # the one before stores the weights
-    src = rows(Tensor.empty(64, dtype=dtypes.int32) + 64)
+    src = rows(Tensor.empty(64, dtype=dtypes.int16).int() + 64)
     self.assertEqual(re.findall(r"for \(int \w+ = 0; \w+ < (4|56);", src), ["4", "56", "4"])
     self.assertIn("1048575", src)
     self.assertNotIn("1048575", src[src.index("< 56;"):])
@@ -203,14 +203,13 @@ class TestVectorCode(unittest.TestCase):
     self.assertEqual(len(srcs), 1)  # no bogus weight-blocking reorder kernel
     self.assertLess(len(srcs[0].splitlines()), 400)
 
-  def test_carried_and_clamped_factor(self):
-    """a sum too large for 20-bit QACC carries its high bits in int8 vectors, and a clamped sum used as a factor stays in QACC"""
+  def test_large_sum_and_clamped_factor(self):
+    """a sum too large for 20 bits is added up in parts that fit, 16 at once as the factors are int8. A clamped sum that is a factor stays in QACC"""
     def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
-    # K=256 with sh=9: carried sum stays in vector instructions (ee.srcmb.s8.qacc + ee.andq), no __pie_qread_20
     src = _render(((e8(32, 256).int().matmul(e8(256, 16).int(), dtype=dtypes.int32) + 256) >> 9).clip(-128, 127).cast(dtypes.int8),
                   "xtensa-lx7-pie,1c")[-1]
-    self.assertIn("ee.srcmb.s8.qacc", src)
-    self.assertNotIn("__pie_qread_20((", src)
+    self.assertIn("ee.vsmulas.s8.qacc", src)
+    self.assertNotIn(".s16.qacc", src)
     # clamped sum used as a factor of a subsequent product (e.g. Swish / gated conv)
     s = ((e8(32, 16).int().matmul(e8(16, 16).int(), dtype=dtypes.int32) + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
     y = ((s.int() * e8(32, 16).int() + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
@@ -222,15 +221,18 @@ class TestVectorCode(unittest.TestCase):
     """an instruction that reads the register that the one before it has loaded waits one cycle: every product would take two"""
     def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
     src, = _render(((e8(64, 32).int().matmul(e8(32, 16).int(), dtype=dtypes.int32) + 64) >> 7).clip(-128, 127).cast(dtypes.int8), "xtensa-lx7-pie,1c")
-    products = re.findall(r"ee\.vsmulas\.s8\.qacc(?:\.ld\.incp (q\d), %\[\w+\],)? (q\d), (q\d), \d+", src)
-    self.assertEqual(len(products), 16)
-    self.assertGreater(sum(loaded != "" for loaded, *_ in products), 12)
-    self.assertEqual([(a, b) for a, b in zip(products, products[1:]) if a[0] and a[0] in b[1:]], [])
-    # with two loaded factors one is loaded with the product before, the other one before that
+    def waits(src:str) -> list[tuple[str, str]]:
+      lines = re.findall(r'"(ee\.[^"]*?)(?:\\n)?"', src)
+      return [(a, b) for a, b in zip(lines, lines[1:]) if (m:=re.match(r"ee\.(?:vld\S*|vldbc\S*|\S+\.ld\.incp|\S+\.ld\.ip) (q\d)", a)) and
+              m[1] in re.findall(r"q\d", b.split(".ld.")[-1].split("],", 1)[-1] if ".ld." in b else b.split(" ", 1)[-1])]
+    self.assertEqual(len(re.findall(r"ee\.vsmulas\.s8\.qacc", src)), 16)
+    self.assertGreater(len(re.findall(r"ee\.vsmulas\.s8\.qacc\.ld\.incp", src)), 12)
+    self.assertEqual(waits(src), [])
+    # with two loaded factors
     i16 = dtypes.int16
     src, = _render(Tensor.empty(6, 24, dtype=i16).matmul(Tensor.empty(10, 24, dtype=i16).T, dtype=dtypes.int32), "xtensa-lx7-pie,1c")
-    self.assertEqual([x.split(".")[-1] for x in re.findall(r'"ee\.(vld|vmulas\.s16\.accx\.ld|vmulas\.s16\.accx)\b', src[src.index("ee.zero.accx"):])],
-                     ["vld", "vld", "vld", "ld", "vld", "ld", "accx"])
+    self.assertIn("ee.vmulas.s16.accx.ld", src)
+    self.assertEqual(waits(src), [])
 
   def test_loops_of_the_hardware(self):
     """an innermost loop of nothing but vector instructions has no branch, and each address is moved by the instruction that reads or writes"""
@@ -267,7 +269,7 @@ class TestVectorCode(unittest.TestCase):
     from tinygrad.uop.ops import UOp
     v16 = UOp.param(0, dtypes.int8, 16)
     s4 = UOp.stack(*(v16.index(UOp.const(12 + i, dtypes.int32)) for i in range(4)))
-    self.assertEqual(esp32s3._whole([s4], 16), ([s4], 0))
+    self.assertEqual(esp32s3._whole([s4]), ([s4], 0))
     # nested QACC (clamped depthwise conv fused into average pool): outer QINIT must stay before the pool loop
     x = Tensor.empty(1, 4, 4, 48, dtype=dtypes.int8)
     w = Tensor.empty(7, 7, 48, dtype=dtypes.int8)
@@ -310,7 +312,6 @@ class TestVectorCode(unittest.TestCase):
     """gcc does not know which vector registers are in use, so a function that it calls, like memcpy/memset, could overwrite them"""
     src, = _render((Tensor.empty(3, 37, dtype=dtypes.int8)[:, 8:].int() * 2).clip(-128, 127).cast(dtypes.int8))
     self.assertRegex(src, r"ee\.vst\.(l\.64|128)\.ip")
-    self.assertIn("loopgtz", src)
     if _xtensa_gcc() is not None:
       # a kernel for an export is static, without these flags nothing of it is in the program
       elf = ESP32S3Compiler().link(src, "-fkeep-static-functions -Wl,--no-gc-sections")
@@ -340,9 +341,8 @@ def qconv(x, w, pad=0, shift=7, val=0, clip=True):  # w: kh kw ci co
 
 # the cases of TestVectorValues that no kernel has vector code for. The list only gets shorter
 SCALAR = """
-add_const_wrap add_i16_wrap add_i8_100 add_i8_wrap cast_i32_i8 cast_i32_i8_add clip_wide float_to_i64 i16_mul_wrap i16_pos lut_pad_in neg_i8
-pad_store round_shr_f2 shl_i16_wrap shl_i8_wrap shr_nocast softmax sub_i8_wrap u8_add u8i16_add u8i16_add_shr u8i16_mul u8i16_neg u8i16_shl
-u8i16_sub u8i16_table
+float_to_i64 i16_mul_wrap lut_pad_in pad_store round_shr_f2 shl_i16_wrap shl_i8_wrap softmax u8_add u8i16_add u8i16_add_shr u8i16_mul u8i16_neg
+u8i16_shl u8i16_sub u8i16_table
 """.split()
 
 @unittest.skipUnless(Device.DEFAULT == "ESP32S3", "needs DEV=MOCK+ESP32S3 (QEMU) or a board")

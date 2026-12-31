@@ -40,9 +40,13 @@ pm_number_params = PatternMatcher([
   (UPat(Ops.PARAM, name="x"), do_number_param),
 ])
 
-def build_range_map(sink:UOp) -> dict[tuple, int]:
+def build_range_map(sink:UOp, ren:Renderer) -> dict[tuple, int]:
   topo = sink.toposort()
   upcasts = [x.arg for x in topo if x.op is Ops.RANGE and x.axis_type is AxisType.UPCAST]
+  if ren.vector_bytes:
+    # the last axis is a vector: the largest one, of the values if there is one and not of their sums
+    sizes, summed = {x.arg:x.vmax for x in topo if x.op is Ops.RANGE}, {r.arg for x in topo if x.op is Ops.REDUCE for r in x.src[1:]}
+    upcasts.sort(key=lambda a: (a not in summed, sizes[a]))
   # the output of a WMMA with one thread is a vector, its axes are the last ones, in its order
   lanes = [a for x in topo if x.op is Ops.WMMA and x.arg[2] == 1 and x.arg[3] for a,s in x.arg[3][2] if s > 1]
   return {a:i for i,a in enumerate([a for a in upcasts if a not in lanes]+lanes)}
@@ -119,6 +123,7 @@ def index_lanes(x:UOp) -> list[UOp]:
   return [x.index(*idx) for idx in itertools.product(*map(range, x.shape))]
 
 def vectorize_alu(ren:Renderer, u:UOp):
+  if ren.vector_bytes: return whole_vectors(u)
   if ren.target.device != "DSP" or u.op not in GroupOp.Associative|{Ops.SHL, Ops.SHR, Ops.CAST}: return None
   lanes = dsp_lanes(u.dtype, *[x.dtype for x in u.src if u.op is Ops.CAST])
   # an operand that has to be built from computed lanes costs more than the vector op saves
@@ -126,6 +131,22 @@ def vectorize_alu(ren:Renderer, u:UOp):
   # the trailing axes that fill a vector become one, the leading axes are split
   for i in reversed(range(u.ndim)):
     if prod(u.max_shape[i:]) in lanes:
+      return split_leading_axes(u, i) if i else stack_operands(u.replace(src=tuple(x.flatten() for x in u.src))).reshape(u.shape)
+
+def whole_vectors(u:UOp):
+  # of integers, an index is calculated for each lane if it does not depend on what is loaded, and so is a rounded float
+  def is_const(x:UOp): return not x.op_in_backward_slice_with_self(*GroupOp.Defines, Ops.RANGE, Ops.SPECIAL)
+  def is_value(x:UOp): return x.dtype in (*dtypes.ints, dtypes.bool) or x.dtype is dtypes.weakint and x.op_in_backward_slice_with_self(Ops.LOAD)
+  if u.op not in (GroupOp.ALU|{Ops.CAST, Ops.BITCAST})-{Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD} or \
+     u.dtype not in ((*dtypes.ints, dtypes.bool) if u.op is Ops.WHERE else (*dtypes.wints, dtypes.bool)) or \
+     u.dtype is dtypes.bool and u.op_in_backward_slice_with_self(Ops.TRUNC) or \
+     u.vmin == u.vmax or all(map(is_const, u.src)) or any(x.base.is_invalid for x in u.src) or \
+     not all(is_value(x) or is_const(x) for x in (u, *u.src)): return None
+  shape = tuple(s for s in u.max_shape if s != 1)
+  if shape and shape[-1] > 16 and (n:=next((n for n in (16, 8, 4) if shape[-1] % n == 0), 0)): shape = (*shape[:-1], shape[-1]//n, n)
+  if shape != u.max_shape and len(shape) > 1: return u.replace(src=tuple(x.reshape(shape) for x in u.src)).reshape(u.shape)
+  for i in range(len(shape)):
+    if prod(shape[i:]) in (16, 8, 4):
       return split_leading_axes(u, i) if i else stack_operands(u.replace(src=tuple(x.flatten() for x in u.src))).reshape(u.shape)
 
 def do_devectorize(b:UOp, ctx:Renderer):
@@ -298,7 +319,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, sym+pm_move_where_on_load+pm_flatten_range+pm_reduce_unparented, name="postopt symbolic")
 
   # expand
-  sink = graph_rewrite(sink, expander, ctx=build_range_map(sink), name="expander")
+  sink = graph_rewrite(sink, expander, ctx=build_range_map(sink, ren), name="expander")
 
   slots = itertools.count(max([u.arg.slot+1 for u in sink.toposort() if u.op in {Ops.ALLOC, Ops.BUFFER}], default=0))
 

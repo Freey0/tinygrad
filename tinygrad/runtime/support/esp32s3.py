@@ -1,11 +1,11 @@
 import itertools
-from tinygrad.uop.ops import Ops, UOp, AxisType
+from tinygrad.uop.ops import Ops, UOp, AxisType, graph_rewrite
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.rangeify import strides
 from tinygrad.codegen.simplify import true_steps, zero_unless
 from tinygrad.dtype import DType
 from tinygrad.helpers import dedup, prod
-from tinygrad.renderer.esp32s3 import DCACHE_BYTES, I16, LANES_BYTES, SIMD_INTS, SMALL_INTS, qacc_limit
+from tinygrad.renderer.esp32s3 import DCACHE_BYTES, I16, LANES_BYTES, SIMD_INTS, SMALL_INTS, pm_fixed_point, qacc_limit
 
 def _stores(k) -> list[UOp]: return [u for u in k.ast.backward_slice if u.op is Ops.STORE]
 def _contiguous(k, sums:list[UOp]|None=None) -> tuple[dict[UOp, list[DType]], dict[UOp, list[DType]]]:
@@ -115,25 +115,24 @@ def _vector_loops(k, sums:list[UOp]) -> list[tuple[UOp, int, list[DType]]]:
     if not (dts:=stores[r] or (loads[r] if sums else [])) or \
        any(r in u.ranges and any(x[0] in u.ranges for x in ret) for u in _stores(k)): continue
     small, n = (sm:=[dt for dt in rloads[r] if dt in SMALL_INTS]), _lanes(sm if sums and sm else dts)
-    if small and sums:
+    if small or not sums:
       # whole vectors, then half of one, then what is left
-      if _size(r) < n: n //= 2
+      if small and _size(r) < n: n //= 2
       if _cut_rest(k, r, n): return _vector_loops(k, _sums(k))
     if _size(r) >= n and _size(r) % n == 0: ret.append((r, n, small))
   return ret
 
 def optimize_esp32s3(k):
-  _share(k:=k.copy())
+  k = k.copy()
+  k.ast = graph_rewrite(k.ast, pm_fixed_point, name="fixed point")
+  _share(k)
   if not _sums(k): _order_loops(k)
   _cut_sums(k)
-  outs, (loads, stores) = _vector_loops(k, _sums(k)), _contiguous(k)
+  outs, (loads, _) = _vector_loops(k, _sums(k)), _contiguous(k)
   reduce, out = [r for r in k.rngs if any(r in u.src[1:] for u in _sums(k))], outs[0] if outs else None
   most = max((prod(_size(x) or 1000 for x in u.src[1:]) for u in _sums(k)), default=0)
   if not reduce:
-    if out is not None: _unroll(k, out[0], out[1])
-    else:
-      for r in [r for r in reversed(k.rngs) if (dts:=stores[r] or loads[r]) and _size(r) > _lanes(dts) and _size(r) % _lanes(dts)][:1]:
-        _apply(k, Opt(OptOps.PADTO, axis:=k.rngs.index(r), n:=_lanes(stores[r] or loads[r])), Opt(OptOps.SPLIT, axis, (n, AxisType.UPCAST)))
+    for r, n, _ in outs: _unroll(k, r, n)
     return _tile_dcache(k)
   narrow_out = all(u.src[0].dtype in SMALL_INTS for u in _stores(k) if u.src[0].op is Ops.INDEX)
   # a sum of products of int8 is added up in parts, if the accumulator does not hold all of it
