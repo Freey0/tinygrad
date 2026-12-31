@@ -104,8 +104,6 @@ def _min_max(u:UOp) -> tuple[PIEOps, tuple[UOp, ...]]|None:
 def _limits(u:UOp) -> tuple[int, int]:
   if (c:=_const_val(u)) is not None: return int(c), int(c)
   if _is_lane(u): return _limits(u.src[0])
-  if u.op is Ops.CAST and dtypes.is_int(u.src[0].dtype) and u.dtype.min <= (x:=_limits(u.src[0]))[0] and x[1] <= u.dtype.max: return x
-  if u.op is Ops.STACK and u.dtype in SIMD_INTS: return min((ls:=[_limits(x) for x in u.src]))[0], max(x[1] for x in ls)
   if u.op is Ops.LOAD and (p:=u.src[0]).op in {Ops.INDEX, Ops.SHRINK}:
     if p.src[0].op is Ops.AFTER and str(_native(rd:=p.src[0].src[1])).startswith("__pie_qread_"): return -(b:=int(_const_val(rd.src[-1]))), b
     if p.buf_uop.op is Ops.PARAM and (vv:=p.buf_uop.arg.vmin_vmax) is not None:
@@ -117,17 +115,13 @@ def _limits(u:UOp) -> tuple[int, int]:
   if u.op is Ops.REDUCE and u.arg[0] is Ops.ADD:
     (lo, hi), n = _limits(u.src[0]), _steps(u.src[1:])
     return min(lo*n, lo), max(hi*n, hi)
-  if (m:=_min_max(u)) is not None:
-    (la, ha), (lb, hb), f = _limits(m[1][0]), _limits(m[1][1]), min if m[0] is P.VMIN else max
-    return f(la, lb), f(ha, hb)
-  lo, hi = int(u.vmin), int(u.vmax)
-  if u.op in {Ops.ADD, Ops.MUL, Ops.SHL, Ops.SHR} and dtypes.is_int(u.dtype):
-    (la, ha), (lb, hb) = _limits(u.src[0]), _limits(u.src[1])
-    if u.op in {Ops.SHL, Ops.SHR} and not 0 <= lb == hb < u.dtype.bitsize: return lo, hi
-    f2 = {Ops.ADD: operator.add, Ops.MUL: operator.mul, Ops.SHL: operator.lshift, Ops.SHR: operator.rshift}[u.op]
-    xs = [f2(a, b) for a in (la, ha) for b in (lb, hb)]
-    if u.dtype.min <= min(xs) and max(xs) <= u.dtype.max: return max(lo, min(xs)), min(hi, max(xs))
-  return lo, hi
+  # the official limits of an operation whose operands have these ones. A signed value that does not fit in its type is the exact one there, as in C
+  def known(x:UOp) -> UOp:
+    if not dtypes.is_int(x.dtype): return x
+    return C(lims[0], x.dtype) if (lims:=_limits(x))[0] == lims[1] else UOp.variable("x", *lims, x.dtype)
+  if (m:=_min_max(u)) is not None: u = _extreme(m[0], *map(known, m[1]))
+  elif u.op in _CALCULATED|{Ops.STACK}: u = u.replace(src=tuple(map(known, u.src)))
+  return int(u.vmin), int(u.vmax)
 
 def _fits(u:UOp) -> bool:
   """this sum does not wrap"""
