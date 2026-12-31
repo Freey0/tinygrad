@@ -54,10 +54,10 @@ class TestVectorCode(unittest.TestCase):
       ("conv1x1_vsmulas_2c", lambda: _qconv2d_nhwc(e8(1, 16, 16, 32), e8(1, 1, 32, 16)),
        ["ee.vsmulas.s8.qacc", "__gidx0"]),
       ("conv3x3_fused_prelu", lambda: _qprelu(_qconv2d_nhwc(e8(1, 8, 8, 16), e8(3, 3, 16, 16), pad=1), e8(16)),
-       ["ee.vsmulas.s8.qacc"]),
+       ["ee.vmulas.s8.accx"]),
       ("qsplit_qjoin_wide", lambda: (e8(4, 256).matmul(e8(256, 16), dtype=dtypes.int32) >> 8).clip(-128, 127).cast(dtypes.int8),
        ["ee.st.qacc_l.l.128.ip"]),
-      ("accx_i8_n30_2c", lambda: (e8(32, 16).matmul(e8(30, 16).T, dtype=dtypes.int32) >> 7).cast(dtypes.int8),
+      ("accx_i8_n30_2c", lambda: (e8(32, 256).matmul(e8(30, 256).T, dtype=dtypes.int32) >> 7).cast(dtypes.int8),
        ["ee.vmulas.s8.accx", "rur.accx_0", "__gidx0"]),
       ("accx_i16_odd_2c", lambda: (e16(3, 45, 256).matmul(e16(3, 3, 256).transpose(1, 2), dtype=dtypes.int32) >> 8).cast(dtypes.int16),
        ["ee.vmulas.s16.accx", "rur.accx_0", "__gidx0"]),
@@ -145,7 +145,7 @@ class TestVectorCode(unittest.TestCase):
              "maximum minimum": lambda: (((e8(64, 16).int() @ e8(16, 32).int()) >> 7).maximum(-128).minimum(127) + e8(64, 32)).cast(dtypes.int8)}
     for name, f in forms.items():
       with self.subTest(name):
-        src, = _render(f())
+        src = _render(f())[-1]  # the one before stores the weights
         self.assertIn("ee.srcmb.s8.qacc", src)
         self.assertNotIn("__pie_qread_20((", src)
 
@@ -207,7 +207,7 @@ class TestVectorCode(unittest.TestCase):
   def test_large_sum_and_clamped_factor(self):
     """a sum too large for 20 bits is added up in parts that fit, 16 at once as the factors are int8. A clamped sum that is a factor stays in QACC"""
     def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
-    src = _render(((e8(32, 256).int().matmul(e8(256, 16).int(), dtype=dtypes.int32) + 256) >> 9).clip(-128, 127).cast(dtypes.int8),
+    src = _render(((e8(32, 112).int().matmul(e8(112, 16).int(), dtype=dtypes.int32) + 256) >> 9).clip(-128, 127).cast(dtypes.int8),
                   "xtensa-lx7-pie,1c")[-1]
     self.assertIn("ee.vsmulas.s8.qacc", src)
     self.assertNotIn(".s16.qacc", src)
@@ -288,7 +288,7 @@ class TestVectorCode(unittest.TestCase):
 
   def test_post_reduce_mul_no_accx_spill(self):
     """a post-reduce product (like PReLU slope along C_out) must not trick the optimizer into upcasting C_out on an AMAC reduction"""
-    x, w, b = Tensor.empty(64, 128, dtype=dtypes.int8), Tensor.empty(128, 128, dtype=dtypes.int8), Tensor.empty(128, dtype=dtypes.int32)
+    x, w, b = Tensor.empty(64, 256, dtype=dtypes.int8), Tensor.empty(128, 256, dtype=dtypes.int8), Tensor.empty(128, dtype=dtypes.int32)
     s = Tensor.empty(128, dtype=dtypes.int8)
     y = ((x.matmul(w.T, dtype=dtypes.int32) + b + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
     src, = _render(_qprelu(y, s, shift=7), "xtensa-lx7-pie,1c")

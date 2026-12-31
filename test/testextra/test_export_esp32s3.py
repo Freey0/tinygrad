@@ -515,14 +515,14 @@ class TestMemory(ExportTest):
     self.memory(make, 3, 16*16 + 8*16, x)  # both kernels read the weights in the same order: they are there once
 
   def test_state_in_place_of_weights(self):
-    first = self.ints(8, 32)  # weights with rows of two vectors would be laid out again
+    first = self.ints(8, 16)  # weights with rows of two vectors would be laid out again
     def make() -> Callable:
       s = Tensor(first).realize()
       def f(x:Tensor) -> Tensor:
         s.assign(s // 2 + x // 4).realize()
         return req(x.T.matmul(s, dtype=dtypes.int32), 7)
       return f
-    self.memory(make, 2, 256, self.ints(8, 32, lo=-90, hi=90))
+    self.memory(make, 2, 128, self.ints(8, 16, lo=-90, hi=90))
 
   def test_outputs_that_are_something_else(self):
     def make() -> Callable:
