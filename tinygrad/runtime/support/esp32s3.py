@@ -5,7 +5,7 @@ from tinygrad.codegen.rangeify import strides
 from tinygrad.codegen.simplify import true_steps
 from tinygrad.dtype import DType
 from tinygrad.helpers import dedup, prod
-from tinygrad.renderer.esp32s3 import DCACHE_BYTES, I16, LANES_BYTES, SIMD_INTS, SMALL_INTS, qacc_limit
+from tinygrad.renderer.esp32s3 import DCACHE_BYTES, LANES_BYTES, SIMD_INTS, SMALL_INTS
 
 def _stores(k) -> list[UOp]: return [u for u in k.ast.backward_slice if u.op is Ops.STORE]
 def _contiguous(k, sums:list[UOp]|None=None) -> tuple[dict[UOp, list[DType]], dict[UOp, list[DType]]]:
@@ -129,31 +129,24 @@ def optimize_esp32s3(k):
   if not _sums(k): _order_loops(k)
   _without_conditions(k, True)
   outs, (loads, _) = _vector_loops(k, _sums(k)), _contiguous(k)
-  reduce, out = [r for r in k.rngs if any(r in u.src[1:] for u in _sums(k))], outs[0] if outs else None
-  most = max((prod(_size(x) or 1000 for x in u.src[1:]) for u in _sums(k)), default=0)
-  if not reduce:
+  if not k.reduce_ranges:
     for r, n, _ in outs: _unroll(k, r, n)
     return _tile_dcache(k)
-  narrow_out = all(u.src[0].dtype in SMALL_INTS for u in _stores(k) if u.src[0].op is Ops.INDEX)
-  # a sum of products of int8 is added up in parts, if the accumulator does not hold all of it
-  held = out is not None and (any(dt.itemsize == 1 for dt in out[2]) or most <= qacc_limit(I16))
-  if (out is None or not out[2] or not narrow_out or not held or not any(out[0] in a | b for a, b in _products(k))) and \
-     (dots:=_dots(k, 2 if out is not None and out[2] else 1)):
-    for r, n in dots:
-      if not (_size(r) % (n*2) == 0 and n*2 <= 32 and _unroll(k, r, done:=n*2)): _unroll(k, r, done:=n)
-      if len(dots) == 1 and (short:=[x for x in k.rngs if x in k.reduce_ranges and 1 < _size(x) <= 3 and done*_size(x) <= n*3]):
-        _unroll(k, short[0], _size(short[0]))
-  elif out is not None:
-    for r, n, small in outs: _unroll(k, r, n)
-    if small and held:
-      # without conditions more loops are one, those of a border are other ones
-      k, ln = _without_conditions(_tile_dcache(k), False), _lanes(small)
-      def wide(loops:tuple[UOp, ...]) -> list[UOp]:  # one load has the factors of a vector of steps
-        return [x for x in reversed(loops) if x.axis_type is AxisType.WEAK and _size(x) >= ln and any(dt in SMALL_INTS for dt in loads[x])][:1]
-      while (loads:=_contiguous(k)[0]) and any(_cut_rest(k, x, ln) for u in _sums(k) for x in wide(u.src[1:])): pass
-      for loops in dedup(u.src[1:] for u in _sums(k)):
-        few = [r for r in reversed(loops) if r.axis_type is AxisType.WEAK and r.src[0].op is Ops.CONST]
-        for x in (ws:=wide(loops)) or [x for i, x in enumerate(few) if prod(map(_size, few[:i+1])) <= 64 and _size(x) < ln]:
-          _unroll(k, x, ln if ws else _size(x))
-      return k
-  return _without_conditions(_tile_dcache(k), False)
+  # the lanes of a vector are steps of the output, or if there is no such loop those of a sum of products of two vectors
+  small = outs[0][2] if outs else []
+  dots = [] if small and any(outs[0][0] in a | b for a, b in _products(k)) else _dots(k, 2 if small else 1)
+  for r, n in dots:
+    if not (_size(r) % (n*2) == 0 and _unroll(k, r, n*2)): _unroll(k, r, n)
+  for r, n, _ in outs if not dots else []: _unroll(k, r, n)
+  # without conditions more loops are one, those of a border are other ones
+  k = _without_conditions(_tile_dcache(k), False)
+  if not dots and not small: return k
+  def wide(loops:tuple[UOp, ...]) -> list[UOp]:  # one load has the factors of a vector of steps
+    return [x for x in reversed(loops) if x.axis_type is AxisType.WEAK and _size(x) >= _lanes(small) and any(dt in SMALL_INTS for dt in loads[x])][:1]
+  while not dots and (loads:=_contiguous(k)[0]) and any(_cut_rest(k, x, _lanes(small)) for u in _sums(k) for x in wide(u.src[1:])): pass
+  for loops in dedup(u.src[1:] for u in _sums(k)):
+    # the hardware counts the innermost loop only: loops of a few steps in it are none
+    few = [r for r in reversed(loops) if r.axis_type is AxisType.WEAK and r.src[0].op is Ops.CONST]
+    for x in (ws:=[] if dots else wide(loops)) or [x for i, x in enumerate(few) if prod(map(_size, few[:i+1])) <= 64 and _size(x) < LANES_BYTES]:
+      if x in k.rngs: _unroll(k, x, _lanes(small) if ws else _size(x))
+  return k

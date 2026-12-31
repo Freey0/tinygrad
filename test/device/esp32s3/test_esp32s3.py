@@ -187,14 +187,15 @@ class TestCodegen(unittest.TestCase):
         self.assertEqual((loops(prg), macs(prg)), (want, {"AMAC"}))
 
   def test_padded_conv(self):
-    """No loop goes over the channels one by one. Border columns are cut out so interior steps have no padding conditions; when the sum fits in QACC
-    (e.g. 3 input channels) each value of the image is multiplied with a register of weights, larger sums stay on 40-bit AMAC, without a carry"""
+    """No loop goes over the channels or the kernel one by one. Border columns are cut out so interior steps have no padding conditions. If the sum
+    fits in QACC (e.g. 3 input channels) each value of the image is multiplied with a register of weights, larger sums stay on 40-bit AMAC, without
+    a carry"""
     def layer(x:Tensor, co:int) -> Tensor:  # the cast to int32 comes before the pad, as in conv(x.int(), padding=1)
       return conv(x.int(), E(co, 3, 3, x.shape[3]).permute(0, 3, 1, 2), 0).rshift(8).clamp(-128, 127).cast(dtypes.int8)
     def one() -> Tensor: return layer(E(1, 10, 10, 32), 16)
     for name, prgs, copies, want, mac in (
-      ("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [], [[5, 8, 3, 3, 8, 8, 3, 8, 3, 3]], [{"AMAC"}]),
-      ("cast and pad", programs(one()), [], [first:=[5, 16, 3, 8, 16, 3, 16, 3]], [{"AMAC"}]),
+      ("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [], [[5, 8, 8, 8, 8]], [{"AMAC"}]),
+      ("cast and pad", programs(one()), [], [first:=[5, 16, 8, 16, 16]], [{"AMAC"}]),
       ("3ch pad", programs(layer(E(1, 10, 10, 3), 16)), [[27]], [[5, 8]], [{"QMAC", "QSMAC"}]),
       ("two", programs(layer(one(), 32)), [], [first, [10, 16, 8, 16, 16]], [{"AMAC"}, {"AMAC"}])):
       with self.subTest(name):

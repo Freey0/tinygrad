@@ -185,9 +185,6 @@ def _room(kind:DType, needed:float=math.inf) -> int:
   """how large all terms may be together, if values above needed are all the same to the one who reads the sum. An accumulator that is full stays at
   its limit: the terms that are left can not bring it back below needed then"""
   return 2*(most:=(1 << ACCS[kind][1]-1) - 1) - int(min(most, needed))
-def qacc_limit(dt:DType) -> int:
-  """how many products of any two values fit in a lane"""
-  return _room(dt, -int(dt.min)) // int(dt.min)**2
 
 def _clamped(u:UOp) -> tuple[DType, UOp, int, int, int]|None:
   """the smallest type that has u, x, by, low and high if u is (x >> by).clip(low, high): a limit before the shift is one after it"""
