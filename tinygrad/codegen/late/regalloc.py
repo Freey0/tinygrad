@@ -1,28 +1,21 @@
 import itertools
 from tinygrad.helpers import dedup, get_single_element
 from tinygrad.uop.ops import UOp, Ops, PatternMatcher, UPat
-from tinygrad.renderer.x86 import ISARenderer, vdef, register_choices, LinearContext
+from tinygrad.renderer.x86 import vdef, register_choices, LinearContext
 
 # ops that participate in register allocation
 REGALLOC_OPS = {Ops.CALL, Ops.BUFFER, Ops.RANGE, Ops.END, Ops.BACKEDGE}
 
 class LinearScanRegallocContext:
-  def __init__(self, ctx:LinearContext, uops:list[UOp], ren:ISARenderer):
-    self.uops, cond_writes, depth = list[UOp](), set[int](), 0
-    for u in uops:
-      if u.op in {Ops.IF, Ops.ENDIF}: depth += 1 if u.op is Ops.IF else -1
-      elif u.op in REGALLOC_OPS:
-        if depth > 0: cond_writes.add(len(self.uops))
-        self.uops.append(u)
-    uops = self.uops
-    self.ren = ren
+  def __init__(self, ctx:LinearContext, uops:list[UOp]):
+    self.uops = uops = [u for u in uops if u.op in REGALLOC_OPS]
+    self.ren = ctx.ren
     self.idx = itertools.count()
 
     # compute live ranges
-    self.live_range: dict[UOp, list[int]] = {}
+    lr: dict[UOp, list[int]] = {}
     self.defs = [register_choices(u) for u in uops]
     choices = {p:rs for defs in self.defs for p,rs in defs.items()}
-    lr = self.live_range
     loops: dict[int, int] = {} # the interval of each loop, from its RANGE to the last uop that reads that RANGE
     for idx,u in reversed(list(enumerate(uops))):
       defs = tuple(self.defs[idx])
@@ -63,18 +56,10 @@ class LinearScanRegallocContext:
       for v in use_vregs: self.reals.setdefault(i, {})[v] = live[v]
 
       # allocate defs
-      if self.defs[i]:
-        for j,v in enumerate(self.defs[i]):
-          if v not in live:
-            # what the instruction has already defined is not free, even when it is used last
-            cons = tuple(r for r in choices[v] if all(r is not live[d] for d in list(self.defs[i])[:j]))
-            # two address instructions (src is reused by def) can only coalesce reused src.
-            # reused src goes first to get priority in case of a tiebreak
-            if ren.is_two_address(u) and j == 0:
-              uses = tuple(live.get(src) if (src:=vdef(s)) is not None else None for s in u.src_without_body)
-              cons = ((uses[0],) if uses[0] in cons else ()) + tuple(r for r in cons if r not in uses)
-            live[v] = alloc(cons, i+1)
-          self.reals.setdefault(i, {})[v] = live[v]
+      for j,v in enumerate(self.defs[i]):
+        # what the instruction has already defined is not free, even when it is used last
+        if v not in live: live[v] = alloc(tuple(r for r in choices[v] if all(r is not live[d] for d in tuple(self.defs[i])[:j])), i+1)
+        self.reals.setdefault(i, {})[v] = live[v]
 
       # loop prologue, avoid loading inside the loop
       if u.op is Ops.RANGE:
@@ -100,21 +85,6 @@ class LinearScanRegallocContext:
         for v in list(live.keys()):
           if v in self.spills and v not in live_in: live.pop(v)
 
-    # a value goes to the stack where a fill can read it before the virtual has its next value
-    fills = {v: [i for i,vs in self.insert_before.items() if any(x is v for x,_ in vs)] for v in self.spills}
-    writes = {v: [i for i,ds in enumerate(self.defs) if v in ds] for v in self.spills}
-    def is_read(v:UOp, i:int) -> bool:
-      todo, seen = [i+1], set[int]()
-      while todo:
-        if (p:=todo.pop()) in seen: continue
-        seen.add(p)
-        # a write in a conditional branch or a loop that is entered later may never happen
-        end = next((w for w in writes[v] if w >= p and w not in cond_writes and all(s < p for s,e in loops.items() if s < w <= e)), len(uops))
-        if any(p <= f <= end for f in fills[v]): return True
-        todo += [s+1 for s,e in loops.items() if s < p <= e < end]
-      return False
-    self.stored = {(i,v) for v,ws in writes.items() for i in ws if is_read(v, i)}
-
 def regalloc_rewrite(ctx:LinearScanRegallocContext, x:UOp):
   i = next(ctx.idx)
   nsrc = []
@@ -127,8 +97,8 @@ def regalloc_rewrite(ctx:LinearScanRegallocContext, x:UOp):
     r, src = tuple(ctx.reals[i][v] for v in defs), nx.src_without_body
     nx = get_single_element(r).cast(nx.dtype) if nx.op is Ops.BUFFER else src[0].ins(nx.body.arg.code, *src[1:], dtype=nx.dtype, regs=r)
 
-  before = [ctx.ren.fill(ctx.spills[v], ctx.uops[ctx.live_range[v][0]], r) for v,r in ctx.insert_before.get(i, [])]
-  after = [ctx.ren.spill(ctx.spills[v], nx) for v in defs if (i,v) in ctx.stored]
+  before = [ctx.ren.fill(ctx.spills[v], r.cast(v.dtype)) for v,r in ctx.insert_before.get(i, [])]
+  after = [ctx.ren.spill(ctx.spills[v], nx) for v in defs if v in ctx.spills]
 
   return nx, before + [nx] + after
 

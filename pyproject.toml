@@ -1,6 +1,6 @@
 [project]
 name = "tinygrad"
-version = "0.14.0"
+version = "0.15.0"
 description = "You like pytorch? You like micrograd? You love tinygrad! <3"
 authors = [{ name = "George Hotz" }]
 
@@ -37,10 +37,8 @@ packages = [
   'tinygrad.runtime.autogen.amd.rdna4',
   'tinygrad.runtime.autogen.amd.cdna',
   'tinygrad.runtime.autogen.nv_regs',
+  'tinygrad.runtime.drivers',
   'tinygrad.runtime.support',
-  'tinygrad.runtime.support.am',
-  'tinygrad.runtime.support.rdma',
-  'tinygrad.runtime.support.nv',
   'tinygrad.uop',
   'tinygrad.viz',
 ]

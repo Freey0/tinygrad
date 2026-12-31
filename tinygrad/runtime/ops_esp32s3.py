@@ -169,10 +169,10 @@ class ESP32S3Program(Program['ESP32S3Device']):
 
 class SERIALIface(RPCIface):
   def __init__(self, dev:ESP32S3Device, device_id:int):
-    from tinygrad.runtime.support.system import System  # not at the top: there is no fcntl on Windows
+    from tinygrad.runtime.support.system import flock_acquire  # not at the top: there is no fcntl on Windows
     port = DEV.target("ESP32S3").get("port")
     with contextlib.ExitStack() as stack:
-      stack.callback(os.close, System.flock_acquire(lock_name(port)))
+      stack.callback(os.close, flock_acquire(lock_name(port)))
       recv, send, close = _open_serial(port, 921600)
       stack.callback(close)
       super().__init__(recv, send, stack.pop_all().close)  # the lock is kept until the port is closed

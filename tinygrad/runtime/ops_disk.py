@@ -1,12 +1,12 @@
-import os, sys, mmap, io, ctypes, contextlib, pathlib, functools, collections, struct, itertools
+import os, sys, mmap, ctypes, contextlib, pathlib, functools, collections, struct, itertools
 from dataclasses import replace
 from typing import cast
-from tinygrad.helpers import OSX, mv_address, flatten, to_tuple, unwrap, ceildiv
+from tinygrad.helpers import OSX, cpu_profile, mv_address, flatten, to_tuple, unwrap, ceildiv
 from tinygrad.device import BufferStorage, MMIOInterface, Compiled, Allocator, Buffer, BufferSpec, Device, host_of
 from tinygrad.device import is_iface_usb
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, uopfunc
-from tinygrad.codegen.hcq2 import ccall, patch, poll, copy_bytes
+from tinygrad.codegen.hcq2 import patch, poll, copy_bytes
 with contextlib.suppress(ImportError):
   import fcntl, _posixshmem
   from tinygrad.runtime.autogen import io_uring, libc
@@ -59,6 +59,7 @@ class DiskBuffer:
     return memoryview(self.device.mem)[self.offset:self.offset+self.size]
 
 MAP_LOCKED, MAP_POPULATE = 0 if OSX else 0x2000, getattr(mmap, "MAP_POPULATE", 0 if OSX else 0x008000)
+F_RDADVISE = 44 # OSX only, not in fcntl
 class DiskAllocator(Allocator):
   lru = False
   def _alloc(self, size:int, options) -> BufferStorage:
@@ -66,17 +67,12 @@ class DiskAllocator(Allocator):
     return BufferStorage(opaque:=DiskBuffer(self.dev, size), None, MMIOInterface(mv_address(opaque._buf()), size))
 
   def _free(self, storage:BufferStorage, options): self.dev._might_close()
-  def _as_buffer(self, src:DiskBuffer): return src._buf()
-  def _copyin(self, dest:DiskBuffer, src:memoryview): dest._buf()[:] = src
-  def _copyout(self, dest:memoryview, src:DiskBuffer):
-    if OSX and self.dev.fd is not None:
-      # OSX doesn't seem great at mmap, this is faster
-      with io.FileIO(self.dev.fd, "a+b", closefd=False) as fo:
-        fo.seek(src.offset)
-        bytes_read = 0
-        while (n := fo.readinto(dest[bytes_read:])) is not None and n > 0: bytes_read += n
-    else:
-      dest[:] = src._buf()
+  def _prefetch(self, buf:DiskBuffer):
+    # OSX faults in an mmap slowly, F_RDADVISE reads the file ahead of the copy. its count is an int
+    if not OSX or self.dev.fd is None: return
+    with cpu_profile(f"{self.dev.device} prefetch", f"{self.dev.device}:COPY"), contextlib.suppress(OSError):
+      for off in range(0, buf.size, 1 << 30):
+        fcntl.fcntl(self.dev.fd, F_RDADVISE, struct.pack("qi4x", buf.offset + off, min(buf.size - off, 1 << 30)))
 
   def _offset(self, buf:DiskBuffer, size:int, offset:int): return DiskBuffer(buf.device, size, offset)
 
@@ -108,7 +104,7 @@ def disk_read(file:UOp, srcs:UOp, counts:UOp, fd:UOp, rings:UOp, sqes:UOp) -> UO
 
   # submits the reads, waits for all, marks the chunk read
   to_submit = nreads.cast(dtypes.int).after(rings.after(queued)[p.sq_off.tail // 4].store((tail + nreads).cast(dtypes.uint32)))
-  done = ccall(libc.syscall, io_uring.NR_io_uring_enter, fd.index(0).load(), to_submit, to_submit, io_uring.IORING_ENTER_GETEVENTS, 0, 0)
+  done = UOp.ccall(libc.syscall, io_uring.NR_io_uring_enter, fd.index(0).load(), to_submit, to_submit, io_uring.IORING_ENTER_GETEVENTS, 0, 0)
   reaped = rings.after(done)[p.cq_off.head // 4].store(rings.after(done)[p.cq_off.tail // 4])
   return counts.after(reaped)[0].store(n + 1).end(chunk).end(copy).sink()
 

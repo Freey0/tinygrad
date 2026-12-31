@@ -96,6 +96,16 @@ class _TestPerTensorCore:
     tc = self.tc
     helper_tc_allclose(tc.dims[0], tc.dims[1], tc.dims[2], tc.dtype_in, tc.dtype_out, axis=0, tc_opt=0)
 
+  def test_tensor_cores_widened_int(self):
+    if not dtypes.is_int(self.tc.dtype_in): raise unittest.SkipTest("not int")
+    N, M, K = self.tc.dims
+    a, b = _tc_rand(2*M, K, dtype=self.tc.dtype_in), _tc_rand(K, N, dtype=self.tc.dtype_in) # M can be 1, and an axis of size 1 is no axis
+    def matmul(): return a.cast(self.tc.dtype_out) @ b.cast(self.tc.dtype_out)
+    with Context(TC_SELECT=self.tc_idx):
+      prg = to_program(matmul().schedule_linear().src[-1].src[0], Device[Device.DEFAULT].renderer)
+      self.assertTrue(any(u.op is Ops.WMMA for u in prg.src[1].src))
+      np.testing.assert_equal(matmul().numpy(), a.numpy().astype(np.int32) @ b.numpy().astype(np.int32))
+
   def test_tensor_cores_nan(self):
     if not dtypes.is_float(self.tc.dtype_in): raise unittest.SkipTest("not float")
     tc = self.tc
@@ -149,6 +159,21 @@ class TestTensorCores(unittest.TestCase):
     a, b = _tc_rand(3, M*2, K*2, dtype=tc.dtype_in), _tc_rand(3, K*2, N*2, dtype=tc.dtype_in)
     helper_linearizer_opt(a.matmul(b, dtype=tc.dtype_out), [[Opt(OptOps.TC, 0, (-1, 0, 1)), Opt(OptOps.SPLIT, 0, (0, AxisType.UPCAST))]],
                           atol=3e-2, rtol=1e-3, check_default_opt=False)
+
+  @Context(ALLOW_TF32=1)
+  @unittest.skipUnless(Device[Device.DEFAULT].renderer.tensor_cores, "test requires tensor cores")
+  def test_tensor_cores_broadcast_add(self):
+    # the add broadcasts over M and varies over the batch, which the WMMA doesn't have. the WMMA is not repeated for an upcast batch
+    tc = next(tc for tc in Device[Device.DEFAULT].renderer.tensor_cores if tc.dtype_in not in dtypes.fp8s)
+    N, M, K = tc.dims
+    a, b, c = _tc_rand(M, K, dtype=tc.dtype_in), _tc_rand(K, N, dtype=tc.dtype_in), _tc_rand(2, 1, N, dtype=tc.dtype_out)
+    tc_opt, upcast_batch = Opt(OptOps.TC, 0, (-1, 0, 1)), Opt(OptOps.SPLIT, 0, (0, AxisType.UPCAST))
+    for opts in ([tc_opt], [tc_opt, upcast_batch]):
+      with self.subTest(opts=opts):
+        r = a.expand(2, M, K).matmul(b.expand(2, K, N), dtype=tc.dtype_out) + c
+        ast = helper_linearizer_opt(r, [opts], atol=3e-2, rtol=1e-3, check_default_opt=False)
+        program = to_program(replace_opts(ast, opts), Device[Device.DEFAULT].renderer)
+        self.assertEqual(len([u for u in program.src[1].src if u.op is Ops.WMMA]), 1)
 
   @unittest.skipUnless(Device[Device.DEFAULT].renderer.tensor_cores, "test requires tensor cores")
   def test_tensor_cores_padto_warp(self):

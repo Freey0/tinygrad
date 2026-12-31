@@ -2,7 +2,7 @@ import itertools
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.helpers import getenv, DEBUG, prod, TC_OPT, TC_SELECT, TC_MIN_GLOBALS, USE_TC, IMAGE
 from tinygrad.uop.ops import Ops, UOp, resolve, AxisType
-from tinygrad.codegen.late.coalesce import image_valid_dims
+from tinygrad.codegen.late.coalesce import dsp_lanes, image_valid_dims
 from tinygrad.codegen.opt.postrange import Scheduler
 
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:
@@ -19,8 +19,8 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
     -1: iterates through all available tensor cores in order and uses the first one that matches the requirements (dims and dtypes)
     [0-N]: uses only the n'th tensor core available; useful for search
   TC_OPT -- controls which kinds of kernels may be eligible for tensor cores application (default 2 during BEAM, 0 otherwise)
-    0: applies to only kernels with a single reduce axis and direct Ops.LOAD into Ops.MUL
-    1: allows kernels with multiple reduce axes and also multiplication of Ops.CAST'd buffers
+    0: applies to only kernels with a single reduce axis
+    1: allows kernels with multiple reduce axes
     2: allows kernels with M, N, K axes that are not multiples of the tensor core dimensions by applying padding those axes as needed
   TC_MIN_GLOBALS -- do not upcast N when it would drop the specified global count
   """
@@ -31,16 +31,17 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
       # check TC first and apply hand-coded opts if successful
       try: rngs = tk.apply_opt(Opt(OptOps.TC, axis, (TC_SELECT.value, TC_OPT.value, USE_TC.value)))
       except KernelOptError: continue
-      def split(idx, size, atype): rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
-      if TC_MIN_GLOBALS: # attempt to upcast M, local N, upcast N, skipping upcast N if we'd end up with too few globals
-        if (size:=next(filter(lambda sz: rngs[1].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None: split(1, size, AxisType.UPCAST)
-        if (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [4,2]), None)) is not None: split(0, size, AxisType.LOCAL)
-        if ((size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None and
-            resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= size*TC_MIN_GLOBALS.value, False)): split(0, size, AxisType.UPCAST)
-      else: # attempt to upcast M, N, local N
-        for i in [1,0]:
-          if (size:=next(filter(lambda sz: rngs[i].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None: split(i, size, AxisType.UPCAST)
-        if (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [4,2]), None)) is not None: split(0, size, AxisType.LOCAL)
+      def split(idx, sizes, atype, min_globals=0):
+        size = next((sz for sz in sizes if rngs[idx].src[0].divides(sz) is not None), None)
+        if size is None or not resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= size*min_globals, False): return
+        rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
+      split(1, [5,4,3,2], AxisType.UPCAST)
+      # without locals one thread has the whole core, more of N would only take its registers
+      if not tk.ren.has_local: return tk
+      # with TC_MIN_GLOBALS the local comes first, and N isn't upcast if we'd end up with too few globals
+      if TC_MIN_GLOBALS: split(0, [4,2], AxisType.LOCAL)
+      split(0, [5,4,3,2], AxisType.UPCAST, TC_MIN_GLOBALS.value)
+      if not TC_MIN_GLOBALS: split(0, [4,2], AxisType.LOCAL)
       return tk
 
   # make a copy so it does not mutate the input
@@ -108,13 +109,20 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
       to_upcast.append(axis)
   for axis in to_upcast[::-1]: k.apply_opt(Opt(OptOps.SPLIT, axis, (0, AxisType.UPCAST)))
 
+  # on DSP an axis that every access walks in order, or doesn't use, becomes one vector register of the narrowest type
+  if k.ren.target.device == "DSP" and k.upcast_size() == 1:
+    for axis, n in itertools.product(k.upcastable_dims(), dsp_lanes(*(types:={b.dtype for b in k.bufs}))):
+      if n*min(dt.itemsize for dt in types) > 128 or k.full_shape[axis]%n != 0: continue
+      if any(t is not k.rngs[axis] and k.rngs[axis] in t.ranges for b in k.bufs for t in b.src[1].get_idx().split_uop(Ops.ADD)): continue
+      k.apply_opt(Opt(OptOps.SPLIT, axis, (n, AxisType.UPCAST)))
+      return k
+
   # potentially do more upcasts of non reduce axes based on a heuristic
-  is_dsp = k.ren.target.device == "DSP"
   upcasted_axis: set[int] = set()
   while resolve(prod(k.full_shape[i] for i in k.upcastable_dims()) >= 1024) and (k.upcast_size() < 32):
     xb_choices = []
-    # consider all upcastable axes with 3 or 4 upcast (128 on the DSP)
-    for axis, upcast_amount in itertools.product(k.upcastable_dims(), ([128] if not len(upcasted_axis) else []) if is_dsp else [3,4]):
+    # consider all upcastable axes with 3 or 4 upcast
+    for axis, upcast_amount in itertools.product(k.upcastable_dims(), [3,4]):
       # if we haven't upcasted it, it mods, and buffer has stride 0 on axis while having no stride 0 in the upcasted axis already
       if axis in upcasted_axis or k.full_shape[axis]%upcast_amount != 0: continue
       rng = k.rngs[axis]
