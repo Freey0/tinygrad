@@ -511,7 +511,7 @@ class TestValues(unittest.TestCase):
     np.testing.assert_array_equal(f().numpy(), table[(x.astype(int) + 32784) >> 5])
 
   def test_int8_and_uint8_as_int16(self):
-    """in a kernel with int16 vectors: the values of a table and of memory, and uint8 values between int16 values"""
+    """the values of a table and of memory, and uint8 values between int16 values"""
     rng = np.random.default_rng(0)
     x, a, b = rng.integers(-128, 128, (4, 16), dtype=np.int8), *rng.integers(-3000, 3000, (2, 4, 16), dtype=np.int16)
     table, u = rng.integers(-128, 128, (256,), dtype=np.int8), x.view(np.uint8)
@@ -519,7 +519,7 @@ class TestValues(unittest.TestCase):
     np.testing.assert_array_equal((xt.bitcast(dtypes.uint8) < 100).where(at, bt).numpy(), np.where(u < 100, a, b))
     ut = xt.bitcast(dtypes.uint8).contiguous().realize()
     def f() -> Tensor: return xt.int().lshift(8).cast(dtypes.int16).cat(tt[ut].int().lshift(8).cast(dtypes.int16), (ut < 200).where(at, bt), dim=1)
-    self.assertIn("ee.ldxq.32", code(program(f())))
+    self.assertIn("ee.ldxq.32", "".join(map(code, programs(f()))))  # each part is a kernel
     want = np.concatenate([x.astype(np.int16) * 256, table.astype(np.int16)[u] * 256, np.where(u < 200, a, b)], 1)
     np.testing.assert_array_equal(f().numpy(), want)
 

@@ -403,7 +403,7 @@ class TestMemory(ExportTest):
         made[0].assign(made[0][1:].cat(x[:1])).realize()
         return made[0].sum(0)
       return f
-    self.memory(make, 3, 0, scalar=1)
+    self.memory(make, 4, 0, scalar=1)
 
   def test_state_from_the_first_call(self):
     """a new model counts from the start, also if the counter is not realized before it changes. The export does not count itself"""

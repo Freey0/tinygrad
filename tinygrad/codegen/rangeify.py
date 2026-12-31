@@ -140,29 +140,21 @@ def _gate_boundary(x:UOp) -> None:
   if kernel_boundary(x): raise BottomUpGate()
 pm_gate_boundary = PatternMatcher([(UPat(GroupOp.All, name="x"), _gate_boundary)])
 
-def split_concat(a:UOp) -> UOp|None:
-  if len(a.src) != 2 or (end:=a.src[1]).op is not Ops.END or (st:=end.src[0]).op is not Ops.STORE or st.src[0].op is not Ops.INDEX: return None
-  if st.src[0].dtype.itemsize not in (1, 2) or not isinstance(d:=st.device, str) or not (w:=Device.vector_bytes(d)): return None
-  nodes, lanes, out_s = st.src[1].toposort(gate=lambda u: not kernel_boundary(u)), w // st.src[0].dtype.itemsize, strides(st.src[0].src[1])
-  # a lookup is a REDUCE with a point-equality gate (idx == r) that load_collapse turns into one load
-  reduces = [u for u in nodes if u.op is Ops.REDUCE]
-  sums = {u for u in reduces if not (len(u.src) == 2 and u.src[0].op is Ops.WHERE and u.src[0].src[0].op in {Ops.CMPEQ, Ops.CMPNE} and
-                                     u.src[1] in u.src[0].src[0].ranges)}
-  for o in end.src[1:]:
-    if o.op is not Ops.RANGE or not isinstance(o.vmax, int): continue
+def _parts(end:UOp) -> list[UOp]:
+  """the stores of an output that is joined, one for each part"""
+  if end.op is not Ops.END or (st:=end.src[0]).op is not Ops.STORE or not isinstance(d:=st.device, str) or not Device.vector_bytes(d): return [end]
+  nodes = st.src[1].toposort(gate=lambda u: not kernel_boundary(u))
+  for o in [r for r in end.src[1:] if r.op is Ops.RANGE and isinstance(r.vmax, int)]:
     lt = {u: int(u.src[1].arg) for u in nodes if u.op is Ops.CMPLT and u.src[0] is o and u.src[1].op is Ops.CONST}
     gt = {int(u.src[0].arg)+1 for u in nodes if u.op is Ops.CMPLT and u.src[1] is o and u.src[0].op is Ops.CONST}
-    parts = [(lt[c], a, b) for c, a, b in (u.src for u in nodes if u.op is Ops.WHERE) if c in lt and not (b.op is Ops.CONST and b.arg == 0)]
-    # a part that is only copied does not calculate the sum of another one, and the weights of that one are not stored for it
-    copied = {at for at, *ab in parts if len({sums.isdisjoint(x.toposort()) for x in ab}) > 1}
-    cuts = [0]
-    for at in sorted(x for x in ({*lt.values()} & gt) | {p[0] for p in parts} if 0 < x <= o.vmax):
-      if len(reduces) > 1 or at in copied or (out_s.get(o, 0) == 1 and (at - cuts[-1]) % lanes != 0): cuts.append(at)
-    if 1 < len(cuts) <= 16:
-      return a.replace(src=(a.src[0], *(graph_rewrite(st.substitute({o: (no:=o.replace(src=(o.src[0].const_like(hi-lo),))) + lo}), symbolic,
-        bpm=pm_gate_boundary, name="split concat").end(*(no if r is o else r for r in end.src[1:]))
-        for lo, hi in itertools.pairwise([*cuts, int(o.vmax)+1]))))
-  return None
+    ats = {lt[c] for c, _, b in (u.src for u in nodes if u.op is Ops.WHERE) if c in lt and not (b.op is Ops.CONST and b.arg == 0)}
+    if len(cuts:=[0, *sorted(x for x in ({*lt.values()} & gt) | ats if 0 < x <= o.vmax), int(o.vmax)+1]) == 2: continue
+    def part(lo:int, hi:int) -> UOp:
+      steps = o.replace(src=(o.src[0].const_like(hi-lo),))
+      ret = graph_rewrite(st.substitute({o: steps+lo}), symbolic, bpm=pm_gate_boundary, name="part")
+      return ret.end(*(steps if r is o else r for r in end.src[1:]))
+    return [p for lo, hi in itertools.pairwise(cuts) for p in _parts(part(lo, hi))]
+  return [end]
 
 def _layout_reduce(red:UOp, out_s:dict[UOp, int]) -> UOp:
   """the steps of one loop are calculated at once, as lanes of a vector. A factor that is used often is read from a copy with this loop innermost"""
@@ -196,7 +188,9 @@ def layout_store(st:UOp) -> UOp|None:
   reds = {u: nu for u in st.src[1].toposort() if u.op is Ops.REDUCE and (nu:=_layout_reduce(u, out_s)) is not u}
   return st.replace(src=(st.src[0], st.src[1].substitute(reds), *st.src[2:])) if reds else None
 
-pm_split_concat, pm_layout = PatternMatcher([(UPat(Ops.AFTER, name="a"), split_concat)]), PatternMatcher([(UPat(Ops.STORE, name="st"), layout_store)])
+pm_split_concat = PatternMatcher([(UPat(Ops.AFTER, name="a"), lambda a:
+  a.replace(src=src) if len(src:=(a.src[0], *(p for x in a.src[1:] for p in _parts(x)))) > len(a.src) else None)])
+pm_layout = PatternMatcher([(UPat(Ops.STORE, name="st"), layout_store)])
 
 def buffer_limit(d:str|tuple[str, ...]|None) -> int: return MAX_KERNEL_BUFFERS.value or {'WEBGPU':8}.get(str(to_tuple(d)[0]).split(":")[0], 0)
 
