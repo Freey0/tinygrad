@@ -67,6 +67,15 @@ class TestModels(ExportTest):
     if yes: self.assertRegex(src, r"ee\.vs?mulas\.s16" if int16 else r"ee\.vs?mulas\.s8")
     else: self.assertNotIn("ee.srcmb.s16.qacc" if int16 else "ee.srcmb.s8.qacc", src)
 
+  def test_layers_of_the_same_shape(self):
+    """they are one function, also if the export knows other limits for the weights of each: gcc would find two, and keep the name of one"""
+    layers = [(self.w(32, 32, lo=-n, hi=n), self.w(32, lo=-n, hi=n)) for n in (100, 60, 40)]
+    def model(x:Tensor) -> Tensor:
+      for w, b in layers: x = req(x.matmul(w, dtype=dtypes.int32) + b.int(), 7)
+      return x
+    stats = self.check(model, self.ints(4, 32, lo=-128, hi=128))[2]
+    self.assertEqual(len({k["name"] for k in stats["kernels"]}), 1)
+
   def test_floats(self):
     """with the values between the layers in both kinds of memory"""
     ws = [Tensor(self.rng.standard_normal(s).astype(np.float32) * 0.25).realize() for s in ((16, 16), (16,), (16, 16), (16,), (16, 16))]

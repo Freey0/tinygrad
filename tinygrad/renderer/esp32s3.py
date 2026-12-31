@@ -383,9 +383,9 @@ _READ_ACCX = {I32: '({{ int _v; __asm__ volatile("rur.accx_0 %0" : "=r"(_v)); _v
 def _loops(ts:Iterable[UOp]) -> set[UOp]: return {r for t in ts if (a:=_after_loop(t)) is not None for r in (*a[0], *_loops(_terms(a[1])))}
 def _accumulated(u:UOp, ts:Sequence[UOp], kind:DType, *init:UOp) -> UOp:
   """an accumulator for the sum u. It has loops of its own, two accumulators in one loop would take turns in the register"""
-  name = C(_content(UOp.group(u, *init)) & I32.max, I32)
-  acc = _add(_pie_ins(P.AZERO if kind is VOID else P.QINIT if init else P.QZERO, *init, dtype=I64, after=(*u.ranges, name)), ts, kind)
-  return acc.substitute({r: r.replace(arg=(*r.arg, _const_val(name))) for r in _loops(ts)})
+  acc = _add(start:=_pie_ins(P.AZERO if kind is VOID else P.QINIT if init else P.QZERO, *init, dtype=I64, after=tuple(u.ranges)), ts, kind)
+  name = _content(acc) & I32.max
+  return acc.substitute({start: start.replace(src=(*start.src, C(name, I32))), **{r: r.replace(arg=(*r.arg, name)) for r in _loops(ts)}})
 def _isel_products(u:UOp) -> UOp|None:
   """a sum of products is added up in an accumulator, what is no product is added to it then"""
   if u.op is Ops.LOAD and _after_loop(u) is None: return None
