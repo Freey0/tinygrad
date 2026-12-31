@@ -143,7 +143,8 @@ pm_gate_boundary = PatternMatcher([(UPat(GroupOp.All, name="x"), _gate_boundary)
 def _parts(end:UOp) -> list[UOp]:
   """the stores of an output that is joined, one for each part"""
   if end.op is not Ops.END or (st:=end.src[0]).op is not Ops.STORE or not isinstance(d:=st.device, str) or not Device.vector_bytes(d): return [end]
-  nodes = st.src[1].toposort(gate=lambda u: not kernel_boundary(u))
+  # a sum of a joined input reads its other factor once for all parts
+  nodes = st.src[1].toposort(gate=lambda u: not kernel_boundary(u) and u.op is not Ops.REDUCE)
   for o in [r for r in end.src[1:] if r.op is Ops.RANGE and isinstance(r.vmax, int)]:
     lt = {u: int(u.src[1].arg) for u in nodes if u.op is Ops.CMPLT and u.src[0] is o and u.src[1].op is Ops.CONST}
     gt = {int(u.src[0].arg)+1 for u in nodes if u.op is Ops.CMPLT and u.src[1] is o and u.src[0].op is Ops.CONST}

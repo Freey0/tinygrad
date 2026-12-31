@@ -202,6 +202,13 @@ class TestCodegen(unittest.TestCase):
         self.assertEqual([loops(p) for p in prgs], copies + want)
         self.assertEqual([macs(p) for p in prgs], [set()]*len(copies) + mac)
 
+  def test_joined_input_of_a_sum(self):
+    """each part of a joined output is a store of its own. If the input of a sum is joined, the weights are read once for all parts"""
+    w, parts = E(32, 32), [E(4, 32) for _ in range(3)]
+    def fc(x:Tensor) -> Tensor: return ((x.int().matmul(w.int()) + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
+    self.assertEqual(len(programs(fc(Tensor.cat(*parts)))), 1)
+    self.assertEqual(len(programs(Tensor.cat(*[fc(x) for x in parts]))), 3)
+
   def test_names_without_the_range_of_the_values(self):
     """An export knows the smallest and the largest weight of a layer. Layers that differ in nothing else are one function: GCC puts two with the same
     machine code together, and the audit does not find the second one"""
