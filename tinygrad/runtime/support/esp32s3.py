@@ -1,4 +1,3 @@
-import itertools
 from tinygrad.uop.ops import Ops, UOp, AxisType
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.rangeify import strides
@@ -41,14 +40,6 @@ def _share(k):
           and all(k.rngs[i] in end.src[1:] for end in k.ast.src)]
   if axes: _apply(k, Opt(OptOps.SPLIT, max(axes, key=score), (cores, AxisType.GLOBAL, True)))
 
-def _order_loops(k):
-  """the loop with the smallest steps is the innermost one of a sum, or if there is none of what is stored"""
-  def step(r:UOp) -> int: return max((strides(u.src[1]).get(r, 0) for u in (k.bufs if k.reduceops else [st.src[0] for st in _stores(k)])
-                                      if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM), default=0)
-  while any(step(a) < step(b) and _apply(k, Opt(OptOps.SWAP, k.rngs.index(a), k.rngs.index(b))) for u in k.reduceops or k.ast.src
-            for a, b in itertools.pairwise(r for r in k.rngs if r in u.src[1:] and r.axis_type is AxisType.WEAK)): pass
-  return k
-
 def _tile_dcache(k):
   """what is read again in each step of an outer loop is read in parts that the data cache keeps: the loop over the parts is the outer one then"""
   loops = [k.rngs[i] for i in k.axes_of(AxisType.WEAK, reduce=False)]
@@ -76,7 +67,6 @@ def _without_conditions(k, of_sums:bool):
     if _apply(k, Opt(OptOps.CUT, k.rngs.index(r), tuple(sorted(cuts)))): return _without_conditions(k, of_sums)
   if not of_sums:
     while any(_apply(k, Opt(OptOps.BOUND, k.rngs.index(r))) for r in k.rngs if r in k.reduce_ranges and r.axis_type is AxisType.WEAK): pass
-    _order_loops(k)
   return k
 
 def _sums(k) -> list[UOp]: return [u for u in k.reduceops if not u.src[0].op_in_backward_slice_with_self(Ops.REDUCE)]
@@ -108,7 +98,6 @@ def _vector_loops(k, of_sums:bool) -> list[tuple[UOp, int, bool]]:
 def optimize_esp32s3(k):
   k = k.copy()
   _share(k)
-  if not _sums(k): _order_loops(k)
   _without_conditions(k, True)
   # the lanes of a vector are steps of the output, or if there is no such loop those of a sum
   outs = _vector_loops(k, False)

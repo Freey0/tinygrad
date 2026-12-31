@@ -309,12 +309,6 @@ class TestCodegen(unittest.TestCase):
       self.assertTrue(any(tok in ours for tok in tokens))
       self.assertTrue(any(any(tok in a for tok in tokens) for a in actions))
 
-  def test_scalar_loops_follow_the_output(self):
-    """the exporter changes the order of values in memory. A copy still writes one line of the cache after the other, whatever its loops are"""
-    ast = E(40, 64).permute(1, 0).contiguous().schedule_linear().src[0].body
-    i, j = [u for u in ast.toposort() if u.op is Ops.RANGE]
-    for body in (ast, ast.substitute({i: i.replace(arg=j.arg), j: j.replace(arg=i.arg)})): self.assertEqual(optimized(body).full_shape[0], 64)
-
   def test_widened_value_is_stored_narrow(self):
     """lossless cast staging applies to vector_bytes backends without changing official NULL/CPU staging"""
     with Context(SCACHE=0):

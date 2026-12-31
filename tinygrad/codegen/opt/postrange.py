@@ -165,19 +165,10 @@ class Scheduler:
     elif opt.op is OptOps.SWAP:
       check(type(opt.arg) is int and 0 <= opt.arg < self.shape_len, f"invalid swap axis on {opt.arg=} {self.shape_len=}")
       altrng:UOp = self.rngs[opt.arg]
-      if of_a_sum:=rng in self.reduce_ranges:
-        check(all((rng in u.src[1:]) == (altrng in u.src[1:]) for u in self.reduceops) and rng.axis_type is altrng.axis_type is AxisType.WEAK
-              and altrng not in rng.ranges and rng not in altrng.ranges, "swap only for loops of the same reduces")
-      elif self.ren.has_local: check(rng.axis_type == AxisType.GLOBAL and altrng.axis_type == AxisType.GLOBAL, "swap only for globals")
-      else:
-        # both are loops around all stores, and the size of a loop does not depend on another
-        check(all(r.axis_type is AxisType.WEAK and all(s.op is Ops.END and r in s.src[1:] for s in self.ast.src) for r in (rng, altrng))
-              and not any(r.src[0].ranges for r in self.rngs) and not any(u.op is Ops.STAGE for u in self.ast.backward_slice),
-              "swap only for outer loops")
+      check(rng.axis_type == AxisType.GLOBAL and altrng.axis_type == AxisType.GLOBAL, "swap only for globals")
       self.ast = self.ast.substitute({rng:rng.replace(arg=(rng.axis_type, *altrng.axis_id)),
                                       altrng:altrng.replace(arg=(altrng.axis_type, *rng.axis_id))},
                                       name=f"swap {rng.axis_id} {altrng.axis_id}", walk=True)
-      if of_a_sum: self._merge_loops()
     elif opt.op is OptOps.CUT:
       # the loop around a store or of sums is cut into loops that follow each other, what is known about its steps is different in each of them
       ends = [u for u in self.ast.backward_slice if u.op in {Ops.END, Ops.REDUCE} and rng in u.src[1:]]
