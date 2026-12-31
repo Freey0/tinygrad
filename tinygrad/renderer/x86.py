@@ -4,7 +4,7 @@ import struct, functools, itertools
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop import FastEnum, auto, Ops, GroupOp
 from tinygrad.uop.ops import UOp, UPat, PatternMatcher, promo_dtype
-from tinygrad.renderer import Renderer
+from tinygrad.renderer import Renderer, Compiler, CompileError
 from tinygrad.helpers import unwrap, Target, capstone_flatdump
 
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
@@ -668,7 +668,11 @@ encodings = {
   X86Ops.RET: lambda x: bytes([0xC3]),
 }
 
+class NoCompiler(Compiler):
+  def compile(self, src:str) -> bytes: raise CompileError("a renderer that writes machine code can't compile source code")
+
 class X86Renderer(ISARenderer):
+  compiler = NoCompiler()
   device = "CPU"
   packed_args = True
   has_local = False
