@@ -513,7 +513,7 @@ def _isel_limited_sum(u:UOp) -> UOp|None:
   """a sum that is limited in the type of its operands: the instruction does both"""
   if not _fits_q(u) or (c:=_clamped(u)) is None or c[2] or c[1].op is not Ops.ADD: return None
   op, *xs = _added_once(c[1])
-  if _type_of(map(_limits, xs), (u.dtype,)) is None or not all(map(_is_vector, xs:=[_cast(_small(x), u.dtype) for x in xs])): return None
+  if _type_of(map(_limits, xs), (u.dtype,)) is None or not all(map(_is_vector, xs:=[_with_sums(_cast(_small(x), u.dtype)) for x in xs])): return None
   return _cut(_ins(op, *xs), *c[3:])
 def _isel_cast(u:UOp) -> UOp|None:
   """one instruction makes lanes of twice or of half the size, of a value or of the product of two"""

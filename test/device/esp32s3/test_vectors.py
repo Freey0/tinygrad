@@ -149,6 +149,16 @@ class TestVectorCode(unittest.TestCase):
         self.assertIn("ee.srcmb.s8.qacc", src)
         self.assertNotIn("__pie_qread_20((", src)
 
+  def test_a_clamped_sum_and_a_bias(self):
+    """a sum that is read from its accumulator is a vector like any other one: the bias is added to it with one instruction"""
+    for dt, acc, n in ((dtypes.int8, dtypes.int32, 32), (dtypes.int16, dtypes.int64, 256)):
+      def e(*s, dt=dt): return Tensor.empty(*s, dtype=dt).int()
+      y = ((e(72, n).matmul(e(n, 48), dtype=acc) + (1 << dt.bitsize)) >> dt.bitsize+1).cast(dtypes.int32).clip(dt.min, dt.max)
+      src = _render((y + e(48)).clip(dt.min, dt.max).cast(dt), "xtensa-lx7-pie,1c")[-1]
+      with self.subTest(dt.name):
+        self.assertRegex(src, rf"ee\.srcmb\.s{dt.bitsize}\.qacc[^;]*ee\.vadds\.s{dt.bitsize}")
+        self.assertNotIn("long long", src)
+
   def test_a_bias_is_prepared_once(self):
     """before the loop over the rows, for every block of channels, if it is known that no sum wraps. It does not change the order of the loops"""
     def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
