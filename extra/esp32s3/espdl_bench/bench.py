@@ -12,17 +12,16 @@ TARGET is a regex over the names, without one: all models. l1 are the small kern
 tinygrad's side without a board: the times mean nothing there. Both sides get the same model, input, board settings and memory, and run the whole model in
 one call that the chip times. build and a flash need the environment of ESP-IDF >= 5.4 (export.sh)."""
 from __future__ import annotations
-import argparse, collections, concurrent.futures, contextlib, functools, json, multiprocessing, os, pathlib, pickle, re, shutil, statistics, struct
+import argparse, collections, concurrent.futures, contextlib, fcntl, functools, json, multiprocessing, os, pathlib, pickle, re, shutil, statistics, struct
 import subprocess, sys, time, zlib
 from collections.abc import Callable, Iterator
 from typing import Any, NamedTuple
 import numpy as np
 from tinygrad import Context, Tensor
 from tinygrad.dtype import AddrSpace, _to_np_dtype, dtypes
-from tinygrad.helpers import DEV, PARALLEL, Target, cache_dir, fetch, prod, unwrap
+from tinygrad.helpers import DEV, PARALLEL, Target, cache_dir, fetch, prod, temp, unwrap
 from tinygrad.renderer import TinyELF
 from tinygrad.runtime.ops_esp32s3 import CMD_PING, ESP32S3Compiler, ESP32S3Device, ESP32S3Program, RPCIface, _open_serial, lock_name
-from tinygrad.runtime.support.system import System
 from extra.bench_log import bench_log
 from extra.esp32s3.espdl_bench.audit import PROFILES, Audit, audit
 from extra.esp32s3.espdl_bench.calibrate import calibrate_board, roofline, traffic
@@ -232,12 +231,15 @@ def board(port:str, limit:float=1800) -> Iterator[None]:
   """The board, from the flash to the last answer: nothing would notice that somebody else has flashed it in between. This waits for its turn. A
   program that opens the port itself (DEV=SERIAL+ESP32S3) does not wait, it fails, also inside of this"""
   with timed("board_wait"):
-    end, said = time.time() + limit, False
+    end, said, path = time.time() + limit, False, temp(lock_name(port))
     while True:
-      try: fd = System.flock_acquire(lock_name(port))
-      except RuntimeError as e:
-        if time.time() > end: raise
-        if not said: print(f"waiting for the board. {e}", file=sys.stderr, flush=True)
+      # the lock of flock_acquire, but that leaves the file open if it does not get it, and this asks ten times a second
+      fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o666)
+      try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      except OSError:
+        os.close(fd)
+        if time.time() > end: raise RuntimeError(f"Failed to acquire lock file {path}, `lsof {path}` says who has it") from None
+        if not said: print(f"waiting for the board, `lsof {path}` says who has it", file=sys.stderr, flush=True)
         said = True
         time.sleep(0.1)
       else: break

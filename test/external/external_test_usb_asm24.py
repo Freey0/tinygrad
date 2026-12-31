@@ -1,7 +1,10 @@
 import unittest
 from tinygrad.helpers import Timing, getenv
 from tinygrad import Tensor, Device, TinyJit
-from tinygrad.runtime.support.usb import HALF, CHUNK, SLOT
+from tinygrad.device import is_iface_usb
+from tinygrad.runtime.ops_asm24 import HALF
+CHUNK, SLOT = HALF - 512, 0x4000
+
 import numpy as np
 
 class USBTestCase(unittest.TestCase):
@@ -9,7 +12,7 @@ class USBTestCase(unittest.TestCase):
   def setUpClass(cls):
     cls.sz = getenv("SIZE", 2000000)
     cls.dev = Device["AMD"]
-    if not cls.dev.is_usb: raise unittest.SkipTest("only test this on USB devices")
+    if not is_iface_usb("AMD"): raise unittest.SkipTest("only test this on USB devices")
     cls.rng = np.random.default_rng(0)
 
   def roundtrip(self, a:np.ndarray): # a copy in, a kernel, a copy out: the queue must order them

@@ -187,7 +187,8 @@ def private_hooks(changed:dict[str, str]|None=None) -> set[str]:
   """changed: other sources for some files, for the tests of this"""
   sources = {str(f.relative_to(ROOT)): f.read_text() for f in (ROOT / "tinygrad").rglob("*.py") if "autogen" not in f.parts} | (changed or {})
   files = {p: _read(p, src) for p,src in sources.items()}
-  classes = dict(x for cs,_,_ in files.values() for x in cs)
+  every = [x for cs,_,_ in files.values() for x in cs]  # two files can have a class of the same name
+  classes = dict(every)
   @functools.cache
   def above(name:str) -> frozenset[str]: return frozenset({name}).union(*[above(b) for b in classes[name].bases if b in classes and b != name])
   shared = {p: f for p,f in files.items() if BACKEND not in p}
@@ -197,7 +198,7 @@ def private_hooks(changed:dict[str, str]|None=None) -> set[str]:
     if BACKEND not in c.path: continue
     for a in c.attrs:
       owner = next((b for b in above(name) if classes[b].path in shared and a in classes[b].attrs), None)
-      others = [o for n,o in classes.items() if o.path in shared and n != owner and (owner is None or owner in above(n)) and a in o.attrs]
+      others = [o for n,o in every if o.path in shared and n != owner and (owner is None or owner in above(n)) and a in o.attrs]
       if not others and (a in asked if owner is None else _does_nothing(classes[owner].attrs[a])): ret.add(f"{owner or name}.{a}")
   return ret
 

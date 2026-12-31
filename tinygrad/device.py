@@ -5,7 +5,7 @@ from typing import Any, Callable, Generic, TypeVar, Iterator, Generator, Self
 import importlib, inspect, functools, itertools, pathlib, os, contextlib, atexit, pickle, decimal, mmap, time, statistics
 from tinygrad.helpers import mv_address, LRU, getenv, DEBUG, GlobalCounters, PROFILE, temp, colored
 from tinygrad.helpers import Context, ALLOW_DEVICE_USAGE, MAX_BUFFER_SIZE, cpu_events, ProfileEvent, ProfilePointEvent, suppress_finalizing
-from tinygrad.helpers import select_by_name, select_first_inited, DEV, TracingKey, size_to_str, pluralize, unwrap, round_up, is_numpy_ndarray
+from tinygrad.helpers import select_by_name, select_first_inited, DEV, TracingKey, size_to_str, pluralize, unwrap, is_numpy_ndarray
 from tinygrad.helpers import cpu_profile, perf_counter_us, is_disk_device, canonicalize_device_name, Target, to_tuple
 from tinygrad.dtype import dtypes
 from tinygrad.runtime.support.memory import MMIOInterface
@@ -15,9 +15,9 @@ from tinygrad.uop.ops import PatternMatcher
 # **************** Device ****************
 
 ALL_DEVICES = ["METAL", "AMD", "NV", "QCOM", "CUDA", "HIP", "CL", "CPU", "DSP", "WEBGPU"]
-HCQ_DEVS = frozenset(("AMD", "NV", "QCOM", "CUDA", "HIP", "NULL", "METAL", "CL"))
+HCQ_DEVS = frozenset(("AMD", "NV", "QCOM", "CUDA", "HIP", "NULL", "METAL", "CL", "DSP"))
 HOST_DEVS = frozenset(("CPU", "PYTHON"))
-UVM_DEVS = frozenset(("QCOM", "METAL", "CL")) # cl uses host memcpys
+UVM_DEVS = frozenset(("QCOM", "METAL", "CL", "DSP")) # cl uses host memcpys
 
 class _Device:
   def __init__(self) -> None:
@@ -75,6 +75,7 @@ def host_of(dev:str="") -> str:
   if (base:=dev.split(":")[0]) not in HCQ_DEVS - {"NULL"}: return "NULL" if base == "NULL" else local
   return (Device.target_for(dev) if ALLOW_DEVICE_USAGE or Device.canonicalize(dev) in Device._opened_devices else DEV.target(base)).get("host", local)
 def last_host(dev:str) -> str: return dev if (host:=host_of(dev)) == dev else last_host(host)
+# TODO: this and its uses (hcq2 stage_copy, enqueue and merge_batch, ops_disk) go once a usb gpu's host is its controller
 def is_iface_usb(dev:str|tuple[str, ...]) -> bool: return Device.target_for(Device.canonicalize(to_tuple(dev)[0])).interface.endswith("USB")
 
 # **************** Profile ****************
@@ -214,13 +215,13 @@ class Buffer:
 
   def _host_mv(self) -> memoryview|None:
     if self.is_allocated() and hasattr(host:=self.get_storage().host, 'mv'): return unwrap(host).view(fmt='B').mv
-    if self.is_allocated() and hasattr(self.allocator, '_as_buffer'): return self.allocator._as_buffer(self._buf)
     return None
 
   def as_memoryview(self, allow_zero_copy=False) -> memoryview:
     if (mv:=self._host_mv()) is not None:
       self.allocator.dev.synchronize()
       if allow_zero_copy: return mv
+      self.allocator._prefetch(self._buf)
       with cpu_profile(f"{self.device} -> TINY", f"{self.device}:COPY"): return memoryview(bytearray(mv))
     Buffer("NPY", self.nbytes, opaque=(mv:=memoryview(bytearray(self.nbytes)))).copy_from(self)
     return mv
@@ -290,24 +291,18 @@ class Allocator(Generic[DeviceType]):
   def _free(self, storage:BufferStorage, options:BufferSpec): pass  # if opaque is a Python object, you don't need a free
   def _copyin(self, dest, src:memoryview): raise NotImplementedError("need copyin")
   def _copyout(self, dest:memoryview, src): raise NotImplementedError("need copyout")
+  def _prefetch(self, buf): pass  # called before all of buf is copied
   def _map(self, buf) -> BufferStorage: raise NotImplementedError("need map")
   def _unmap(self, mb): pass  # default no-op; override if _map allocates iface-side state
-  def _offset(self, buf, size:int, offset:int): raise NotImplementedError("need offset")
+  def _offset(self, buf, size:int, offset:int): return buf + offset
 
 class HostAllocator(Allocator):
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     if options.external_ptr is not None: view, meta = self._view(options.external_ptr, size), None
-    elif (remote:=getattr(self.dev, "remote", None)) is not None: view, meta = remote.alloc_sysmem(round_up(size, mmap.PAGESIZE))
     else: view = self._view(mv_address(meta:=mmap.mmap(-1, size, access=mmap.ACCESS_WRITE)), size)
     return BufferStorage(view.addr, meta, view)
 
-  def _free(self, storage:BufferStorage, options:BufferSpec):
-    if (remote:=getattr(self.dev, "remote", None)) is not None:
-      self.dev.synchronize()
-      remote.free_sysmem(storage.host)
-
-  def _view(self, addr:int, size:int) -> MMIOInterface:
-    return remote.cpu_view(addr, size) if (remote:=getattr(self.dev, "remote", None)) is not None else MMIOInterface(addr, size, fmt='B')
+  def _view(self, addr:int, size:int) -> MMIOInterface: return MMIOInterface(addr, size, fmt='B')
 
   def _copyin(self, dest:int, src:memoryview):
     self.dev.synchronize()
@@ -315,11 +310,7 @@ class HostAllocator(Allocator):
   def _copyout(self, dest:memoryview, src:int):
     self.dev.synchronize()
     with cpu_profile(f"{self.dev.device} -> TINY", f"{self.dev.device}:COPY"): dest[:] = self._view(src, dest.nbytes)[:]
-  def _map(self, buf:Buffer) -> BufferStorage:
-    theirs, mine = getattr(buf.host, "dev", None), getattr(self.dev, "remote", None)
-    if getattr(theirs, "host", None) != getattr(mine, "host", None): raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
-    return BufferStorage(buf.host.addr)
-  def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
+  def _map(self, buf:Buffer) -> BufferStorage: return BufferStorage(buf.host.addr)
 
 # **************** for Compiled Devices ****************
 
@@ -350,7 +341,7 @@ class Compiled:
   # hcq2
   pm_prep:PatternMatcher = PatternMatcher([])
   pm_encode:PatternMatcher = PatternMatcher([])
-  pm_lower:PatternMatcher = PatternMatcher([])
+  pm_lower:defaultdict[str, PatternMatcher] = defaultdict(lambda: PatternMatcher([])) # by the host that runs the body
   pm_link:PatternMatcher = PatternMatcher([])
   link_bufs:dict[str, Buffer|int|Callable[..., Buffer|int]] = {"timeline": lambda b: Device[b.device].timeline}
 
@@ -438,7 +429,7 @@ class Compiled:
     from tinygrad.tensor import Tensor
     tdiffs, n = [], len(Compiled.profile_events)
     for _ in range(5):
-      with Context(DEBUG=0, BEAM=0, TRACK_MATCH_STATS=0): Tensor.ones(1, device=self.device).contiguous().realize()
+      with Context(DEBUG=0, BEAM=0, TRACK_MATCH_STATS=0), contextlib.suppress(Exception): Tensor.ones(1, device=self.device).contiguous().realize()
       if not (ents:=list(self.prof_ents.items())): return
       st = perf_counter_us()
       self.synchronize()

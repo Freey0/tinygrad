@@ -1091,17 +1091,35 @@ def entry_args(params:Iterable[tuple[AddrSpace|None, DType, str]]) -> Iterator[s
     yield f"*(const {ctype}*)&a[{at}]" if space is AddrSpace.ALU else f"(void*)a[{at}]"
     at += 2 if space is AddrSpace.ALU and dt.itemsize == 8 else 1
 
+def _without_dead_stores(uops:list[UOp], slots:list[UOp]) -> list[UOp]:
+  """regalloc stores a spilled value after every write, an accumulator in each step of its loop. A store that no fill can read is left out"""
+  at = [next((s for s in u.src if s in known), None) for known in [set(slots)] for u in uops]
+  writes = [_native(u) in {P.QSTORE, P.ASTORE, P.VST} for u in uops]
+  jumps, opened, live = dict[int, int](), list[int](), [frozenset[UOp]()]*(len(uops)+1)
+  for i, u in enumerate(uops):  # a loop or a condition can be skipped, and the end of a loop goes back to its first step
+    if u.op in {Ops.RANGE, Ops.IF}: opened.append(i)
+    elif u.op in {Ops.END, Ops.BACKEDGE, Ops.ENDIF}:
+      jumps[start:=opened.pop()] = i+1
+      if u.op is not Ops.ENDIF: jumps[i] = start+1
+  while True:  # the slots that are read later, before each instruction
+    now = live.copy()
+    for i in reversed(range(len(uops))):
+      now[i] = now[i+1] | now[jumps.get(i, i+1)]
+      if (s:=at[i]) is not None: now[i] = now[i] - {s} if writes[i] else now[i] | {s}
+    if now == live: return [u for i, u in enumerate(uops) if not writes[i] or (s:=at[i]) is None or s in live[i+1]]
+    live = now
+
 class VectorLinearContext(LinearContext):
   def __init__(self, ren, uops):
     super().__init__(ren, uops)
     self.first_slot, self.slots = max((u.arg.slot for u in uops if u.op in {Ops.BUFFER, Ops.PARAM}), default=-1) + 1, list[UOp]()
   def assign_spill_slot(self, r):
-    if r is SAR: return 0
+    if r is SAR: return []  # the amount of the shift, a fill sets it again
     cnt, dt = (12, U32) if r is QACC else (2, U32) if r is ACCX else (LANES_BYTES, I8)
     self.slots.append(slot:=UOp._buffer(cnt, dt, self.first_slot + len(self.slots), AddrSpace.LOCAL).index(C(0, I32)))
     return slot
   def insert_linearized(self, uops:list[UOp]) -> list[UOp]:
-    uops, res, i = _dedup_sar(uops), list[UOp](), 0
+    uops, res, i = _dedup_sar(_without_dead_stores(uops, self.slots)), list[UOp](), 0
     while i < len(uops):
       u, op, j = uops[i], _native(uops[i]), i + 1 if _native(uops[i]) in WITH_LOAD else len(uops)
       while j < len(uops) and uops[j].op not in {Ops.RANGE, Ops.END, Ops.STORE, Ops.IF, Ops.ENDIF, Ops.BARRIER} and not _is_pie(uops[j]): j += 1
@@ -1313,9 +1331,10 @@ class ESP32S3Renderer(ClangRenderer, ISARenderer):
     n, al = dt.itemsize*count, 1 << ((dt.itemsize*count).bit_length()-1) if not dtypes.is_bool(dt) else 1
     return f"typedef {self.render_dtype(dt)} {self._render_dtype(dt, count, AddrSpace.REG)} __attribute__((aligned({al}),vector_size({n})));"
   def spill(self, slot, x):
-    return NOTHING if (r:=vdef(x)) is SAR else _pie_ins(P.QSTORE if r is QACC else P.ASTORE if r is ACCX else P.VST, slot, x, dtype=VOID)
-  def fill(self, slot, x, reg):
-    return x.src[1].ins(P.SSAI, NOTHING, dtype=I32, regs=(reg,)) if reg is SAR else slot.ins(
+    if (r:=vdef(x)) is SAR: slot[:] = [x.src[1]]
+    return NOTHING if r is SAR else _pie_ins(P.QSTORE if r is QACC else P.ASTORE if r is ACCX else P.VST, slot, x, dtype=VOID)
+  def fill(self, slot, x):
+    return slot[0].ins(P.SSAI, NOTHING, dtype=I32, regs=(SAR,)) if (reg:=x.src[0]) is SAR else slot.ins(
       P.QINIT if reg is QACC else P.ALOAD if reg is ACCX else P.VLD, NOTHING, dtype=I64 if reg in {QACC, ACCX} else x.dtype, regs=(reg,))
   def render_buffer(self, x):
     return super().render_buffer(x)[:-1] + " __attribute__((aligned(16)));" if (sz:=x.max_numel()*x.dtype.itemsize) < 1024 else \
@@ -1330,7 +1349,8 @@ class ESP32S3Renderer(ClangRenderer, ISARenderer):
       if cond: bufs = [*bufs, (nm, (UOp.param(len(bufs), I32, addrspace=AddrSpace.ALU), False))]
     helpers = {"__pie_copy(": _COPY_HELPER, **{f"__pie_qread_{b}(": _qread_helper(b) for b in (20, 40, 64)}}
     pre = [*(prefix or []), *(c for n, c in helpers.items() if any(n in k for k in kernel))]
-    return super().render_kernel(function_name, kernel, bufs, [u for u in uops if u.op is not Ops.NATIVE or type(u.arg.code) is str], pre or None)
+    uops = [u for u in uops if u.op is not Ops.NATIVE or type(u.arg.code) is str]
+    return super().render_kernel(function_name, kernel, bufs, uops, pre or None) + self._render_entry(function_name, bufs)
   def _render_entry(self, kernel, bufs):
     if self.target.device == "NULL": return ""
     words = entry_args((u.addrspace, u.dtype, self.render_dtype(u.dtype)) for _, (u, _) in bufs)

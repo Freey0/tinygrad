@@ -3,9 +3,10 @@ import os, ctypes, functools, mmap, struct, array, math, select, contextlib, tim
 from typing import Any
 from tinygrad.device import Compiled, BufferStorage, BufferSpec, Buffer, Device, Allocator
 from tinygrad.renderer import TinyELF
-from tinygrad.codegen.hcq2 import QueueRenderer, assemble, host_of, ccall, cstruct, patch, layout_args, pack_args, make_program, get_call_kernel_args
+from tinygrad.codegen.hcq2 import QueueRenderer, assemble, host_of, cstruct, patch, layout_args, pack_args, make_program, get_call_kernel_args
+from tinygrad.runtime.support.c import ioctl_cmd
 from tinygrad.runtime.support.memory import MMIOInterface, TLSFAllocator
-from tinygrad.runtime.support.system import FileIOInterface, System
+from tinygrad.runtime.support.system import FileIOInterface, write_sysfs
 from tinygrad.runtime.autogen import kgsl, msm_drm, mesa, libc
 from tinygrad.renderer.cstyle import QCOMCLRenderer
 from tinygrad.renderer.nir import IR3Renderer
@@ -50,9 +51,7 @@ def _read_lib(lib, off) -> int: return struct.unpack("I", lib[off:off+4])[0]
 
 @uopfunc
 def qcom_submit(req:UOp, ret:UOp, fd:UOp, ioctl:functools.partial) -> UOp: # the kernel driver takes the command buffer
-  idir, base, nr, struct_t = ioctl.args
-  ioctl_cmd = (idir << 30) | (ctypes.sizeof(struct_t) << 16) | (base << 8) | nr
-  return ret.index(0).store(ccall(libc.dll.ioctl, fd, UOp.const(ioctl_cmd, dtypes.uint32), req.index(0))).sink()
+  return ret.index(0).store(UOp.ccall(libc.dll.ioctl, fd, UOp.const(ioctl_cmd(ioctl), dtypes.uint32), req.index(0))).sink()
 
 def pkt7(op:int, *vals) -> list[sint]: return [pkt7_hdr(op, sum(x.dtype.itemsize // 4 if isinstance(x, UOp) else 1 for x in vals)), *vals]
 
@@ -278,7 +277,6 @@ class QCOMAllocator(Allocator['QCOMDevice']):
   def _free(self, storage:BufferStorage, options:BufferSpec):
     self.dev.synchronize()
     self.dev.iface.free(storage)
-  def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
 def flag(nm, val): return (val << getattr(kgsl, f"{nm}_SHIFT")) & getattr(kgsl, f"{nm}_MASK")
 
@@ -402,7 +400,7 @@ class QCOMDevice(Compiled):
     if self.gpu_id[:2] >= (7, 3): raise RuntimeError(f"Unsupported GPU: chip_id={chip_id:#x}")
 
     if PROFILE and isinstance(self.iface, KGSLIface):
-      System.write_sysfs("/sys/class/kgsl/kgsl-3d0/idle_timer", value="4000000000", msg="Failed to disable suspend mode", expected="4294967276")
+      write_sysfs("/sys/class/kgsl/kgsl-3d0/idle_timer", value="4000000000", msg="Failed to disable suspend mode", expected="4294967276")
 
     super().__init__(device, QCOMAllocator(self), None,
                      arch=("a%d%d%d" + (",IMAGE_PITCH_ALIGNMENT=64" if IMAGE else "")) % self.gpu_id, props={"copy": 0})
@@ -427,4 +425,4 @@ class QCOMDevice(Compiled):
   def _at_profile_finalize(self):
     super()._at_profile_finalize()
     if isinstance(self.iface, KGSLIface):
-      with contextlib.suppress(RuntimeError): System.write_sysfs("/sys/class/kgsl/kgsl-3d0/idle_timer", "10", "Failed to reenable suspend mode")
+      with contextlib.suppress(RuntimeError): write_sysfs("/sys/class/kgsl/kgsl-3d0/idle_timer", "10", "Failed to reenable suspend mode")

@@ -289,25 +289,22 @@ class TestVectorCode(unittest.TestCase):
     self.assertNotIn("wur.accx_0", src)
     self.assertLess(src.count("rur.accx_0"), 4)
 
-  def test_regalloc_keeps_spill_before_conditional_write(self):
-    """a write inside Ops.IF may not execute, so a prior write to the same virtual must still spill if a later fill can read it"""
-    from tinygrad.codegen.late.regalloc import LinearScanRegallocContext
-    from tinygrad.renderer.x86 import vreg, vdef
-    from tinygrad.uop.ops import Ops, UOp
+  def test_dead_stores_of_spilled_values(self):
+    """regalloc stores after every write: only what a fill can read stays, also over the end of a loop and past a condition"""
+    from tinygrad.uop.ops import UOp
     ren, c0 = ESP32S3Renderer(), UOp.const(0, dtypes.int32)
-    v1, v2 = vreg(-1, dtypes.int64, (esp32s3.QACC,)), vreg(-2, dtypes.int64, (esp32s3.QACC,))
-    vq0, vq1, vq2, vq3 = (vreg(-3-j, dtypes.int8, esp32s3.Q) for j in range(4))
-    u_q0 = esp32s3.NOTHING.ins(esp32s3.P.VZERO, dtype=dtypes.int8, regs=(vq0,))
-    u_q1 = esp32s3.NOTHING.ins(esp32s3.P.VZERO, dtype=dtypes.int8, regs=(vq1,))
-    u_z1 = esp32s3.NOTHING.ins(esp32s3.P.QZERO, dtype=dtypes.int64, regs=(v1,))
-    u_if = UOp(Ops.IF, dtypes.void, (UOp.param(0, dtypes.bool, 1).index(c0).load(),))
-    u_m1 = u_z1.ins(esp32s3.P.QMAC, u_q0, u_q1, dtype=dtypes.int64, regs=(UOp.stack(esp32s3.QACC).after(vdef(u_z1)),))
-    u_z2 = esp32s3.NOTHING.ins(esp32s3.P.QZERO, dtype=dtypes.int64, regs=(v2,))
-    u_r2 = u_z2.ins(esp32s3.P.QREAD, c0, dtype=dtypes.int8, regs=(vq2, vreg(-7, dtypes.int64, (esp32s3.QACC,))))
-    u_r1 = u_m1.ins(esp32s3.P.QREAD, c0, dtype=dtypes.int8, regs=(vq3, vreg(-8, dtypes.int64, (esp32s3.QACC,))))
-    uops = [u_q0, u_q1, u_z1, u_if, u_m1, UOp(Ops.ENDIF, dtypes.void, (u_if,)), u_z2, u_r2, u_r1]
-    ra = LinearScanRegallocContext(esp32s3.VectorLinearContext(ren, uops), uops, ren)
-    self.assertIn((ra.uops.index(u_z1), vdef(u_z1)), ra.stored)
+    slot = (ctx:=esp32s3.VectorLinearContext(ren, [])).assign_spill_slot(esp32s3.QACC)
+    a, b = (esp32s3.NOTHING.ins(esp32s3.P.QZERO, UOp.const(n, dtypes.int32), dtype=dtypes.int64, regs=(esp32s3.QACC,)) for n in range(2))
+    sa, sb = ren.spill(slot, a), ren.spill(slot, b)
+    fill = ren.fill(slot, esp32s3.QACC.cast(dtypes.int64))
+    loop, cond = UOp.range(4, 0), UOp(Ops.IF, src=(UOp.param(0, dtypes.bool, 1).index(c0).load(),))
+    end, endif = UOp(Ops.END, src=(esp32s3.NOTHING, loop)), UOp(Ops.ENDIF, src=(cond,))
+    self.assertIsNot(sa, sb)
+    for name, uops, dead in (("overwritten", [a, sa, b, sb, fill], [sa]), ("never read", [a, sa, fill, b, sb], [sb]),
+                             ("condition", [a, sa, cond, b, sb, endif, fill], []), ("next step", [a, sa, loop, fill, b, sb, end], []),
+                             ("read after the loop", [loop, a, sa, b, sb, end, fill], [sa]),
+                             ("loop without a step", [a, sa, loop, b, sb, end, fill], [])):
+      with self.subTest(name): self.assertEqual(esp32s3._without_dead_stores(uops, ctx.slots), [u for u in uops if u not in dead])
 
   def test_partial_stores_call_nothing(self):
     """gcc does not know which vector registers are in use, so a function that it calls, like memcpy/memset, could overwrite them"""

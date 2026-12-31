@@ -8,7 +8,7 @@ from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.renderer.cstyle import MetalRenderer
 from tinygrad.runtime.autogen import metal
 from tinygrad.runtime.support.c import DLL
-from tinygrad.codegen.hcq2 import ccall, patch, layout_args, to_name, get_call_kernel_args
+from tinygrad.codegen.hcq2 import patch, layout_args, to_name, get_call_kernel_args
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
 
 # 13 is requestType that metal uses to compile source code into MTLB, there aren't any docs or symbols.
@@ -90,7 +90,7 @@ def mtl_handle(d, name:str) -> UOp:
 
 @uopfunc
 def mtl_send(obj:UOp, sel:UOp, a:UOp, b:UOp, c:UOp, out:UOp|None=None) -> UOp: # objc_msgSend by the selector's name, the result to out
-  c = ccall(MSGSEND, obj, ccall(SELNAME, sel), a, b, c)
+  c = UOp.ccall(MSGSEND, obj, UOp.ccall(SELNAME, sel), a, b, c)
   return (out.index(0).store(c) if out is not None else c).sink()
 
 def mtl_msg(obj:UOp, sel:str, *args:UOp|int, out:UOp|None=None) -> UOp:
@@ -179,7 +179,6 @@ class MetalAllocator(Allocator['MetalDevice']):
     self.dev.synchronize()
     self.dev.mark_resident(storage.meta, False)
     storage.meta.release()
-  def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
 Compiled.pm_encode += PatternMatcher([
   (UPat.sink(arg=KernelInfo("metal_compute_submit")).call(UPat()).after(allow_any_len=True, name="s"), metal_submit),
@@ -191,7 +190,8 @@ def poll_event(p:UOp, t:UOp) -> UOp|None:
   done = (r:=UOp.placeholder((1,), dtypes.uint64, None, AddrSpace.REG)).after(mtl_msg(event, "signaledValue", out=r))[0]
   # then mirror it into the timeline
   return r.after(t.index(0).store(done))[0]
-Compiled.pm_lower += PatternMatcher([(UPat(Ops.PARAM, name="p").f(Ops.AFTER, allow_any_len=True, name="t").index(UPat.const(0)).load(), poll_event)])
+Compiled.pm_lower["CPU"] += PatternMatcher([
+  (UPat(Ops.PARAM, name="p").f(Ops.AFTER, allow_any_len=True, name="t").index(UPat.const(0)).load(), poll_event)])
 
 class MetalDevice(Compiled):
   renderers = [MetalRenderer]
