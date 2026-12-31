@@ -213,7 +213,7 @@ class Scheduler:
       ret = rng.replace(src=((stop-start).maximum(0).simplify(),))
       # a condition and its opposite are both known
       known = {c: c.const_like(True) for c in steps} | {c.src[0]: c.const_like(False) for c in steps if c is c.src[0].logical_not()}
-      term = red.src[0].substitute({**known, rng: ret+start.simplify()})
+      term = red.src[0].substitute({**known, rng: (ret+start).simplify()})
       self.ast = self.ast.substitute({red: red.replace(src=(term, *(ret if r is rng else r for r in red.src[1:])))}, name=f"bound {rng.axis_id}")
       self._merge_loops()
     else:

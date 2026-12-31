@@ -2,7 +2,7 @@ import itertools
 from tinygrad.uop.ops import Ops, UOp, AxisType
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.rangeify import strides
-from tinygrad.codegen.simplify import true_steps, zero_unless
+from tinygrad.codegen.simplify import true_steps
 from tinygrad.dtype import DType
 from tinygrad.helpers import dedup, prod
 from tinygrad.renderer.esp32s3 import DCACHE_BYTES, I16, LANES_BYTES, SIMD_INTS, SMALL_INTS, qacc_limit
@@ -67,24 +67,23 @@ def _tile_dcache(k):
   tiles, ret = (*zip(loops, block), *zip(loops[at+1:], sizes[at+1:]), (loops[at], part)), k.copy()
   return ret if all(_apply(ret, Opt(OptOps.SPLIT, ret.rngs.index(r), (n, AxisType.LOOP))) for r, n in tiles if n > 1) else k
 
-def _without_conditions(k):
-  """a condition, like that of a padded input, is evaluated for a loop and not in its steps. Then the loop with the smallest steps is innermost"""
-  conds = dedup(c for u in k.reduceops for c in zero_unless(u.src[0]))
-  for r in [r for r in reversed(k.rngs) if r not in k.reduce_ranges and r.axis_type in {AxisType.WEAK, AxisType.LOOP}]:
-    if not (ats:=[at for c in conds if (at:=true_steps(c, r)) is not None]): continue
-    lo, hi = max([0, *(int(at.vmax) for stop, at in ats if not stop)]), min([_size(r), *(int(at.vmin) for stop, at in ats if stop)])
-    cuts = tuple(x for x in ((*range(1, lo+1), *range(hi, _size(r))) if lo+_size(r)-hi <= 6 else (lo, hi)) if 0 < x < _size(r))
-    if lo < hi and cuts: _apply(k, Opt(OptOps.CUT, k.rngs.index(r), cuts))
-    break
-  while any(_apply(k, Opt(OptOps.BOUND, k.rngs.index(r))) for r in k.rngs if r in k.reduce_ranges and r.axis_type is AxisType.WEAK): pass
-  return _order_loops(k)
-
-def _cut_sums(k):
-  """a sum over inputs that are next to each other, like after a concat, is one sum for each of them"""
-  conds = {c for u in k.bufs if len(u.src) > 1 for c in u.src[1].get_valid().split_uop(Ops.AND)}
-  for r in [r for r in k.rngs if r in k.reduce_ranges and r.axis_type is AxisType.WEAK]:
-    ats = {int(x[1].vmin) for c in conds if (x:=true_steps(c, r)) is not None and 0 < x[1].vmin == x[1].vmax < _size(r)}
-    if 0 < len(ats) <= 3 and _apply(k, Opt(OptOps.CUT, k.rngs.index(r), tuple(sorted(ats)))): return _cut_sums(k)
+def _without_conditions(k, of_sums:bool):
+  """a condition, like that of a padded input or one of some that are joined, is evaluated for a loop and not in its steps: a loop is cut where a
+  condition changes. Where that depends on other loops each step is a loop of its own, if there are more. A sum has bounds instead"""
+  conds, loops = dedup(c for u in k.ast.backward_slice if u.op is Ops.WHERE for c in u.src[0].split_uop(Ops.AND)), list[tuple[set, set, UOp]]()
+  for r in [r for r in reversed(k.rngs) if (r in k.reduce_ranges) is of_sums and r.axis_type in {AxisType.WEAK, AxisType.LOOP}]:
+    ats = [(x[0], max(0, int(x[1].vmin)), min(_size(r), int(x[1].vmax))) for c in conds if (x:=true_steps(c, r)) is not None
+           and (not of_sums or x[1].vmin == x[1].vmax)]
+    cuts, depends = [{x for _, lo, hi in ats for x in range(lo, hi+n)} for n in (1, 0)]
+    if len(cuts) > 8: cuts = {max([hi for stop, _, hi in ats if not stop] or [0]), min([lo for stop, lo, _ in ats if stop] or [0])}
+    if cuts - {0, _size(r)} and len(depends) < _size(r): loops.append((depends, cuts - {0, _size(r)}, r))
+  # what depends on other loops is evaluated in each of their steps
+  for _, cuts, r in sorted(loops, key=lambda x: not x[0]):
+    if _apply(k, Opt(OptOps.CUT, k.rngs.index(r), tuple(sorted(cuts)))): return _without_conditions(k, of_sums)
+  if not of_sums:
+    while any(_apply(k, Opt(OptOps.BOUND, k.rngs.index(r))) for r in k.rngs if r in k.reduce_ranges and r.axis_type is AxisType.WEAK): pass
+    _order_loops(k)
+  return k
 
 def _products(k) -> list[tuple[set[UOp], set[UOp]]]:
   """for each product of integers the loops in whose steps its factors are in a row in memory"""
@@ -128,7 +127,7 @@ def optimize_esp32s3(k):
   k = k.copy()
   _share(k)
   if not _sums(k): _order_loops(k)
-  _cut_sums(k)
+  _without_conditions(k, True)
   outs, (loads, _) = _vector_loops(k, _sums(k)), _contiguous(k)
   reduce, out = [r for r in k.rngs if any(r in u.src[1:] for u in _sums(k))], outs[0] if outs else None
   most = max((prod(_size(x) or 1000 for x in u.src[1:]) for u in _sums(k)), default=0)
@@ -148,7 +147,7 @@ def optimize_esp32s3(k):
     for r, n, small in outs: _unroll(k, r, n)
     if small and held:
       # without conditions more loops are one, those of a border are other ones
-      k, ln = _without_conditions(_tile_dcache(k)), _lanes(small)
+      k, ln = _without_conditions(_tile_dcache(k), False), _lanes(small)
       def wide(loops:tuple[UOp, ...]) -> list[UOp]:  # one load has the factors of a vector of steps
         return [x for x in reversed(loops) if x.axis_type is AxisType.WEAK and _size(x) >= ln and any(dt in SMALL_INTS for dt in loads[x])][:1]
       while (loads:=_contiguous(k)[0]) and any(_cut_rest(k, x, ln) for u in _sums(k) for x in wide(u.src[1:])): pass
@@ -157,4 +156,4 @@ def optimize_esp32s3(k):
         for x in (ws:=wide(loops)) or [x for i, x in enumerate(few) if prod(map(_size, few[:i+1])) <= 64 and _size(x) < ln]:
           _unroll(k, x, ln if ws else _size(x))
       return k
-  return _without_conditions(_tile_dcache(k))
+  return _without_conditions(_tile_dcache(k), False)

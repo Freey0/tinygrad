@@ -193,7 +193,7 @@ class TestCodegen(unittest.TestCase):
       return conv(x.int(), E(co, 3, 3, x.shape[3]).permute(0, 3, 1, 2), 0).rshift(8).clamp(-128, 127).cast(dtypes.int8)
     def one() -> Tensor: return layer(E(1, 10, 10, 32), 16)
     for name, prgs, copies, want, mac in (
-      ("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [], [[5, 10, 8, 3, 3]], [{"AMAC"}]),
+      ("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [], [[5, 8, 3, 3, 8, 8, 3, 8, 3, 3]], [{"AMAC"}]),
       ("cast and pad", programs(one()), [], [first:=[5, 16, 3, 8, 16, 3, 16, 3]], [{"AMAC"}]),
       ("3ch pad", programs(layer(E(1, 10, 10, 3), 16)), [[27]], [[5, 8]], [{"QMAC", "QSMAC"}]),
       ("two", programs(layer(one(), 32)), [], [first, [10, 16, 8, 16, 16]], [{"AMAC"}, {"AMAC"}])):
@@ -407,6 +407,11 @@ class TestValues(unittest.TestCase):
     xp = np.pad(x.astype(int), ((3, 3), (3, 3), (0, 0)))
     ref = np.array([[(xp[i:i+7, j:j+7] * k.astype(int)).sum((0, 1)) for j in range(4)] for i in range(4)])
     np.testing.assert_array_equal((out >> 9).clip(-128, 127).cast(dtypes.int8).numpy()[0], np.clip(ref >> 9, -128, 127))
+
+  def test_a_bound_that_is_always_true(self):
+    """a cumulative sum in two levels: the loop of a sum has a condition that all of its steps fulfill"""
+    x = np.arange(1022, dtype=np.float32)
+    np.testing.assert_array_equal(Tensor(x).cumsum().numpy(), x.cumsum())
 
   def test_gates(self):
     """an operand that is something else in a part of the rows"""

@@ -57,7 +57,7 @@ def _is_lane(u:UOp) -> bool:
   """a lane or some lanes of a vector, not a place in memory"""
   return u.op in {Ops.INDEX, Ops.SHRINK} and u.src[0].addrspace in {AddrSpace.ALU, None}
 def _const_val(u:UOp):
-  while u.op is Ops.CAST or _broadcast(u) is not None: u = u.src[0]
+  while u.op in {Ops.CAST, Ops.EXPAND} or _broadcast(u) is not None: u = u.src[0]
   return u.arg if u.op is Ops.CONST else None
 
 def _is_aligned16(off:UOp, itemsize:int, nbytes:int=16) -> bool:
