@@ -12,7 +12,7 @@ TARGET is a regex over the names, without one: all models. l1 are the small kern
 tinygrad's side without a board: the times mean nothing there. Both sides get the same model, input, board settings and memory, and run the whole model in
 one call that the chip times. build and a flash need the environment of ESP-IDF >= 5.4 (export.sh)."""
 from __future__ import annotations
-import argparse, collections, concurrent.futures, contextlib, fcntl, functools, json, multiprocessing, os, pathlib, pickle, re, shutil, statistics, struct
+import argparse, collections, concurrent.futures, contextlib, csv, fcntl, functools, json, multiprocessing, os, pathlib, pickle, re, shutil, statistics, struct
 import subprocess, sys, time, zlib
 from collections.abc import Callable, Iterator
 from typing import Any, NamedTuple
@@ -31,6 +31,8 @@ from extra.esp32s3.export_esp32s3 import esp32s3_program, export_esp32s3_compone
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE / "build"
 LOG = pathlib.Path(cache_dir) / "esp32s3_board.jsonl"  # what the board did, for usage. One for all checkouts
+TIMES = HERE / "times.csv"  # of tinygrad, one line for each time that was saved, the last one of a model is what a run is compared with
+SLOWER = 1.1  # a run fails if a model takes more than this of its saved time. The same program differs by about 0.1%
 # the part of its largest value that a tensor may be off. A large part of DOANet is float, the last bit of a softmax already changes the output:
 # it was up to 1.9% in QEMU, after 1 to 30 runs. With the states of one run less it is 8% or more
 TOLERANCE = {"doanet_int16_no_stft_streaming_mf1536": 0.04}
@@ -364,6 +366,11 @@ def measure_tinygrad(iface:RPCIface, prg:TinyELF, inputs:list[np.ndarray], n_sta
 def best(us) -> int: return int(min(us[1:] if len(us) > 1 else us))  # the first run fills the caches
 def one_line(e:BaseException) -> str: return " ".join(f"{type(e).__name__}: {e}".split())[:160]
 
+def saved_time(name:str, s:Setup) -> float|None:
+  """The ms that were saved last. Only one setup has them: the board, one core, nothing in the internal memory"""
+  if s != Setup(s.out): return None
+  return {x["model"]: float(x["ms"]) for x in csv.DictReader(TIMES.read_text().splitlines())}.get(name)
+
 def wrong_by(got:list[np.ndarray], ref:list[np.ndarray]) -> tuple[int, float]:
   """The largest difference, and the largest one as a part of the largest value of its tensor"""
   assert [g.size for g in got] == [r.size for r in ref], "other outputs than the reference"
@@ -402,7 +409,9 @@ def print_kernels(name:str, kernels:list[dict[str, Any]], moved:list[dict[str, i
     bound, percent = roofline([k], [m], t, cores, cal)
     table_row(k["name"], f"{t:.1f}", f"{t/us.sum()*100:.1f}", k["calls"], f"{sum(k['macs'].values())/t/1e3:.2f}", f"{bound} {percent:.0f}%")
 
-def run(names:list[str], s:Setup, engines:list[str], port:str, iters:int, jobs:int, kernels:bool) -> int:
+def run(names:list[str], s:Setup, engines:list[str], port:str, iters:int, jobs:int, kernels:bool, save:bool=False) -> int:
+  # the commit that is measured, as it is before the first line is saved
+  commit = subprocess.check_output(["git", "describe", "--always", "--dirty", "--abbrev=9", "--exclude=*"], cwd=HERE, text=True).strip() if save else ""
   p, built, tables, cal, bad = PROFILES[s.profile], dict[str, Built](), list[Callable[[], None]](), dict[str, Any](), 0
   for engine in engines:
     if not s.qemu and not (OUT / f"{engine}.bin").exists(): sys.exit(f"no firmware for {engine}: bench.py build --only {engine}")
@@ -411,9 +420,9 @@ def run(names:list[str], s:Setup, engines:list[str], port:str, iters:int, jobs:i
     for old in ("npz", "txt"): (s.folder(name) / f"{engine}.{old}").unlink(missing_ok=True)
   def failed(engine:str, name:str, e:BaseException) -> int:
     (s.folder(name) / f"{engine}.txt").write_text(one_line(e))
-    table_row(name, engine, f"FAILED: {one_line(e)}", *"-----")
+    table_row(name, engine, f"FAILED: {one_line(e)}", *"------")
     return 1
-  table_head("target", "engine", "status", "cold ms", "fastest / median ms", "SRAM / PSRAM KB", "wrong by", "bound")
+  table_head("target", "engine", "status", "cold ms", "fastest / median ms", "/ saved", "SRAM / PSRAM KB", "wrong by", "bound")
   # all of them before the first run: others can use the board while this compiles
   if "tinygrad" in engines:
     for n in names: clear("tinygrad", n)  # check compares with the program that comes now
@@ -438,17 +447,22 @@ def run(names:list[str], s:Setup, engines:list[str], port:str, iters:int, jobs:i
     if not s.qemu:
       log("board_model", sum(m.us) / 1e6)
       bench_log(f"esp32s3_{n}_{engine}", best(m.us) / 1e6)
-    status, wrong, bound = p.over(sram=m.sram, psram=m.psram), "-", "-"  # ESP-DL is compared in the report
+    status, wrong, bound, ratio = p.over(sram=m.sram, psram=m.psram), "-", "-", "-"  # ESP-DL is compared in the report
     if engine == "tinygrad":
       most, part = wrong_by(m.outs, b.ref)
       wrong, (bound, percent) = str(most), roofline(b.stats["kernels"], moved, best(m.us), s.cores, cal)
       if part > TOLERANCE.get(n, 0): status = f"WRONG, by {part:.2%} of the largest value. {status}"
       bound += f" {percent:.0f}%"
+      if (old:=saved_time(n, s)) is not None:
+        ratio = f"{(x:=best(m.us)/1e3/old):.3f}x"
+        if x > SLOWER and not save: status = f"SLOWER than the {old} ms in {TIMES.name}. {status}"
+      if save and not status:
+        with TIMES.open("a") as f: f.write(f"{time.strftime('%Y-%m-%d')},{commit},{n},{best(m.us)/1e3:.2f},{bound}\n")
       bad += bool(status)
     np.savez(s.folder(n) / f"{engine}.npz", us=m.us, sram=m.sram, psram=m.psram,
              out=np.concatenate(m.outs[:len(m.outs) - b.n_states] if engine == "tinygrad" else m.outs))
     table_row(n, engine, status or "ok", f"{m.us[0]/1e3:.2f}", f"{best(m.us)/1e3:.2f} / {statistics.median(m.us[1:] or m.us)/1e3:.2f}",
-              f"{kb(m.sram)} / {kb(m.psram)}", wrong, bound)
+              ratio, f"{kb(m.sram)} / {kb(m.psram)}", wrong, bound)
   for table in tables: table()
   return 1 if bad else 0
 
@@ -456,17 +470,18 @@ def run(names:list[str], s:Setup, engines:list[str], port:str, iters:int, jobs:i
 
 def report(names:list[str], s:Setup) -> None:
   print(f"ESP-DL {VERSION}, {s.cores} core{'s' if s.cores > 1 else ''} and {s.profile} for both, ESP32-S3 N8R8 at 240 MHz\n")
-  table_head("target", "published ms", "ESP-DL ms", "tinygrad ms", "tinygrad / ESP-DL", "SRAM KB, both", "PSRAM MB, both", "outputs")
+  table_head("target", "published ms", "ESP-DL ms", "tinygrad ms", "/ saved", "tinygrad / ESP-DL", "SRAM KB, both", "PSRAM MB, both", "outputs")
   for n in names:
     res = [dict(np.load(f)) if (f:=s.folder(n) / f"{e}.npz").exists() else None for e in ("espdl", "tinygrad")]
     ms = [f"{best(r['us'])/1e3:.1f}" if r else f.read_text() if (f:=s.folder(n) / f"{e}.txt").exists() else "not run"
           for r, e in zip(res, ("espdl", "tinygrad"))]
     def both(key:str, unit:float) -> str: return " / ".join(f"{r[key]/unit:.2f}" if r and key in r else "-" for r in res)
     ratio, outputs = "-", "-"
+    since = f"{best(b['us'])/1e3/old:.3f}x" if (b:=res[1]) and (old:=saved_time(n, s)) is not None else "-"
     if (a:=res[0]) and (b:=res[1]):
       ratio, diff = f"{best(b['us'])/best(a['us']):.2f}x", np.abs(a["out"].astype(int) - b["out"])
       outputs = f"{np.count_nonzero(diff)} of {diff.size} differ, by at most {diff.max()}" if diff.any() else "same"
-    table_row(n, MODELS[n][1] if n in MODELS and s.cores == 1 else "-", *ms, ratio, both("sram", 1024), both("psram", 1e6), outputs)
+    table_row(n, MODELS[n][1] if n in MODELS and s.cores == 1 else "-", *ms, since, ratio, both("sram", 1024), both("psram", 1e6), outputs)
 
 def usage() -> None:
   hours:dict[str, dict[str, float]] = collections.defaultdict(lambda: collections.defaultdict(float))
@@ -494,6 +509,7 @@ def main() -> int:
   for n in ("run", "calibrate"): cmds[n].add_argument("--port", required=True)
   cmds["run"].add_argument("--iters", type=int, default=5, help="the first one is the cold one, the others are warm")
   cmds["run"].add_argument("--kernels", action="store_true", help="also the time of each kernel, for tinygrad")
+  cmds["run"].add_argument("--save", action="store_true", help="the times of tinygrad are what the next runs are compared with, also if they are slower")
   args = p.parse_args()
   engines = [args.only] if getattr(args, "only", None) else ["espdl", "tinygrad"]
   if args.cmd == "build": build(engines)
@@ -506,7 +522,9 @@ def main() -> int:
     s = Setup(args.out, args.cores, args.profile, getattr(args, "port", None) == "qemu")
     if args.cmd == "check": return check(names, s, args.jobs)
     if args.cmd == "report": report(names, s)
-    if args.cmd == "run": return run(names, s, ["tinygrad"] if s.qemu else engines, args.port, args.iters, args.jobs, args.kernels)
+    if args.cmd == "run":
+      if args.save and s != Setup(s.out): sys.exit("--save is only for the board, one core and psram_only")
+      return run(names, s, ["tinygrad"] if s.qemu else engines, args.port, args.iters, args.jobs, args.kernels, args.save)
   return 0
 
 if __name__ == "__main__": sys.exit(main())
