@@ -453,9 +453,10 @@ def _isel_clamped(u:UOp) -> UOp|None:
 def _reg(x:UOp) -> UOp:
   if (c:=_const_val(x)) is None: return x
   return _pie_ins(P.VLDBC if c else P.VZERO, *[C(int(c), x.dtype)]*(c != 0), dtype=x.dtype, lanes=x.max_numel() if x.shape else None)
-def _ins(op:PIEOps, *xs:UOp, dtype:DType|None=None) -> UOp:
+def _ins(op:PIEOps, *xs:UOp, dtype:DType|None=None, lanes:int|None=None) -> UOp:
+  """lanes: how many there are, if all operands can be constants"""
   if (found:=_registers(xs)) is not None: return _part(_ins(op, *found[0], dtype=dtype), found[1], _width(xs))
-  return _pie_ins(op, *map(_reg, xs), *((C(0, I32),) if op is P.VMUL else ()), dtype=dtype or xs[0].dtype)
+  return _pie_ins(op, *map(_reg, xs), *((C(0, I32),) if op is P.VMUL else ()), dtype=dtype or xs[0].dtype, lanes=lanes)
 def _shr(x:UOp, by:int) -> UOp: return _pie_ins(P.VMUL, x, _reg(C(1, x.dtype)), C(by, I32), dtype=x.dtype) if by else x
 
 def _isel_stack(s:UOp) -> UOp|None:
@@ -517,7 +518,7 @@ def _isel_limited_sum(u:UOp) -> UOp|None:
   if not _fits_q(u) or (c:=_clamped(u)) is None or c[2] or c[1].op is not Ops.ADD: return None
   op, *xs = _added_once(c[1])
   if _type_of(map(_limits, xs), (u.dtype,)) is None or not all(map(_is_vector, xs:=[_with_sums(_cast(_small(x), u.dtype)) for x in xs])): return None
-  return _cut(_ins(op, *xs), *c[3:])
+  return _cut(_ins(op, *xs, lanes=u.max_numel()), *c[3:])
 def _isel_cast(u:UOp) -> UOp|None:
   """one instruction makes lanes of twice or of half the size, of a value or of the product of two"""
   if not _fits_q(u) or u.src[0].dtype not in SIMD_INTS: return None
@@ -539,7 +540,7 @@ def _isel_cast(u:UOp) -> UOp|None:
   return _part(zipped, k%half, n)
 def _isel_sum(u:UOp) -> UOp|None:
   if not _fits_q(u): return None
-  if _fits(u): return _ins((sel:=_added_once(u))[0], *(_cast(x, u.dtype) for x in sel[1:]))
+  if _fits(u): return _ins((sel:=_added_once(u))[0], *(_cast(x, u.dtype) for x in sel[1:]), lanes=u.max_numel())
   *some, last = sorted((t if t.dtype == u.dtype else t.cast(u.dtype) for t in _flatten_add(u)), key=lambda t: max(-(x:=_limits(t))[0], x[1]))
   # the instruction saturates. It can not if the signs are different, and then a flipped sign of one of them is the same flip in the result
   x, top = functools.reduce(lambda x, y: x.alu(Ops.ADD, y), some), C(u.dtype.min, u.dtype)
