@@ -290,13 +290,13 @@ def _after_loop(t:UOp) -> tuple[tuple[UOp, ...], list[UOp], UOp, UOp]|None:
   """if loops add up this value: the loops, what one of their steps adds, what they begin with, the accumulator"""
   if t.op is not Ops.LOAD or (p:=t.src[0]).op not in {Ops.INDEX, Ops.SHRINK} or (a:=p.src[0]).op is not Ops.AFTER or \
      a.src[0].addrspace is not AddrSpace.REG or [x.op for x in a.src[1:]] != [Ops.END]: return None
-  k, n, body, loops = int(_const_val(p.src[1])), t.max_numel(), a.src[1], list[UOp]()
+  n, body, loops = t.max_numel(), a.src[1], list[UOp]()
   while body.op is Ops.END: loops, body = [*loops, *body.src[1:]], body.src[0]
-  def stored(sts:Iterable[UOp]) -> Iterator[tuple[UOp, UOp]]:
-    for s in sts:
-      if s.op is Ops.STORE and s.src[0].buf_uop is a.src[0] and 0 <= (at:=k-int(_const_val(s.src[0].src[1]))) <= s.src[1].max_numel()-n:
-        yield _part(s.src[1], at, n), s.src[0].src[0]
-  if (st:=next(stored((body, *body.src)), None)) is None or (init:=next(stored(st[1].src[1:]), None)) is None: return None
+  def stored(sts:Iterable[UOp]) -> tuple[UOp, UOp]|None:
+    sts = [s for s in sts if s.op is Ops.STORE and s.src[0].buf_uop is a.src[0]]
+    if None in (ks:=[_const_val(q.src[1]) for q in (p, *(s.src[0] for s in sts))]): return None  # it can be any of them
+    return next(((_part(s.src[1], ks[0]-k, n), s.src[0].src[0]) for s, k in zip(sts, ks[1:]) if 0 <= ks[0]-k <= s.src[1].max_numel()-n), None)
+  if (st:=stored((body, *body.src))) is None or (init:=stored(st[1].src[1:])) is None: return None
   ts = [x for x in _flatten_add(st[0]) if x.op is not Ops.LOAD or x.src[0].src[0] is not st[1]]
   if len(ts) != len(_flatten_add(st[0]))-1 or any(st[1] in x.backward_slice for x in ts): return None
   return tuple(loops), ts, init[0], a.src[0]
