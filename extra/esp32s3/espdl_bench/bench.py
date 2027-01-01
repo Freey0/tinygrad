@@ -12,7 +12,7 @@ TARGET is a regex over the names, without one: all models. l1 are the small kern
 tinygrad's side without a board: the times mean nothing there. Both sides get the same model, input, board settings and memory, and run the whole model in
 one call that the chip times. build and a flash need the environment of ESP-IDF >= 5.4 (export.sh)."""
 from __future__ import annotations
-import argparse, collections, concurrent.futures, contextlib, csv, fcntl, functools, json, multiprocessing, os, pathlib, pickle, re, shutil, statistics, struct
+import argparse, collections, concurrent.futures, contextlib, fcntl, functools, json, multiprocessing, os, pathlib, pickle, re, shutil, statistics, struct
 import subprocess, sys, time, zlib
 from collections.abc import Callable, Iterator
 from typing import Any, NamedTuple
@@ -31,7 +31,7 @@ from extra.esp32s3.export_esp32s3 import esp32s3_program, export_esp32s3_compone
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE / "build"
 LOG = pathlib.Path(cache_dir) / "esp32s3_board.jsonl"  # what the board did, for usage. One for all checkouts
-TIMES = HERE / "times.csv"  # of tinygrad, one line for each time that was saved, the last one of a model is what a run is compared with
+TIMES = HERE / "times.jsonl"  # of tinygrad, one line for each time that was saved, the last one of a model is what a run is compared with
 SLOWER = 1.1  # a run fails if a model takes more than this of its saved time. The same program differs by about 0.1%
 # the part of its largest value that a tensor may be off. A large part of DOANet is float, the last bit of a softmax already changes the output:
 # it was up to 1.9% in QEMU, after 1 to 30 runs. With the states of one run less it is 8% or more
@@ -369,7 +369,7 @@ def one_line(e:BaseException) -> str: return " ".join(f"{type(e).__name__}: {e}"
 def saved_time(name:str, s:Setup) -> float|None:
   """The ms that were saved last. Only one setup has them: the board, one core, nothing in the internal memory"""
   if s != Setup(s.out): return None
-  return {x["model"]: float(x["ms"]) for x in csv.DictReader(TIMES.read_text().splitlines())}.get(name)
+  return {x["model"]: x["ms"] for x in map(json.loads, TIMES.read_text().splitlines())}.get(name)
 
 def wrong_by(got:list[np.ndarray], ref:list[np.ndarray]) -> tuple[int, float]:
   """The largest difference, and the largest one as a part of the largest value of its tensor"""
@@ -457,7 +457,8 @@ def run(names:list[str], s:Setup, engines:list[str], port:str, iters:int, jobs:i
         ratio = f"{(x:=best(m.us)/1e3/old):.3f}x"
         if x > SLOWER and not save: status = f"SLOWER than the {old} ms in {TIMES.name}. {status}"
       if save and not status:
-        with TIMES.open("a") as f: f.write(f"{time.strftime('%Y-%m-%d')},{commit},{n},{best(m.us)/1e3:.2f},{bound}\n")
+        line = {"date": time.strftime("%Y-%m-%d"), "commit": commit, "model": n, "ms": round(best(m.us)/1e3, 2), "bound": bound}
+        with TIMES.open("a") as f: f.write(json.dumps(line) + "\n")
       bad += bool(status)
     np.savez(s.folder(n) / f"{engine}.npz", us=m.us, sram=m.sram, psram=m.psram,
              out=np.concatenate(m.outs[:len(m.outs) - b.n_states] if engine == "tinygrad" else m.outs))

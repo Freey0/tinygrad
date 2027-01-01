@@ -8,7 +8,7 @@ only for tinygrad, nothing is downloaded for them.
 - `audit.py` reads from the machine code how much memory and stack a program needs and which kernels use the vector multiply-add. It has the budgets.
 - `calibrate.py` measures what the board can do at most.
 - `results.md` has what was measured so far, next to ESP-DL.
-- `times.csv` has the times of tinygrad over the commits. `run` compares with them.
+- `times.jsonl` has the times of tinygrad over the commits. `run` compares with them.
 - [`memory_wall.py`](../memory_wall/memory_wall.py) uses `bench.py` for the four networks of a paper that has measured them on an ESP32-S3 too.
 - `espdl_to_tinygrad.py` reads an `.espdl` file and says in plain tinygrad what its operators mean. The weights and the integer arithmetic are the same,
   so the outputs have to be the same, and the table says whether they are. It is not written to suit the backend: getting this fast is the compiler's
@@ -66,7 +66,7 @@ python3 $bench calibrate --port /dev/cu.usbmodem101                           # 
 #   --cores 2           both cores for both sides (default: one, like the times that Espressif publishes)
 #   --profile           how much memory a model may use, see below
 #   --kernels           also the time of each kernel, from a second program with the cycle counter around every one
-#   --save              the times of tinygrad are added to times.csv
+#   --save              the times of tinygrad are added to times.jsonl
 python3 $bench run --port qemu face_detect_mnp                                # tinygrad's side in QEMU, only the times mean nothing. Its flash
                                                                               # has 1 MB: the YOLO11n, whose weights stay there, need a board
 ```
@@ -76,7 +76,7 @@ somebody else used the board, or if the chip does not answer. It compiles the mo
 checkouts, take turns: each waits before each model until the board is free (see "Sharing the board" in [../README.md](../README.md)). A chip that says
 nothing for 30 s has crashed, the model counts as failed and the next one starts with a flash.
 
-`run` ends with 1 if a model takes more than 1.1 times as long as its last line in `times.csv` says, so the hardware job of the CI fails too. Only one core
+`run` ends with 1 if a model takes more than 1.1 times as long as its last line in `times.jsonl` says, so the hardware job of the CI fails too. Only one core
 with `psram_only` has saved times. After a change that makes models faster, or slower for a good reason, measure them with `--save` from a clean checkout
 and commit the new lines: a model that is never saved again could lose all it has gained before this says something. Nothing is taken out of the file.
 
@@ -96,7 +96,7 @@ What the numbers mean:
   they fit, the fastest of them is the time in the report.
 - **SRAM, PSRAM** of a run: the most that was in use at once, with the stack of the first core. `check` adds up the stack frames instead, a `*` says that
   `alloca` takes some more, in the MobileNetV2 it is 4 KB.
-- **/ saved**: the time as a part of the last one in `times.csv`. The same program differs by about 0.1%.
+- **/ saved**: the time as a part of the last one in `times.jsonl`. The same program differs by about 0.1%.
 - **wrong by**: tinygrad against the same model on the CPU of this computer. The report compares the outputs of both engines.
 - **GMAC/s**: the values that the kernels add up, nearly all are products. Kernels that take turns to do a row each have one line for all of their rows.
 - **bound**: what needs the largest part of the time at least, these products or a memory, at the most that the board can do. A small number means that the
