@@ -185,7 +185,8 @@ def _layout_reduce(red:UOp, out_s:dict[UOp, int]) -> UOp:
   return red.replace(src=(x.substitute(subs), *red.src[1:])) if subs else red
 
 def layout_store(st:UOp) -> UOp|None:
-  out_s = strides(st.src[0].src[1]) if st.src[0].op is Ops.INDEX else {}
+  # lanes of 8 and 16 bits are read from their accumulators by one instruction, lanes of 32 bits take a while
+  out_s = strides(st.src[0].src[1]) if st.src[0].op is Ops.INDEX and st.src[1].dtype.itemsize <= 2 else {}
   reds = {u: nu for u in st.src[1].toposort() if u.op is Ops.REDUCE and (nu:=_layout_reduce(u, out_s)) is not u}
   return st.replace(src=(st.src[0], st.src[1].substitute(reds), *st.src[2:])) if reds else None
 

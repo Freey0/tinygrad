@@ -215,6 +215,15 @@ class TestCodegen(unittest.TestCase):
     src = code(programs(y)[-1])
     self.assertEqual([src.count("  __pie_qread_20("), src.count("ee.vzip")], [2, 0])
 
+  def test_sums_that_are_stored_as_int32(self):
+    """one instruction reads 16 sums as int8, none reads them as int32. Then the sums are made one by one, each of them is read by one"""
+    x, w = E(1, 8, 8, 16).permute(0, 3, 1, 2).int(), E(16, 16, 1, 3).int()
+    for narrow in (False, True):
+      y = x.conv2d(w)
+      if narrow: y = ((y + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
+      src = code(programs(y.permute(0, 2, 3, 1).contiguous())[-1])
+      with self.subTest(narrow=narrow): self.assertEqual(["ee.vmulas.s8.accx" in src, "__pie_qread_" in src], [not narrow, False])
+
   def test_names_without_the_range_of_the_values(self):
     """An export knows the smallest and the largest weight of a layer. Layers that differ in nothing else are one function: GCC puts two with the same
     machine code together, and the audit does not find the second one"""
