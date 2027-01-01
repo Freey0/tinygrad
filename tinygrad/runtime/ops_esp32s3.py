@@ -42,25 +42,21 @@ def rpc_read(read_fn:Callable[[int], bytes]) -> tuple[int, int, int, bytes]:
 def lock_name(port:str) -> str: return f"esp32s3_{pathlib.Path(port).name.split('.')[-1]}.lock"
 
 def _open_serial(port:str, baud:int, timeout:float=Compiled.wait_timeout_ms/1000):
-  import termios as T
+  import termios as T, tty
   fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
   try:
+    tty.setraw(fd)
     attrs = T.tcgetattr(fd)
-    attrs[0] = attrs[1] = attrs[3] = 0
-    attrs[2] = (attrs[2] & ~(T.CSIZE | T.PARENB | T.CSTOPB)) | T.CS8 | T.CREAD | T.CLOCAL
-    attrs[6][T.VMIN], attrs[6][T.VTIME] = 0, 0
-    if (bc:=getattr(T, f"B{baud}", None)) is not None: attrs[4] = attrs[5] = bc
-    T.tcsetattr(fd, T.TCSANOW, attrs)
-    T.tcflush(fd, T.TCIOFLUSH)
+    attrs[2], attrs[4:6] = attrs[2] | T.CLOCAL, [getattr(T, f"B{baud}", attrs[4])]*2
+    T.tcsetattr(fd, T.TCSAFLUSH, attrs)
   except BaseException:
     os.close(fd)
     raise
   def read(n:int) -> bytes: return os.read(fd, n) if select.select([fd], [], [], timeout)[0] else b""
   def write(data:bytes):
-    mv = memoryview(data)
-    while mv:
+    while data:
       if not select.select([], [fd], [], timeout)[1]: raise TimeoutError("ESP32S3 serial write timeout")
-      mv = mv[os.write(fd, mv):]
+      data = data[os.write(fd, data):]
   return read, write, lambda: os.close(fd)
 
 def _open_tcp(addr:str, timeout:float=Compiled.wait_timeout_ms/1000):

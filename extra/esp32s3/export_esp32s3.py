@@ -286,6 +286,10 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
     linked, turns = interleave_rows(linked, [*out_bufs, *state.values()], instructions)
     compiled(c.body for c in linked.src)  # compile_net finds them in the cache
     functions, statements, bufs, weights = compile_net(linked, out_bufs, renderer=ren)
+  # the size of a buffer is only in its name: functions that differ in nothing else are one, gcc would keep the name of one of them
+  first_name = dict[str, str]()
+  same = {n: first_name.setdefault(re.sub(r"\b(data\d+)_\d+", r"\1", src.replace(f" {n}(", "(", 1)), n) for n, src in functions.items()}
+  functions, statements = {n: functions[n] for n in first_name.values()}, [(same[n], *rest) for n, *rest in statements]
   ins, outs_n, syms = [f"input{i}" for i in range(len(in_ts))], [f"output{i}" for i in range(len(out_bufs))], {}
   io_info = {**{f"input{i}": (t.nbytes(), t.dtype) for i, t in enumerate(in_ts)},
              **{f"output{i}": (o.nbytes(), o.dtype) for i, o in enumerate(outs)}}
@@ -332,7 +336,7 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
     return f"(void*)(uintptr_t){a}" if a in ins else f"(void*){a}" if a in outs_n else a
   # what each kernel does, in their order. One that takes turns with others has one entry for all of its rows. bufs: the memory of each buffer (weights:
   # that is not known here), the array and the offset there where the kernel starts, the bytes that it needs at most, and if it writes them.
-  # copied: the weights that go to PSRAM before it, and their offset there. swings: it goes through its data the other way than the last one that swings
+  # copied: the weights that go to PSRAM before it, and their offset there
   def place(a:str) -> tuple[str, str, int]:
     if a in placed: return (tier:=placed[a][0]), tier, placed[a][1]
     return "weights" if a in weights else "psram", a, 0
@@ -342,7 +346,6 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
   for step, ((kfn, kargs, _, _), k) in enumerate(zip(statements, iter_kernel_calls(linked))):
     rec = kernels.setdefault(key:=(kfn, turn.get(step, -1 - step), *(arg(a) for a in kargs if a in bufs)), {
       "name": kfn, "calls": 0, "macs": {"int8": 0, "int16": 0, "float": 0}, "bufs": {}, "turn": turn.get(step),
-      "swings": "const int __turn" in functions[kfn],
       "copied": [(a, placed[a][1], bufs[a][0]) for a, at in copies.items() if at == step]})
     rec["calls"] += 1
     number.append(list(kernels).index(key))
@@ -370,18 +373,15 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
   check = f"  if (({' | '.join(f'(uintptr_t){n}' for n in simd)}) & 15u) __builtin_trap();\n" if simd else ""
   io = "".join(f"#define {pfx}_{k.upper()}_BYTES {io_info[k][0]}u\n#define {pfx}_{k.upper()}_NUMEL {io_info[k][0] // io_info[k][1].itemsize}u\n"
                for k in ins + outs_n)
-  swings = {kfn for kfn, src in functions.items() if "const int __turn" in src}
   wrappers: dict[str, str] = {}  # of the kernels for two cores
   def call(fn:str, args:list[str], n:int) -> str:
-    if fn in swings: args = [*args, "__turn ^= 1"]
     ret = f"{fn}({', '.join(args)});" if fn not in wrappers else \
           f"_tg_run2(_tg_w_{fn}, (const uintptr_t[]){{{', '.join(f'(uintptr_t)({a})' for a in args)}}});"
     return f"{{ uint32_t t = _tg_cycles(); {ret} kernel_cycles[{n}] += _tg_cycles() - t; }}" if profile_kernels else ret
   calls: list[str] = []
   for (kfn, kargs, gs, _), n in zip(statements, number):
     if gs[0] > 1:
-      uargs = ", ".join([*(f"(void*)a[{i}]" if a in bufs else f"({ctype(syms[a]) if a in syms else 'int'})a[{i}]" for i, a in enumerate(kargs)),
-                         *([f"(int)a[{len(kargs)}]"] if kfn in swings else []), "g"])
+      uargs = ", ".join([*(f"(void*)a[{i}]" if a in bufs else f"({ctype(syms[a]) if a in syms else 'int'})a[{i}]" for i, a in enumerate(kargs)), "g"])
       wrappers[kfn] = f"static void _tg_w_{kfn}(const uintptr_t *a, int g) {{ {kfn}({uargs}); }}"
     calls.append(f"  {call(kfn, [arg(a) for a in kargs], n)}\n")
   def copy(step:int) -> str: return "".join(f"  _tg_copy({arg(a)}, {a}_flash, {bufs[a][0]});\n" for a, at in copies.items() if at == step)
@@ -393,7 +393,6 @@ def export_esp32s3(model:Any, *inputs:Tensor|UOp, model_name:str="model", sram_b
   if values:
     first = "".join(f"    __builtin_mem{f'cpy({arg(k)}, {k}_flash' if k in flash else f'set({arg(k)}, 0'}, {len(v)});\n" for k, v in values.items())
     calls.insert(0, f"  static int started;\n  if (!started) {{\n    started = 1;\n{first}  }}\n")
-  if swings: calls.insert(0, "  int __turn = 0;\n")
   for n in ins:
     if n not in bufs and all(n not in c for c in calls): calls.insert(0, f"  (void){n};\n")
   body = "".join(calls)

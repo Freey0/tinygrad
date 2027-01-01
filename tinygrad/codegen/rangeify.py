@@ -1,13 +1,13 @@
 import itertools, sys
 from dataclasses import dataclass, field, replace
-from tinygrad.uop.ops import PatternMatcher, UOp, UPat, GroupOp, Ops, graph_rewrite, KernelInfo, BottomUpGate, resolve, sint, AddrSpace
+from tinygrad.uop.ops import PatternMatcher, UOp, UPat, GroupOp, Ops, graph_rewrite, _substitute, KernelInfo, BottomUpGate, resolve, sint, AddrSpace
 from tinygrad.uop.ops import AxisType, rewrite_group, SENTINEL, StageOpts
 from tinygrad.uop.symbolic import symbolic, invalid_pat
 from tinygrad.uop.spec import type_verify, spec_kernel_graph
 from tinygrad.codegen.simplify import pm_reduce_simplify
 from tinygrad.device import Device
-from tinygrad.dtype import DType, can_lossless_cast
-from tinygrad.helpers import dedup, prod, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
+from tinygrad.dtype import dtypes, DType, can_lossless_cast
+from tinygrad.helpers import dedup, prod, round_up, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
 from tinygrad.codegen.prepare import pm_views
 from tinygrad.codegen.indexing import apply_movement_op
 
@@ -113,6 +113,10 @@ def strides(idx:UOp) -> dict[UOp, int]:
   steps = {r: (idx.substitute({**mid, r:c+1})-idx.substitute(mid)).simplify() for r,c in mid.items()}
   return {r: int(s.arg) for r,s in steps.items() if s.op is Ops.CONST and isinstance(s.arg, int)}
 
+def _has_lanes(x:UOp) -> int:
+  """the bytes of a vector of the device if it has lanes for this type, they are integers"""
+  return Device.vector_bytes(x.device) if isinstance(x.device, str) and x.dtype in dtypes.ints else 0
+
 def _loads(x:UOp) -> list[UOp]:
   """the loads a factor is calculated from, those of the index for a table"""
   if x.op is Ops.REDUCE: return []
@@ -124,10 +128,10 @@ def _stored_type(x:UOp) -> DType:
   if x.op is Ops.CAST and can_lossless_cast(x.src[0].dtype, x.dtype): return _stored_type(x.src[0])
   return _stored_type(x.src[1]) if x.op is Ops.WHERE and Ops.CONST in (x.src[2].op, *(s.op for s in x.src[2].src)) else x.dtype
 
-def _reordered(ld:UOp, u:UOp, dt:DType, by:dict[UOp, int]|None=None, block:int=0) -> UOp:
-  """the load from a copy with u innermost, or with blocks of u: all that is read for one block is in a row, however large u is"""
-  order = sorted(have:=strides(ld.src[1]), key=lambda r: (r is u, -(by or {}).get(r, 0), -have[r]))
-  if not block or (n:=int(u.vmax)+1) <= block:
+def _reordered(ld:UOp, u:UOp, dt:DType, sums:tuple[UOp, ...], by:dict[UOp, int], block:int) -> UOp:
+  """the load from a copy with u innermost, or with blocks of u: all that is read for one sum, or for a block of them, is in a row"""
+  order = sorted(have:=strides(ld.src[1]), key=lambda r: (r is u, r in sums, -by.get(r, 0), -have[r]))
+  if (n:=int(u.vmax)+1) <= block:
     rngs = new_ranges(tuple(r.src[0] for r in order))
     return ld.cast(dt).substitute(dict(zip(order, rngs))).stage(*rngs, arg=StageOpts(ld.device)).index(*order)
   # the last block is filled up with 0
@@ -136,87 +140,65 @@ def _reordered(ld:UOp, u:UOp, dt:DType, by:dict[UOp, int]|None=None, block:int=0
   return ld.cast(dt).substitute({**dict(zip(order, others)), u: b*block+lane}).stage(b, *others, lane, arg=StageOpts(ld.device)).index(
     u//block, *order[:-1], u%block)
 
-def _transposed(ld:UOp, u:UOp, step:int) -> UOp:
-  i, c = new_ranges((step, u.src[0]))
-  rest = (ld.src[1].get_idx() - u*step).simplify()
-  return ld.src[0].index(c*step + i).stage(i, c, arg=StageOpts(ld.device)).index(rest.valid(ld.src[1].get_valid()), u)
-
+# what another kernel stores can have the same loops: it is not changed with this one
 def _gate_boundary(x:UOp) -> None:
   if kernel_boundary(x): raise BottomUpGate()
 pm_gate_boundary = PatternMatcher([(UPat(GroupOp.All, name="x"), _gate_boundary)])
 
-def split_concat(a:UOp) -> UOp|None:
-  if len(a.src) != 2 or (end:=a.src[1]).op is not Ops.END or (st:=end.src[0]).op is not Ops.STORE or st.src[0].op is not Ops.INDEX: return None
-  if st.src[0].dtype.itemsize not in (1, 2) or not isinstance(d:=st.device, str) or not (w:=Device.vector_bytes(d)): return None
-  nodes, lanes, out_s = st.src[1].toposort(gate=lambda u: not kernel_boundary(u)), w // st.src[0].dtype.itemsize, strides(st.src[0].src[1])
-  # a lookup is a REDUCE with a point-equality gate (idx == r) that load_collapse turns into one load
-  reduces = [u for u in nodes if u.op is Ops.REDUCE]
-  sums = {u for u in reduces if not (len(u.src) == 2 and u.src[0].op is Ops.WHERE and u.src[0].src[0].op in {Ops.CMPEQ, Ops.CMPNE} and
-                                     u.src[1] in u.src[0].src[0].ranges)}
-  for o in end.src[1:]:
-    if o.op is not Ops.RANGE or not isinstance(o.vmax, int): continue
+def _parts(end:UOp) -> list[UOp]:
+  """the stores of an output that is joined, one for each part"""
+  if end.op is not Ops.END or (st:=end.src[0]).op is not Ops.STORE or not _has_lanes(st.src[0]): return [end]
+  # a sum of a joined input reads its other factor once for all parts
+  nodes = st.src[1].toposort(gate=lambda u: not kernel_boundary(u) and u.op is not Ops.REDUCE)
+  for o in [r for r in end.src[1:] if r.op is Ops.RANGE and isinstance(r.vmax, int)]:
     lt = {u: int(u.src[1].arg) for u in nodes if u.op is Ops.CMPLT and u.src[0] is o and u.src[1].op is Ops.CONST}
     gt = {int(u.src[0].arg)+1 for u in nodes if u.op is Ops.CMPLT and u.src[1] is o and u.src[0].op is Ops.CONST}
-    parts = [(lt[c], a, b) for c, a, b in (u.src for u in nodes if u.op is Ops.WHERE) if c in lt and not (b.op is Ops.CONST and b.arg == 0)]
-    # a part that is only copied does not calculate the sum of another one, and the weights of that one are not stored for it
-    copied = {at for at, *ab in parts if len({sums.isdisjoint(x.toposort()) for x in ab}) > 1}
-    cuts = [0]
-    for at in sorted(x for x in ({*lt.values()} & gt) | {p[0] for p in parts} if 0 < x <= o.vmax):
-      if len(reduces) > 1 or at in copied or (out_s.get(o, 0) == 1 and (at - cuts[-1]) % lanes != 0): cuts.append(at)
-    if 1 < len(cuts) <= 16:
-      return a.replace(src=(a.src[0], *(graph_rewrite(st.substitute({o: (no:=o.replace(src=(o.src[0].const_like(hi-lo),))) + lo}), symbolic,
-        bpm=pm_gate_boundary, name="split concat").end(*(no if r is o else r for r in end.src[1:]))
-        for lo, hi in itertools.pairwise([*cuts, int(o.vmax)+1]))))
-  return None
+    ats = {lt[c] for c, _, b in (u.src for u in nodes if u.op is Ops.WHERE) if c in lt and not (b.is_invalid or b.op is Ops.CONST and b.arg == 0)}
+    if len(cuts:=[0, *sorted(x for x in ({*lt.values()} & gt) | ats if 0 < x <= o.vmax), int(o.vmax)+1]) == 2: continue
+    def part(lo:int, hi:int) -> UOp:
+      steps = o.replace(src=(o.src[0].const_like(hi-lo),))
+      ret = graph_rewrite(st, symbolic, ctx={o: steps+lo}, bpm=pm_gate_boundary+_substitute, name="part")
+      return ret.end(*(steps if r is o else r for r in end.src[1:]))
+    return [p for lo, hi in itertools.pairwise(cuts) for p in _parts(part(lo, hi))]
+  return [end]
 
-def _layout_reduce(red:UOp, out_dt:DType, out_s:dict[UOp, int]) -> UOp:
+def _layout_reduce(red:UOp, out_s:dict[UOp, int]) -> UOp:
+  """the steps of one loop are calculated at once, as lanes of a vector. A factor that is used often is read from a copy with this loop innermost"""
   x, subs = red.src[0], dict[UOp, UOp]()
   for mul in x.toposort(gate=lambda u: u.op not in {Ops.REDUCE, Ops.INDEX}):
-    if mul.op is not Ops.MUL or not isinstance(mul.device, str) or not (width:=Device.vector_bytes(mul.device)): continue
-    sizes, k_total = {r: r.vmax+1 for r in mul.ranges}, prod(r.vmax+1 for r in red.src[1:] if r in mul.ranges)
+    if mul.op is not Ops.MUL or not (width:=_has_lanes(mul)): continue
+    sizes = {r: int(r.vmax)+1 for r in mul.ranges}
     for other, one in itertools.permutations(mul.src):
-      if len(lds:=_loads(one)) != 1 or (ld:=lds[0]) in subs or (reuse:=prod(n for r,n in sizes.items() if r not in ld.ranges)) < 4: continue
+      if len(lds:=_loads(one)) != 1 or (ld:=lds[0]) in subs: continue
       olds = _loads(other)
-      if any(len(u.src) != 2 for u in [ld, *olds]): continue
+      if any(len(u.src) != 2 for u in olds + lds) or set(have:=strides(ld.src[1])) != set(ld.ranges): continue
       wider = (dt:=_stored_type(other)).itemsize*2 <= width//4 and one.op is Ops.CAST and one.src[0] is ld and can_lossless_cast(ld.dtype, dt)
-      dt = dt if wider else ld.dtype
-      have, lanes, other_s = strides(ld.src[1]), width//dt.itemsize, {r: s for o in olds for r, s in strides(o.src[1]).items()}
-      if set(have) != set(ld.ranges): continue
-      want = [r for r, s in other_s.items() if s == 1 and sizes[r]*2 >= lanes]
-      def same_in_blocks(r:UOp) -> bool:
-        if r not in other.ranges: return True
-        if other_s.get(r) != 0 or not isinstance(sz:=sizes[r], int) or sz < lanes: return False
-        sub = {r: UOp.variable("_b", 0, (sz-1)//lanes, r.dtype)*lanes + (ln:=UOp.variable("_l", 0, lanes-1, r.dtype))}
-        return all(ln not in o.src[1].substitute(sub).simplify().variables() for o in olds)
-      out_u = max((r for r in have if same_in_blocks(r) and r not in red.src[1:] and sizes[r]*2 >= lanes),
-                  key=lambda r: (sizes[r] % lanes == 0, sizes[r]), default=None)
-      # in a row, but the next vector for the same outputs is a cache line away or more, or does not start where a vector does
-      far = out_u is not None and have.get(out_u, 0) == 1 and (gaps:=[s for r, s in have.items() if r is not out_u]) and \
-        sizes[out_u] % (lanes//2) == 0 and sizes[out_u] > lanes and (min(gaps) >= 4*lanes or any(s % lanes for s in gaps))
-      if out_u is not None and (have.get(out_u, 0) != 1 or far) and not any(r not in red.src[1:] for r in want) and (not want or
-         (out_s.get(out_u, 0) == 1 and out_dt.itemsize in (1, 2) and dt.itemsize in (1, 2) and sizes[out_u] % (lanes//2) == 0 and
-          (far or k_total <= (63 if dt.itemsize == 1 else 511)) and reuse > lanes)):
-        subs[one if wider else ld] = _reordered(ld, out_u, dt, other_s, lanes).cast(one.dtype if wider else dt); break  # noqa: E702
-      if (u:=next(iter(want), None)) is None or have.get(u, 1) == 1: continue
-      if any(s == 1 and r not in other.ranges and sizes[r] % lanes == 0 for r,s in have.items()): continue
-      subs[one if wider else ld] = _reordered(ld, u, dt).cast(one.dtype if wider else dt); break  # noqa: E702
-    else:
-      factors = [_loads(f) for f in mul.src]
-      if any(len(f) != 1 or len(f[0].src) != 2 or f[0] in subs for f in factors): continue
-      (a, sa), (b, sb) = ((f[0], strides(f[0].src[1])) for f in factors)
-      if any(s == 1 and sizes[r]*2 >= width//ld.dtype.itemsize for ld,st in ((a, sa), (b, sb)) for r,s in st.items()): continue
-      for (ld, have), (other, step) in itertools.permutations(((a, sa), (b, sb))):
-        both = [r for r in have if step.get(r, 0) > 1 and sizes[r]*2 >= width//ld.dtype.itemsize and step[r]*sizes[r] == other.src[0].max_numel()]
-        if not both or set(have) != set(ld.ranges) or prod(sizes.values()) < 4*(prod(sizes[r] for r in have) + other.src[0].max_numel()): continue
-        subs |= {ld: _reordered(ld, both[0], ld.dtype), other: _transposed(other, both[0], step[both[0]])}; break  # noqa: E702
-  return red.replace(src=(x.substitute(subs), *red.src[1:])) if subs else red
+      if (uses:=prod(n for r, n in sizes.items() if r not in ld.ranges)) == 1: continue
+      lanes = width//(dt:=dt if wider else ld.dtype).itemsize
+      other_s = {r: s for o in olds for r, s in strides(o.src[1]).items()}
+      # a copy that is not used often is only made if there are no vectors without it. Then best are outputs that are stored in a row, if their
+      # accumulators (20 bits for each byte of a factor) are read one time before the sum is complete at most, then the products of a sum
+      often, steps, fill = uses > lanes, prod(sizes[r] for r in red.src[1:] if r in sizes), {r: n/round_up(n, lanes) for r, n in sizes.items()}
+      def how_good(r:UOp) -> tuple:
+        return often or have.get(r, 1) == 1, out_s.get(r) == 1 and steps <= fill[r]*(8 << 4*dt.itemsize), r in red.src[1:], fill[r], sizes[r]
+      loops = [r for r in sizes if fill[r] >= 1/2 and (other_s.get(r) == 1 or r not in red.src[1:] and r not in other.ranges)]
+      if (u:=max(loops, key=how_good, default=None)) is None: continue
+      if u not in have or have[u] == 1 and (u in red.src[1:] or sizes[u] <= lanes or not often): continue
+      new = _reordered(ld, u, dt, red.src[1:], other_s, int(sizes[u]) if u in red.src[1:] else lanes)
+      subs[one if wider else ld] = new.cast(one.dtype if wider else dt)
+      break
+  return red.replace(src=(x.substitute(subs, extra_pm=pm_gate_boundary), *red.src[1:])) if subs else red
 
 def layout_store(st:UOp) -> UOp|None:
-  out_s = strides(st.src[0].src[1]) if st.src[0].op is Ops.INDEX else {}
-  reds = {u: nu for u in st.src[1].toposort() if u.op is Ops.REDUCE and (nu:=_layout_reduce(u, st.src[0].dtype, out_s)) is not u}
-  return st.replace(src=(st.src[0], st.src[1].substitute(reds), *st.src[2:])) if reds else None
+  # lanes of 8 and 16 bits are read from their accumulators by one instruction, lanes of 32 bits take a while
+  out_s = strides(st.src[0].src[1]) if st.src[0].op is Ops.INDEX and st.src[1].dtype.itemsize <= 2 else {}
+  nodes = st.src[1].toposort(gate=lambda u: not kernel_boundary(u))
+  reds = {u: nu for u in nodes if u.op is Ops.REDUCE and (nu:=_layout_reduce(u, out_s)) is not u}
+  return st.replace(src=(st.src[0], st.src[1].substitute(reds, extra_pm=pm_gate_boundary), *st.src[2:])) if reds else None
 
-pm_split_concat, pm_layout = PatternMatcher([(UPat(Ops.AFTER, name="a"), split_concat)]), PatternMatcher([(UPat(Ops.STORE, name="st"), layout_store)])
+pm_split_concat = PatternMatcher([(UPat(Ops.AFTER, name="a"), lambda a:
+  a.replace(src=src) if len(src:=(a.src[0], *(p for x in a.src[1:] for p in _parts(x)))) > len(a.src) else None)])
+pm_layout = PatternMatcher([(UPat(Ops.STORE, name="st"), layout_store)])
 
 def buffer_limit(d:str|tuple[str, ...]|None) -> int: return MAX_KERNEL_BUFFERS.value or {'WEBGPU':8}.get(str(to_tuple(d)[0]).split(":")[0], 0)
 

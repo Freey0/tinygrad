@@ -4,7 +4,7 @@ from dataclasses import replace
 from tinygrad.dtype import dtypes, AddrSpace, Invalid, DType
 from tinygrad.uop.ops import UOp, Ops, PatternMatcher, UPat, GroupOp, graph_rewrite
 from tinygrad.uop.symbolic import uop_given_valid, parse_valid, invalid_gate, sym
-from tinygrad.helpers import getenv, IMAGE, OSX, ceildiv, is_image_shape
+from tinygrad.helpers import getenv, IMAGE, OSX, ceildiv, is_image_shape, EMULATED_DTYPES
 from tinygrad.renderer import Renderer
 
 # ***** image load valid simplification *****
@@ -105,6 +105,10 @@ pm_simplify_add_image = PatternMatcher([
   (UPat(Ops.INDEX, dtype=dtypes.float, name="x").store(UPat(name="d", dtype=dtypes.half)), store_image),
 ])
 
+def is_pair(dt:DType) -> bool:
+  # a long that is emulated is two ints, that is done for single values only
+  return dt in (dtypes.long, dtypes.ulong) and dtypes.long in EMULATED_DTYPES.tolist(dtypes)
+
 def dsp_lanes(*dts:DType) -> list[int]:
   # a register has 128 bytes and holds ints of up to 32 bits. clang can't build some vectors of less than half a register
   if any(dt not in dtypes.ints or dt.itemsize > 4 for dt in dts): return []
@@ -125,8 +129,8 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
       assert len(u.src) == (2 if u.op is Ops.STORE else 1), "memory coalescing does not support gated loads/stores"
       assert u.src[0].op is Ops.INDEX, f"memory coalescing should be on INDEX, not {u.src[0].op}"
       buf, idx_u = u.src[0].src
-      # REG lanes are scalars, except on DSP where a vector ALU uses them together
-      if buf.addrspace == AddrSpace.REG and not is_dsp: continue
+      # REG lanes are scalars, except where a vector ALU uses them together
+      if buf.addrspace == AddrSpace.REG and not (is_dsp or is_esp32s3): continue
       if buf.buf_uop.op is Ops.PARAM and buf.buf_uop.arg.volatile: continue # volatile accesses never merge
       idx, valid = idx_u.get_idx(), idx_u.get_valid()
       if idx.is_invalid: continue
@@ -145,13 +149,13 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
     if is_dsp:
       # one vector register, or half of one
       lengths = [n for n in dsp_lanes(buf.dtype) if n*buf.dtype.itemsize <= 128] or [128//buf.dtype.itemsize]
-    elif is_esp32s3 and buf.dtype.itemsize in (1, 2, 4):
-      lengths = [16 // buf.dtype.itemsize] + ([8] if buf.dtype.itemsize == 1 else [])
+    elif is_esp32s3 and buf.dtype in dtypes.ints and not is_pair(buf.dtype):
+      lengths = [16, 8, 4]
     elif buf.dtype in (dtypes.float, dtypes.half, dtypes.int, dtypes.uint, *dtypes.fp8s) and ctx.supports_float4:
       # TODO: a better way to get this than ctx
       lengths = [8,4,2] if buf.dtype == dtypes.half and getenv("ALLOW_HALF8") else [4,2]
     else: lengths = []
-    unaligned = is_dsp or (is_esp32s3 and op is Ops.LOAD)
+    unaligned = is_dsp or is_esp32s3
     # do the grouping
     for _,group in itertools.groupby(enumerate(sorted(offsets.keys())), lambda x: x[1]-x[0]):
       full_grp = [offsets[x] for _,x in group]

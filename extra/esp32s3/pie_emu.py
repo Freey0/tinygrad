@@ -4,7 +4,7 @@ Translates generated ESP32S3Renderer C+asm kernels into standard C, compiles wit
 executes on real NumPy buffers, and verifies bit-exact numerical equivalence against tinygrad CPU / NumPy
 while counting real ESP32-S3 PIE hardware cycles.
 """
-import ctypes, os, re, subprocess, tempfile
+import ast, ctypes, os, re, subprocess, tempfile
 import numpy as np
 
 PIE_RUNTIME_H = r"""
@@ -57,24 +57,10 @@ static inline void pie_vld(int qd, const void *p) {
   memcpy(_pie.q[qd], ap, 16);
   _pie.cycles += 1; _pie.pie_insns += 1;
 }
-static inline void pie_vld_lu(int qd, const void *p) {
-  // the upper half is not what a program may use, so it gets a value that is seen
-  memset(_pie.q[qd], 0x5a, 16); memcpy(_pie.q[qd], p, 8);
-  _pie.cycles += 4; _pie.pie_insns += 4;
-}
-static inline void pie_clear_h(int qd) {
-  memset((char*)_pie.q[qd] + 8, 0, 8);
-  _pie.cycles += 2; _pie.pie_insns += 2;
-}
 static inline void pie_vld_l(int qd, const void *p) {
   memcpy(_pie.q[qd], (const void*)(((uintptr_t)p) & ~(uintptr_t)7), 8);
   _pie.cycles += 1; _pie.pie_insns += 1;
 }
-static inline void pie_vld_u_n(int qd, const void *p, int n) {
-  memset(_pie.q[qd], 0x5a, 16); memcpy(_pie.q[qd], p, (size_t)n);
-  _pie.cycles += 3; _pie.pie_insns += 3; _pie.vld_u_insns += 1;
-}
-static inline void pie_vld_u(int qd, const void *p) { pie_vld_u_n(qd, p, 16); }
 static inline void pie_vldbc_8(int qd, const void *p) {
   uint8_t v = *(const uint8_t*)p;
   memset(_pie.q[qd], v, 16);
@@ -239,10 +225,6 @@ static inline void pie_vsr_32(int qd, int qa) {
 static inline void pie_zero_accx(void) { _pie.accx = 0; _pie.cycles += 1; _pie.pie_insns += 1; }
 static inline int32_t pie_rur_accx_0(void) { _pie.cycles += 1; return (int32_t)_pie.accx; }
 static inline int32_t pie_rur_accx_1(void) { _pie.cycles += 1; return (int32_t)((_pie.accx >> 32) & 0xff); }
-static inline void pie_wur_accx(uint32_t lo, int32_t hi) {
-  _pie.accx = ((int64_t)(int8_t)hi << 32) | (uint64_t)lo; _pie.cycles += 2;
-}
-
 // products of a half vector: what is above it are zeros in both factors, they do not count as work
 static inline int pie_macs(int qa, int qb, int n) {
   const uint64_t *a = (const uint64_t*)_pie.q[qa], *b = (const uint64_t*)_pie.q[qb];
@@ -311,221 +293,126 @@ static inline void pie_srcmb_s16(int qd, int sh) {
   for (int i = 0; i < 8; i++) d[i] = (int16_t)sat_s16(sat_s32(_pie.qacc_s16[i] >>= sh));
   memcpy(_pie.q[qd], d, 16); _pie.cycles += 1; _pie.pie_insns += 1; _pie.vec_elems += 8;
 }
-static inline void pie_st_qacc(unsigned int *qbuf) {
-  memset(qbuf, 0, 64);
-  if (!_pie.qacc_is_s16) {
-    for (int h = 0; h < 2; h++) {
-      unsigned int *w = qbuf + h * 8;
-      for (int k = 0; k < 8; k++) {
-        uint32_t v = ((uint32_t)_pie.qacc_s8[h*8 + k]) & 0xFFFFFu;
-        int b = k * 20, wi = b >> 5, bi = b & 31;
-        w[wi] |= (v << bi);
-        if (bi > 12) w[wi + 1] |= (v >> (32 - bi));
-      }
-    }
-  } else {
-    for (int h = 0; h < 2; h++) {
-      unsigned int *w = qbuf + h * 8;
-      for (int k = 0; k < 4; k++) {
-        uint64_t v = ((uint64_t)_pie.qacc_s16[h*4 + k]) & 0xFFFFFFFFFFULL;
-        int b = k * 40, wi = b >> 5, bi = b & 31;
-        w[wi] |= (uint32_t)(v << bi);
-        if (bi == 0) { w[wi + 1] |= (uint32_t)(v >> 32); }
-        else {
-          w[wi + 1] |= (uint32_t)(v >> (32 - bi));
-          if (bi > 24) w[wi + 2] |= (uint32_t)(v >> (64 - bi));
-        }
-      }
-    }
+// QACC in memory: two halves, each has its lanes one after the other in 160 bits
+static uint32_t _raw[2][5];
+static inline void pie_pack(void) {
+  memset(_raw, 0, sizeof(_raw));
+  for (int i = 0, n = _pie.qacc_is_s16 ? 4 : 8, bits = 160/n; i < 2*n; i++) for (int b = 0; b < bits; b++) {
+    int64_t v = _pie.qacc_is_s16 ? _pie.qacc_s16[i] : _pie.qacc_s8[i];
+    _raw[i/n][(i%n*bits + b) / 32] |= (uint32_t)((v >> b) & 1) << ((i%n*bits + b) % 32);
   }
-  _pie.cycles += 4; _pie.pie_insns += 4;
 }
-static inline void pie_ld_qacc(const unsigned int *qbuf) {
-  for (int h = 0; h < 2; h++) {
-    unsigned int w[5] = { qbuf[h*4+0], qbuf[h*4+1], qbuf[h*4+2], qbuf[h*4+3], qbuf[8+h] };
-    for (int k = 0; k < 8; k++) {
-      int b = k * 20, wi = b >> 5, bi = b & 31;
-      uint32_t v = (w[wi] >> bi) | (bi > 12 ? (w[wi + 1] << (32 - bi)) : 0);
-      _pie.qacc_s8[h*8 + k] = ((int32_t)(v << 12)) >> 12;
-    }
-    for (int k = 0; k < 4; k++) {
-      int b = k * 40, wi = b >> 5, bi = b & 31;
-      uint64_t lo = (w[wi] >> bi) | (bi > 0 ? ((uint64_t)w[wi + 1] << (32 - bi)) : 0);
-      uint64_t hi = (bi == 0) ? w[wi + 1] : (bi > 24 ? (w[wi + 2] << (32 - bi)) | (w[wi + 1] >> bi) : (w[wi + 1] >> bi));
-      uint64_t v = (lo & 0xffffffffULL) | ((hi & 0xffULL) << 32);
-      _pie.qacc_s16[h*4 + k] = ((int64_t)(v << 24)) >> 24;
-    }
+static inline void pie_unpack(void) {
+  for (int n = 4; n <= 8; n += 4) for (int i = 0, bits = 160/n; i < 2*n; i++) {
+    uint64_t v = 0;
+    for (int b = 0; b < bits; b++) v |= (uint64_t)((_raw[i/n][(i%n*bits + b) / 32] >> ((i%n*bits + b) % 32)) & 1) << b;
+    int64_t sv = (int64_t)(v << (64-bits)) >> (64-bits);
+    if (n == 4) _pie.qacc_s16[i] = sv; else _pie.qacc_s8[i] = (int32_t)sv;
   }
-  _pie.cycles += 4; _pie.pie_insns += 4;
 }
-static inline void pie_st_qacc_10(unsigned int *qbuf) {
-  unsigned int q16[16]; pie_st_qacc(q16);
-  for (int i = 0; i < 4; i++) { qbuf[i] = q16[i]; qbuf[4+i] = q16[8+i]; }
-  qbuf[8] = q16[4]; qbuf[9] = q16[12];
+// one of the four parts, the lower 128 bits of a half or the upper 32
+static inline void pie_st_qacc(int h, int up, void *p) {
+  pie_pack();
+  memcpy((void*)((uintptr_t)p & ~(uintptr_t)(up ? 3 : 15)), &_raw[h][up ? 4 : 0], up ? 4 : 16);
+  _pie.cycles += 1; _pie.pie_insns += 1;
 }
+static inline void pie_ld_qacc(int h, int up, const void *p) {
+  pie_pack();
+  memcpy(&_raw[h][up ? 4 : 0], (const void*)((uintptr_t)p & ~(uintptr_t)(up ? 3 : 15)), up ? 4 : 16);
+  pie_unpack();
+  _pie.cycles += 1; _pie.pie_insns += 1;
+}
+static inline void pie_wur_accx_0(uint32_t v) { _pie.accx = (_pie.accx >> 32 << 32) | v; _pie.cycles += 1; }
+static inline void pie_wur_accx_1(uint32_t v) { _pie.accx = ((int64_t)(int8_t)v << 32) | (uint32_t)_pie.accx; _pie.cycles += 1; }
+
+// 16 bytes from any address: two aligned loads, the first one keeps how far the address is from one
+static int _usar;
+static inline void pie_usar(int qd, const void *p) { _usar = (uintptr_t)p & 15; pie_vld(qd, p); _pie.vld_u_insns += 1; }
+static inline void pie_src(int qd, int qa, int qb) {
+  uint8_t t[32]; memcpy(t, _pie.q[qa], 16); memcpy(t + 16, _pie.q[qb], 16); memcpy(_pie.q[qd], t + _usar, 16);
+  _pie.cycles += 1; _pie.pie_insns += 1;
+}
+static inline void pie_movi_32(int qd, uint32_t v, int i) { memcpy(_pie.q[qd] + 4*i, &v, 4); _pie.cycles += 1; _pie.pie_insns += 1; }
+static inline int pie_to_int(float x) { return x != x || x >= 2147483648.0f ? 2147483647 : x < -2147483648.0f ? -2147483647-1 : (int)x; }
 """
+
+def _split(s:str, sep:str) -> list[str]:
+  """the parts of an asm statement: not at a separator in a string or in parentheses"""
+  ret, depth, quoted, i = [""], 0, False, 0
+  while i < len(s):
+    c = s[i]
+    if quoted and c == "\\": c, i = s[i:i+2], i+1
+    elif c == '"': quoted = not quoted
+    elif not quoted: depth += (c in "([{") - (c in ")]}")
+    if c == sep and depth == 0 and not quoted: ret.append("")
+    else: ret[-1] += c
+    i += 1
+  return [x.strip() for x in ret]
+
+def _instruction(line:str) -> str:
+  op, _, rest = line.partition(" ")
+  a = [re.sub(r"^q(\d)$", r"\1", x) for x in _split(rest, ",")] if rest else []
+  def put(to:str, val:str) -> str: return f"{to} = (uintptr_t)({val});"
+  def moved(ptr:str, by:str) -> str: return " " + put(ptr, f"(const char*){ptr} + ({by})")
+  if op == "loopgtz": return f"for (int _n = (int){a[0]}; _n > 0; _n--) {{"
+  if op == "beqz": return f"_pie.cycles += 1; if ({a[0]}) {{"
+  if op in {"1:", "2:"}: return "}"
+  if op == "nop": return ""
+  if op in {"addi", "addmi", "add", "addi.n", "add.n"}: return put(a[0], f"(uintptr_t){a[1]} + (intptr_t)({a[2]})") + " _pie.cycles += 1;"
+  if op == "ssai": return f"pie_ssai({a[0]});"
+  if op in {"l8ui", "l32i"}: return put(a[0], f"*({'uint8_t' if op == 'l8ui' else 'uint32_t'}*)((char*){a[1]} + {a[2]})") + " _pie.cycles += 1;"
+  if op in {"s8i", "s32i"}: return f"*({'uint8_t' if op == 's8i' else 'uint32_t'}*)((char*){a[1]} + {a[2]}) = (uint32_t)(uintptr_t){a[0]}; _pie.cycles += 1;"
+  if op in {"floor.s", "round.s"}: return put(a[0], f"pie_to_int({'floorf' if op == 'floor.s' else 'nearbyintf'}({a[1]}))")
+  if op == "clamps": return f"{{ int _h = (1 << {a[2]}) - 1, _x = (int){a[1]}; {a[0]} = (uintptr_t)(_x > _h ? _h : _x < -_h-1 ? -_h-1 : _x); }}"
+  if op.startswith("rur.accx"): return put(a[0], f"pie_rur_accx_{op[-1]}()")
+  if op.startswith("wur.accx"): return f"pie_wur_accx_{op[-1]}((uint32_t)(uintptr_t){a[0]});"
+  assert op.startswith("ee."), line
+  name = [*op[3:].split("."), ""]
+  if "ld" in name[1:]:  # an instruction that also loads 16 bytes
+    load, by, regs = a[0], "16" if name[-2] == "incp" else a[2], a[2 if name[-2] == "incp" else 3:]
+    return _instruction(" ".join([op[:op.index(".ld.")], ", ".join(regs)])) + f" pie_vld({load}, (void*){a[1]});{moved(a[1], by)}" + \
+      " _pie.cycles -= 1; _pie.pie_insns -= 1; _pie.fused_insns += 1;"
+  if name[1].startswith("qacc_"): return f"pie_{name[0]}_qacc({int(name[1][-1] == 'h')}, {int(name[2] == 'h')}, (void*){a[0]});{moved(*a)}"
+  if op == "ee.ld.128.usar.ip": return f"pie_usar({a[0]}, (void*){a[1]});{moved(*a[1:])}"
+  if name[0] in {"vld", "vst"}: return f"pie_{name[0]}{'' if name[1] == '128' else '_' + name[1]}({a[0]}, (void*){a[1]});{moved(*a[1:])}"
+  if name[0] == "vldbc": return f"pie_vldbc_{name[1]}({a[0]}, (void*){a[1]});{moved(*a[1:])}"
+  if op == "ee.ldxq.32": return f"pie_ldxq_32({a[0]}, {a[1]}, (void*){a[2]}, {a[3]}, {a[4]});"
+  if op == "ee.src.q": return f"pie_src({', '.join(a)});"
+  if op == "ee.movi.32.q": return f"pie_movi_32({a[0]}, (uint32_t)(uintptr_t){a[1]}, {a[2]});"
+  if name[0] == "srcmb": return f"pie_srcmb_{name[1]}({a[0]}, (int)(intptr_t){a[1]});"
+  return f"pie_{'_'.join({'zero': 'vzero'}.get(x, x) if op == 'ee.zero.q' else x for x in name if x and x != 'q')}({', '.join(a)});"
+
+def _statement(asm:str) -> str:
+  """an asm statement as a block of C: each of its operands is a variable there, each line of the text a statement"""
+  text, outs, ins, *_ = [*_split(asm, ":"), "", ""]
+  names, before, after = dict[str, str](), [], []
+  for i, x in enumerate(x for part in (outs, ins) if part for x in _split(part, ",")):
+    m = re.fullmatch(r'(?:\[(\w+)\]\s*)?"([^"]*)"\s*\((.*)\)', x, re.S)
+    names["%" + str(i)] = names[f"%[{m[1]}]"] = v = f"_o{i}"
+    if "m" in m[2]: continue
+    ctype = "float" if "f" in m[2] else "uintptr_t"  # a register of the chip has no type, one of the host is as large as a pointer
+    before.append(f"{ctype} {v};" if m[2][0] == "=" else f"{ctype} {v} = ({ctype})({m[3]});")
+    if m[2][0] in "=+": after.append(f"{m[3]} = (__typeof__({m[3]})){v};")
+  lines = "".join(ast.literal_eval(f'"{x}"') for x in re.findall(r'"((?:[^"\\]|\\.)*)"', text)).split("\n")
+  body = [_instruction(re.sub(r"%\d+|%\[\w+\]", lambda m: names[m[0]], x.strip())) for x in lines if x.strip()]
+  return "{ " + " ".join([*before, *body, *after]) + " }"
 
 def translate_asm_to_c(src: str) -> str:
   """Translate ESP32-S3 PIE inline assembly blocks in generated C kernel to bit-exact host C."""
-  # Export kernel symbol (remove static __attribute__((noinline)))
-  src = src.replace("static __attribute__((noinline)) void ", "void ")
+  src = src.replace("static __attribute__((noinline)) void ", "void ")  # the kernel is called from outside
   # Host x86_64 clang emits movdqa for aligned(16) vector typedefs, which SIGSEGVs on unaligned offsets (e.g. odd row strides)
   src = re.sub(r'__attribute__\(\(aligned\(\d+\),vector_size\(', '__attribute__((aligned(1),vector_size(', src)
-
-  # a loop that the hardware counts is a loop in C, with a statement for each of its instructions
-  def _repl_loop(m):
-    ret = []
-    for line in re.findall(r'"([^"]*)\\n"', m[1]):
-      if (at:=re.search(r"%\[(_p\d+)\]", line)) is None: ret.append(f'__asm__ volatile("{line}" :  : );')
-      elif line.startswith("add"): ret.append(f"{at[1]} += {line.split(', ')[-1]};")
-      elif ".ld.incp" in line:
-        ret.append(f'__asm__ volatile("{line.replace(at[0], "%[p]")}" : [p]"+r"({at[1]}) : "m"(*(const char(*)[16]){at[1]}));')
-      else:
-        size = 8 if ".64." in line else int(b[1])//8 if (b:=re.search(r"vldbc\.(\d+)", line)) else 16
-        ret.append(f'__asm__ volatile("{line.replace(at[0], "%0")}" : "+r"({at[1]}) : ' +
-                   (' : "memory");' if ".vst." in line else f'"m"(*(const char(*)[{size}])({at[1]})));'))
-    return f"for (int _n = {m[2]}; _n > 0; _n--) {{\n" + "\n".join(ret) + "\n}"
-  src = re.sub(r'__asm__ volatile\("loopgtz %\[n\], 1f\\n"\n(.*?)"1:" : [^\n]*? : \[n\]"r"\(([^\n]*)\) : "memory"\);', _repl_loop, src, flags=re.S)
-
-  # a load of half a vector, after the rest of the register was set to 0
-  src = re.sub(r'__asm__ volatile\("ee\.zero\.q q(\d+)\\n(ee\.vld\.l\.64)', r'pie_vzero(\1); __asm__ volatile("\2', src)
-
-  # 0. an instruction that moves its pointer is the one that does not, and an addition
-  src = re.sub(r'__asm__ volatile\("([^"]*%0, )(-?\d+)([^"]*)" : "\+r"\((_p\d+)\) : (?:("m"[^;]*)| : "memory")\);', lambda m:
-    f'__asm__ volatile("{m[1]}0{m[3]}" :  : "r"({m[4]})' + (f', {m[5]}' if m[5] else ' : "memory"') + f'); {m[4]} += {m[2]};', src)
-  src = re.sub(r'__asm__ volatile\("([^"]*usar[^"]*%\[p\], )(-?\d+)([^"]*)" : \[e\]"=&r"\(_e\), \[p\]"\+&r"\((_p\d+)\) : "m"\(\*\(const char\(\*\)\[16\]\)\4\)\);',
-    r'const void *_p = \4; __asm__ volatile("\g<1>0\3" : [e]"=&r"(_e) : [p]"r"(_p), "m"(*(const char(*)[16])_p)); \4 += \2;', src)
-  src = re.sub(r'(__asm__ volatile\("[^"]*\.ld\.incp [^"]*" : \[p\]"\+r"\()(_p\d+)(\) : "m"\(\*\(const char\(\*\)\[16\]\))\2\)\);',
-    r'{ const void *_p = \2; \1_p\3_p)); \2 += 16; }', src)
-
-  # 1. Replace QACC store/load blocks
-  src = re.sub(
-    r'__asm__ volatile\("ee\.st\.qacc_l\.l\.128\.ip %0, 16\\nee\.st\.qacc_l\.h\.32\.ip %0, 16\\nee\.st\.qacc_h\.l\.128\.ip %0, 16\\nee\.st\.qacc_h\.h\.32\.ip %0, 0" : "\+r"\(_p\) : : "memory"\);',
-    'pie_st_qacc(_p);', src
-  )
-  src = re.sub(
-    r'__asm__ volatile\("ee\.st\.qacc_l\.l\.128\.ip %0, 16\\nee\.st\.qacc_h\.l\.128\.ip %0, 16\\nee\.st\.qacc_l\.h\.32\.ip %0, 4\\nee\.st\.qacc_h\.h\.32\.ip %0, 0" : "\+[ar]"\(_o\) : +: "memory"\);',
-    'pie_st_qacc_10((unsigned int*)_o);', src
-  )
-  src = re.sub(
-    r'__asm__ volatile\("ee\.ld\.qacc_l\.l\.128\.ip %0, 16\\nee\.ld\.qacc_h\.l\.128\.ip %0, 16\\nee\.ld\.qacc_l\.h\.32\.ip %0, 4\\nee\.ld\.qacc_h\.h\.32\.ip %0, -36" :  : "a"\((.+?)\), "m"\(\*\(const unsigned int\(\*\)\[10\]\)\(?\1\)?\)\);',
-    r'pie_ld_qacc((const unsigned int*)(\1));', src
-  )
-
-  # 2. Replace VLD_U / VLD_LU blocks (const or dynamic last byte offset)
-  src = re.sub(
-    r'__asm__ volatile\("addi %\[e\], %\[p\], (\d+)\\nee\.ld\.128\.usar\.ip q(\d+), %\[p\], 0\\nee\.vld\.128\.ip q\d+, %\[e\], 0\\nee\.src\.q q\2, q\2, q\d+" : \[e\]"=&r"\(_e\) : \[p\]"r"\(_p\), "m"\(\*\(const char\(\*\)\[16\]\)_p\)\);',
-    lambda m: f'pie_vld_lu({m[2]}, _p);' if m[1] == "7" else f'pie_vld_u_n({m[2]}, _p, {int(m[1])+1});', src
-  )
-  src = re.sub(
-    r'__asm__ volatile\("add %\[e\], %\[p\], %\[last\]\\nee\.ld\.128\.usar\.ip q(\d+), %\[p\], 0\\nee\.vld\.128\.ip q\d+, %\[e\], 0\\nee\.src\.q q\1, q\1, q\d+" : \[e\]"=&r"\(_e\) : \[p\]"r"\(_p\), "m"\(\*\(const char\(\*\)\[16\]\)_p\), \[last\]"r"\((.+?)\)\);',
-    r'pie_vld_u_n(\1, _p, (\2) + 1);', src
-  )
-  src = re.sub(r'__asm__ volatile\("ee\.movi\.32\.q q(\d+), %0, 2\\nee\.movi\.32\.q q\1, %0, 3" :  : "r"\(0\)\);', r'pie_clear_h(\1);', src)
-
-  # 3. Replace rur/wur.accx
-  src = re.sub(r'__asm__ volatile\("rur\.accx_0 %0" : "=r"\(_v\)\);', '_v = pie_rur_accx_0();', src)
-  src = re.sub(r'__asm__ volatile\("rur\.accx_1 %0" : "=r"\(_h\)\);', '_h = pie_rur_accx_1();', src)
-  src = re.sub(r'__asm__ volatile\("rur\.accx_0 %0\\nrur\.accx_1 %1" : "=r"\(_l\), "=r"\(_h\)\);', '_l = (unsigned int)pie_rur_accx_0(); _h = pie_rur_accx_1();', src)
-  src = re.sub(r'__asm__ volatile\("wur\.accx_0 %0\\nwur\.accx_1 %1" :  : "r"\(_l\), "r"\(_h\)\);', 'pie_wur_accx(_l, _h);', src)
-
-  # 4. Replace ee.vmulas.<st>.accx.ld.ip qL, %0, 0, qa, qb
-  def _repl_amac_ld(m):
-    st, ql, qa, qb, ptr = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
-    return f'{{ pie_vmulas_{st}_accx({qa}, {qb}); pie_vld({ql}, {ptr}); _pie.cycles -= 1; _pie.pie_insns -= 1; _pie.fused_insns += 1; }}'
-  src = re.sub(
-    r'__asm__ volatile\("ee\.vmulas\.(s8|u8|s16|u16)\.accx\.ld\.ip q(\d+), %0, 0, q(\d+), q(\d+)" :  : "r"\((.+?)\), "m"\(\*\(const char\(\*\)\[16\]\)\(\5\)\)\);',
-    _repl_amac_ld, src
-  )
-
-  # 5b. Replace ee.vsmulas.<st>.qacc.ld.incp qL, %[p], qv, qs, sel
-  def _repl_qsmac_ld(m):
-    st, ql, qv, qs, sel = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
-    return f'{{ pie_vsmulas_{st}_qacc({qv}, {qs}, {sel}); pie_vld({ql}, _p); _pie.cycles -= 1; _pie.pie_insns -= 1; _pie.fused_insns += 1; }}'
-  src = re.sub(
-    r'__asm__ volatile\("ee\.vsmulas\.(s8|s16)\.qacc\.ld\.incp q(\d+), %\[p\], q(\d+), q(\d+), (\d+)" : \[p\]"\+r"\(_p\) : "m"\(\*\(const char\(\*\)\[16\]\)_p\)\);',
-    _repl_qsmac_ld, src
-  )
-  # 5c. Replace ee.vsmulas.<st>.qacc qv, qs, sel
-  src = re.sub(
-    r'__asm__ volatile\("ee\.vsmulas\.(s8|s16)\.qacc q(\d+), q(\d+), (\d+)" :  : \);',
-    r'pie_vsmulas_\1_qacc(\2, \3, \4);', src
-  )
-
-  # 5. Replace ee.vmulas.<st>.qacc.ld.ip qL, %0, 0, qa, qb
-  def _repl_qmac_ld(m):
-    st, ql, qa, qb, ptr = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
-    return f'{{ pie_vmulas_{st}_qacc({qa}, {qb}); pie_vld({ql}, {ptr}); _pie.cycles -= 1; _pie.pie_insns -= 1; _pie.fused_insns += 1; }}'
-  src = re.sub(
-    r'__asm__ volatile\("ee\.vmulas\.(s8|s16)\.qacc\.ld\.ip q(\d+), %0, 0, q(\d+), q(\d+)" :  : "r"\((.+?)\), "m"\(\*\(const char\(\*\)\[16\]\)\(\5\)\)\);',
-    _repl_qmac_ld, src
-  )
-
-  # 6. Replace fused ALU + ld.incp: ee.<op>.<st>.ld.incp qL, %[p], qd, qa, qb
-  def _repl_alu_ld(m):
-    ssai, op, st, ql, qd, qa, qb = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6), m.group(7)
-    pre = f"pie_ssai({ssai}); " if ssai else ""
-    return f'{{ {pre}pie_{op}_{st}({qd}, {qa}, {qb}); pie_vld({ql}, _p); _pie.cycles -= 1; _pie.pie_insns -= 1; _pie.fused_insns += 1; }}'
-  src = re.sub(
-    r'__asm__ volatile\("(?:ssai (\d+)\\n)?ee\.(vadds|vsubs|vmul|vmin|vmax)\.(s8|u8|s16|u16|s32)\.ld\.incp q(\d+), %\[p\], q(\d+), q(\d+), q(\d+)" : \[p\]"\+r"\(_p\) : "m"\(\*\(const char\(\*\)\[16\]\)_p\)\);',
-    _repl_alu_ld, src
-  )
-
-  # the low half, the rest of the register stays
-  src = re.sub(r'__asm__ volatile\("ee\.vld\.l\.64\.ip q(\d+), %0, 0" :  : "r"\((.+?)\), "m"\(\*\(const char\(\*\)\[8\]\)\(\2\)\)\);', r'pie_vld_l(\1, \2);', src)
-
-  # 7. Replace ee.vld.128.ip qd, %0, 0 (handles both (ptr) and _p forms)
-  src = re.sub(
-    r'__asm__ volatile\("ee\.vld\.128\.ip q(\d+), %0, 0" :  : "r"\((.+?)\), "m"\(\*\(const char\(\*\)\[16\]\)\(?\2\)?\)\);',
-    r'pie_vld(\1, \2);', src
-  )
-
-  # 8. Replace ee.vldbc.{8,16,32}.ip qd, %0, 0
-  src = re.sub(
-    r'__asm__ volatile\("ee\.vldbc\.(8|16|32)\.ip q(\d+), %0, 0" :  : "r"\((.+?)\), "m"\(.+?\)\);',
-    r'pie_vldbc_\1(\2, \3);', src
-  )
-
-  # 9. Replace ee.vst.128.ip qv, %0, 0
-  src = re.sub(
-    r'__asm__ volatile\("ee\.vst\.128\.ip q(\d+), %0, 0" :  : "r"\((.+?)\) : "memory"\);',
-    r'pie_vst(\1, \2);', src
-  )
-
-  src = re.sub(r'__asm__ volatile\("ee\.vst\.(l|h)\.64\.ip q(\d+), %0, 0" :  : "r"\((.+?)\) : "memory"\);', r'pie_vst_\1(\2, \3);', src)
-
-  # one that changes both of its operands, with the copies before and after it
-  def _repl_zip(m):
-    return "{ " + " ".join(re.sub(r"ee\.(\w+?)(?:\.(8|16))? (.*)", lambda x: f"pie_{x[1]}{'_'+x[2] if x[2] else ''}({x[3].replace('q', '')});", line)
-                           for line in m[1].split("\\n")) + " }"
-  src = re.sub(r'__asm__ volatile\("((?:ee\.orq [^"\\]*\\n)*ee\.vu?n?zip\.(?:8|16) [^"\\]*(?:\\nee\.orq [^"\\]*)?)" :  : \);', _repl_zip, src)
-  src = re.sub(
-    r'__asm__ volatile\("loopgtz %3, 1f\\nl8ui %2, %0, 0\\naddi %0, %0, 1\\ns8i %2, %1, 0\\naddi %1, %1, 1\\n1:"'
-    r' : "\+r"\(s\), "\+r"\(d\), "=&r"\(_v\) : "r"\(n\) : "memory"\);',
-    '{ unsigned char *_d = (unsigned char*)d; const unsigned char *_s = (const unsigned char*)s; for (int _i = 0; _i < n; _i++) _d[_i] = _s[_i]; (void)_v; }',
-    src
-  )
-  src = re.sub(r'__asm__ volatile\("(ee\.ldxq\.32 [^"]*)" :  : "r"\((.*?)\)(?: : "memory")?\);(?= *$)', lambda m: "{ const void *_p = (const void*)(%s); %s }" % (m[2], " ".join(
-    re.sub(r"ee\.ldxq\.32 q(\d), q(\d), %0, (\d), (\d)", r"pie_ldxq_32(\1, \2, _p, \3, \4);", x) for x in m[1].split("\\n"))), src, flags=re.M)
-  src = re.sub(r'__asm__ volatile\("ee\.srcmb\.(s8|s16)\.qacc q(\d+), %0, 0" :  : "r"\((\d+)\)\);', r'pie_srcmb_\1(\2, \3);', src)
-
-  # 10. Replace simple register-only PIE ops (including standalone ssai & SAR-decoupled vmul/vsl/vsr)
-  src = re.sub(r'__asm__ volatile\("ssai (\d+)" :  : \);', r'pie_ssai(\1);', src)
-  src = re.sub(r'__asm__ volatile\("ee\.zero\.q q(\d+)" :  : \);', r'pie_vzero(\1);', src)
-  src = re.sub(r'__asm__ volatile\("ee\.zero\.accx" :  : \);', r'pie_zero_accx();', src)
-  src = re.sub(r'__asm__ volatile\("ee\.zero\.qacc" :  : \);', r'pie_zero_qacc();', src)
-  src = re.sub(r'__asm__ volatile\("ee\.(andq|orq|xorq) q(\d+), q(\d+), q(\d+)" :  : \);', r'pie_\1(\2, \3, \4);', src)
-  src = re.sub(r'__asm__ volatile\("ee\.(vadds|vsubs|vmin|vmax)\.(s8|s16|s32) q(\d+), q(\d+), q(\d+)" :  : \);', r'pie_\1_\2(\3, \4, \5);', src)
-  src = re.sub(r'__asm__ volatile\("ee\.vcmp\.(lt|eq)\.(s8|s16|s32) q(\d+), q(\d+), q(\d+)" :  : \);', r'pie_vcmp_\1_\2(\3, \4, \5);', src)
-  src = re.sub(r'__asm__ volatile\("(?:ssai (\d+)\\n)?ee\.vmul\.(s8|u8|s16|u16) q(\d+), q(\d+), q(\d+)" :  : \);',
-               lambda m: f'{{ {"pie_ssai("+m[1]+"); " if m[1] else ""}pie_vmul_{m[2]}({m[3]}, {m[4]}, {m[5]}); }}', src)
-  src = re.sub(r'__asm__ volatile\("(?:ssai (\d+)\\n)?ee\.(vsl|vsr)\.32 q(\d+), q(\d+)" :  : \);',
-               lambda m: f'{{ {"pie_ssai("+m[1]+"); " if m[1] else ""}pie_{m[2]}_32({m[3]}, {m[4]}); }}', src)
-  src = re.sub(r'__asm__ volatile\("ee\.vmulas\.(s8|u8|s16|u16)\.accx q(\d+), q(\d+)" :  : \);', r'pie_vmulas_\1_accx(\2, \3);', src)
-  src = re.sub(r'__asm__ volatile\("ee\.vmulas\.(s8|s16)\.qacc q(\d+), q(\d+)" :  : \);', r'pie_vmulas_\1_qacc(\2, \3);', src)
-
-  assert "__asm__" not in src, f"Untranslated __asm__ remained:\n{[l for l in src.splitlines() if '__asm__' in l]}"
-  return PIE_RUNTIME_H + "\n" + src
+  src = re.sub(r"(_p\d+ \+= -?\d+;)", r"\1 _pie.cycles += 1;", src)
+  ret, at = "", 0
+  for m in re.finditer(r"__asm__\s*(?:volatile)?\s*\(", src):
+    end, depth, quoted = m.end(), 1, False
+    while depth:
+      if src[end] == "\\": end += 1
+      elif src[end] == '"': quoted = not quoted
+      elif not quoted: depth += (src[end] == "(") - (src[end] == ")")
+      end += 1
+    ret, at = ret + src[at:m.start()] + _statement(src[m.end():end-1]), end + 1
+  return PIE_RUNTIME_H + "\n" + ret + src[at:]
 
 def compile_and_run_kernel_v2(c_src: str, fn_name: str, args: list, global_size_x: int | None = None) -> dict:
   """Compile translated PIE kernel with Apple clang and execute with exact kernel args (buffers + int scalars)."""
@@ -550,9 +437,6 @@ def compile_and_run_kernel_v2(c_src: str, fn_name: str, args: list, global_size_
         call_vals.append(int(a))
       else:
         raise TypeError(f"unsupported kernel arg type: {type(a)}")
-    if "const int __turn" in c_src:
-      argtypes.append(ctypes.c_int)
-      call_vals.append(0)
     m_gidx = re.search(r"int gidx0 = __gidx0; /\* (\d+) \*/", c_src)
     if "const int __gidx0" in c_src:
       g_sz = global_size_x if global_size_x is not None else (int(m_gidx.group(1)) if m_gidx else 2)

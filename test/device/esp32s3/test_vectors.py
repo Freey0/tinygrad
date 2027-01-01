@@ -1,5 +1,5 @@
 """The vector code of the renderer: which instructions a kernel gets, and that its values are those of the CPU backend"""
-import re, unittest
+import itertools, operator, re, unittest
 from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, dtypes
@@ -9,7 +9,7 @@ from tinygrad.helpers import Target
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 import tinygrad.renderer.esp32s3 as esp32s3
 from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, _xtensa_gcc
-from tinygrad.uop.ops import AxisType, Ops
+from tinygrad.uop.ops import AxisType, Ops, UOp
 
 def _render(t:Tensor, arch:str="xtensa-lx7-pie") -> list[str]:
   ren = ESP32S3Renderer(Target("NULL", "ESP32S3", arch))
@@ -54,10 +54,10 @@ class TestVectorCode(unittest.TestCase):
       ("conv1x1_vsmulas_2c", lambda: _qconv2d_nhwc(e8(1, 16, 16, 32), e8(1, 1, 32, 16)),
        ["ee.vsmulas.s8.qacc", "__gidx0"]),
       ("conv3x3_fused_prelu", lambda: _qprelu(_qconv2d_nhwc(e8(1, 8, 8, 16), e8(3, 3, 16, 16), pad=1), e8(16)),
-       ["ee.vsmulas.s8.qacc"]),
+       ["ee.vmulas.s8.accx"]),
       ("qsplit_qjoin_wide", lambda: (e8(4, 256).matmul(e8(256, 16), dtype=dtypes.int32) >> 8).clip(-128, 127).cast(dtypes.int8),
        ["ee.st.qacc_l.l.128.ip"]),
-      ("accx_i8_n30_2c", lambda: (e8(32, 16).matmul(e8(30, 16).T, dtype=dtypes.int32) >> 7).cast(dtypes.int8),
+      ("accx_i8_n30_2c", lambda: (e8(32, 256).matmul(e8(30, 256).T, dtype=dtypes.int32) >> 7).cast(dtypes.int8),
        ["ee.vmulas.s8.accx", "rur.accx_0", "__gidx0"]),
       ("accx_i16_odd_2c", lambda: (e16(3, 45, 256).matmul(e16(3, 3, 256).transpose(1, 2), dtype=dtypes.int32) >> 8).cast(dtypes.int16),
        ["ee.vmulas.s16.accx", "rur.accx_0", "__gidx0"]),
@@ -98,12 +98,12 @@ class TestVectorCode(unittest.TestCase):
     def steps(n:int) -> int:
       y = Tensor.empty(64, dtype=dtypes.int8)
       for i in range(n): y = (y.int() + ((y.int() * (3 + i)) >> 3)).clip(-128, 127).cast(dtypes.int8)
-      with (patch.object(esp32s3, "_min_max", wraps=esp32s3._min_max) as limits, patch.object(esp32s3, "_merged", wraps=esp32s3._merged) as merged):
+      with (patch.object(esp32s3, "_min_max", wraps=esp32s3._min_max) as limits, patch.object(esp32s3, "_limits", wraps=esp32s3._limits) as merged):
         src, = _render(y, arch="xtensa-lx7-pie,1c")
       self.assertIn("ee.vst.128.ip", src)
       return limits.call_count + merged.call_count
-    few = steps(4)  # first, the long chain has the short one in it
-    self.assertLess(steps(7), 6*few)
+    few = steps(7)  # first, the long chain has the short one in it
+    self.assertLess(steps(14), 3*few)
 
   def test_values_that_are_used_twice(self):
     """they are lowered once: a chain of n of them takes n steps, not 2**n"""
@@ -113,7 +113,8 @@ class TestVectorCode(unittest.TestCase):
       with patch.object(esp32s3, "_pie_ins", wraps=esp32s3._pie_ins) as ins: src, = _render(y)
       self.assertIn("ee.vmax.s8", src)
       return ins.call_count
-    self.assertLess(steps(10), 3*steps(5))
+    few = steps(5)  # first: what is lowered twice is remembered
+    self.assertLess(steps(10), 3*few)
 
   @unittest.skipIf(_xtensa_gcc() is None, "needs the compiler for the chip")
   def test_two_results_of_one_instruction(self):
@@ -144,17 +145,27 @@ class TestVectorCode(unittest.TestCase):
              "maximum minimum": lambda: (((e8(64, 16).int() @ e8(16, 32).int()) >> 7).maximum(-128).minimum(127) + e8(64, 32)).cast(dtypes.int8)}
     for name, f in forms.items():
       with self.subTest(name):
-        src, = _render(f())
+        src = _render(f())[-1]  # the one before stores the weights
         self.assertIn("ee.srcmb.s8.qacc", src)
         self.assertNotIn("__pie_qread_20((", src)
 
+  def test_a_clamped_sum_and_a_bias(self):
+    """a sum that is read from its accumulator is a vector like any other one: the bias is added to it with one instruction"""
+    for dt, acc, n in ((dtypes.int8, dtypes.int32, 32), (dtypes.int16, dtypes.int64, 256)):
+      def e(*s, dt=dt): return Tensor.empty(*s, dtype=dt).int()
+      y = ((e(72, n).matmul(e(n, 48), dtype=acc) + (1 << dt.bitsize)) >> dt.bitsize+1).cast(dtypes.int32).clip(dt.min, dt.max)
+      src = _render((y + e(48)).clip(dt.min, dt.max).cast(dt), "xtensa-lx7-pie,1c")[-1]
+      with self.subTest(dt.name):
+        self.assertRegex(src, rf"ee\.srcmb\.s{dt.bitsize}\.qacc[^;]*ee\.vadds\.s{dt.bitsize}")
+        self.assertNotIn("long long", src)
+
   def test_a_bias_is_prepared_once(self):
-    """before the loop over the rows, for every block of channels. It does not change the order of the loops"""
+    """before the loop over the rows, for every block of channels, if it is known that no sum wraps. It does not change the order of the loops"""
     def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
     def rows(add) -> str:
       sums = e8(56, 16).int().matmul(e8(16, 64).int(), dtype=dtypes.int32)
       return _render(((sums + add) >> 7).clip(-128, 127).cast(dtypes.int8), "xtensa-lx7-pie,1c")[-1]  # the one before stores the weights
-    src = rows(Tensor.empty(64, dtype=dtypes.int32) + 64)
+    src = rows(Tensor.empty(64, dtype=dtypes.int16).int() + 64)
     self.assertEqual(re.findall(r"for \(int \w+ = 0; \w+ < (4|56);", src), ["4", "56", "4"])
     self.assertIn("1048575", src)
     self.assertNotIn("1048575", src[src.index("< 56;"):])
@@ -177,7 +188,8 @@ class TestVectorCode(unittest.TestCase):
         x, w = Tensor.empty(49, 64, dtype=dtypes.int8), Tensor.empty(64, co, dtype=dtypes.int8)
         srcs = _render(((x.int().matmul(w.int(), dtype=dtypes.int32) + 128) >> 8).clip(-128, 127).cast(dtypes.int8))
         src, = [s for s in srcs if "ee.vsmulas.s8.qacc" in s]  # another kernel may store the weights in a new order
-        steps = [int(x) for x in re.findall(r"_p\d+ \+= (-?\d+);", src) + re.findall(r"ee\.vld\.128\.ip q\d, %\S+, (-?\d+)", src)]
+        steps = [int(x) for block in src.split("{\n") for p in re.findall(r"(_p\d+) = \(const char\*\)\(\(data2_", block)
+                 for x in re.findall(rf"%\[{p}\], (-?\d+)", block)]
         self.assertIn(16, steps)
         self.assertEqual([x for x in steps if abs(x) >= 64], [])
 
@@ -202,14 +214,13 @@ class TestVectorCode(unittest.TestCase):
     self.assertEqual(len(srcs), 1)  # no bogus weight-blocking reorder kernel
     self.assertLess(len(srcs[0].splitlines()), 400)
 
-  def test_carried_and_clamped_factor(self):
-    """a sum too large for 20-bit QACC carries its high bits in int8 vectors, and a clamped sum used as a factor stays in QACC"""
+  def test_large_sum_and_clamped_factor(self):
+    """a sum too large for 20 bits is added up in parts that fit, 16 at once as the factors are int8. A clamped sum that is a factor stays in QACC"""
     def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
-    # K=256 with sh=9: carried sum stays in vector instructions (ee.srcmb.s8.qacc + ee.andq), no __pie_qread_20
-    src = _render(((e8(32, 256).int().matmul(e8(256, 16).int(), dtype=dtypes.int32) + 256) >> 9).clip(-128, 127).cast(dtypes.int8),
+    src = _render(((e8(32, 112).int().matmul(e8(112, 16).int(), dtype=dtypes.int32) + 256) >> 9).clip(-128, 127).cast(dtypes.int8),
                   "xtensa-lx7-pie,1c")[-1]
-    self.assertIn("ee.srcmb.s8.qacc", src)
-    self.assertNotIn("__pie_qread_20((", src)
+    self.assertIn("ee.vsmulas.s8.qacc", src)
+    self.assertNotIn(".s16.qacc", src)
     # clamped sum used as a factor of a subsequent product (e.g. Swish / gated conv)
     s = ((e8(32, 16).int().matmul(e8(16, 16).int(), dtype=dtypes.int32) + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
     y = ((s.int() * e8(32, 16).int() + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
@@ -221,23 +232,26 @@ class TestVectorCode(unittest.TestCase):
     """an instruction that reads the register that the one before it has loaded waits one cycle: every product would take two"""
     def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
     src, = _render(((e8(64, 32).int().matmul(e8(32, 16).int(), dtype=dtypes.int32) + 64) >> 7).clip(-128, 127).cast(dtypes.int8), "xtensa-lx7-pie,1c")
-    products = re.findall(r"ee\.vsmulas\.s8\.qacc(?:\.ld\.incp (q\d), %\[\w+\],)? (q\d), (q\d), \d+", src)
-    self.assertEqual(len(products), 16)
-    self.assertGreater(sum(loaded != "" for loaded, *_ in products), 12)
-    self.assertEqual([(a, b) for a, b in zip(products, products[1:]) if a[0] and a[0] in b[1:]], [])
-    # with two loaded factors one is loaded with the product before, the other one before that
+    def waits(src:str) -> list[tuple[str, str]]:
+      lines = re.findall(r'"(ee\.[^"]*?)(?:\\n)?"', src)
+      return [(a, b) for a, b in zip(lines, lines[1:]) if (m:=re.match(r"ee\.(?:vld\S*|vldbc\S*|\S+\.ld\.incp|\S+\.ld\.ip) (q\d)", a)) and
+              m[1] in re.findall(r"q\d", b.split(".ld.")[-1].split("],", 1)[-1] if ".ld." in b else b.split(" ", 1)[-1])]
+    self.assertEqual(len(re.findall(r"ee\.vsmulas\.s8\.qacc", src)), 16)
+    self.assertGreater(len(re.findall(r"ee\.vsmulas\.s8\.qacc\.ld\.incp", src)), 12)
+    self.assertEqual(waits(src), [])
+    # with two loaded factors
     i16 = dtypes.int16
     src, = _render(Tensor.empty(6, 24, dtype=i16).matmul(Tensor.empty(10, 24, dtype=i16).T, dtype=dtypes.int32), "xtensa-lx7-pie,1c")
-    self.assertEqual([x.split(".")[-1] for x in re.findall(r'"ee\.(vld|vmulas\.s16\.accx\.ld|vmulas\.s16\.accx)\b', src[src.index("ee.zero.accx"):])],
-                     ["vld", "vld", "vld", "ld", "vld", "ld", "accx"])
+    self.assertIn("ee.vmulas.s16.accx.ld", src)
+    self.assertEqual(waits(src), [])
 
   def test_loops_of_the_hardware(self):
     """an innermost loop of nothing but vector instructions has no branch, and each address is moved by the instruction that reads or writes"""
     def e8(*s): return Tensor.empty(*s, dtype=dtypes.int8)
-    def body(src:str) -> list[str]: return re.findall(r'^ *"(\w[^"]*)\\n"$', src, re.M)
+    def body(src:str) -> list[str]: return re.findall(r'^ *"(\w[^"]*)\\n"$', src[src.index("loopgtz"):], re.M)
     arch = "xtensa-lx7-pie,1c"
     src, = _render(e8(64, 64).maximum(e8(64, 64)), arch)
-    self.assertNotIn("for (", src)
+    self.assertRegex(src, r"for \(int (\w+) = 0;.*{\n(    int .*\n)*    {\n[^{}]*loopgtz[^{}]*}\n    \1 = 256;\n  }")  # it ends after one step
     self.assertIn('[n]"r"(256)', src)
     self.assertEqual([x.split(" ")[0] for x in body(src)], ["ee.vld.128.ip", "ee.vld.128.ip", "ee.vmax.s8", "ee.vst.128.ip"])
     self.assertEqual([x.split(", ")[-1] for x in body(src) if ".ip" in x], ["16"]*3)
@@ -245,9 +259,12 @@ class TestVectorCode(unittest.TestCase):
     src, = _render(e8(32, 4096).int().sum(0).rshift(5).cast(dtypes.int8), arch)
     self.assertIn("for (", src)
     self.assertEqual([x for x in body(src) if x.startswith("add")][-1:], ["addmi %[_p0], %[_p0], 4096"], src)
-    # not with a branch, a table or a division by the loop in it
-    for t in (e8(64, 64).maximum(e8(64, 64)).pad((None, (16, 16))), e8(256)[Tensor.empty(64, dtype=dtypes.int32)]):
-      for src in _render(t.contiguous(), arch): self.assertNotIn("loopgtz %[n]", src)
+    # what is padded are loops of their own, so there is no branch
+    src, = _render(e8(64, 64).maximum(e8(64, 64)).pad((None, (16, 16))).contiguous(), arch)
+    self.assertIn("ee.vmax.s8", src)
+    self.assertNotIn("beqz", src)
+    # not with a table or a division by the loop in it
+    for src in _render(e8(256)[Tensor.empty(64, dtype=dtypes.int32)].contiguous(), arch): self.assertNotIn("loopgtz %[n]", src)
     # a loop body larger than Xtensa's 255-byte loopgtz immediate stays a C loop
     def big_loop(out, a, b):
       from tinygrad.uop.ops import AxisType, KernelInfo, Ops, UOp
@@ -261,13 +278,45 @@ class TestVectorCode(unittest.TestCase):
       src = next(u.arg for u in to_program(out.schedule_linear().src[0].body, ESP32S3Renderer()).src if u.op is Ops.SOURCE)
       self.assertNotIn("loopgtz %[n]", src)
 
-  def test_qdone_ranges_and_whole_slice(self):
-    # partial i8->i16 slices (4 lanes out of 16) must not mis-index VZIP halves in _whole
-    from tinygrad.uop.ops import UOp
-    v16 = UOp.param(0, dtypes.int8, 16)
-    s4 = UOp.stack(*(v16.index(UOp.const(12 + i, dtypes.int32)) for i in range(4)))
-    self.assertEqual(esp32s3._whole([s4], 16), ([s4], 0))
-    # nested QACC (clamped depthwise conv fused into average pool): outer QINIT must stay before the pool loop
+  def test_accumulators_with_equal_values_share_them(self):
+    """three sums in one step that begin with the same values: with a pointer for each of them there are too many for a loop of the hardware"""
+    def scaled(shift:int) -> Tensor:
+      x, w = (Tensor.empty(n, 16, dtype=dtypes.int8, device="ESP32S3") for n in (1152, 1))
+      return rq(x.int()*w.int(), shift)
+    def added(x:Tensor, y:Tensor) -> Tensor: return (x.int() + y.int()).clip(-128, 127).cast(dtypes.int8)
+    src, = _render(added(added(scaled(7), scaled(7)), scaled(6)), "xtensa-lx7-pie,1c")
+    self.assertEqual((src.count("ee.srcmb.s8"), src.count("loopgtz"), src.count("static const unsigned int")), (3, 1, 2))
+
+  def test_lanes_of_a_lookup_are_factors(self):
+    """what is looked up in a table is in a register: it is not stored to load each lane of it again"""
+    t, x, w = (Tensor.empty(*s, dtype=dtypes.int8, device="ESP32S3") for s in ((256,), (1, 16, 16, 48), (16, 48, 1, 1)))
+    src = _render(nhwc(rq(nchw(lut(t, x.bitcast(u8))).int().conv2d(w.int()))).contiguous(), "xtensa-lx7-pie,1c")[-1]
+    self.assertEqual((src.count("ee.vsmulas.s8.qacc"), src.count("ee.vldbc.8"), "ee.ldxq.32" in src), (16, 0, True))
+
+  def test_loops_of_a_sum_of_floats(self):
+    """the hardware adds no floats: the steps of their sum are not unrolled for a loop of it"""
+    x, w = Tensor.empty(64, 256, dtype=dtypes.int8, device="ESP32S3"), Tensor.empty(256, device="ESP32S3")
+    src, = _render(((x.int() - 3).float()*w).sum(1), "xtensa-lx7-pie,1c")
+    self.assertEqual(len(re.findall(r"for \(", src)), 2)
+
+  def test_a_limit_for_one_lane_or_for_all(self):
+    """a constant is the same value, whether it is written for each lane or once"""
+    x, each, once = UOp.param(0, dtypes.int32, (8,)), UOp.stack(*[UOp.const(5, dtypes.int32)]*8), UOp.const(5, dtypes.int32)
+    for a, b in itertools.product((each, once), repeat=2):
+      self.assertEqual(esp32s3._min_max(a.alu(Ops.CMPLT, x).alu(Ops.WHERE, b, x)), (esp32s3.P.VMIN, (b, x)))
+      self.assertEqual(esp32s3._min_max(a.alu(Ops.CMPLT, x).alu(Ops.WHERE, x, b)), (esp32s3.P.VMAX, (x, b)))
+
+  def test_lanes_and_parts(self):
+    """lanes in a row are a part of their vector, wherever they begin, and a part of a part is one of the vector"""
+    from tinygrad.uop.ops import Ops, UOp
+    v16 = UOp(Ops.SHRINK, src=(UOp.param(0, dtypes.int8, 64), UOp.const(0, dtypes.int32), UOp.const(16, dtypes.int32))).load()
+    v16 = v16.alu(Ops.ADD, v16)
+    s4 = esp32s3._stacked(UOp.stack(*(v16.index(UOp.const(12 + i, dtypes.int32)) for i in range(4))))
+    self.assertEqual((s4.op, s4.src[0], *(x.arg for x in s4.src[1:])), (Ops.SHRINK, v16, 12, 4))
+    self.assertIs(esp32s3._part(s4, 2, 2), esp32s3._part(v16, 14, 2))
+
+  def test_qdone_ranges(self):
+    """nested QACC (clamped depthwise conv fused into average pool): outer QINIT must stay before the pool loop"""
     x = Tensor.empty(1, 4, 4, 48, dtype=dtypes.int8)
     w = Tensor.empty(7, 7, 48, dtype=dtypes.int8)
     b = Tensor.empty(48, dtype=dtypes.int32)
@@ -275,13 +324,12 @@ class TestVectorCode(unittest.TestCase):
     out = ((y.sum((1, 2), dtype=dtypes.int32) + 8) >> 4).clip(-128, 127).cast(dtypes.int8)
     src, = _render(out, "xtensa-lx7-pie")
     first_for = src.index("for (")
-    self.assertIn("static const unsigned int _q[12]", src[:first_for])
+    self.assertIn("ee.ld.qacc_l.l.128.ip", src[:first_for])
     self.assertIn("ee.st.qacc_l.l.128.ip", src[:first_for])
-    self.assertNotIn("static const unsigned int _q[12]", src[first_for:src.index("  }\n  }", first_for)])
 
   def test_post_reduce_mul_no_accx_spill(self):
     """a post-reduce product (like PReLU slope along C_out) must not trick the optimizer into upcasting C_out on an AMAC reduction"""
-    x, w, b = Tensor.empty(64, 128, dtype=dtypes.int8), Tensor.empty(128, 128, dtype=dtypes.int8), Tensor.empty(128, dtype=dtypes.int32)
+    x, w, b = Tensor.empty(64, 256, dtype=dtypes.int8), Tensor.empty(128, 256, dtype=dtypes.int8), Tensor.empty(128, dtype=dtypes.int32)
     s = Tensor.empty(128, dtype=dtypes.int8)
     y = ((x.matmul(w.T, dtype=dtypes.int32) + b + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
     src, = _render(_qprelu(y, s, shift=7), "xtensa-lx7-pie,1c")
@@ -289,28 +337,17 @@ class TestVectorCode(unittest.TestCase):
     self.assertNotIn("wur.accx_0", src)
     self.assertLess(src.count("rur.accx_0"), 4)
 
-  def test_dead_stores_of_spilled_values(self):
-    """regalloc stores after every write: only what a fill can read stays, also over the end of a loop and past a condition"""
-    from tinygrad.uop.ops import UOp
-    ren, c0 = ESP32S3Renderer(), UOp.const(0, dtypes.int32)
-    slot = (ctx:=esp32s3.VectorLinearContext(ren, [])).assign_spill_slot(esp32s3.QACC)
-    a, b = (esp32s3.NOTHING.ins(esp32s3.P.QZERO, UOp.const(n, dtypes.int32), dtype=dtypes.int64, regs=(esp32s3.QACC,)) for n in range(2))
-    sa, sb = ren.spill(slot, a), ren.spill(slot, b)
-    fill = ren.fill(slot, esp32s3.QACC.cast(dtypes.int64))
-    loop, cond = UOp.range(4, 0), UOp(Ops.IF, src=(UOp.param(0, dtypes.bool, 1).index(c0).load(),))
-    end, endif = UOp(Ops.END, src=(esp32s3.NOTHING, loop)), UOp(Ops.ENDIF, src=(cond,))
-    self.assertIsNot(sa, sb)
-    for name, uops, dead in (("overwritten", [a, sa, b, sb, fill], [sa]), ("never read", [a, sa, fill, b, sb], [sb]),
-                             ("condition", [a, sa, cond, b, sb, endif, fill], []), ("next step", [a, sa, loop, fill, b, sb, end], []),
-                             ("read after the loop", [loop, a, sa, b, sb, end, fill], [sa]),
-                             ("loop without a step", [a, sa, loop, b, sb, end, fill], [])):
-      with self.subTest(name): self.assertEqual(esp32s3._without_dead_stores(uops, ctx.slots), [u for u in uops if u not in dead])
+  def test_accumulator_is_read_after_its_sum(self):
+    """there is only one: two sums follow each other, and one of them in a step of the other one is the only reason to store it, once"""
+    x, w, k = Tensor.empty(63, 32, dtype=i8).int(), Tensor.empty(32, 24, dtype=i8).int(), Tensor.empty(32, dtype=i8).int()
+    def stores(t:Tensor) -> int: return _render(t)[-1].count("ee.st.qacc_l.l.128.ip %[")
+    self.assertEqual(stores(rq(x.matmul(w))), 0)
+    self.assertEqual(stores(rq(rq(x*k).int().matmul(w[:, :16]))), 2)  # what it starts with, and what it has after a step
 
   def test_partial_stores_call_nothing(self):
     """gcc does not know which vector registers are in use, so a function that it calls, like memcpy/memset, could overwrite them"""
     src, = _render((Tensor.empty(3, 37, dtype=dtypes.int8)[:, 8:].int() * 2).clip(-128, 127).cast(dtypes.int8))
     self.assertRegex(src, r"ee\.vst\.(l\.64|128)\.ip")
-    self.assertIn("loopgtz", src)
     if _xtensa_gcc() is not None:
       # a kernel for an export is static, without these flags nothing of it is in the program
       elf = ESP32S3Compiler().link(src, "-fkeep-static-functions -Wl,--no-gc-sections")
@@ -338,11 +375,11 @@ def qconv(x, w, pad=0, shift=7, val=0, clip=True):  # w: kh kw ci co
   y = cols.matmul(w.reshape(kh*kw*ci, co), dtype=i32).reshape(n, h+2*pad-kh+1, wd+2*pad-kw+1, co)
   return rq(y, shift) if clip else (y >> shift).cast(i8)
 
-# the cases of TestVectorValues that no kernel has vector code for. The list only gets shorter
+# the cases of TestVectorValues that no kernel has vector code for. A case that had it only gets here if the hardware is the reason:
+# cat3, store_cat_short: no row is stored at a multiple of 8 bytes. dot_mod, dot_shr: no instruction for a factor. dot_halves_8: 4 bytes of a register
 SCALAR = """
-add_const_wrap add_i16_wrap add_i8_100 add_i8_wrap cast_i32_i8 cast_i32_i8_add clip_wide float_to_i64 i16_mul_wrap i16_pos lut_pad_in neg_i8
-pad_store round_shr_f2 shl_i16_wrap shl_i8_wrap shr_nocast softmax sub_i8_wrap u8_add u8i16_add u8i16_add_shr u8i16_mul u8i16_neg u8i16_shl
-u8i16_sub u8i16_table
+cat3 dot_halves_8 dot_mod_8 dot_mod_24 dot_mod_40 dot_shr_8 dot_shr_24 dot_shr_40 float_to_i64 i16_mul_wrap pad_store round_shr_f2
+softmax store_cat_short u8i16_neg u8i16_shl u8i16_sub
 """.split()
 
 @unittest.skipUnless(Device.DEFAULT == "ESP32S3", "needs DEV=MOCK+ESP32S3 (QEMU) or a board")
@@ -405,6 +442,17 @@ class TestVectorValues(unittest.TestCase):
     self.same("u8i16_table", lambda t, a, b: lut(t, a + b).cast(i16), I(256), a, b)
     self.same("u8_where_const", lambda a, c: (c < 3).where(a, -1), a, I(64, seed=5))
 
+  def test_what_has_wrapped_is_used(self):
+    """a value that wraps around in a small type is not the exact one in the sums, products and comparisons that it goes into"""
+    for (dt, lo, hi), op, n in itertools.product([("int8", -128, 128), ("int16", -32768, 32768)], (operator.add, operator.mul), (8, 20)):
+      a, b = (np.random.RandomState(seed).randint(lo, hi, (4, n)).astype(dt) for seed in (1, 2))
+      x, y, w = Tensor(a).realize(), Tensor(b).realize(), (small:=op(a.astype(np.int32), b.astype(np.int32)).astype(dt)).astype(np.int32)
+      v = op(x.int(), y.int()).cast(getattr(dtypes, dt))
+      for name, got, want in (("plus", v.int() + x.int(), w + a), ("times", v.int()*(y.int() >> 8), w*(b.astype(np.int32) >> 8)),
+                              ("sum", v.int().sum(1), w.sum(1)), ("xor", v ^ x, small ^ a),
+                              ("limit", v.int().maximum(y.int()), np.maximum(w, b)), ("minus", y.int() - v.int(), b - w)):
+        with self.subTest(type=dt, op=op.__name__, n=n, used=name): np.testing.assert_array_equal(got.contiguous().numpy(), want)
+
   def test_conditions(self):
     """one value of a bool buffer for a whole vector, or one for each lane"""
     case = self.same
@@ -413,6 +461,17 @@ class TestVectorValues(unittest.TestCase):
     case("bool_where_vec", lambda c, a, b: c.where(a, b), I(4, 16, lo=0, hi=2) != 0, I(4, 16), I(4, 16, seed=1))
     case("bool_gate_matmul", lambda c, a, w: rq(c.where(a, 0).matmul(w, dtype=i32)), GATE, I(4, 32), I(32, 16, seed=1))
     case("bool_gate_exact", lambda c, a, w: c.where(a, 0).matmul(w.T, dtype=i32), GATE, I(4, 32), I(8, 32, seed=1))
+
+  def test_bool_to_int(self):
+    """True is 1, a mask of the instructions is -1"""
+    a, b, x = I(64, lo=-5, hi=5), I(64, lo=-5, hi=5, seed=1), I16(64)
+    for dt in ("int8", "uint8", "int16", "int32"):
+      self.same(f"lt_const_{dt}", lambda a, dt=dt: (a < 3).cast(dt), a)
+      self.same(f"lt_{dt}", lambda a, b, dt=dt: (a < b).cast(dt), a, b)
+      self.same(f"ne_{dt}", lambda a, dt=dt: (a != 3).cast(dt), a)
+      self.same(f"and_{dt}", lambda a, x, dt=dt: ((a < 3) & (x < 5)).cast(dt), a, x)
+    self.same("lt_add", lambda a, b: (a < b).cast(i8) + b, a, b)
+    self.same("lt_sum", lambda a, b: (a < b).cast(i8).sum(dtype=i32), a, b)
 
   def test_bias(self):
     """a bias that does not fit in a lane, or only with the sum"""
@@ -426,7 +485,7 @@ class TestVectorValues(unittest.TestCase):
          I(16, lo=-10 ** 8, hi=10 ** 8, dt=np.int32))
 
   def test_any_bias(self):
-    """nobody knows its values: they may not fit in a lane, or the sum wraps around. One instruction reads and clamps the sums if a lane has room"""
+    """nobody knows its values: they may not fit in a lane, or the sum wraps around. It is added to what the accumulator has"""
     lo, hi = -2**31, 2**31-1
     for n in (24, 48):
       x, w, most = I(12, n), I(n, 16, seed=1), n << 14
@@ -438,7 +497,29 @@ class TestVectorValues(unittest.TestCase):
           def model(x:Tensor, w:Tensor, b:Tensor, f=f) -> Tensor: return f(x.matmul(w, dtype=i32) + b)
           xs = (x, w, b.clip(lo, hi).astype(np.int32))
           self.same(f"{name}_{kind}_{n}", model, *xs)
-          if n == 24: self.assertIn("ee.srcmb.s8.qacc", "".join(_render(model(*map(Tensor, xs)))))
+          self.assertRegex("".join(_render(model(*map(Tensor, xs)))), "ee.vs?mulas.s8.qacc")
+
+  def test_a_loop_that_is_too_long(self):
+    """a lane has no room for the products of all steps of the one loop there is: some of its steps are a loop of their own"""
+    for n in (96, 150, 192):  # by columns: the steps are not next to each other in memory
+      model, xs = lambda a, b: rq(a.permute(1, 0).matmul(b, dtype=i32), 11), (I(n, 16), I(n, 32, seed=1))
+      self.same(f"columns_{n}", model, *xs)
+      self.assertIn("ee.vmulas.s8.qacc", "".join(_render(model(*map(Tensor, xs)))))
+
+  def test_dot_of_calculated_factors(self):
+    """the accumulator adds up all lanes of the registers: half a register that is calculated, not loaded, has something in the other half"""
+    for n in (8, 24, 40):
+      a, b, p, q = I(3, n), I(3, n, seed=1), I16(3, n), I16(3, n, seed=1)
+      def case(name, f, *xs, n=n): self.same(f"{name}_{n}", lambda *ts: f(*ts).sum(1, dtype=i32), *xs)
+      case("dot_clip", lambda a, b: (a.int() + 1).clip(-128, 127) * (b.int() + 1).clip(-128, 127), a, b)
+      case("dot_clip_load", lambda a, b: (a.int() + 1).clip(-128, 127) * b.int(), a, b)
+      case("dot_xor", lambda a, b: (a ^ 5).int() * (b ^ 9).int(), a, b)
+      case("sum_xor", lambda a: (a ^ 5).int(), a)
+      case("dot_halves", lambda a, n=n: (a[:, :n//2].int() + 1) * (a[:, n//2:].int() + 1), a)
+      case("dot_i16", lambda p, q: (p >> 1).int() * (q >> 1).int(), p >> 4, q >> 4)
+      # there is no instruction for one of the factors
+      case("dot_mod", lambda a, b: (a.int() % 3) * b.int(), a, b)
+      case("dot_shr", lambda a, b, c: (a.bitcast(dtypes.uint8) >> c.bitcast(dtypes.uint8)).int() * b.int(), a, b, I(3, n, lo=0, hi=8, seed=2))
 
   def test_values_in_between(self):
     """a value that does not fit is not cut before it is used"""
@@ -501,6 +582,13 @@ class TestVectorValues(unittest.TestCase):
       self.same(f"cat_{sizes}_{sh}", joined(sh), I(sum(sizes), 32), bias, *xs)
   def test_joined_inputs(self): self.joined_inputs(7)
   def test_joined_inputs_with_a_larger_shift(self): self.joined_inputs(11)
+
+  def test_a_part_that_no_step_reads(self):
+    """two groups of a convolution have other parts of its joined input: which ones is known for each lane, not for all of a vector"""
+    def f(x, y, w):
+      x = nchw(x).pad(((0, 0), (0, 0), (0, 2), (1, 1)))
+      return rq(x.cat(x, y, dim=1).int().conv2d(w.int(), groups=2))
+    self.same("groups_of_joined", f, I(1, 6, 6, 8), I(1, 4, 8, 8), I(32, 10, 1, 1))
 
   def test_parts_of_a_sum(self):
     """inputs that follow each other: joined with the largest values, or the halves of one"""

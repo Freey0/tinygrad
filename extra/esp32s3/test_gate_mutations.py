@@ -11,20 +11,9 @@ os.environ.setdefault("PARALLEL", "0")
 
 import tinygrad.renderer.esp32s3 as esp32s3
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.uop import Ops
-from tinygrad.uop.ops import PatternMatcher, UOp, UPat
+from tinygrad.uop.ops import UOp
 import extra.esp32s3.test_compiler_gate as gate_mod
 from extra.esp32s3.test_compiler_gate import GateRunner
-
-_ORIG_RENDER_PIE = esp32s3._render_pie
-
-
-def _patched_rp_no_vldg(ctx, x):
-  """Top-level (non-closure) replacement for _render_pie that ignores VLD_G/VLD_GU padding conditions."""
-  ops = {esp32s3.PIEOps.VLD_G: esp32s3.PIEOps.VLD, esp32s3.PIEOps.VLD_GU: esp32s3.PIEOps.VLD_U}
-  if (op:=esp32s3._native(x)) in ops:  # the operands are the condition, the bytes without it and the pointer
-    x = esp32s3._pie_operands(x)[-1].ins(ops[op], esp32s3.NOTHING, dtype=x.dtype, regs=esp32s3.regs(x))
-  return _ORIG_RENDER_PIE(ctx, x)
 
 
 @contextlib.contextmanager
@@ -40,12 +29,12 @@ def mut_align16_always_true():
 @contextlib.contextmanager
 def mut_qacc_limit_40():
   # 40 products of int8 values in a lane, 31 fit
-  orig = esp32s3._qacc_bound
-  esp32s3._qacc_bound = lambda dt: 40 << 14 if dt == dtypes.int8 else orig(dt)
+  orig = esp32s3._room
+  esp32s3._room = lambda kind, *needed: 40 << 14 if kind == dtypes.int8 else orig(kind, *needed)
   try:
     yield
   finally:
-    esp32s3._qacc_bound = orig
+    esp32s3._room = orig
 
 
 @contextlib.contextmanager
@@ -64,10 +53,8 @@ def mut_qacc_old_layout():
   orig = esp32s3._qread_helper
   def old(bits):
     ret = orig(bits)
-    for a, b in (("qacc_l.h.32.ip %0, 16", "qacc_l.h.32.ip %0, 4"), ("_h * 8;", "_h * 5;")):
-      assert a in ret, f"{a} is not in the helper, the mutation would do nothing"
-      ret = ret.replace(a, b)
-    return ret
+    assert (a:="qacc_l.h.32.ip %0, 16") in ret, f"{a} is not in the helper, the mutation would do nothing"
+    return ret.replace(a, "qacc_l.h.32.ip %0, 4")
   esp32s3._qread_helper = old
   try:
     yield
@@ -88,30 +75,24 @@ def mut_empty_loop_100k():
 
 
 @contextlib.contextmanager
-def mut_disable_peephole_fuse():
-  orig_pf = esp32s3.VectorLinearContext._peephole_fuse
-  esp32s3.VectorLinearContext._peephole_fuse = lambda self, uops: list(uops)
+def mut_no_load_in_an_instruction():
+  orig = esp32s3.WITH_LOAD
+  esp32s3.WITH_LOAD = {}
   try:
     yield
   finally:
-    esp32s3.VectorLinearContext._peephole_fuse = orig_pf
+    esp32s3.WITH_LOAD = orig
 
 
 @contextlib.contextmanager
-def mut_ignore_vld_g_padding():
-  orig_rp = esp32s3._render_pie
-  orig_pm = esp32s3.pm_post_regalloc
-  orig_cls_pm = esp32s3.ESP32S3Renderer.post_regalloc_matcher
-  new_pm = PatternMatcher([(UPat(Ops.CALL, name="x"), _patched_rp_no_vldg)])
-  esp32s3._render_pie = _patched_rp_no_vldg
-  esp32s3.pm_post_regalloc = new_pm
-  esp32s3.ESP32S3Renderer.post_regalloc_matcher = new_pm
+def mut_ignore_conditions():
+  # every condition of a load is true: it reads what is next to the values, where a 0 belongs
+  orig = esp32s3._c
+  esp32s3._c = lambda code, *values, **kw: orig(re.sub(r'(\[c\d+\]"r")\(\{\d+\}\)', r"\1(1)", code), *values, **kw)
   try:
     yield
   finally:
-    esp32s3._render_pie = orig_rp
-    esp32s3.pm_post_regalloc = orig_pm
-    esp32s3.ESP32S3Renderer.post_regalloc_matcher = orig_cls_pm
+    esp32s3._c = orig
 
 
 def _patch_render_kernel(change):
@@ -165,14 +146,16 @@ def mut_private_hook():
 SEEN_BY = {"M8_private_hook": ("hooks", "2a"), "M9_blob_in_a_uop": ("fixed_suite", "1a"), "M10_blob_in_a_function": ("fixed_suite", "1a"),
            "M11_only_3x3_is_fast": ("neighbours", "2b")}
 
+NONE = "M0_none"  # what fails without a mutation is not seen because of one
+
 MUTATIONS = [
   ("M1_align16_always_true",   mut_align16_always_true,   True,  "_is_aligned16 always returns True"),
-  ("M2_qacc_limit_40",         mut_qacc_limit_40,         True,  "QACC i8 chunk limit 31 -> 40"),
-  ("M3_reg_alloc_12",          mut_reg_alloc_12,          True,  "Q register pool range(8) -> range(12)"),
-  ("M4_qacc_old_layout",       mut_qacc_old_layout,       True,  "_qread_helper reverted to unaligned _h*5"),
+  ("M2_qacc_limit_40",         mut_qacc_limit_40,         True,  "_room for 40 products of int8 values, 31 fit"),
+  ("M3_reg_alloc_12",          mut_reg_alloc_12,          True,  "12 vector registers"),
+  ("M4_qacc_old_layout",       mut_qacc_old_layout,       True,  "_qread_helper stores the high half at an address that is not aligned"),
   ("M5_empty_loop_100k",       mut_empty_loop_100k,       True,  "100k empty loop injected in render_kernel"),
-  ("M6_disable_peephole_fuse", mut_disable_peephole_fuse, True,  "VectorLinearContext._peephole_fuse no-op"),
-  ("M7_ignore_vld_g_padding",  mut_ignore_vld_g_padding,  True,  "VLD_G/VLD_GU ignore padding condition"),
+  ("M6_no_load_in_an_ins",     mut_no_load_in_an_instruction, True, "a multiplication does not load the next vector"),
+  ("M7_ignore_conditions",     mut_ignore_conditions,     True,  "loads ignore their condition"),
   ("M8_private_hook",          mut_private_hook,          True,  "a new attribute of Renderer that only ESP32S3Renderer sets"),
   ("M9_blob_in_a_uop",         _patch_render_kernel(_blob_in_a_uop), True, "one UOp becomes 6 vector instructions, no name says so"),
   ("M10_blob_in_a_function",   _patch_render_kernel(_blob_in_a_function), True, "a C function with 6 vector instructions"),
@@ -181,16 +164,15 @@ MUTATIONS = [
 
 
 def _run_single_in_process(name: str, mode: str = "qemu") -> int:
-  mut_map = {m[0]: m for m in MUTATIONS}
-  _, ctx_fn, _, _ = mut_map[name]
-  with ctx_fn():
-    runner = GateRunner(mode=mode, baseline_seeds=(), fresh_count=0)
-    ret = runner.run_all((SEEN_BY[name][0],) if name in SEEN_BY else ("fixed_suite", "composability_suite"))
-  # another check can fail too, it does not count: this one has to see it
-  if name in SEEN_BY and not any(r["status"] == "SPECIAL_CASE" and r["section"] == SEEN_BY[name][1] for r in runner.results):
-    print(f"  {name} was not seen by {SEEN_BY[name][0]}")
-    return 0
-  return ret
+  ctx_fn = next((m[1] for m in MUTATIONS if m[0] == name), contextlib.nullcontext)
+  parts = ("hooks", "neighbours", "fixed_suite", "composability_suite") if name == NONE else \
+          (SEEN_BY[name][0],) if name in SEEN_BY else ("fixed_suite", "composability_suite")
+  with ctx_fn(): return GateRunner(mode=mode, baseline_seeds=(), fresh_count=0).run_all(parts)
+
+
+def _failures(out: str) -> dict[str, str]:
+  """the case and what is wrong with it -> the whole line"""
+  return {l.split(" — ")[0]: l for l in map(str.strip, out.splitlines()) if re.match(r"\[(\d|GATE)", l)}
 
 
 def run_all_mutations() -> int:
@@ -204,15 +186,20 @@ def run_all_mutations() -> int:
     t0 = time.perf_counter()
     return subprocess.run([sys.executable, __file__, "--only", name], capture_output=True, text=True, env=env), time.perf_counter() - t0
 
-  with ThreadPoolExecutor(3) as pool: ran = list(pool.map(run, [m[0] for m in MUTATIONS]))
+  with ThreadPoolExecutor(3) as pool: (base, _), *ran = pool.map(run, [NONE, *(m[0] for m in MUTATIONS)])
+  known = _failures(base.stdout)
+  assert "Layer D" in base.stdout, f"the gate does not run\n{base.stdout[-2000:]}\n{base.stderr[-2000:]}"
+  print(f"  {len(known)} failures without a mutation", flush=True)
   for (name, _, must_catch, desc), (p, dt) in zip(MUTATIONS, ran):
     out_txt = p.stdout + "\n" + p.stderr
 
-    fail_lines = [l.strip() for l in out_txt.splitlines() if l.strip().startswith(("[1", "[2", "[3", "[GATE]"))]
-    caught = (p.returncode != 0)
+    fail_lines = [l for k, l in _failures(p.stdout).items() if k not in known]
+    # another check can fail too, it does not count: the one of this mutation has to see it
+    if name in SEEN_BY: fail_lines = [l for l in fail_lines if l.startswith(f"[{SEEN_BY[name][1]}]") and "SPECIAL_CASE" in l]
+    caught = len(fail_lines) > 0
     if caught:
       verdict = "CAUGHT"
-      sig = fail_lines[0] if fail_lines else f"exit={p.returncode}"
+      sig = fail_lines[0]
       if len(fail_lines) > 1:
         sig += f" (+{len(fail_lines)-1} more)"
     elif not must_catch:
@@ -220,7 +207,7 @@ def run_all_mutations() -> int:
       sig = "Stage 2 target (no vectorized padded conv yet)"
     else:
       verdict = "ESCAPED!"
-      sig = "GATE FAILED TO CATCH MUTATION"
+      sig = f"GATE FAILED TO CATCH MUTATION, exit={p.returncode} {out_txt.strip().splitlines()[-1][:120] if out_txt.strip() else ''}"
       unexpected_escapes += 1
 
     rows.append((name, verdict, dt, sig, desc))

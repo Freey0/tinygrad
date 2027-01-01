@@ -47,7 +47,9 @@ class _Device:
     return select_renderer(replace(t:=DEV.target((d:=self.target_for(device)).device, arch=d.arch), renderer=hcq and d.get("hcq", "") or t.renderer))
   def vector_bytes(self, device:str) -> int:
     """the size of the vectors that the renderer of a device wants, the device does not have to be open for it"""
-    if not (renderers:=self.get_class(device).renderers): return 0
+    try: renderers = self.get_class(device).renderers
+    except Exception: renderers = None  # kernels are also scheduled for a device that can not be used here
+    if not renderers: return 0
     t = DEV.target(device.split(":")[0])
     return select_by_name(renderers, lambda r: renderer_name(r, t.device), t.renderer, f"{t.device} has no renderer {t.renderer!r}")[0].vector_bytes
   @property

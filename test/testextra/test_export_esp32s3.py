@@ -67,6 +67,22 @@ class TestModels(ExportTest):
     if yes: self.assertRegex(src, r"ee\.vs?mulas\.s16" if int16 else r"ee\.vs?mulas\.s8")
     else: self.assertNotIn("ee.srcmb.s16.qacc" if int16 else "ee.srcmb.s8.qacc", src)
 
+  def test_layers_of_the_same_shape(self):
+    """they are one function, also if the export knows other limits for the weights of each: gcc would find two, and keep the name of one"""
+    layers = [(self.w(32, 32, lo=-n, hi=n), self.w(32, lo=-n, hi=n)) for n in (100, 60, 40)]
+    def model(x:Tensor) -> Tensor:
+      for w, b in layers: x = req(x.matmul(w, dtype=dtypes.int32) + b.int(), 7)
+      return x
+    stats = self.check(model, self.ints(4, 32, lo=-128, hi=128))[2]
+    self.assertEqual(len({k["name"] for k in stats["kernels"]}), 1)
+    # the second one stores a part of a larger output
+    ws = [self.w(16, 16, lo=-127, hi=127) for _ in range(2)]
+    def joined(x:Tensor) -> tuple[Tensor, Tensor]:
+      y, z = [req(x.matmul(w, dtype=dtypes.int32), 7) for w in ws]
+      return y.contiguous(), z.cat(x + 1).contiguous()
+    stats = self.check(joined, self.ints(8, 16, lo=-128, hi=128), scalar=1)[2]
+    self.assertEqual(len({k["name"] for k in stats["kernels"] if k["name"].startswith("r_")}), 1)
+
   def test_floats(self):
     """with the values between the layers in both kinds of memory"""
     ws = [Tensor(self.rng.standard_normal(s).astype(np.float32) * 0.25).realize() for s in ((16, 16), (16,), (16, 16), (16,), (16, 16))]
@@ -188,9 +204,7 @@ class TestModels(ExportTest):
       # one value for all: of a constant it is known, the other one is loaded
       a = req(req(a * scale.int(), 6).int() * y[0, :1].int(), 6).contiguous()
       return req(a.permute(1, 0).int().matmul(y.int()), 7)
-    _, src, stats = self.check(f, self.image(16, 12, 16), cores=1)
-    self.assertLanes(src)
-    self.assertGreater(sum(k["swings"] for k in stats["kernels"]), 1)
+    self.assertLanes(self.check(f, self.image(16, 12, 16), cores=1)[1])
 
   def test_int16(self):
     """8 lanes of 40 bits, with int64 sums and int32 biases, a table between two convs, int8 weights and an int8 output, 20 channels"""
@@ -271,7 +285,6 @@ class TestRows(ExportTest):
     self.assertTrue(any(k["copied"] for k in taking_turns))
     # of a value between two of them is less in memory than one of 80x80x16
     self.assertTrue(any(stores and size < 80*80*16 for k in taking_turns for *_, size, stores in k["bufs"].values()))
-    self.assertTrue(any(k["swings"] for k in stats["kernels"]))
   def test_residual(self): self.in_turns(1, weights=("flash", "psram"))
   @unittest.skipIf(Device.DEFAULT == "ESP32S3" and DEV.arch.endswith(",1c"), "needs both cores")
   def test_residual_on_two_cores(self): self.in_turns(2)
@@ -509,14 +522,14 @@ class TestMemory(ExportTest):
     self.memory(make, 3, 16*16 + 8*16, x)  # both kernels read the weights in the same order: they are there once
 
   def test_state_in_place_of_weights(self):
-    first = self.ints(8, 32)  # weights with rows of two vectors would be laid out again
+    first = self.ints(8, 16)  # weights with rows of two vectors would be laid out again
     def make() -> Callable:
       s = Tensor(first).realize()
       def f(x:Tensor) -> Tensor:
         s.assign(s // 2 + x // 4).realize()
         return req(x.T.matmul(s, dtype=dtypes.int32), 7)
       return f
-    self.memory(make, 2, 256, self.ints(8, 32, lo=-90, hi=90))
+    self.memory(make, 2, 128, self.ints(8, 16, lo=-90, hi=90))
 
   def test_outputs_that_are_something_else(self):
     def make() -> Callable:

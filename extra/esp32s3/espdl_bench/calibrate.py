@@ -53,21 +53,20 @@ def traffic(kernels:list[dict[str, Any]], weights:str, signature:tuple) -> list[
       if len(cache) == CACHE//LINE and cache.pop(next(iter(cache))): moved["back"] += LINE
     cache[key] = cache.get(key, False) or written
   for _ in range(2):  # a warm run finds what the one before has left, and then the inputs: bench.py reads them
-    ret, way = [dict.fromkeys(("sram", "psram", "back", "flash"), 0) for _ in kernels], 1
+    ret = [dict.fromkeys(("sram", "psram", "back", "flash"), 0) for _ in kernels]
     for name, _, dt, shape in signature:
       size = prod(shape)*dt.itemsize if name.startswith("input") else 0
       for line in range(round_up(size, LINE)//LINE): touch({"psram": 0, "back": 0}, "psram", name, line)
     for _, turns in itertools.groupby(enumerate(kernels), lambda x: x[0] - len(kernels) if x[1]["turn"] is None else x[1]["turn"]):
       steps = []
       for i, k in turns:
-        if k["swings"]: way = -way
         for name, to, size in k["copied"] if weights == "flash" else ():
           for line in range(round_up(size, LINE)//LINE):
             touch(ret[i], "flash", name, line)
             touch(ret[i], "psram", "psram", to//LINE + line, True)
         for tier, array, off, size, written in k["bufs"].values():
           if tier == "sram": ret[i]["sram"] += size
-          else: steps += [(line*LINE/size * (way if k["swings"] else 1), i, weights if tier == "weights" else tier, array, off//LINE + line, written)
+          else: steps += [(line*LINE/size, i, weights if tier == "weights" else tier, array, off//LINE + line, written)
                           for line in range(round_up(off%LINE + size, LINE)//LINE)]
       # all buffers from the start to the end at the same time, also those of the kernels that take turns
       for _, i, *step in sorted(steps): touch(ret[i], *step)

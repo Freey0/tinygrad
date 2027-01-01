@@ -89,23 +89,14 @@ class TestReductionAxes(unittest.TestCase):
     self.assertEqual(out.tolist(), [float(sum(range(i*8, (i+1)*8))) for i in range(4)])
 
 class TestLoopsWithoutLocals(unittest.TestCase):
-  def scheduler(self, size:int|None) -> Scheduler:  # None: a triangle
+  def scheduler(self, size:int) -> Scheduler:
     i = UOp.range(8, 0, AxisType.WEAK)
-    j = UOp.range(i + 1 if size is None else size, 1, AxisType.WEAK)
+    j = UOp.range(size, 1, AxisType.WEAK)
     out, inp = [UOp.param(n, dtypes.float, 64) for n in range(2)]
     ren = ClangRenderer(Target("CPU", arch="arm64,generic"))
     ren.global_max = (2, 1, 1)
     self.assertFalse(ren.has_local)
     return Scheduler(out.index(i*8 + j).store(inp.index(i*8 + j)).end(i, j).sink(arg=KernelInfo()), ren)
-
-  def test_swap(self):
-    k = self.scheduler(4)
-    self.assertEqual(k.full_shape, [8, 4])
-    k.apply_opt(Opt(OptOps.SWAP, 0, 1))
-    self.assertEqual(k.full_shape, [4, 8])
-
-  def test_swap_with_a_size_that_depends_on_the_other_loop(self):
-    with self.assertRaisesRegex(KernelOptError, "swap only for outer loops"): self.scheduler(None).apply_opt(Opt(OptOps.SWAP, 0, 1))
 
   def test_uneven_global_split(self):
     # the last one does fewer steps, so they can not become the lanes of a vector
@@ -175,22 +166,17 @@ class TestConditionsOfLoops(unittest.TestCase):
     self.assertEqual([len([x for x in u.toposort() if x.op is Ops.INDEX]) for u in k.reduceops], [2, 2])
     self.assertFalse(any(u.op in {Ops.CMPLT, Ops.WHERE} for u in k.ast.toposort()))
 
-  def test_swap_loops_of_a_sum(self):
-    k = self.scheduler([Opt(OptOps.SWAP, 1, 2)], pad=0)
-    self.assertEqual([int(r.vmax)+1 for u in k.reduceops for r in u.src[1:]], [12])
-    with self.assertRaisesRegex(KernelOptError, "swap only"): self.scheduler([Opt(OptOps.SWAP, 0, 1)])
-
   def test_refused(self):
     for opt, why in (*((Opt(OptOps.CUT, 0, x), "invalid cuts") for x in ((0, 3), (9,), (3, 2), (), 2)),
                      (Opt(OptOps.BOUND, 0), "one sum"), (Opt(OptOps.BOUND, 1), "no condition")):
       with self.subTest(opt=opt), self.assertRaisesRegex(KernelOptError, why): self.scheduler([opt])
 
   def test_values(self):
-    cut, bound, swap = Opt(OptOps.CUT, 0, (1, 2)), Opt(OptOps.BOUND, 2), Opt(OptOps.SWAP, 1, 2)
+    cut, bound = Opt(OptOps.CUT, 0, (1, 2)), Opt(OptOps.BOUND, 2)
     for kwargs in ({}, {"stride": 2, "pad": 3}, {"stride": 3, "taps": 5, "pad": 2}, {"size": 3, "taps": 5, "pad": 2}, {"form": "not"},
                    {"form": "index"}):
       want = self.values((), **kwargs)
-      for opts in ((cut,), (bound,), (swap,), (swap, Opt(OptOps.BOUND, 1)), (Opt(OptOps.CUT, 1, (1, 3)),), (Opt(OptOps.CUT, 2, (1,)), cut),
+      for opts in ((cut,), (bound,), (Opt(OptOps.CUT, 1, (1, 3)),), (Opt(OptOps.CUT, 2, (1,)), cut),
                    (Opt(OptOps.SPLIT, 1, (2, AxisType.UPCAST)), bound)):
         with self.subTest(opts=opts, **kwargs): self.assertEqual(self.values(opts, **kwargs), want)
 

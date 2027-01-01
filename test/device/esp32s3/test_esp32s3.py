@@ -102,8 +102,13 @@ def programs(t:Tensor) -> list[UOp]:  # t counts as calculated after this
   return [to_program(c.body, ren) for c in t.schedule_linear().src]
 def program(t:Tensor) -> UOp: return programs(t)[-1]
 def code(prg:UOp) -> str: return prg.src[2].arg
-# a branch is a loop with one step or none
-def loops(prg:UOp) -> list[int]: return [int(u.vmax)+1 for u in prg.src[1].src if u.op is Ops.RANGE and u.vmax > 0]
+# the assembly in it, each statement as one string
+def statements(src:str) -> list[tuple[str, str]]:
+  return re.findall(r'__asm__\s*(?:volatile)?\s*\(\s*"((?:[^"\\]|\\.)*)"([^;]*)\);', re.sub(r'"\s*\n\s*"', "", src))
+# a branch is a loop with one step or none, and a loop of the hardware has no branch
+def loops(prg:UOp) -> list[int]:
+  no_branch = {u.src[1] for u in prg.src[1].src if _native(u) == esp32s3._LOOP_DONE}
+  return [int(u.vmax)+1 for u in prg.src[1].src if u.op is Ops.RANGE and u.vmax > 0 and u not in no_branch]
 def instructions(prg:UOp) -> set[str]:  # its vector instructions, and if it has a clamp
   return {x.name if isinstance(x, PIEOps) else "clamp" for u in prg.src[0].toposort() if (x:=_native(u)) is not None}
 def macs(prg:UOp) -> set[str]: return {x.removesuffix("_ROW") for x in instructions(prg)} & {"AMAC", "QMAC", "QSMAC"}
@@ -182,19 +187,42 @@ class TestCodegen(unittest.TestCase):
         self.assertEqual((loops(prg), macs(prg)), (want, {"AMAC"}))
 
   def test_padded_conv(self):
-    """No loop goes over the channels one by one. Border columns are cut out so interior steps have no padding conditions; when the sum fits in QACC
-    (e.g. 3 input channels) weights are blocked for QSMAC, while larger sums stay on 40-bit AMAC without carry overhead"""
+    """No loop goes over the channels or the kernel one by one. Border columns are cut out so interior steps have no padding conditions. If the sum
+    fits in QACC (e.g. 3 input channels) each value of the image is multiplied with a register of weights, larger sums stay on 40-bit AMAC, without
+    a carry"""
     def layer(x:Tensor, co:int) -> Tensor:  # the cast to int32 comes before the pad, as in conv(x.int(), padding=1)
       return conv(x.int(), E(co, 3, 3, x.shape[3]).permute(0, 3, 1, 2), 0).rshift(8).clamp(-128, 127).cast(dtypes.int8)
     def one() -> Tensor: return layer(E(1, 10, 10, 32), 16)
     for name, prgs, copies, want, mac in (
-      ("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [], [[5, 10, 8, 3, 3]], [{"AMAC"}]),
-      ("cast and pad", programs(one()), [], [first:=[5, 16, 3, 8, 16, 3, 16, 3]], [{"AMAC"}]),
-      ("3ch pad", programs(layer(E(1, 10, 10, 3), 16)), [[27]], [[5, 3, 8, 3, 3]], [{"QSMAC"}]),
-      ("two", programs(layer(one(), 32)), [], [first, [10, 16, 2, 8, 16, 3, 16, 2]], [{"AMAC"}, {"AMAC"}])):
+      ("pad", programs(conv(E(1, 10, 10, 32), E(8, 3, 3, 32).permute(0, 3, 1, 2)).contiguous()), [], [[5, 8, 8, 8, 8]], [{"AMAC"}]),
+      ("cast and pad", programs(one()), [], [first:=[5, 16, 8, 16, 16]], [{"AMAC"}]),
+      ("3ch pad", programs(layer(E(1, 10, 10, 3), 16)), [[27]], [[5, 8]], [{"QMAC", "QSMAC"}]),
+      ("two", programs(layer(one(), 32)), [], [first, [10, 16, 8, 16, 16]], [{"AMAC"}, {"AMAC"}])):
       with self.subTest(name):
         self.assertEqual([loops(p) for p in prgs], copies + want)
         self.assertEqual([macs(p) for p in prgs], [set()]*len(copies) + mac)
+
+  def test_joined_input_of_a_sum(self):
+    """each part of a joined output is a store of its own. If the input of a sum is joined, the weights are read once for all parts"""
+    w, parts = E(32, 32), [E(4, 32) for _ in range(3)]
+    def fc(x:Tensor) -> Tensor: return ((x.int().matmul(w.int()) + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
+    self.assertEqual(len(programs(fc(Tensor.cat(*parts)))), 1)
+    self.assertEqual(len(programs(Tensor.cat(*[fc(x) for x in parts]))), 3)
+
+  def test_more_products_than_an_accumulator_holds(self):
+    """a lane of 20 bits holds 31 products of any int8 values. The next ones are added up after it was read, with the same instructions"""
+    y = E(1, 8, 8, 16).permute(0, 3, 1, 2).int().conv2d(E(16, 1, 7, 7).int(), groups=16).permute(0, 2, 3, 1).contiguous()
+    src = code(programs(y)[-1])
+    self.assertEqual([src.count("  __pie_qread_20("), src.count("ee.vzip")], [2, 0])
+
+  def test_sums_that_are_stored_as_int32(self):
+    """one instruction reads 16 sums as int8, none reads them as int32. Then the sums are made one by one, each of them is read by one"""
+    x, w = E(1, 8, 8, 16).permute(0, 3, 1, 2).int(), E(16, 16, 1, 3).int()
+    for narrow in (False, True):
+      y = x.conv2d(w)
+      if narrow: y = ((y + 64) >> 7).clip(-128, 127).cast(dtypes.int8)
+      src = code(programs(y.permute(0, 2, 3, 1).contiguous())[-1])
+      with self.subTest(narrow=narrow): self.assertEqual(["ee.vmulas.s8.accx" in src, "__pie_qread_" in src], [not narrow, False])
 
   def test_names_without_the_range_of_the_values(self):
     """An export knows the smallest and the largest weight of a layer. Layers that differ in nothing else are one function: GCC puts two with the same
@@ -253,9 +281,9 @@ class TestCodegen(unittest.TestCase):
                E(4, 128)[:, 3:67].matmul(E(64, 16), dtype=dtypes.int32).rshift(8).clip(-128, 127).cast(dtypes.int8),
                (E(8, 16).matmul(E(16, 32), dtype=dtypes.int32) + 128).rshift(8).clip(-128, 127).cast(dtypes.int8)]
     srcs, found, blocks = [code(p) for t in kernels for p in programs(t)], 0, 0
-    self.assertTrue(any("ee.st.qacc_l.l.128.ip %0" in src for src in srcs))  # qacc readback helper uses stack pointer safely
+    self.assertTrue(any("ee.st.qacc_l.l.128.ip %0" in src for src in srcs))  # the helper that reads qacc moves a pointer
     for src in dict.fromkeys(srcs):
-      asm = re.findall(r'__asm__\s*(?:volatile)?\s*\("((?:[^"\\]|\\.)*)"([^;]*)\);', src)
+      asm = statements(src)
       self.assertEqual(len(asm), src.count("__asm__"), "an asm block that this test does not see")
       blocks += len(asm)
       for lines, operands in asm:
@@ -296,12 +324,6 @@ class TestCodegen(unittest.TestCase):
       self.assertTrue(any(tok in ours for tok in tokens))
       self.assertTrue(any(any(tok in a for tok in tokens) for a in actions))
 
-  def test_scalar_loops_follow_the_output(self):
-    """the exporter changes the order of values in memory. A copy still writes one line of the cache after the other, whatever its loops are"""
-    ast = E(40, 64).permute(1, 0).contiguous().schedule_linear().src[0].body
-    i, j = [u for u in ast.toposort() if u.op is Ops.RANGE]
-    for body in (ast, ast.substitute({i: i.replace(arg=j.arg), j: j.replace(arg=i.arg)})): self.assertEqual(optimized(body).full_shape[0], 64)
-
   def test_widened_value_is_stored_narrow(self):
     """lossless cast staging applies to vector_bytes backends without changing official NULL/CPU staging"""
     with Context(SCACHE=0):
@@ -315,7 +337,7 @@ class TestCodegen(unittest.TestCase):
         self.assertEqual((y.reshape(8, 1) * Tensor.empty(8, 32, dtype=dtypes.int32)).sum(1).schedule_linear().src[0].src[1].dtype, dtypes.int32)
 
   def test_optimizer_replay_and_single_src_range(self):
-    """optimize_esp32s3 replays cleanly via applied_opts without mutating dtypes; swinging loops keep single-src RANGE and no global __turn"""
+    """optimize_esp32s3 replays cleanly via applied_opts without mutating dtypes, and a loop has one size"""
     for t in (E(4, 64).matmul(E(64, 16), dtype=dtypes.int16), E(5, 16).sum(0, dtype=dtypes.int8)):
       body = t.schedule_linear().src[-1].body
       k = optimized(body)
@@ -326,15 +348,14 @@ class TestCodegen(unittest.TestCase):
       y = (E(pixels, 256).reshape(-1, 1, 256, 1).int() * E(9, 256, 16).reshape(1, 9, 256, 16)).sum(2)
       prg = program(((y + 256) >> 9).clip(-128, 127).cast(dtypes.int8))
       self.assertTrue(all(len(u.src) == 1 for u in prg.src[1].src if u.op is Ops.RANGE))
-      self.assertNotIn("static int __turn", code(prg))
 
-  def test_vldx_memory_clobber_and_loopgtz_tail(self):
-    """VLDX has a memory barrier; VLD_G and VST tails copy via hardware loopgtz with no memcpy/memset"""
+  def test_vldx_memory_clobber_and_tail(self):
+    """VLDX has a memory barrier; rows that end or begin between two registers are loaded and stored with no memcpy/memset"""
     lut_src = code(program(lookup(E(256), E(4, 16).bitcast(dtypes.uint8))))
-    self.assertRegex(lut_src, r'__asm__ volatile\("ee\.ldxq\.32[^"]*" :  : "r"\([^;]+\) : "memory"\);')
+    self.assertTrue(tables:=[operands for lines, operands in statements(lut_src) if "ee.ldxq.32" in lines])
+    for operands in tables: self.assertTrue(operands.endswith(': "memory"'), operands)
     tail_src = code(program((E(3, 37)[:, 8:].int() * 2).clip(-128, 127).cast(dtypes.int8)))
-    self.assertIn("__pie_copy(", tail_src)
-    self.assertIn("loopgtz", tail_src)
+    self.assertIn("ee.src.q", tail_src)
     self.assertNotRegex(tail_src, r"for \(int _k=0;")
     vldg_src = code(program((E(3, 20).int() + E(3, 20).int()).clip(-128, 127).cast(dtypes.int8)))
     self.assertNotRegex(vldg_src, r"for \(int _k=0;")
@@ -403,6 +424,11 @@ class TestValues(unittest.TestCase):
     xp = np.pad(x.astype(int), ((3, 3), (3, 3), (0, 0)))
     ref = np.array([[(xp[i:i+7, j:j+7] * k.astype(int)).sum((0, 1)) for j in range(4)] for i in range(4)])
     np.testing.assert_array_equal((out >> 9).clip(-128, 127).cast(dtypes.int8).numpy()[0], np.clip(ref >> 9, -128, 127))
+
+  def test_a_bound_that_is_always_true(self):
+    """a cumulative sum in two levels: the loop of a sum has a condition that all of its steps fulfill"""
+    x = np.arange(1022, dtype=np.float32)
+    np.testing.assert_array_equal(Tensor(x).cumsum().numpy(), x.cumsum())
 
   def test_gates(self):
     """an operand that is something else in a part of the rows"""
@@ -502,7 +528,7 @@ class TestValues(unittest.TestCase):
     np.testing.assert_array_equal(f().numpy(), table[(x.astype(int) + 32784) >> 5])
 
   def test_int8_and_uint8_as_int16(self):
-    """in a kernel with int16 vectors: the values of a table and of memory, and uint8 values between int16 values"""
+    """the values of a table and of memory, and uint8 values between int16 values"""
     rng = np.random.default_rng(0)
     x, a, b = rng.integers(-128, 128, (4, 16), dtype=np.int8), *rng.integers(-3000, 3000, (2, 4, 16), dtype=np.int16)
     table, u = rng.integers(-128, 128, (256,), dtype=np.int8), x.view(np.uint8)
@@ -510,7 +536,7 @@ class TestValues(unittest.TestCase):
     np.testing.assert_array_equal((xt.bitcast(dtypes.uint8) < 100).where(at, bt).numpy(), np.where(u < 100, a, b))
     ut = xt.bitcast(dtypes.uint8).contiguous().realize()
     def f() -> Tensor: return xt.int().lshift(8).cast(dtypes.int16).cat(tt[ut].int().lshift(8).cast(dtypes.int16), (ut < 200).where(at, bt), dim=1)
-    self.assertIn("ee.ldxq.32", code(program(f())))
+    self.assertIn("ee.ldxq.32", "".join(map(code, programs(f()))))  # each part is a kernel
     want = np.concatenate([x.astype(np.int16) * 256, table.astype(np.int16)[u] * 256, np.where(u < 200, a, b)], 1)
     np.testing.assert_array_equal(f().numpy(), want)
 
@@ -604,25 +630,20 @@ class TestValues(unittest.TestCase):
     self.assertIn("ee.vst.128", code(program(twice())))
     np.testing.assert_array_equal(twice().numpy(), x)
 
-  def test_loop_goes_backwards(self):
-    """the weights have 3 parts of 12 KB, and every part reads the input again: for 50 pixels that is more than the cache keeps, so the pixels go
-    back and forth. For 2 pixels only the loop over the parts can use what is still in the cache. 800 pixels go in blocks that stay there, with the
-    weights"""
+  def test_more_than_the_cache_keeps(self):
+    """the weights have 3 parts of 12 KB, and every part reads the input again. 800 pixels go in blocks that stay in the cache, with the weights"""
     def conv(x:Tensor, w:Tensor) -> Tensor:  # w: blocks of 16 output channels
       y = (x.reshape(-1, 1, w.shape[1], 1).int() * w.reshape(1, *w.shape)).sum(2)
       return ((y + 256) >> 9).clip(-128, 127).cast(dtypes.int8)
     rng = np.random.default_rng(0)
-    for pixels, turns in ((100, [50]), (4, [3]), (800, [3, 80])):  # two cores
+    for pixels in (100, 4, 800):
       x, w = rng.integers(-128, 128, (pixels, 256), dtype=np.int8), rng.integers(-128, 128, (9, 256, 16), dtype=np.int8)
       with self.subTest(pixels=pixels):
-        with Context(DEV="NULL:ESP32S3"): src = code(program(conv(E(*x.shape), E(*w.shape))))
-        self.assertNotIn("static int __turn", src)
-        self.assertEqual([int(n) for n in re.findall(r"_by = (?:\(\w+_turn \^= 1\)|__turn) \? 1 : -1, .*; \(unsigned\)\w+ < (\d+)", src)], turns)
         want = ((np.einsum("pi,bio->pbo", x.astype(np.int32), w.astype(np.int32)) + 256) >> 9).clip(-128, 127)
-        for _ in range(2): np.testing.assert_array_equal(conv(Tensor(x), Tensor(w)).numpy(), want)  # forward and back
+        np.testing.assert_array_equal(conv(Tensor(x), Tensor(w)).numpy(), want)
 
   def test_loops_that_keep_their_order(self):
-    """they read more than the cache keeps too, but every step needs the one before, or the sum is another one in the other direction"""
+    """every step needs the one before, or the sum is another one in another order"""
     def horner(o:UOp, x:UOp) -> UOp:
       i, r, zero = UOp.range(3, 0), UOp.range(4000, 1), UOp.const(0, dtypes.weakint)
       acc = UOp.placeholder((1,), dtypes.int32, 5, AddrSpace.REG)

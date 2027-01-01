@@ -24,12 +24,12 @@ from tinygrad.codegen.decomp.op import get_late_rewrite_patterns, get_simplifyin
 from tinygrad.codegen.decomp.transcendental import get_transcendental_patterns
 from tinygrad.codegen.opt.postrange import apply_opts
 from tinygrad.codegen.late.gater import pm_move_gates_from_index
-from tinygrad.codegen.simplify import pm_one_load, pm_simplify_ranges, pm_flatten_range, pm_split_ranges, pm_load_collapse, pm_reduce_unparented
+from tinygrad.codegen.simplify import pm_simplify_ranges, pm_flatten_range, pm_split_ranges, pm_load_collapse, pm_reduce_unparented
 from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
 from tinygrad.codegen.late.linearizer import pm_split_ends, linearize
 from tinygrad.codegen.late.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
-from tinygrad.codegen.late.coalesce import dsp_lanes, indexing_simplify, memory_coalescing, pm_simplify_add_image
+from tinygrad.codegen.late.coalesce import dsp_lanes, indexing_simplify, memory_coalescing, pm_simplify_add_image, is_pair
 from tinygrad.codegen.rangeify import get_kernel_graph, _stack_select
 from tinygrad.codegen.memory import memory_plan_rewrite
 
@@ -40,9 +40,13 @@ pm_number_params = PatternMatcher([
   (UPat(Ops.PARAM, name="x"), do_number_param),
 ])
 
-def build_range_map(sink:UOp) -> dict[tuple, int]:
+def build_range_map(sink:UOp, ren:Renderer) -> dict[tuple, int]:
   topo = sink.toposort()
   upcasts = [x.arg for x in topo if x.op is Ops.RANGE and x.axis_type is AxisType.UPCAST]
+  if ren.vector_bytes:
+    # the last axis is a vector: the largest one, of the values if there is one and not of their sums
+    sizes, summed = {x.arg:x.vmax for x in topo if x.op is Ops.RANGE}, {r.arg for x in topo if x.op is Ops.REDUCE for r in x.src[1:]}
+    upcasts.sort(key=lambda a: (a not in summed, sizes[a]))
   # the output of a WMMA with one thread is a vector, its axes are the last ones, in its order
   lanes = [a for x in topo if x.op is Ops.WMMA and x.arg[2] == 1 and x.arg[3] for a,s in x.arg[3][2] if s > 1]
   return {a:i for i,a in enumerate([a for a in upcasts if a not in lanes]+lanes)}
@@ -119,6 +123,7 @@ def index_lanes(x:UOp) -> list[UOp]:
   return [x.index(*idx) for idx in itertools.product(*map(range, x.shape))]
 
 def vectorize_alu(ren:Renderer, u:UOp):
+  if ren.vector_bytes: return whole_vectors(u)
   if ren.target.device != "DSP" or u.op not in GroupOp.Associative|{Ops.SHL, Ops.SHR, Ops.CAST}: return None
   lanes = dsp_lanes(u.dtype, *[x.dtype for x in u.src if u.op is Ops.CAST])
   # an operand that has to be built from computed lanes costs more than the vector op saves
@@ -126,6 +131,22 @@ def vectorize_alu(ren:Renderer, u:UOp):
   # the trailing axes that fill a vector become one, the leading axes are split
   for i in reversed(range(u.ndim)):
     if prod(u.max_shape[i:]) in lanes:
+      return split_leading_axes(u, i) if i else stack_operands(u.replace(src=tuple(x.flatten() for x in u.src))).reshape(u.shape)
+
+def whole_vectors(u:UOp):
+  # of integers, an index or a condition is calculated for each lane if it does not depend on what is loaded, and so is a rounded float
+  def is_const(x:UOp): return not x.op_in_backward_slice_with_self(*GroupOp.Defines, Ops.RANGE, Ops.SPECIAL)
+  def is_value(x:UOp): return x.dtype in dtypes.ints or x.dtype in (dtypes.weakint, dtypes.bool) and x.op_in_backward_slice_with_self(Ops.LOAD)
+  if u.op not in (GroupOp.ALU|{Ops.CAST, Ops.BITCAST})-{Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD} or \
+     u.dtype not in ((*dtypes.ints, dtypes.bool) if u.op is Ops.WHERE else (*dtypes.wints, dtypes.bool)) or \
+     u.dtype is dtypes.bool and u.op_in_backward_slice_with_self(Ops.TRUNC) or \
+     u.vmin == u.vmax or all(map(is_const, u.src)) or any(x.base.is_invalid for x in u.src) or \
+     any(is_pair(x.dtype) for x in (u, *u.src)) or not all(is_value(x) or is_const(x) for x in (u, *u.src)): return None
+  shape = tuple(s for s in u.max_shape if s != 1)
+  if shape and shape[-1] > 16 and (n:=next((n for n in (16, 8, 4) if shape[-1] % n == 0), 0)): shape = (*shape[:-1], shape[-1]//n, n)
+  if shape != u.max_shape and len(shape) > 1: return u.replace(src=tuple(x.reshape(shape) for x in u.src)).reshape(u.shape)
+  for i in range(len(shape)):
+    if prod(shape[i:]) in (16, 8, 4):
       return split_leading_axes(u, i) if i else stack_operands(u.replace(src=tuple(x.flatten() for x in u.src))).reshape(u.shape)
 
 def do_devectorize(b:UOp, ctx:Renderer):
@@ -150,9 +171,10 @@ devectorizer2 = pm_mops+PatternMatcher([
   (UPat(Ops.WMMA, name="u"), stack_operands),
   # reshape of a single element shaped value to scalar is an index
   (UPat(Ops.RESHAPE, name="x"), lambda x: x.src[0].index(0) if x.marg == () and x.src[0].shape == (1,) else None),
-  # a scalar index into a STACK is a read of the selected lane, a masked index reads 0. renderers only extract lanes at const indices
-  (UPat(Ops.INDEX, src=(UPat(Ops.STACK, name="a"), UPat.var("i"))),
-   lambda a,i: i.get_valid().where(_stack_select(i.get_idx(), list(a.src)), a.dtype.const(0)) if i.shape == () and a.ndim == 1 else None),
+  # a scalar index into a STACK or a vector op is a read of the selected lane, a masked index reads 0. renderers only extract lanes at const indices
+  (UPat(Ops.INDEX, src=(UPat(GroupOp.Elementwise|{Ops.STACK}, name="a"), UPat.var("i"))), lambda a,i:
+   i.get_valid().where(_stack_select(i.get_idx(), list(a.src) if a.op is Ops.STACK else index_lanes(a)), a.dtype.const(0))
+   if i.shape == () and a.ndim == 1 and (a.op is Ops.STACK or i.op is not Ops.CONST and not in_memory(a)) else None),
   # a bool is x != 0 and bool storage can hold any byte, so a bool is accessed as uint8: a stored bool is cast to uint8, a loaded uint8 to bool
   (UPat((Ops.LOAD, Ops.STORE), src=(UPat(dtype=dtypes.bool),), allow_any_len=True, name="x"), lambda x:
    x.replace(src=(with_storage(x.src[0], dtypes.uint8), *[v.cast(dtypes.uint8) for v in x.src[1:2]], *x.src[2:])).cast(x.dtype)),
@@ -264,8 +286,8 @@ pm_prepare_alu = PatternMatcher([
 
 def simplify_axes(sink:UOp) -> UOp:
   """what is done with the axes and the indices of a kernel before it is optimized"""
-  # collapse loads reduce (indexing by a tensor), and loads that are next to each other
-  sink = graph_rewrite(sink, pm_load_collapse+pm_one_load, name="load collapse")
+  # collapse loads reduce (indexing by a tensor)
+  sink = graph_rewrite(sink, pm_load_collapse, name="load collapse")
 
   # split ranges
   sink = graph_rewrite(sink, pm_split_ranges+pm_flatten_range, init_ctx=dict, name="split ranges")
@@ -298,7 +320,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, sym+pm_move_where_on_load+pm_flatten_range+pm_reduce_unparented, name="postopt symbolic")
 
   # expand
-  sink = graph_rewrite(sink, expander, ctx=build_range_map(sink), name="expander")
+  sink = graph_rewrite(sink, expander, ctx=build_range_map(sink, ren), name="expander")
 
   slots = itertools.count(max([u.arg.slot+1 for u in sink.toposort() if u.op in {Ops.ALLOC, Ops.BUFFER}], default=0))
 
