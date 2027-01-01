@@ -857,7 +857,13 @@ def _smaller(u:UOp, m:UOp) -> UOp|None:
   """a value whose inverse is the larger one of the inverses of two values is the smaller one of the two"""
   if _const_val(u.src[1]) != -1 or (f:=_min_max(m)) is None or None in (xs:=[_inverse(x) for x in f[1]]): return None
   return _extreme(P.VMIN if f[0] is P.VMAX else P.VMAX, *map(unwrap, xs))
+def _gated_load(ld:UOp) -> UOp|None:
+  """it is for one lane, so its address and its condition are calculated for this lane. The official check of an address knows no vectors"""
+  lanes = {u: _part(u.src[0], int(k), 1) for x in (ld.src[0].src[1], ld.src[2]) for u in _walk(x, lambda u: u.op is Ops.LOAD)
+           if _is_lane(u) and not u.shape and u.src[0].op in _CALCULATED|{Ops.LOAD} and (k:=_const_val(u.src[1])) is not None}
+  return ld.substitute(lanes) if lanes else None
 pm_extra = pm_narrow_uint + PatternMatcher([
+  (UPat(Ops.LOAD, src=(UPat(Ops.INDEX), UPat(), UPat()), name="ld"), _gated_load),
   (UPat(Ops.XOR, dtypes.sints, src=(UPat(Ops.WHERE, name="m"), UPat()), name="u"), _smaller),
   (UPat(Ops.WHERE, name="u"), lambda u: None if (c:=_const_val(u.src[0])) is None else u.src[1 if c else 2]),
   # a product in the type of its factors that is cast is the whole product, as in C
