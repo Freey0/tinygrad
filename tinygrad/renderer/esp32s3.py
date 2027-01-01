@@ -857,7 +857,7 @@ pm_extra = pm_narrow_uint + PatternMatcher([
   (UPat(Ops.WHERE, name="u"), lambda u: None if (c:=_const_val(u.src[0])) is None else u.src[1 if c else 2]),
   # a product in the type of its factors that is cast is the whole product, as in C
   (UPat(Ops.CAST, src=(UPat(Ops.MUL, tuple(SMALL_INTS), src=(_A, _B)),), name="u"), lambda u, a, b: a.cast(u.dtype)*b.cast(u.dtype)
-   if u.shape and dtypes.is_int(u.dtype) and u.dtype.itemsize > a.dtype.itemsize else None),
+   if dtypes.is_int(u.dtype) and u.dtype.itemsize > a.dtype.itemsize else None),
   (_CLAMPED, _clamped_int)])
 
 class ESP32S3Renderer(ClangRenderer, ISARenderer):
