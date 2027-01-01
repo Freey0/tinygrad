@@ -13,7 +13,7 @@ def _contiguous(k, sums:list[UOp]|None=None) -> tuple[dict[UOp, list[DType]], di
   for u in k.bufs:
     if u.src[0].op is not Ops.PARAM or u.dtype not in SIMD_INTS or sums is not None and not any(u in x.backward_slice for x in sums): continue
     for r, s in strides(u.src[1]).items():
-      if s == 1 and (u in dst or r not in u.src[1].get_valid().ranges): (stores if u in dst else loads)[r].append(u.dtype)
+      if r in loads and s == 1 and (u in dst or r not in u.src[1].get_valid().ranges): (stores if u in dst else loads)[r].append(u.dtype)
   return loads, stores
 
 def _lanes(dts:list[DType]) -> int: return LANES_BYTES // max(dt.itemsize for dt in dts)
