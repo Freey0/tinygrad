@@ -171,9 +171,10 @@ devectorizer2 = pm_mops+PatternMatcher([
   (UPat(Ops.WMMA, name="u"), stack_operands),
   # reshape of a single element shaped value to scalar is an index
   (UPat(Ops.RESHAPE, name="x"), lambda x: x.src[0].index(0) if x.marg == () and x.src[0].shape == (1,) else None),
-  # a scalar index into a STACK is a read of the selected lane, a masked index reads 0. renderers only extract lanes at const indices
-  (UPat(Ops.INDEX, src=(UPat(Ops.STACK, name="a"), UPat.var("i"))),
-   lambda a,i: i.get_valid().where(_stack_select(i.get_idx(), list(a.src)), a.dtype.const(0)) if i.shape == () and a.ndim == 1 else None),
+  # a scalar index into a STACK or a vector op is a read of the selected lane, a masked index reads 0. renderers only extract lanes at const indices
+  (UPat(Ops.INDEX, src=(UPat(GroupOp.Elementwise|{Ops.STACK}, name="a"), UPat.var("i"))), lambda a,i:
+   i.get_valid().where(_stack_select(i.get_idx(), list(a.src) if a.op is Ops.STACK else index_lanes(a)), a.dtype.const(0))
+   if i.shape == () and a.ndim == 1 and (a.op is Ops.STACK or i.op is not Ops.CONST and not in_memory(a)) else None),
   # a bool is x != 0 and bool storage can hold any byte, so a bool is accessed as uint8: a stored bool is cast to uint8, a loaded uint8 to bool
   (UPat((Ops.LOAD, Ops.STORE), src=(UPat(dtype=dtypes.bool),), allow_any_len=True, name="x"), lambda x:
    x.replace(src=(with_storage(x.src[0], dtypes.uint8), *[v.cast(dtypes.uint8) for v in x.src[1:2]], *x.src[2:])).cast(x.dtype)),
