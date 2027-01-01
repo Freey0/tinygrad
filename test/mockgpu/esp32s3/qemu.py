@@ -14,6 +14,7 @@ PSRAM_MB = 32
 LINKER_SCRIPT = """ENTRY(_start)
 MEMORY { iram (rwx) : ORIGIN = 0x40378000, LENGTH = 0x18000 dram (rw) : ORIGIN = 0x3FCA0000, LENGTH = 0x60000 }
 SECTIONS {
+  .core1 : { *(.core1) } > iram
   .vectors : { *(.vectors.literal) *(.vectors) } > iram
   .text : { *(.literal .literal.*) *(.text .text.*) } > iram
   .data : ALIGN(16) { *(.rodata .rodata.*) *(.data .data.*) *(.sdata*) } > dram
@@ -97,9 +98,11 @@ def start_qemu():
   sock.settimeout(4 * Compiled.wait_timeout_ms / 1000)
   err = tempfile.TemporaryFile()  # not a pipe: nobody reads it while QEMU runs, and QEMU waits when a pipe is full
   with uart:
+    # the second core would take exceptions in its empty ROM without an end: a whole CPU of the host, and its instructions would be counted for the
+    # first one. It starts at the first address of iram and sleeps
     proc = subprocess.Popen([exe, "-M", "esp32s3", "-m", f"{PSRAM_MB}M", "-display", "none", "-monitor", "none", "-semihosting",
-                             "-chardev", f"socket,id=uart,fd={uart.fileno()}", "-serial", "chardev:uart", "-kernel", firmware()],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, pass_fds=[uart.fileno()])
+                             "-serial", "none", "-kernel", firmware(), "-device", "loader,addr=0x40378000,cpu-num=1"],
+                            stdin=uart.fileno(), stdout=uart.fileno(), stderr=err)
   atexit.register(proc.kill)
   def recv(n:int) -> bytes:
     with contextlib.suppress(ConnectionError):
