@@ -577,6 +577,17 @@ class GateRunner:
                   lambda x: x.permute(0, 3, 1, 2).max_pool2d(kernel_size=3, stride=1).permute(0, 2, 3, 1).contiguous(),
                   ref_mp3, np.int8, expect_vec=True, min_vec_pct=100.0, min_fused=20, max_vld_u=0)
 
+    # every other row of the padded image is 0 and not in memory: a vector is only loaded if its row is there
+    X_tr, W_tr = rng.integers(-60, 60, size=(1, 6, 6, 16), dtype=np.int8), rng.integers(-60, 60, size=(16, 16, 2, 2), dtype=np.int8)
+    def ref_tr(x, w):
+      o = np.zeros((1, 12, 12, 16), dtype=np.int32)
+      for dy in range(2):
+        for dx in range(2): o[:, dy::2, dx::2, :] += np.einsum("nhwc,co->nhwo", x.astype(np.int32), w[:, :, dy, dx].astype(np.int32))
+      return o
+    self.run_case("1c", "conv_transpose2d_2x2_s2_i8", [X_tr, W_tr],
+                  lambda x, w: x.permute(0, 3, 1, 2).int().conv_transpose2d(w.int(), stride=2).permute(0, 2, 3, 1).contiguous(),
+                  ref_tr, np.int32, expected_macs=6 * 6 * 2 * 2 * 16 * 16, expect_vec=True, max_vld_u=0, op_type="conv2d")
+
     Au8 = rng.integers(0, 255, size=(8, 64), dtype=np.uint8)
     Wu8 = rng.integers(0, 255, size=(16, 64), dtype=np.uint8)
     self.run_case("1c", "matmul_u8_trans_8x16x64", [Au8, Wu8],
