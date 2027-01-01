@@ -112,9 +112,6 @@ def _limits(u:UOp) -> tuple[int, int]:
   if (a:=_after_loop(u)) is not None:
     (lo, hi), lims, n = _limits(a[2]), [_limits(t) for t in a[1]], _steps(a[0])
     return max(lo + min(0, sum(x[0] for x in lims)*n), u.dtype.min), min(hi + max(0, sum(x[1] for x in lims)*n), u.dtype.max)
-  if u.op is Ops.REDUCE and u.arg[0] is Ops.ADD:
-    (lo, hi), n = _limits(u.src[0]), _steps(u.src[1:])
-    return min(lo*n, lo), max(hi*n, hi)
   # the official limits of an operation whose operands have these ones. A signed value that does not fit in its type is the exact one there, as in C
   def known(x:UOp) -> UOp:
     if not dtypes.is_int(x.dtype): return x
@@ -568,12 +565,7 @@ def _isel_where(u:UOp) -> UOp|None:
   if m.op in {Ops.CMPLT, Ops.CMPEQ} and m.src[0].dtype in SIMD_INTS:
     if (of:=m.src[0].dtype.itemsize) != size: return _mask(m, of).cast(dt)
     return _ins(P.VCMP_LT if m.op is Ops.CMPLT else P.VCMP_EQ, *(x if x.dtype in _INTS else _flip(x) for x in m.src), dtype=dt)
-  if m.op in BITS: return _ins(BITS[m.op], *(_mask(x, size) for x in m.src))
-  # known lanes, and one condition for all others
-  vals, some = [_const_val(c) for c in m.src], dedup(c for c in m.src if _const_val(c) is None)
-  if m.op is not Ops.STACK or len(some) > 1 or some and False in vals: return None
-  known = _reg_all([-1 if c else 0 for c in vals], dt)
-  return _ins(P.ORQ, _mask(UOp.stack(*some*n), size), known) if some else known
+  return _ins(BITS[m.op], *(_mask(x, size) for x in m.src)) if m.op in BITS else None
 def _reg_all(vals:Sequence[int], dt:DType) -> UOp: return unwrap(_isel_stack(UOp.stack(*(C(c, dt) for c in vals))))
 
 def _isel_store(st:UOp) -> UOp|None:
