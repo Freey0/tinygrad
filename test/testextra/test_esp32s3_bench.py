@@ -208,6 +208,40 @@ class TestRules(unittest.TestCase):
       self.assertEqual([f.exists() for f in results], [False, True])
       self.assertEqual((results[0].with_suffix(".txt").read_text(), np.load(results[1])["us"].tolist()), ("RuntimeError: no answer", [5, 4]))
 
+  def test_run_against_the_saved_times(self):
+    name, ref = list(bench.MODELS)[0], [np.ones(3, np.int8)]
+    with tempfile.TemporaryDirectory() as td, patch.multiple(
+         bench, OUT=(out:=pathlib.Path(td)), TIMES=out/"times.jsonl", log=Mock(), open_board=lambda *_: contextlib.nullcontext(),
+         calibrate_board=Mock(), traffic=Mock(), roofline=Mock(return_value=("psram", 41.7)),
+         in_pool=lambda *_: [(name, bench.Built(None, {"kernels": [], "signature": ()}, [], 0, ref, None))]):
+      (out/"tinygrad.bin").touch()
+      bench.TIMES.write_text("".join(json.dumps({"model": name, "ms": ms}) + "\n" for ms in (9.0, 10.0)))
+      def run(ms:float, save=False, s=bench.Setup(out), outs=ref) -> tuple[int, str]:
+        with patch.object(bench, "measure_tinygrad", return_value=bench.Measured([99000, int(ms*1000)], 1, 2, outs)), \
+             contextlib.redirect_stdout(io.StringIO()) as text:
+          return bench.run([name], s, ["tinygrad"], "p", 2, 1, False, save), " ".join(cells(text.getvalue(), name))
+      # the last line of a model is what counts, and a little slower is no fault
+      for ms, code, says in ((10.5, 0, "1.050x"), (7, 0, "0.700x"), (12, 1, "SLOWER than the 10.0 ms in times.jsonl")):
+        self.assertEqual((ret:=run(ms))[0], code)
+        self.assertIn(says, ret[1])
+      # other memory or two cores have no saved times
+      self.assertEqual(run(99, s=bench.Setup(out, cores=2))[0], 0)
+      self.assertIsNone(bench.saved_time(name, bench.Setup(out, profile="coexist")))
+      # it can be saved if it is slower, but not if it is wrong
+      self.assertEqual(len(bench.TIMES.read_text().splitlines()), 2)
+      self.assertEqual(run(13, save=True, outs=[np.zeros(3, np.int8)])[0], 1)
+      self.assertEqual(run(12, save=True)[0], 0)
+      last = json.loads((lines:=bench.TIMES.read_text().splitlines())[-1])
+      self.assertEqual((len(lines), last["model"], last["ms"], last["bound"]), (3, name, 12, "psram 42%"))
+      self.assertEqual(run(12.5)[0], 0)
+
+  def test_saved_times(self):
+    """the ones in the repository"""
+    for x in map(json.loads, bench.TIMES.read_text().splitlines()):
+      self.assertIn(x["model"], {*bench.L1, *bench.MODELS})
+      self.assertGreater(x["ms"], 0)
+      self.assertRegex(x["commit"], "^[0-9a-f]{9}$", "measured with changes that are in no commit")
+
   def test_report(self):
     def report() -> list[str]:
       with contextlib.redirect_stdout(io.StringIO()) as out: bench.report([name], s)
