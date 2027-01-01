@@ -864,6 +864,8 @@ def _gated_load(ld:UOp) -> UOp|None:
   return ld.substitute(lanes) if lanes else None
 pm_extra = pm_narrow_uint + PatternMatcher([
   (UPat(Ops.LOAD, src=(UPat(Ops.INDEX), UPat(), UPat()), name="ld"), _gated_load),
+  # a vector whose value is known after all
+  (UPat(Ops.EXPAND, src=(UPat(), UPat()), name="x"), lambda x: UOp.stack(*[x.src[0]]*x.max_numel()) if not x.src[0].shape else None),
   (UPat(Ops.XOR, dtypes.sints, src=(UPat(Ops.WHERE, name="m"), UPat()), name="u"), _smaller),
   (UPat(Ops.WHERE, name="u"), lambda u: None if (c:=_const_val(u.src[0])) is None else u.src[1 if c else 2]),
   # a product in the type of its factors that is cast is the whole product, as in C
