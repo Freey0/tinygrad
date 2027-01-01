@@ -2,7 +2,7 @@ from tinygrad.uop.ops import Ops, UOp, AxisType
 from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
 from tinygrad.codegen.rangeify import strides
 from tinygrad.codegen.simplify import true_steps
-from tinygrad.dtype import DType
+from tinygrad.dtype import DType, dtypes
 from tinygrad.helpers import dedup, prod
 from tinygrad.renderer.esp32s3 import DCACHE_BYTES, LANES_BYTES, SIMD_INTS, SMALL_INTS
 
@@ -108,8 +108,9 @@ def optimize_esp32s3(k):
   # one load has the factors of a vector of steps
   for r, n, _ in _vector_loops(k, True):
     if not (dots and _size(r) % (n*2) == 0 and _unroll(k, r, n*2)): _unroll(k, r, n)
-  # the hardware counts the innermost loop of vector instructions only: loops of a few steps in it are none
-  for loops in dedup(u.src[1:] for u in _sums(k) if dots or small and all(r.axis_type is not AxisType.UPCAST for r in u.src[1:])):
+  # the hardware counts the innermost loop of vector instructions only: loops of a few steps in it are none. Floats are not added up by them
+  for loops in dedup(u.src[1:] for u in _sums(k) if dtypes.is_int(u.dtype) and (dots or small and
+                                                   all(r.axis_type is not AxisType.UPCAST for r in u.src[1:]))):
     few = [r for r in reversed(loops) if r.axis_type is AxisType.WEAK and r.src[0].op is Ops.CONST]
     for r in [r for i, r in enumerate(few) if prod(map(_size, few[:i+1])) <= 64 and _size(r) < LANES_BYTES]:
       if r in k.rngs: _unroll(k, r, _size(r))

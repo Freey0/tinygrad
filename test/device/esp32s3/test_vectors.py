@@ -1,5 +1,5 @@
 """The vector code of the renderer: which instructions a kernel gets, and that its values are those of the CPU backend"""
-import re, unittest
+import itertools, re, unittest
 from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, dtypes
@@ -9,7 +9,7 @@ from tinygrad.helpers import Target
 from tinygrad.renderer.esp32s3 import ESP32S3Renderer
 import tinygrad.renderer.esp32s3 as esp32s3
 from tinygrad.runtime.ops_esp32s3 import ESP32S3Compiler, _xtensa_gcc
-from tinygrad.uop.ops import AxisType, Ops
+from tinygrad.uop.ops import AxisType, Ops, UOp
 
 def _render(t:Tensor, arch:str="xtensa-lx7-pie") -> list[str]:
   ren = ESP32S3Renderer(Target("NULL", "ESP32S3", arch))
@@ -277,6 +277,34 @@ class TestVectorCode(unittest.TestCase):
       out = Tensor.empty(4, dtype=dtypes.int32).custom_kernel(e8(4*4*48*16), e8(4*48*16), fxn=big_loop)[0]
       src = next(u.arg for u in to_program(out.schedule_linear().src[0].body, ESP32S3Renderer()).src if u.op is Ops.SOURCE)
       self.assertNotIn("loopgtz %[n]", src)
+
+  def test_accumulators_with_equal_values_share_them(self):
+    """three sums in one step that begin with the same values: with a pointer for each of them there are too many for a loop of the hardware"""
+    def scaled(shift:int) -> Tensor:
+      x, w = (Tensor.empty(n, 16, dtype=dtypes.int8, device="ESP32S3") for n in (1152, 1))
+      return rq(x.int()*w.int(), shift)
+    def added(x:Tensor, y:Tensor) -> Tensor: return (x.int() + y.int()).clip(-128, 127).cast(dtypes.int8)
+    src, = _render(added(added(scaled(7), scaled(7)), scaled(6)), "xtensa-lx7-pie,1c")
+    self.assertEqual((src.count("ee.srcmb.s8"), src.count("loopgtz"), src.count("static const unsigned int")), (3, 1, 2))
+
+  def test_lanes_of_a_lookup_are_factors(self):
+    """what is looked up in a table is in a register: it is not stored to load each lane of it again"""
+    t, x, w = (Tensor.empty(*s, dtype=dtypes.int8, device="ESP32S3") for s in ((256,), (1, 16, 16, 48), (16, 48, 1, 1)))
+    src = _render(nhwc(rq(nchw(lut(t, x.bitcast(u8))).int().conv2d(w.int()))).contiguous(), "xtensa-lx7-pie,1c")[-1]
+    self.assertEqual((src.count("ee.vsmulas.s8.qacc"), src.count("ee.vldbc.8"), "ee.ldxq.32" in src), (16, 0, True))
+
+  def test_loops_of_a_sum_of_floats(self):
+    """the hardware adds no floats: the steps of their sum are not unrolled for a loop of it"""
+    x, w = Tensor.empty(64, 256, dtype=dtypes.int8, device="ESP32S3"), Tensor.empty(256, device="ESP32S3")
+    src, = _render(((x.int() - 3).float()*w).sum(1), "xtensa-lx7-pie,1c")
+    self.assertEqual(len(re.findall(r"for \(", src)), 2)
+
+  def test_a_limit_for_one_lane_or_for_all(self):
+    """a constant is the same value, whether it is written for each lane or once"""
+    x, each, once = UOp.param(0, dtypes.int32, (8,)), UOp.stack(*[UOp.const(5, dtypes.int32)]*8), UOp.const(5, dtypes.int32)
+    for a, b in itertools.product((each, once), repeat=2):
+      self.assertEqual(esp32s3._min_max(a.alu(Ops.CMPLT, x).alu(Ops.WHERE, b, x)), (esp32s3.P.VMIN, (b, x)))
+      self.assertEqual(esp32s3._min_max(a.alu(Ops.CMPLT, x).alu(Ops.WHERE, x, b)), (esp32s3.P.VMAX, (x, b)))
 
   def test_lanes_and_parts(self):
     """lanes in a row are a part of their vector, wherever they begin, and a part of a part is one of the vector"""

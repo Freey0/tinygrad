@@ -97,8 +97,9 @@ def _walk(root:UOp, stop) -> Iterator[UOp]:
 
 def _extreme(op:PIEOps, a:UOp, b:UOp) -> UOp: return (a < b).where(*((a, b) if op is P.VMIN else (b, a)))
 def _min_max(u:UOp) -> tuple[PIEOps, tuple[UOp, ...]]|None:
-  return ((P.VMIN if c.src[0] is u.src[1] else P.VMAX), u.src[1:]) if u.op is Ops.WHERE and (c:=u.src[0]).op is Ops.CMPLT and \
-         set(c.src) == set(u.src[1:]) else None
+  if u.op is not Ops.WHERE or (c:=u.src[0]).op is not Ops.CMPLT: return None
+  compared, chosen = ([x if (v:=_const_val(x)) is None else v for x in xs] for xs in (c.src, u.src[1:]))  # a constant is one value for all lanes
+  return ((P.VMIN if compared[0] == chosen[0] else P.VMAX), u.src[1:]) if set(compared) == set(chosen) else None
 
 @functools.lru_cache(maxsize=8192)
 def _limits(u:UOp) -> tuple[int, int]:
@@ -362,8 +363,8 @@ def _mac(t:UOp, kind:DType) -> tuple[PIEOps, list[UOp], tuple[UOp, ...]]:
     return P.AMAC, [a, b], ()
   a, b, n = _cast(a, kind), _cast(b, kind), LANES_BYTES//kind.itemsize
   for x, y in ((a, b), (b, a)):  # a factor for all lanes that is a lane of a vector itself
-    if (v:=_broadcast(_exact(x))) is not None and (v:=_exact(v)).op is Ops.INDEX and _is_lane(v) and _is_vector(v.src[0]):
-      return P.QSMAC, [y, _part(_cast(v.src[0], kind), (k:=int(_const_val(v.src[1])))//n*n, min(n, v.src[0].max_numel()))], (C(k%n, I32),)
+    if (v:=_broadcast(_exact(x))) is not None and (v:=_exact(v)).op is Ops.INDEX and _is_lane(v) and _is_vector(q:=_with_sums(v.src[0])):
+      return P.QSMAC, [y, _part(_cast(q, kind), (k:=int(_const_val(v.src[1])))//n*n, min(n, q.max_numel()))], (C(k%n, I32),)
   return P.QMAC, [a, b], ()
 
 def _add(acc:UOp, ts:Sequence[UOp], kind:DType) -> UOp:
@@ -381,8 +382,8 @@ def _loops(ts:Iterable[UOp]) -> set[UOp]: return {r for t in ts if (a:=_after_lo
 def _accumulated(u:UOp, ts:Sequence[UOp], kind:DType, *init:UOp) -> UOp:
   """an accumulator for the sum u. It has loops of its own, two accumulators in one loop would take turns in the register"""
   acc = _add(start:=_pie_ins(P.AZERO if kind is VOID else P.QINIT if init else P.QZERO, *init, dtype=I64, after=tuple(u.ranges)), ts, kind)
-  name = _content(acc) & I32.max
-  return acc.substitute({start: start.replace(src=(*start.src, C(name, I32))), **{r: r.replace(arg=(*r.arg, name)) for r in _loops(ts)}})
+  name, loops = _content(acc) & I32.max, _loops(ts)
+  return acc.substitute({start: start.replace(src=(*start.src, NOTHING.after(C(name, I32)))), **{r: r.replace(arg=(*r.arg, name)) for r in loops}})
 def _isel_products(u:UOp) -> UOp|None:
   """a sum of products is added up in an accumulator: as many of them as it has room for, then the next ones. What is no product is added to that"""
   if u.op is Ops.LOAD and _after_loop(u) is None: return None
