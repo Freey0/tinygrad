@@ -375,7 +375,7 @@ def _mac(t:UOp, kind:DType) -> tuple[PIEOps, list[UOp], tuple[UOp, ...]]:
 def _add(acc:UOp, ts:Sequence[UOp], kind:DType) -> UOp:
   """the terms are added to an accumulator one after the other"""
   for t in ts:
-    if (a:=_after_loop(t)) is not None: acc = acc.after(_wrap_ends(_add(acc.after(*a[0]), _terms(a[1]), kind), a[0]))
+    if (a:=_after_loop(t)) is not None: acc = acc.after(_wrap_ends(NOTHING.after(_add(acc.after(*a[0]), _terms(a[1]), kind)), a[0]))
     else:
       op, factors, lane = _mac(t, kind)
       acc = _pie_ins(op, acc, *map(_factor, factors), *lane, dtype=I64)
