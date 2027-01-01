@@ -384,27 +384,31 @@ def _accumulated(u:UOp, ts:Sequence[UOp], kind:DType, *init:UOp) -> UOp:
   name = _content(acc) & I32.max
   return acc.substitute({start: start.replace(src=(*start.src, C(name, I32))), **{r: r.replace(arg=(*r.arg, name)) for r in _loops(ts)}})
 def _isel_products(u:UOp) -> UOp|None:
-  """a sum of products is added up in an accumulator, what is no product is added to it then"""
+  """a sum of products is added up in an accumulator: as many of them as it has room for, then the next ones. What is no product is added to that"""
   if u.op is Ops.LOAD and _after_loop(u) is None: return None
   ts, n = _terms(_flatten_add(u)), u.max_numel()
   for kind in (I8, I16) if u.shape else (VOID,):
     if u.shape and n*kind.itemsize > LANES_BYTES:
       if n % 2 or (low:=_isel_products(_part(u, 0, n//2))) is None or (high:=_isel_products(_part(u, n//2, n//2))) is None: return None
       return UOp.stack(*_lanes(low), *_lanes(high))
-    prods = [t for t in ts if _most(t, kind, u.dtype) < math.inf]
+    prods, at_once = [(t, int(m)) for t in ts if (m:=_most(t, kind, u.dtype)) < math.inf], list[list[tuple[UOp, int]]]()
     # to read an accumulator as int32 takes a while: without a loop or a multiplication the values are added as vectors
-    is_sum = [t for t in prods if not u.shape or _after_loop(t) is not None or len(prods) > 1 and _const_val(_mac(t, kind)[1][1]) != 1]
-    if is_sum and sum(_most(t, kind, u.dtype) for t in prods) <= _room(kind): break
+    if any(not u.shape or _after_loop(t) is not None or len(prods) > 1 and _const_val(_mac(t, kind)[1][1]) != 1 for t, _ in prods) and \
+       max(m for _, m in prods) <= _room(kind): break
     if u.op is Ops.LOAD and (nu:=_nested(u, kind)) is not None: return nu
   else: return None
-  # vectors in a sum that is none are added lane by lane
-  acc, rest = _accumulated(u, prods, kind), [x for t in ts if t not in prods for x in (_lanes(t) if t.shape and not u.shape else [t])]
+  for t, m in prods:
+    if not at_once or sum(x[1] for x in at_once[-1]) + m > _room(kind): at_once.append([])
+    at_once[-1].append((t, m))
   at = I32 if u.dtype != I64 or _type_of([_limits(u)], _INTS) is not None else I64
-  if kind is VOID: return _added([*rest, _c(_READ_ACCX[at], acc, dtype=at)], u.dtype)
-  buf = _buffer(u, LANES_BYTES//kind.itemsize, at)
-  most = C(sum(int(_most(t, kind, u.dtype)) for t in prods), I64)
-  rd = _c(f"__pie_qread_{64 if at == I64 else 20 if kind == I8 else 40}({{0}});", buf.index(C(0, I32)), acc, most)
-  return _added([*rest, UOp(Ops.SHRINK, src=(buf.after(rd), C(0, I32), C(n))).load()], u.dtype)
+  def read(ps:Sequence[UOp], most:int) -> UOp:
+    acc, buf = _accumulated(u, ps, kind), _buffer(UOp.group(*ps), LANES_BYTES//(kind.itemsize or 1), at)
+    if kind is VOID: return _c(_READ_ACCX[at], acc, dtype=at)
+    rd = _c(f"__pie_qread_{64 if at == I64 else 20 if kind == I8 else 40}({{0}});", buf.index(C(0, I32)), acc, C(most, I64))
+    return UOp(Ops.SHRINK, src=(buf.after(rd), C(0, I32), C(n))).load()
+  # vectors in a sum that is none are added lane by lane
+  rest = [x for t in ts if t not in [t for t, _ in prods] for x in (_lanes(t) if t.shape and not u.shape else [t])]
+  return _added([*rest, *(read([t for t, _ in ps], sum(m for _, m in ps)) for ps in at_once)], u.dtype)
 
 def _nested(u:UOp, kind:DType) -> UOp|None:
   """the accumulator takes as many of the inner steps as it has room for, the loops around them add up what it has"""

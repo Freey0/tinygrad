@@ -209,6 +209,12 @@ class TestCodegen(unittest.TestCase):
     self.assertEqual(len(programs(fc(Tensor.cat(*parts)))), 1)
     self.assertEqual(len(programs(Tensor.cat(*[fc(x) for x in parts]))), 3)
 
+  def test_more_products_than_an_accumulator_holds(self):
+    """a lane of 20 bits holds 31 products of any int8 values. The next ones are added up after it was read, with the same instructions"""
+    y = E(1, 8, 8, 16).permute(0, 3, 1, 2).int().conv2d(E(16, 1, 7, 7).int(), groups=16).permute(0, 2, 3, 1).contiguous()
+    src = code(programs(y)[-1])
+    self.assertEqual([src.count("  __pie_qread_20("), src.count("ee.vzip")], [2, 0])
+
   def test_names_without_the_range_of_the_values(self):
     """An export knows the smallest and the largest weight of a layer. Layers that differ in nothing else are one function: GCC puts two with the same
     machine code together, and the audit does not find the second one"""
