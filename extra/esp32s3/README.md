@@ -9,9 +9,9 @@ There are four decisions, each in one place:
 
 | decision | where | made from |
 |---|---|---|
-| 1. which values are stored, and as which type | tinygrad's scheduler (`rangeify.py`), `.contiguous()` in the model | the graph (widening casts stage their narrow source when `vector_bytes > 0`) |
+| 1. which values are stored, and as which type | tinygrad's scheduler (`rangeify.py`), `.contiguous()` in the model | the graph (widening casts stage their narrow source when `vector_bytes > 0`, and each part of a joined output is a store of its own: `_parts`) |
 | 2. the layout of factors in a sum of products | `layout_store` / `_layout_reduce` (`pm_layout`) in `tinygrad/codegen/rangeify.py` | the strides and sizes of both factors (`Renderer.vector_bytes`) |
-| 3. which axes unroll into vectors, tiles, loop order, two cores | `optimize_esp32s3` in `tinygrad/runtime/support/esp32s3.py` | contiguous load/store strides, reduction sizes, data cache size (`DCACHE_BYTES`) |
+| 3. which axes unroll into vectors, tiles, loops without conditions, two cores | `optimize_esp32s3` in `tinygrad/runtime/support/esp32s3.py` | contiguous load/store strides, reduction sizes, data cache size (`DCACHE_BYTES`) |
 | 4. sum accumulation, vector instruction selection, regalloc & fusion | `pm_normal`, `pm_sums` + `pm_isel`, `VectorLinearContext` in `tinygrad/renderer/esp32s3.py` | the unrolled UOp graph, value ranges (`_limits`), `q0..q7` register allocation |
 
 2 creates separate layout-reorder kernels that only depend on weights: for an export and for `TinyJit(f, prune=True)` (section 3) they are pruned and run once. All else works without it.
