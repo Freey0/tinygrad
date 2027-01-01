@@ -1,6 +1,6 @@
 import itertools, sys
 from dataclasses import dataclass, field, replace
-from tinygrad.uop.ops import PatternMatcher, UOp, UPat, GroupOp, Ops, graph_rewrite, KernelInfo, BottomUpGate, resolve, sint, AddrSpace
+from tinygrad.uop.ops import PatternMatcher, UOp, UPat, GroupOp, Ops, graph_rewrite, _substitute, KernelInfo, BottomUpGate, resolve, sint, AddrSpace
 from tinygrad.uop.ops import AxisType, rewrite_group, SENTINEL, StageOpts
 from tinygrad.uop.symbolic import symbolic, invalid_pat
 from tinygrad.uop.spec import type_verify, spec_kernel_graph
@@ -136,6 +136,7 @@ def _reordered(ld:UOp, u:UOp, dt:DType, sums:tuple[UOp, ...], by:dict[UOp, int],
   return ld.cast(dt).substitute({**dict(zip(order, others)), u: b*block+lane}).stage(b, *others, lane, arg=StageOpts(ld.device)).index(
     u//block, *order[:-1], u%block)
 
+# what another kernel stores can have the same loops: it is not changed with this one
 def _gate_boundary(x:UOp) -> None:
   if kernel_boundary(x): raise BottomUpGate()
 pm_gate_boundary = PatternMatcher([(UPat(GroupOp.All, name="x"), _gate_boundary)])
@@ -152,7 +153,7 @@ def _parts(end:UOp) -> list[UOp]:
     if len(cuts:=[0, *sorted(x for x in ({*lt.values()} & gt) | ats if 0 < x <= o.vmax), int(o.vmax)+1]) == 2: continue
     def part(lo:int, hi:int) -> UOp:
       steps = o.replace(src=(o.src[0].const_like(hi-lo),))
-      ret = graph_rewrite(st.substitute({o: steps+lo}), symbolic, bpm=pm_gate_boundary, name="part")
+      ret = graph_rewrite(st, symbolic, ctx={o: steps+lo}, bpm=pm_gate_boundary+_substitute, name="part")
       return ret.end(*(steps if r is o else r for r in end.src[1:]))
     return [p for lo, hi in itertools.pairwise(cuts) for p in _parts(part(lo, hi))]
   return [end]
@@ -182,13 +183,14 @@ def _layout_reduce(red:UOp, out_s:dict[UOp, int]) -> UOp:
       new = _reordered(ld, u, dt, red.src[1:], other_s, int(sizes[u]) if u in red.src[1:] else lanes)
       subs[one if wider else ld] = new.cast(one.dtype if wider else dt)
       break
-  return red.replace(src=(x.substitute(subs), *red.src[1:])) if subs else red
+  return red.replace(src=(x.substitute(subs, extra_pm=pm_gate_boundary), *red.src[1:])) if subs else red
 
 def layout_store(st:UOp) -> UOp|None:
   # lanes of 8 and 16 bits are read from their accumulators by one instruction, lanes of 32 bits take a while
   out_s = strides(st.src[0].src[1]) if st.src[0].op is Ops.INDEX and st.src[1].dtype.itemsize <= 2 else {}
-  reds = {u: nu for u in st.src[1].toposort() if u.op is Ops.REDUCE and (nu:=_layout_reduce(u, out_s)) is not u}
-  return st.replace(src=(st.src[0], st.src[1].substitute(reds), *st.src[2:])) if reds else None
+  nodes = st.src[1].toposort(gate=lambda u: not kernel_boundary(u))
+  reds = {u: nu for u in nodes if u.op is Ops.REDUCE and (nu:=_layout_reduce(u, out_s)) is not u}
+  return st.replace(src=(st.src[0], st.src[1].substitute(reds, extra_pm=pm_gate_boundary), *st.src[2:])) if reds else None
 
 pm_split_concat = PatternMatcher([(UPat(Ops.AFTER, name="a"), lambda a:
   a.replace(src=src) if len(src:=(a.src[0], *(p for x in a.src[1:] for p in _parts(x)))) > len(a.src) else None)])
