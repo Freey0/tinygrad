@@ -10,7 +10,6 @@ import numpy as np
 from tinygrad import Tensor, Device, dtypes
 
 TYPES = ("int8", "int8", "int8", "uint8", "int16", "int16", "uint16", "int32")
-def limited(x:Tensor, name:str) -> Tensor: return x.clip((dt:=getattr(dtypes, name)).min, dt.max).cast(dt)
 
 class Random:
   """the same seed is the same calculation on each device"""
@@ -21,6 +20,7 @@ class Random:
     return Tensor(self.rng.integers(low, high, size=shape).astype(name), device=self.device).realize()
 
 class RandomKernel(Random):
+  def limited(self, x:Tensor, name:str) -> Tensor: return x.clip((dt:=getattr(dtypes, name)).min, dt.max).cast(dt)
   def leaf(self, rows:int, n:int) -> Tensor:
     dt = getattr(dtypes, name:=self.one_of(*TYPES))
     low, high = (-1000, 1000) if name == "int32" else (int(dt.min), int(dt.max)+1)
@@ -31,11 +31,11 @@ class RandomKernel(Random):
     if depth == 0 or n == 1 or self.num(0, 7) == 0: return self.leaf(rows, n)
     def part(size:int=n) -> Tensor: return self.value(depth-1, rows, size)
     match self.num(0, 15):
-      case 0: return limited(part().int() + part().int(), self.one_of("int8", "int16", "int32"))
-      case 1: return limited(part().int() - part().int(), self.one_of("int8", "int16", "int32"))
+      case 0: return self.limited(part().int() + part().int(), self.one_of("int8", "int16", "int32"))
+      case 1: return self.limited(part().int() - part().int(), self.one_of("int8", "int16", "int32"))
       case 2:
-        y = limited(part(), "int16").int() * limited(part(), "int16").int()
-        return limited(y >> self.num(0, 12), self.one_of("int8", "int16", "int32"))
+        y = self.limited(part(), "int16").int() * self.limited(part(), "int16").int()
+        return self.limited(y >> self.num(0, 12), self.one_of("int8", "int16", "int32"))
       case 3: return (a:=part()).minimum(part().cast(a.dtype))
       case 4: return (a:=part()).maximum(part().cast(a.dtype))
       case 5: return part().int().minimum(part().int())
@@ -53,10 +53,14 @@ class RandomKernel(Random):
     rows, n = self.one_of(1, 2, 3, 5), self.one_of(8, 16, 24, 32, 48, 7, 20)
     x = self.value(self.num(1, 4), rows, n)
     match self.num(0, 8):
-      case 0 | 1: x = (limited(x, "int16").int() * limited(self.value(1, rows, n), "int16").int()).sum(self.num(0, 2))
+      case 0 | 1: x = (self.limited(x, "int16").int() * self.limited(self.value(1, rows, n), "int16").int()).sum(self.num(0, 2))
       case 2: x = x.int().sum(self.num(0, 2))
-      case 3: x = limited((limited(x, "int8").int() @ limited(self.value(1, n, 16), "int8").int()) >> 7, "int8")
+      case 3: x = self.limited((self.limited(x, "int8").int() @ self.limited(self.value(1, n, 16), "int8").int()) >> 7, "int8")
     return x.contiguous()
+
+class RandomWrapped(RandomKernel):
+  """what does not fit in the type of a result wraps around"""
+  def limited(self, x:Tensor, name:str) -> Tensor: return x.cast(getattr(dtypes, name))
 
 class RandomNetwork(Random):
   def weights(self, *shape:int) -> Tensor: return self.data(-(most:=self.one_of(128, 128, 60, 12)), most, shape, "int8")
@@ -115,12 +119,13 @@ class TestRandom(unittest.TestCase):
       with self.subTest(seed=seed): self.assertIsNone(wrong(kind, seed))
 
   # the first ones failed: lanes that lie in both halves of a register or in two registers, and a constant as the first operand
-  def test_kernels(self): self._test(RandomKernel, 99, 199, 243, 270, 635, 1000, 1026, 1067, 1168, 23433, *range(20))
+  def test_kernels(self): self._test(RandomKernel, 99, 199, 243, 270, 635, 1000, 1026, 1067, 1168, 23433, 23735, *range(20))
+  def test_wrapped(self): self._test(RandomWrapped, *range(30))
   # a store that was changed with the one that reads it, two sums in the same loops, a loop of one step
   def test_networks(self): self._test(RandomNetwork, 87, 343, 495, *range(8))
 
 if __name__ == "__main__":
-  cls, first, n = {"kernel": RandomKernel, "network": RandomNetwork}[sys.argv[1]], *map(int, sys.argv[2:])
+  cls, first, n = {"kernel": RandomKernel, "wrapped": RandomWrapped, "network": RandomNetwork}[sys.argv[1]], *map(int, sys.argv[2:])
   bad = {seed: why for seed in range(first, first+n) if (why:=wrong(cls, seed)) is not None}
   for seed, why in bad.items(): print(seed, why)
   print(f"{len(bad)} of {n} are wrong")

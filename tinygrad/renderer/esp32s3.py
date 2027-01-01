@@ -113,18 +113,19 @@ def _limits(u:UOp) -> tuple[int, int]:
   if (a:=_after_loop(u)) is not None:
     (lo, hi), lims, n = _limits(a[2]), [_limits(t) for t in a[1]], _steps(a[0])
     return max(lo + min(0, sum(x[0] for x in lims)*n), u.dtype.min), min(hi + max(0, sum(x[1] for x in lims)*n), u.dtype.max)
-  # the official limits of an operation whose operands have these ones. A signed value that does not fit in its type is the exact one there, as in C
+  # the official limits of an operation whose operands have these ones. A signed value that does not fit in its type is the exact one there, not here
   def known(x:UOp) -> UOp:
     if not dtypes.is_int(x.dtype): return x
     return C(lims[0], x.dtype) if (lims:=_limits(x))[0] == lims[1] else UOp.variable("x", *lims, x.dtype)
   if (m:=_min_max(u)) is not None: u = _extreme(m[0], *map(known, m[1]))
   elif u.op in _CALCULATED|{Ops.STACK}: u = u.replace(src=tuple(map(known, u.src)))
-  return int(u.vmin), int(u.vmax)
+  lo, hi = int(u.vmin), int(u.vmax)
+  return (lo, hi) if not dtypes.is_int(u.dtype) or u.dtype.min <= lo and hi <= u.dtype.max else (int(u.dtype.min), int(u.dtype.max))
 
 def _fits(u:UOp) -> bool:
-  """this sum does not wrap"""
-  (a, b), (c, d) = (_limits(x) for x in u.src)
-  return u.dtype.min <= a+c and b+d <= u.dtype.max
+  """this sum or product does not wrap"""
+  ends = [(operator.add if u.op is Ops.ADD else operator.mul)(x, y) for x, y in itertools.product(*map(_limits, u.src))]
+  return u.dtype.min <= min(ends) and max(ends) <= u.dtype.max
 
 # ***** 2. The Type of a Value *****
 
@@ -169,9 +170,9 @@ _RING = {Ops.ADD, Ops.MUL, Ops.AND, Ops.OR, Ops.XOR, Ops.WHERE}
 _SIGNED, _ANY_SIGN = {Ops.ADD, Ops.CMPLT}, {Ops.MUL, Ops.AND, Ops.OR, Ops.XOR, Ops.WHERE, Ops.SHR, Ops.CMPEQ}
 
 def _product(u:UOp) -> tuple[UOp, UOp, DType]|None:
-  """the factors of a product in the smallest type that has both, a value is a product with 1"""
+  """the factors of a product in the smallest type that has both, a value is a product with 1. One that wraps in a small type is such a value"""
   m = _exact(u)
-  a, b = map(_small, m.src if m.op is Ops.MUL else (m, C(1, I32)))
+  a, b = map(_small, m.src if m.op is Ops.MUL and (m.dtype not in SMALL_INTS or _fits(m)) else (m, C(1, I32)))
   sizes = [x.dtype.itemsize for x in (a, b) if _const_val(x) is None]
   dt = _type_of(map(_limits, (a, b)), [t for t in (I8, U8, I16, U16) if t.itemsize >= max(sizes, default=4)])
   return None if dt is None else (_cast(a, dt), _cast(b, dt), dt)
@@ -221,7 +222,9 @@ def _part(v:UOp, k:int, n:int) -> UOp:
   if v.op is Ops.LOAD: return _load_part(v, k, n)
   if v.op not in _CALCULATED: return v.index(C(k, I32))
   ret = v.replace(src=tuple(_part(x, k, n) for x in v.src))
-  return ret if n > 1 or (wrapped:=pm_narrow_uint.rewrite(ret)) is None else wrapped  # C calculates a single lane as int
+  # C calculates a single lane as int, which does not wrap as the lanes of a register do
+  if n > 1 or v.op not in {Ops.ADD, Ops.MUL} or v.dtype not in SMALL_INTS or _fits(v): return ret
+  return ret.replace(src=tuple(x.cast(U32) for x in ret.src)).cast(v.dtype)
 def _width(xs:Iterable[UOp]) -> int: return max(x.max_numel() for x in xs)  # a constant for all lanes has one
 def _registers(xs:Sequence[UOp]) -> tuple[list[UOp], int]|None:
   """if these are the same part of some registers, the registers and where it begins. A value for all lanes is in every part"""
@@ -510,12 +513,12 @@ def _isel_lookup(s:UOp) -> UOp|None:
 
 def _added_once(u:UOp) -> tuple[PIEOps, UOp, UOp]:
   """the instruction for a sum of two values, what is multiplied with -1 is subtracted"""
-  a, b = map(_exact, u.src)
-  if a.op is Ops.MUL and _const_val(a.src[1]) == -1: a, b = b, a
-  return (P.VSUBS, a, b.src[0]) if b.op is Ops.MUL and _const_val(b.src[1]) == -1 else (P.VADDS, a, b)
+  def negated(x:UOp) -> bool: return x.op is Ops.MUL and _const_val(x.src[1]) == -1 and _fits(x)
+  a, b = sorted(map(_exact, u.src), key=negated)
+  return (P.VSUBS, a, b.src[0]) if negated(b) else (P.VADDS, a, b)
 def _isel_limited_sum(u:UOp) -> UOp|None:
   """a sum that is limited in the type of its operands: the instruction does both"""
-  if not _fits_q(u) or (c:=_clamped(u)) is None or c[2] or c[1].op is not Ops.ADD: return None
+  if not _fits_q(u) or (c:=_clamped(u)) is None or c[2] or c[1].op is not Ops.ADD or not _fits(c[1]): return None
   op, *xs = _added_once(c[1])
   if _type_of(map(_limits, xs), (u.dtype,)) is None or not all(map(_is_vector, xs:=[_with_sums(_cast(_small(x), u.dtype)) for x in xs])): return None
   return _cut(_ins(op, *xs, lanes=u.max_numel()), *c[3:])
@@ -853,7 +856,7 @@ pm_extra = pm_narrow_uint + PatternMatcher([
   (UPat(Ops.WHERE, name="u"), lambda u: None if (c:=_const_val(u.src[0])) is None else u.src[1 if c else 2]),
   # a product in the type of its factors that is cast is the whole product, as in C
   (UPat(Ops.CAST, src=(UPat(Ops.MUL, tuple(SMALL_INTS), src=(_A, _B)),), name="u"), lambda u, a, b: a.cast(u.dtype)*b.cast(u.dtype)
-   if u.shape and u.dtype in SIMD_INTS and u.dtype.itemsize > a.dtype.itemsize else None),
+   if u.shape and dtypes.is_int(u.dtype) and u.dtype.itemsize > a.dtype.itemsize else None),
   (_CLAMPED, _clamped_int)])
 
 class ESP32S3Renderer(ClangRenderer, ISARenderer):

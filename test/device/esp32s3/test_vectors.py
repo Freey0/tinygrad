@@ -1,5 +1,5 @@
 """The vector code of the renderer: which instructions a kernel gets, and that its values are those of the CPU backend"""
-import itertools, re, unittest
+import itertools, operator, re, unittest
 from unittest.mock import patch
 import numpy as np
 from tinygrad import Context, Device, Tensor, dtypes
@@ -441,6 +441,17 @@ class TestVectorValues(unittest.TestCase):
     self.same("u8i16_sum", lambda a, c: ((a & 1).sum(0, dtype=u8) - 5 < 20).where(c, 0), a.reshape(4, 16), c[:16])
     self.same("u8i16_table", lambda t, a, b: lut(t, a + b).cast(i16), I(256), a, b)
     self.same("u8_where_const", lambda a, c: (c < 3).where(a, -1), a, I(64, seed=5))
+
+  def test_what_has_wrapped_is_used(self):
+    """a value that wraps around in a small type is not the exact one in the sums, products and comparisons that it goes into"""
+    for (dt, lo, hi), op, n in itertools.product([("int8", -128, 128), ("int16", -32768, 32768)], (operator.add, operator.mul), (8, 20)):
+      a, b = (np.random.RandomState(seed).randint(lo, hi, (4, n)).astype(dt) for seed in (1, 2))
+      x, y, w = Tensor(a).realize(), Tensor(b).realize(), (small:=op(a.astype(np.int32), b.astype(np.int32)).astype(dt)).astype(np.int32)
+      v = op(x.int(), y.int()).cast(getattr(dtypes, dt))
+      for name, got, want in (("plus", v.int() + x.int(), w + a), ("times", v.int()*(y.int() >> 8), w*(b.astype(np.int32) >> 8)),
+                              ("sum", v.int().sum(1), w.sum(1)), ("xor", v ^ x, small ^ a),
+                              ("limit", v.int().maximum(y.int()), np.maximum(w, b)), ("minus", y.int() - v.int(), b - w)):
+        with self.subTest(type=dt, op=op.__name__, n=n, used=name): np.testing.assert_array_equal(got.contiguous().numpy(), want)
 
   def test_conditions(self):
     """one value of a bool buffer for a whole vector, or one for each lane"""
