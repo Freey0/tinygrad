@@ -6,7 +6,7 @@ from tinygrad.uop.symbolic import symbolic, invalid_pat
 from tinygrad.uop.spec import type_verify, spec_kernel_graph
 from tinygrad.codegen.simplify import pm_reduce_simplify
 from tinygrad.device import Device
-from tinygrad.dtype import DType, can_lossless_cast
+from tinygrad.dtype import dtypes, DType, can_lossless_cast
 from tinygrad.helpers import dedup, prod, round_up, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
 from tinygrad.codegen.prepare import pm_views
 from tinygrad.codegen.indexing import apply_movement_op
@@ -113,6 +113,10 @@ def strides(idx:UOp) -> dict[UOp, int]:
   steps = {r: (idx.substitute({**mid, r:c+1})-idx.substitute(mid)).simplify() for r,c in mid.items()}
   return {r: int(s.arg) for r,s in steps.items() if s.op is Ops.CONST and isinstance(s.arg, int)}
 
+def _has_lanes(x:UOp) -> int:
+  """the bytes of a vector of the device if it has lanes for this type, they are integers"""
+  return Device.vector_bytes(x.device) if isinstance(x.device, str) and x.dtype in dtypes.ints else 0
+
 def _loads(x:UOp) -> list[UOp]:
   """the loads a factor is calculated from, those of the index for a table"""
   if x.op is Ops.REDUCE: return []
@@ -143,13 +147,13 @@ pm_gate_boundary = PatternMatcher([(UPat(GroupOp.All, name="x"), _gate_boundary)
 
 def _parts(end:UOp) -> list[UOp]:
   """the stores of an output that is joined, one for each part"""
-  if end.op is not Ops.END or (st:=end.src[0]).op is not Ops.STORE or not isinstance(d:=st.device, str) or not Device.vector_bytes(d): return [end]
+  if end.op is not Ops.END or (st:=end.src[0]).op is not Ops.STORE or not _has_lanes(st.src[0]): return [end]
   # a sum of a joined input reads its other factor once for all parts
   nodes = st.src[1].toposort(gate=lambda u: not kernel_boundary(u) and u.op is not Ops.REDUCE)
   for o in [r for r in end.src[1:] if r.op is Ops.RANGE and isinstance(r.vmax, int)]:
     lt = {u: int(u.src[1].arg) for u in nodes if u.op is Ops.CMPLT and u.src[0] is o and u.src[1].op is Ops.CONST}
     gt = {int(u.src[0].arg)+1 for u in nodes if u.op is Ops.CMPLT and u.src[1] is o and u.src[0].op is Ops.CONST}
-    ats = {lt[c] for c, _, b in (u.src for u in nodes if u.op is Ops.WHERE) if c in lt and not (b.op is Ops.CONST and b.arg == 0)}
+    ats = {lt[c] for c, _, b in (u.src for u in nodes if u.op is Ops.WHERE) if c in lt and not (b.is_invalid or b.op is Ops.CONST and b.arg == 0)}
     if len(cuts:=[0, *sorted(x for x in ({*lt.values()} & gt) | ats if 0 < x <= o.vmax), int(o.vmax)+1]) == 2: continue
     def part(lo:int, hi:int) -> UOp:
       steps = o.replace(src=(o.src[0].const_like(hi-lo),))
@@ -162,7 +166,7 @@ def _layout_reduce(red:UOp, out_s:dict[UOp, int]) -> UOp:
   """the steps of one loop are calculated at once, as lanes of a vector. A factor that is used often is read from a copy with this loop innermost"""
   x, subs = red.src[0], dict[UOp, UOp]()
   for mul in x.toposort(gate=lambda u: u.op not in {Ops.REDUCE, Ops.INDEX}):
-    if mul.op is not Ops.MUL or not isinstance(mul.device, str) or not (width:=Device.vector_bytes(mul.device)): continue
+    if mul.op is not Ops.MUL or not (width:=_has_lanes(mul)): continue
     sizes = {r: int(r.vmax)+1 for r in mul.ranges}
     for other, one in itertools.permutations(mul.src):
       if len(lds:=_loads(one)) != 1 or (ld:=lds[0]) in subs: continue
