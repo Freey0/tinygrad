@@ -333,6 +333,7 @@ def _is_vector(v:UOp) -> bool:
   if v.op is Ops.SHRINK: return (_const_val(v.src[1]) == 0 or v.max_numel()*v.dtype.itemsize == 8) and _is_vector(v.src[0])
   if (r:=pm_isel.rewrite(v)) is not None: return _is_vector(r)
   return _is_pie(v) and all(map(_is_vector, _pie_operands(v))) or _const_val(v) is not None and v.dtype in SIMD_INTS
+@functools.lru_cache(maxsize=8192)
 def _most(t:UOp, kind:DType, dt:DType=VOID) -> float:
   """how far a term of a sum of type dt moves the accumulator at most, inf if it is neither a product of two vectors nor a loop that adds up such
   products, or if the loop wraps in another type: the accumulator does not"""
@@ -623,6 +624,7 @@ pm_types = PatternMatcher([
   (UPat(Ops.WHERE, src=(UPat((Ops.CMPEQ, Ops.CMPNE), src=(UPat.var("x"), UPat.var("y")), name="m"), _A, _B)), lambda m, x, y, a, b:
    None if not m.shape else x.alu(Ops.CMPEQ, y).where(b, a) if m.op is Ops.CMPNE else x.where(b, a) if _const_val(y) is False else None)])
 pm_normal = pm_lanes + pm_types
+@functools.lru_cache(maxsize=8192)
 def _typed(v:UOp) -> UOp: return graph_rewrite(v, pm_normal, name="types", bottom_up=True)
 
 pm_sums = PatternMatcher([
