@@ -666,12 +666,12 @@ def _step(t:UOp, r:UOp|None) -> int|None:
   return int(c) if t.op is Ops.MUL else 1 << int(c)
 def _memory(u:UOp, r:UOp|None) -> tuple[tuple, int]|None:
   """where an instruction reads or writes: what is the same in all steps of the loop and the bytes that a step adds, the bytes after that"""
-  if (p:=(ops:=_pie_operands(u))[0]).op is not Ops.INDEX or not _is_pointer(p):
+  if (p:=(ops:=_pie_operands(u))[0].without_after).op is not Ops.INDEX or not _is_pointer(p):
     return None if r is not None and any(r in x.ranges for x in ops) else ((tuple(ops[:1] if _is_pointer(p) else ops), u.dtype, 0), 0)
   terms, const = _offset(p.src[1].get_idx())
   if None in (steps:={t: _step(t, r) for t in terms}).values(): return None
-  size = p.dtype.itemsize
-  return (p.src[0], (frozenset(t for t in terms if not steps[t]), const*size >> 15), sum(n or 0 for n in steps.values())*size), const*size
+  size, buf = p.dtype.itemsize, p.src[0].without_after
+  return (buf, (frozenset(t for t in terms if not steps[t]), const*size >> 15), sum(n or 0 for n in steps.values())*size), const*size
 def _zipped(name:str, x:str, y:str, a:str, b:str, high:str="") -> str:
   """both operands change to one half of the result each, x is the lower one or the upper one"""
   lo, hi = (y, x) if high else (x, y)
@@ -804,7 +804,10 @@ def _virtual_registers(ctx:VectorLinearContext, x:UOp):
 
 # the instructions are in order now: what only had to come before is no value that an instruction reads, it would be kept in a register until there
 pm_pre_regalloc = PatternMatcher([
-  (UPat(Ops.CALL, name="x"), _virtual_registers), (UPat(Ops.AFTER, name="x"), lambda x: (x.src[0], [])),
+  (UPat(Ops.CALL, name="x"), _virtual_registers),
+  # what is read from memory before and after something is not the same
+  (UPat(Ops.AFTER, name="x"), lambda ctx, x: (x.src[0], []) if x.addrspace in {AddrSpace.ALU, None} else
+   ((ret:=x.src[0].without_after.after(C(next(ctx.vregs), I32))), [ret])),
   (UPat((Ops.STACK, Ops.SINK), dtypes.void, name="x"), lambda x: ((ret:=x.replace(src=())), [ret])),
   (UPat(Ops.END, name="x"), lambda x: ((ret:=x.replace(src=(NOTHING, *x.src[1:]))), [ret])),
   (UPat(Ops.BUFFER, name="x"), lambda x:
