@@ -110,9 +110,9 @@ jobs:
           llvm: 'true'
       - name: Setup ESP32-S3 Toolchain & QEMU
         uses: ./.github/actions/setup-esp32s3
-      - name: Run codegen tests (NULL:ESP32S3)
+      - name: Run codegen tests (NULL:ESP32S3, SPEC=3)
         if: matrix.part == 'NULL & QEMU'
-        run: DEV=NULL:ESP32S3 python -m pytest -n=auto test/device/esp32s3 test/testextra/test_export_esp32s3.py --durations=20
+        run: SPEC=3 SCACHE=0 DEV=NULL:ESP32S3 python -m pytest -n=auto test/device/esp32s3 test/testextra/test_export_esp32s3.py --durations=20  # the cache would skip SPEC
       - name: Run backend tests in QEMU (default)
         if: matrix.part == 'NULL & QEMU'
         run: |

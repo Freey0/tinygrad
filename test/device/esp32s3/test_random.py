@@ -7,7 +7,7 @@ Not always the compiler is wrong, but QEMU 9.2.2, and the chip is right: an unsi
 and a loop with many of the instructions that QEMU_FIXES replaces is too long for gcc ("out of range")"""
 import sys, unittest
 import numpy as np
-from tinygrad import Tensor, Device, dtypes
+from tinygrad import Tensor, Device, Context, dtypes
 
 TYPES = ("int8", "int8", "int8", "uint8", "int16", "int16", "uint16", "int32")
 
@@ -108,7 +108,9 @@ class RandomNetwork(Random):
 
 def wrong(kind:type[RandomKernel]|type[RandomNetwork], seed:int) -> str|None:
   want = kind(seed, "CPU").result().numpy()
-  try: got = kind(seed, Device.DEFAULT).result().numpy()
+  try:
+    # a rule that makes a UOp of wrong types or shapes fails there, not where it is read. What is in the cache would not be checked
+    with Context(SPEC=3, SCACHE=0): got = kind(seed, Device.DEFAULT).result().numpy()
   except Exception as e: return f"{type(e).__name__} {str(e)[-200:]}"
   return None if want.dtype == got.dtype and np.array_equal(want, got) else f"{(want != got).sum()} of {want.size} values differ"
 
