@@ -14,8 +14,8 @@ repos:
         always_run: true
         pass_filenames: false
       - id: sz
-        name: line count (<= 28000, upstream 26500)
-        entry: env MAX_LINE_COUNT=28000 python3 sz.py
+        name: line count (<= 27000, upstream 26500)
+        entry: env MAX_LINE_COUNT=27000 python3 sz.py
         language: system
         always_run: true
         pass_filenames: false
