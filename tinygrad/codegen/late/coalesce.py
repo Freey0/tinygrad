@@ -4,7 +4,7 @@ from dataclasses import replace
 from tinygrad.dtype import dtypes, AddrSpace, Invalid, DType
 from tinygrad.uop.ops import UOp, Ops, PatternMatcher, UPat, GroupOp, graph_rewrite
 from tinygrad.uop.symbolic import uop_given_valid, parse_valid, invalid_gate, sym
-from tinygrad.helpers import getenv, IMAGE, OSX, ceildiv, is_image_shape
+from tinygrad.helpers import getenv, IMAGE, OSX, ceildiv, is_image_shape, EMULATED_DTYPES
 from tinygrad.renderer import Renderer
 
 # ***** image load valid simplification *****
@@ -105,6 +105,10 @@ pm_simplify_add_image = PatternMatcher([
   (UPat(Ops.INDEX, dtype=dtypes.float, name="x").store(UPat(name="d", dtype=dtypes.half)), store_image),
 ])
 
+def is_pair(dt:DType) -> bool:
+  # a long that is emulated is two ints, that is done for single values only
+  return dt in (dtypes.long, dtypes.ulong) and dtypes.long in EMULATED_DTYPES.tolist(dtypes)
+
 def dsp_lanes(*dts:DType) -> list[int]:
   # a register has 128 bytes and holds ints of up to 32 bits. clang can't build some vectors of less than half a register
   if any(dt not in dtypes.ints or dt.itemsize > 4 for dt in dts): return []
@@ -145,7 +149,7 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
     if is_dsp:
       # one vector register, or half of one
       lengths = [n for n in dsp_lanes(buf.dtype) if n*buf.dtype.itemsize <= 128] or [128//buf.dtype.itemsize]
-    elif is_esp32s3 and buf.dtype in dtypes.ints:
+    elif is_esp32s3 and buf.dtype in dtypes.ints and not is_pair(buf.dtype):
       lengths = [16, 8, 4]
     elif buf.dtype in (dtypes.float, dtypes.half, dtypes.int, dtypes.uint, *dtypes.fp8s) and ctx.supports_float4:
       # TODO: a better way to get this than ctx

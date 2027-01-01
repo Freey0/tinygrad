@@ -29,7 +29,7 @@ from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
 from tinygrad.codegen.late.linearizer import pm_split_ends, linearize
 from tinygrad.codegen.late.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
-from tinygrad.codegen.late.coalesce import dsp_lanes, indexing_simplify, memory_coalescing, pm_simplify_add_image
+from tinygrad.codegen.late.coalesce import dsp_lanes, indexing_simplify, memory_coalescing, pm_simplify_add_image, is_pair
 from tinygrad.codegen.rangeify import get_kernel_graph, _stack_select
 from tinygrad.codegen.memory import memory_plan_rewrite
 
@@ -141,7 +141,7 @@ def whole_vectors(u:UOp):
      u.dtype not in ((*dtypes.ints, dtypes.bool) if u.op is Ops.WHERE else (*dtypes.wints, dtypes.bool)) or \
      u.dtype is dtypes.bool and u.op_in_backward_slice_with_self(Ops.TRUNC) or \
      u.vmin == u.vmax or all(map(is_const, u.src)) or any(x.base.is_invalid for x in u.src) or \
-     not all(is_value(x) or is_const(x) for x in (u, *u.src)): return None
+     any(is_pair(x.dtype) for x in (u, *u.src)) or not all(is_value(x) or is_const(x) for x in (u, *u.src)): return None
   shape = tuple(s for s in u.max_shape if s != 1)
   if shape and shape[-1] > 16 and (n:=next((n for n in (16, 8, 4) if shape[-1] % n == 0), 0)): shape = (*shape[:-1], shape[-1]//n, n)
   if shape != u.max_shape and len(shape) > 1: return u.replace(src=tuple(x.reshape(shape) for x in u.src)).reshape(u.shape)
