@@ -429,7 +429,8 @@ def _nested(u:UOp, kind:DType) -> UOp|None:
     return at(buf.after(_wrap_ends(acc.store(acc.load()+x), rs))).load()
   few, whole = (UOp.placeholder((n,), u.dtype, -10000 - _content(u)*8 - i, AddrSpace.REG) for i in (1, 2))
   zero = UOp.stack(*[C(0, u.dtype)]*n) if u.shape else C(0, u.dtype)
-  return added(whole, a[2], outer, added(few, zero, inner, x, *outer), *u.ranges)
+  ret = added(whole, a[2], outer, added(few, zero, inner, x, *outer), *u.ranges)
+  return ret.substitute({r: r.replace(arg=(*r.arg, _content(u) & I32.max)) for r in outer})  # another sum in the same loops has its own too
 
 def _isel_clamped(u:UOp) -> UOp|None:
   """a sum of products that is shifted and clamped: one instruction reads it"""
