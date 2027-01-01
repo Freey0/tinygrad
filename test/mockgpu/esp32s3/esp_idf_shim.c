@@ -19,7 +19,6 @@ __asm__(
   " s32e a5,a0,-44\n s32e a6,a0,-40\n s32e a7,a0,-36\n s32e a8,a0,-32\n s32e a9,a0,-28\n s32e a10,a0,-24\n s32e a11,a0,-20\n rfwo\n"
   ".org _vectors+0x140\n l32e a0,a13,-16\n l32e a1,a13,-12\n l32e a2,a13,-8\n l32e a11,a1,-12\n l32e a3,a13,-4\n l32e a4,a11,-48\n"
   " l32e a5,a11,-44\n l32e a6,a11,-40\n l32e a7,a11,-36\n l32e a8,a11,-32\n l32e a9,a11,-28\n l32e a10,a11,-24\n l32e a11,a11,-20\n rfwu\n"
-  ".org _vectors+0x240\n wsr.excsave5 a2\n movi a2,0\n wsr.intenable a2\n rsync\n rsr.excsave5 a2\n rfi 5\n"  /* the wake up timer of uart_read_bytes */
   " fault 0x280, 81\n fault 0x300, 82\n fault 0x340, 82\n fault 0x3c0, 83\n"
   ".org _vectors+0x400\n _start:\n movi a2,0\n wsr.windowbase a2\n rsync\n movi a2,1\n wsr.windowstart a2\n rsync\n"
   " movi a2,_vectors\n wsr.vecbase a2\n movi a2,0x40020\n wsr.ps a2\n rsync\n movi a2,9\n wsr.cpenable a2\n rsync\n"
@@ -134,36 +133,24 @@ static int esp_partition_write(const esp_partition_t *p, uint32_t off, const voi
 }
 static int esp_cache_msync(void *p, size_t size, int flags) { return ESP_OK; }
 
-/* driver/uart.h: polled. The CPU sleeps for 50 us between polls: QEMU would keep a host CPU busy, and it refills the 128 byte FIFO when a timer fires */
+/* driver/uart.h: not the UART of QEMU, its FIFO of 128 bytes is 200 times slower. QEMU itself reads its stdin and writes to its stdout, that is the socket
+ * of qemu.py */
 #define TINYGRAD_USE_UART0 1
-#define UART_FIFO REG(0x60000000)
-#define UART_CLKDIV REG(0x60000014)
-#define UART_STATUS REG(0x6000001C)
 #define pdMS_TO_TICKS(x) (x)
-enum { UART_NUM_0, UART_DATA_8_BITS, UART_STOP_BITS_1, UART_SCLK_DEFAULT };
+enum { UART_NUM_0, UART_DATA_8_BITS, UART_STOP_BITS_1, UART_SCLK_DEFAULT, SYS_READ = 3, SYS_WRITE, EINTR = 4 };
 typedef struct { int baud_rate, data_bits, stop_bits, source_clk; } uart_config_t;
 static void uart_driver_install(int port, int rx, int tx, int queue, void *q, int flags) {}
-static void uart_param_config(int port, const uart_config_t *cfg) { UART_CLKDIV = 1; }  /* QEMU receives no faster than the baud rate */
-static int uart_read_bytes(int port, void *buf, uint32_t n, int ticks) {
-  static uint32_t idle;
-  static int64_t last;
-  uint32_t got = 0, old;
-  while (got < n && (UART_STATUS & 0x3FF)) ((uint8_t *)buf)[got++] = UART_FIFO;
-  if (got) { idle = 0; last = esp_timer_get_time(); }
-  else if (++idle > 10) {
-    if (esp_timer_get_time() - last > 3600000000LL) __asm__ volatile("movi a2, 1\n movi a3, 0\n simcall" ::: "a2", "a3");  /* its process was killed */
-    /* the interrupt stays masked until waiti: taken before it, nothing would end the sleep. on a busy host the time can be over when
-       the timer is set, or just then. It would wait for ccount to wrap around, 107 s: no sleep in that case */
-    __asm__ volatile("rsil %0, 15\n wsr.ccompare2 %1\n wsr.intenable %2\n rsync\n rsr.ccount %0\n sub %0, %1, %0\n blti %0, 1, 1f\n waiti 0\n"
-                     "1: rsil %0, 0" : "=&r"(old) : "r"(ccount() + 50 * CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ), "r"(1 << 16));
-  }
-  return got;
+static void uart_param_config(int port, const uart_config_t *cfg) {}
+static int host_io(int call, int fd, const void *buf, uint32_t n) {
+  register int a2 __asm__("a2") = call, a3 __asm__("a3") = fd;  /* and then the result and errno */
+  register const void *a4 __asm__("a4") = buf;
+  register uint32_t a5 __asm__("a5") = n;
+  __asm__ volatile("simcall" : "+r"(a2), "+r"(a3) : "r"(a4), "r"(a5) : "memory");
+  if (a2 > 0 || (a2 < 0 && a3 == EINTR)) return a2;
+  for (;;) __asm__ volatile("movi a2, 1\n movi a3, 0\n simcall" ::: "a2", "a3");  /* the other end is closed: its process was killed */
 }
-static int uart_write_bytes(int port, const char *buf, uint32_t n) {
-  uint32_t sent = 0;
-  while (sent < n && ((UART_STATUS >> 16) & 0x3FF) < 120) UART_FIFO = buf[sent++];
-  return sent;
-}
+static int uart_read_bytes(int port, void *buf, uint32_t n, int ticks) { return host_io(SYS_READ, 0, buf, n); }
+static int uart_write_bytes(int port, const char *buf, uint32_t n) { return host_io(SYS_WRITE, 1, buf, n); }
 
 /* the chip has its internal RAM at a second address for instructions, but for the last 64 KB. QEMU has another RAM there: what the firmware copies
  * goes to both */

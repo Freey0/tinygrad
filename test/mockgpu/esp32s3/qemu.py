@@ -98,8 +98,8 @@ def start_qemu():
   err = tempfile.TemporaryFile()  # not a pipe: nobody reads it while QEMU runs, and QEMU waits when a pipe is full
   with uart:
     proc = subprocess.Popen([exe, "-M", "esp32s3", "-m", f"{PSRAM_MB}M", "-display", "none", "-monitor", "none", "-semihosting",
-                             "-chardev", f"socket,id=uart,fd={uart.fileno()}", "-serial", "chardev:uart", "-kernel", firmware()],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, pass_fds=[uart.fileno()])
+                             "-serial", "none", "-kernel", firmware()],
+                            stdin=uart.fileno(), stdout=uart.fileno(), stderr=err)
   atexit.register(proc.kill)
   def recv(n:int) -> bytes:
     with contextlib.suppress(ConnectionError):
