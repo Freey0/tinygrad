@@ -2,7 +2,7 @@
 from dataclasses import replace
 import functools, itertools, math, operator, re
 from typing import Iterable, Iterator, Sequence
-from tinygrad.dtype import AddrSpace, DType, can_lossless_cast, dtypes
+from tinygrad.dtype import AddrSpace, DType, can_lossless_cast, dtypes, truncate
 from tinygrad.helpers import Target, dedup, prod, round_up, unwrap
 from tinygrad.renderer import Renderer
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, pm_narrow_uint
@@ -78,12 +78,13 @@ def _c(code:str, *values:UOp, dtype:DType=VOID, inline:bool=False) -> UOp:
   return UOp.native(code, dtype=dtype, fmt=True).call(*values, inline=inline)
 
 def _flatten_add(u:UOp) -> list[UOp]:
-  """the terms of a sum, each in its own type: a sum in it wraps as this one does, or it is of another type and does not wrap"""
+  """the terms of a sum, its constants are one. Each in its own type: a sum in it wraps as this one does, or is of another type and does not wrap"""
   out, st = list[UOp](), [u]
   while st:
     if (x:=_exact(st.pop())).op is Ops.ADD and (x.dtype == u.dtype or _fits(x)): st.extend(x.src[::-1])
     else: out.append(x)
-  return out
+  if len(cs:=[int(c) for x in out if (c:=_const_val(x)) is not None]) < 2: return out
+  return [*(x for x in out if _const_val(x) is None), C(truncate.get(u.dtype, int)(sum(cs)), u.dtype)]
 def _added(ts:Iterable[UOp], dt:DType) -> UOp: return functools.reduce(operator.add, [t if t.dtype == dt else t.cast(dt) for t in ts])
 def _offset(off:UOp) -> tuple[frozenset[UOp], int]:
   ts = _flatten_add(off)

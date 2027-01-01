@@ -119,7 +119,7 @@ class TestRandom(unittest.TestCase):
       with self.subTest(seed=seed): self.assertIsNone(wrong(kind, seed))
 
   # the first ones failed: lanes that lie in both halves of a register or in two registers, and a constant as the first operand
-  def test_kernels(self): self._test(RandomKernel, 99, 199, 243, 270, 635, 1000, 1026, 1067, 1168, 23433, 23735, *range(20))
+  def test_kernels(self): self._test(RandomKernel, 99, 199, 243, 270, 635, 1000, 1026, 1067, 1168, 23433, 23735, 30295, *range(20))
   def test_wrapped(self): self._test(RandomWrapped, *range(30))
   # a store that was changed with the one that reads it, two sums in the same loops, a loop of one step
   def test_networks(self): self._test(RandomNetwork, 87, 343, 495, *range(8))
