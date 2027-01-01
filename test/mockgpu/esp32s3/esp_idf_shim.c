@@ -6,6 +6,7 @@
 
 /* reset: a register window, the FPU and PIE coprocessors, a stack. The vectors spill and fill windows, any other exception ends QEMU */
 __asm__(
+  ".section .core1,\"ax\"\n 1: waiti 15\n j 1b\n"  /* the second core starts here, see qemu.py */
   ".section .vectors,\"ax\"\n .literal_position\n .global _start\n .global _vectors\n"
   ".macro fault at, code\n .org _vectors+\\at\n movi a3, \\code\n movi a2, 1\n simcall\n .endm\n"
   ".align 1024\n _vectors:\n"
