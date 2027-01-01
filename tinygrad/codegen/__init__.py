@@ -134,9 +134,9 @@ def vectorize_alu(ren:Renderer, u:UOp):
       return split_leading_axes(u, i) if i else stack_operands(u.replace(src=tuple(x.flatten() for x in u.src))).reshape(u.shape)
 
 def whole_vectors(u:UOp):
-  # of integers, an index is calculated for each lane if it does not depend on what is loaded, and so is a rounded float
+  # of integers, an index or a condition is calculated for each lane if it does not depend on what is loaded, and so is a rounded float
   def is_const(x:UOp): return not x.op_in_backward_slice_with_self(*GroupOp.Defines, Ops.RANGE, Ops.SPECIAL)
-  def is_value(x:UOp): return x.dtype in (*dtypes.ints, dtypes.bool) or x.dtype is dtypes.weakint and x.op_in_backward_slice_with_self(Ops.LOAD)
+  def is_value(x:UOp): return x.dtype in dtypes.ints or x.dtype in (dtypes.weakint, dtypes.bool) and x.op_in_backward_slice_with_self(Ops.LOAD)
   if u.op not in (GroupOp.ALU|{Ops.CAST, Ops.BITCAST})-{Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD} or \
      u.dtype not in ((*dtypes.ints, dtypes.bool) if u.op is Ops.WHERE else (*dtypes.wints, dtypes.bool)) or \
      u.dtype is dtypes.bool and u.op_in_backward_slice_with_self(Ops.TRUNC) or \

@@ -544,6 +544,13 @@ class TestVectorValues(unittest.TestCase):
   def test_joined_inputs(self): self.joined_inputs(7)
   def test_joined_inputs_with_a_larger_shift(self): self.joined_inputs(11)
 
+  def test_a_part_that_no_step_reads(self):
+    """two groups of a convolution have other parts of its joined input: which ones is known for each lane, not for all of a vector"""
+    def f(x, y, w):
+      x = nchw(x).pad(((0, 0), (0, 0), (0, 2), (1, 1)))
+      return rq(x.cat(x, y, dim=1).int().conv2d(w.int(), groups=2))
+    self.same("groups_of_joined", f, I(1, 6, 6, 8), I(1, 4, 8, 8), I(32, 10, 1, 1))
+
   def test_parts_of_a_sum(self):
     """inputs that follow each other: joined with the largest values, or the halves of one"""
     for sizes in ((16, 32), (32, 16), (32, 48, 64), (5, 40), (16, 256, 16)):
