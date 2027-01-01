@@ -212,16 +212,19 @@ def _load_part(v:UOp, k:int, n:int) -> UOp: return v.replace(src=(_moved(v.src[0
 @functools.lru_cache(maxsize=65536)
 def _part(v:UOp, k:int, n:int) -> UOp:
   """the lanes of a vector from k to k+n, one lane is no vector"""
-  if not v.shape or (v.max_numel() == n and n > 1): return v
+  if not v.shape: return v
+  assert 0 <= k <= v.max_numel()-n, f"lanes {k} to {k+n} of {v.max_numel()}"
+  if v.max_numel() == n > 1: return v
   if v.op is Ops.STACK: return UOp.stack(*v.src[k:k+n]) if n > 1 else v.src[k]
   if v.op is Ops.SHRINK: return _part(v.src[0], k+int(_const_val(v.src[1])), n)
-  # less than a register is a part of what is in it, that is loaded or calculated once
-  if 1 < n < (q:=LANES_BYTES//v.dtype.itemsize) and v.dtype in SIMD_INTS and (_fits_q(v) or v.max_numel() % q == 0):
+  # less than a register is a part of what is in it, that is loaded or calculated once. If it is not in two of them
+  if 1 < n < (q:=LANES_BYTES//v.dtype.itemsize) and v.dtype in SIMD_INTS and (_fits_q(v) or v.max_numel() % q == 0 and k%q + n <= q):
     return UOp(Ops.SHRINK, src=(v, C(k), C(n))) if _fits_q(v) else _part(_part(v, k//q*q, q), k%q, n)
   if v.op is Ops.LOAD: return _load_part(v, k, n)
   if v.op not in _CALCULATED: return v.index(C(k, I32))
   ret = v.replace(src=tuple(_part(x, k, n) for x in v.src))
   return ret if n > 1 or (wrapped:=pm_narrow_uint.rewrite(ret)) is None else wrapped  # C calculates a single lane as int
+def _width(xs:Iterable[UOp]) -> int: return max(x.max_numel() for x in xs)  # a constant for all lanes has one
 def _registers(xs:Sequence[UOp]) -> tuple[list[UOp], int]|None:
   """if these are the same part of some registers, the registers and where it begins. A value for all lanes is in every part"""
   at = {(x.src[0].max_numel(), int(_const_val(x.src[1]))) for x in xs if x.op is Ops.SHRINK}
@@ -452,7 +455,7 @@ def _reg(x:UOp) -> UOp:
   if (c:=_const_val(x)) is None: return x
   return _pie_ins(P.VLDBC if c else P.VZERO, *[C(int(c), x.dtype)]*(c != 0), dtype=x.dtype, lanes=x.max_numel() if x.shape else None)
 def _ins(op:PIEOps, *xs:UOp, dtype:DType|None=None) -> UOp:
-  if (found:=_registers(xs)) is not None: return _part(_ins(op, *found[0], dtype=dtype), found[1], xs[0].max_numel())
+  if (found:=_registers(xs)) is not None: return _part(_ins(op, *found[0], dtype=dtype), found[1], _width(xs))
   return _pie_ins(op, *map(_reg, xs), *((C(0, I32),) if op is P.VMUL else ()), dtype=dtype or xs[0].dtype)
 def _shr(x:UOp, by:int) -> UOp: return _pie_ins(P.VMUL, x, _reg(C(1, x.dtype)), C(by, I32), dtype=x.dtype) if by else x
 
@@ -522,18 +525,19 @@ def _isel_cast(u:UOp) -> UOp|None:
   dt, n, m = u.dtype, u.max_numel(), (*u.src, u.src[0].dtype) if u.op is Ops.CAST else _product(u)
   if m is None: return None
   if u.op is Ops.CAST and (y:=_broadcast(u.src[0])) is not None: return UOp.stack(*[y.cast(dt)]*n)
-  *xs, st = m
-  xs, k = found if (found:=_registers(xs)) is not None else (xs, 0)
+  (*xs, st), half = m, LANES_BYTES//dt.itemsize
+  # some lanes of both halves of a register are a vector of their own
+  xs, k = found if (found:=_registers(xs)) is not None and found[1]%half + n <= half else (xs, 0)
   if st.itemsize*4 == dt.itemsize: return _part(_part(xs[0], k//8*8, min(8, xs[0].max_numel())).cast(U16 if st == U8 else I16), k%8, n).cast(dt)
   if st.itemsize == 4*dt.itemsize: return u.src[0].cast(I16).cast(dt)
   if st.itemsize == 2*dt.itemsize:
-    parts = [u.src[0]]*2 if n <= (half:=LANES_BYTES//st.itemsize) else [_part(u.src[0], i, half) for i in (0, half)]
+    parts = [u.src[0]]*2 if n <= half//2 else [_part(u.src[0], i, half//2) for i in (0, half//2)]
     return _pie_ins(P.VUNZIP8 if dt.itemsize == 1 else P.VUNZIP16, *map(_reg, parts), dtype=dt, lanes=n)
   if st.itemsize*2 != dt.itemsize: return None
   lo, hi = [_pie_ins(P.VMUL, *map(_reg, xs), C(by, I32), dtype=st) for by in (0, st.bitsize)] if len(xs) == 2 else \
            (_reg(*xs), _ins(P.VCMP_LT, *xs, C(0, st)) if st in _INTS else _pie_ins(P.VZERO, dtype=st))
-  half, size = LANES_BYTES//dt.itemsize, xs[0].max_numel()
-  return _part(_pie_ins(P.VZIP8 if dt.itemsize == 2 else P.VZIP16, lo, hi, *[C(1, I32)]*(k//half), dtype=dt, lanes=min(half, size)), k%half, n)
+  zipped = _pie_ins(P.VZIP8 if dt.itemsize == 2 else P.VZIP16, lo, hi, *[C(1, I32)]*(k//half), dtype=dt, lanes=min(half, _width(xs)))
+  return _part(zipped, k%half, n)
 def _isel_sum(u:UOp) -> UOp|None:
   if not _fits_q(u): return None
   if _fits(u): return _ins((sel:=_added_once(u))[0], *(_cast(x, u.dtype) for x in sel[1:]))
