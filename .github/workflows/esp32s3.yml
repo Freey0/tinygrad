@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       full:
-        description: 'Run Tier 3 full suite (all 69 runtime test files + all 23 ESP-DL model audits)'
+        description: 'Also run the audit of all 23 ESP-DL models'
         type: boolean
         default: false
 
@@ -145,19 +145,22 @@ jobs:
           llvm: 'true'
       - name: Setup ESP32-S3 Toolchain & QEMU
         uses: ./.github/actions/setup-esp32s3
-      - name: Run official runtime and ONNX tests in QEMU
+      - name: Run the whole single-device test/runtime suite and the ONNX tests in QEMU
         run: |
-          TEST_TIMEOUT=360 DEV=MOCK+ESP32S3 python -m pytest -n=3 \
-            test/runtime/test_ops.py \
-            test/runtime/test_nn.py \
-            test/runtime/test_dtype.py \
-            test/runtime/test_dtype_alu.py \
-            test/runtime/test_symbolic_ops.py \
-            test/runtime/test_wait_loop.py \
-            test/runtime/test_effect.py \
-            test/runtime/test_tensor_variable.py \
+          TEST_TIMEOUT=360 DEV=MOCK+ESP32S3 python -m pytest -n=auto \
+            test/runtime/ \
             test/external/external_test_onnx_backend.py \
             test/external/external_test_onnx_ops.py \
+            --ignore test/runtime/test_allreduce.py \
+            --ignore test/runtime/test_disk_tensor.py \
+            --ignore test/runtime/test_llm_server.py \
+            --ignore test/runtime/test_llm_tp.py \
+            --ignore test/runtime/test_multitensor.py \
+            --deselect test/runtime/test_setitem.py::TestSetitemInto::test_setitem_slice_assign_from_other_device \
+            --deselect test/runtime/test_buffer.py::TestSubBuffer::test_subbuffer_detach \
+            --deselect test/runtime/test_symbolic_jit.py::TestSymbolicJit::test_two_vars_plus1_ji \
+            --deselect test/runtime/test_jit_footguns.py::TestJitFootguns::test_intra_kernel_output_input_aliasing \
+            --deselect test/runtime/test_gguf.py::TestGGUFGC::test_gguf_load_no_tensor_leak \
             --durations=20
 
   esp32s3-gate-audit:
@@ -196,42 +199,6 @@ jobs:
             --title "Tier 1 Canary Audit (5 models)" \
             -- "${CANARIES[@]}" >> "$GITHUB_STEP_SUMMARY" || true
           exit "$rc"
-
-  esp32s3-runtime-full:
-    name: ESP32-S3 Full Runtime (${{ matrix.shard }}/2)
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full == true)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2]
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v6
-      - name: Setup Environment
-        uses: ./.github/actions/setup-tinygrad
-        with:
-          key: esp32s3-runtime-full
-          deps: testing
-          llvm: 'true'
-      - name: Setup ESP32-S3 Toolchain & QEMU
-        uses: ./.github/actions/setup-esp32s3
-      - name: Run full single-device test/runtime suite in QEMU
-        run: |
-          TEST_TIMEOUT=360 DEV=MOCK+ESP32S3 python -m pytest -n=3 test/runtime/ \
-            --splits 2 --group ${{ matrix.shard }} \
-            --ignore test/runtime/test_allreduce.py \
-            --ignore test/runtime/test_disk_tensor.py \
-            --ignore test/runtime/test_llm_server.py \
-            --ignore test/runtime/test_llm_tp.py \
-            --ignore test/runtime/test_multitensor.py \
-            --deselect test/runtime/test_setitem.py::TestSetitemInto::test_setitem_slice_assign_from_other_device \
-            --deselect test/runtime/test_buffer.py::TestSubBuffer::test_subbuffer_detach \
-            --deselect test/runtime/test_symbolic_jit.py::TestSymbolicJit::test_two_vars_plus1_ji \
-            --deselect test/runtime/test_jit_footguns.py::TestJitFootguns::test_intra_kernel_output_input_aliasing \
-            --deselect test/runtime/test_gguf.py::TestGGUFGC::test_gguf_load_no_tensor_leak \
-            --durations=20
 
   esp32s3-audit-full:
     name: ESP32-S3 Full 23-Model Audit
